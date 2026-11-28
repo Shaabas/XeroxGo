@@ -882,9 +882,7 @@ func TestSpoolerCanonical_Correction3And5_StaggeredExpiryAndCachedIPPURI(t *test
 		DownloadDir:   tmpDir,
 		IdleQRContent: "https://kiosk.test/c35",
 		ScreenSink:    func(*image.RGBA) error { return nil },
-		MockCUPSHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
-			return contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: time.Now().UTC()}
-		},
+		MockCUPSState: testHealthyCUPSState,
 		MockSNMPHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
 			return contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: staleSNMP}
 		},

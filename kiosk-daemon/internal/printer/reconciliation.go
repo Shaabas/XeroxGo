@@ -105,6 +105,9 @@ type ReconciledHealthResult struct {
 	// NativeIPPAdmission is the canonical native IPP printer-is-accepting-jobs state.
 	NativeIPPAdmission contracts.AcceptingJobsStatus `json:"native_ipp_admission,omitempty"`
 
+	// LocalCUPSAdmission is the local CUPS queue printer-is-accepting-jobs state (kept distinct from NativeIPPAdmission).
+	LocalCUPSAdmission contracts.AcceptingJobsStatus `json:"local_cups_admission,omitempty"`
+
 	Online bool `json:"online"`
 
 	BlockingFaults      []string `json:"blocking_faults"`
@@ -113,6 +116,7 @@ type ReconciledHealthResult struct {
 	Contradictions      []string `json:"contradictions"`
 
 	SourceAttribution SourceAttribution `json:"source_attribution"`
+	RawCUPSReasons    []string          `json:"raw_cups_reasons,omitempty"`
 	RawIPPReasons     []string          `json:"raw_ipp_reasons,omitempty"`
 
 	PaperJam               bool   `json:"paper_jam"`
@@ -248,12 +252,10 @@ type SourceValidity struct {
 	MaxAge           time.Duration
 }
 
-// CanonicalHealthInput bundles telemetry from CUPS, native printer IPP, and SNMP for pure evaluation.
+// CanonicalHealthInput bundles telemetry from CUPS IPP, native printer IPP, and SNMP for pure evaluation.
 type CanonicalHealthInput struct {
-	CUPS        contracts.PrinterHealth
-	CUPSValid   *bool
+	CUPSState   *IPPPrinterStateResult
 	CUPSQueried bool
-	CUPSError   string
 
 	IPP              IPPPrinterStateResult
 	RequireNativeIPP bool
@@ -298,16 +300,19 @@ func EvaluateCanonicalPrinterHealth(in CanonicalHealthInput) ReconciledHealthRes
 	return eval.run()
 }
 
-// ReconcilePrinterHealth provides the compatibility signature for unit and emulator integration tests.
+// ReconcilePrinterHealth evaluates structured CUPS IPP, native IPP, and SNMP observations.
 func ReconcilePrinterHealth(
-	cups contracts.PrinterHealth,
+	cups IPPPrinterStateResult,
 	ipp IPPPrinterStateResult,
 	snmp contracts.PrinterHealth,
 	evalTime time.Time,
 	validity ...SourceValidity,
 ) ReconciledHealthResult {
+	if len(validity) > 0 && !validity[0].CUPSValid && cups.Error == "" {
+		cups.Error = "CUPS source invalid or unavailable"
+	}
 	in := CanonicalHealthInput{
-		CUPS:        cups,
+		CUPSState:   &cups,
 		CUPSQueried: true,
 		IPP:         ipp,
 		LegacySNMP:  &snmp,
@@ -318,13 +323,19 @@ func ReconcilePrinterHealth(
 	}
 	if len(validity) > 0 {
 		v := validity[0]
-		in.CUPSValid = &v.CUPSValid
 		in.SNMPValid = &v.SNMPValid
 		in.SNMPQueried = v.SNMPQueried
 		in.RequireNativeIPP = v.RequireNativeIPP
 		in.MaxSourceAge = v.MaxAge
 	}
 	return EvaluateCanonicalPrinterHealth(in)
+}
+
+type classifiedFault struct {
+	code    string
+	label   string
+	message string
+	source  HealthSource
 }
 
 type evaluatorState struct {
@@ -351,6 +362,7 @@ type evaluatorState struct {
 	snmpDeviceDown, snmpCriticalAlert                                bool
 
 	blockingFaults      []string
+	extraFaults         []classifiedFault
 	nonblockingWarnings []string
 	unknownConditions   []string
 	contradictions      []string
@@ -402,100 +414,93 @@ func checkFreshTimestamp(ts, evalTime time.Time, maxAge time.Duration, label str
 	return true, age.Seconds(), ""
 }
 
-func (e *evaluatorState) validateSources() {
-	// CUPS validity & freshness: validity overrides must NEVER bypass timestamp validation.
-	cupsTS := e.in.CUPS.UpdatedAt
-	cupsFreshOK, cupsAgeSec, cupsTimeErr := checkFreshTimestamp(cupsTS, e.evalTime, e.maxAge, "CUPS")
-	if !cupsTS.IsZero() {
-		tsCopy := cupsTS
-		e.cupsFresh.ObservedAt = &tsCopy
+func (e *evaluatorState) validateIPPObservation(
+	obs IPPPrinterStateResult,
+	expectedSource string,
+	label string,
+	diagSrc HealthSource,
+	diagCode string,
+	staleAsWarning bool,
+) (bool, contracts.SourceFreshness) {
+	var fresh contracts.SourceFreshness
+	ts := obs.ObservedAt
+	if !ts.IsZero() {
+		tsCopy := ts
+		fresh.ObservedAt = &tsCopy
 	}
-	e.cupsFresh.AgeSeconds = cupsAgeSec
+	freshOK, ageSec, timeErr := checkFreshTimestamp(ts, e.evalTime, e.maxAge, label)
+	fresh.AgeSeconds = ageSec
 
-	if !cupsFreshOK {
-		e.cupsValid = false
-		e.cupsFresh.Error = cupsTimeErr
-		e.unknownConditions = appendUnique(e.unknownConditions, cupsTimeErr)
-		e.addDiagnostic(CategoryUnknown, UnknownQueueState, cupsTimeErr, SourceCUPS, "", "INFO")
-	} else if e.in.CUPSValid != nil {
-		e.cupsValid = *e.in.CUPSValid
-		if !e.cupsValid {
-			e.cupsFresh.Error = firstNonEmpty(e.in.CUPSError, "CUPS source invalid or unavailable")
-		}
-	} else {
-		cupsStateUpper := strings.ToUpper(strings.TrimSpace(e.in.CUPS.State))
-		if cupsStateUpper == "" || cupsStateUpper == "UNKNOWN" {
-			e.cupsValid = false
-			e.cupsFresh.Error = firstNonEmpty(e.in.CUPSError, "CUPS queue state unknown")
-		} else {
-			e.cupsValid = true
-		}
-	}
-	e.cupsFresh.Available = e.cupsValid
-	e.cupsFresh.Fresh = e.cupsValid && cupsFreshOK
-
-	// IPP validity & freshness
-	ippTS := e.in.IPP.ObservedAt
-	if !ippTS.IsZero() {
-		tsCopy := ippTS
-		e.ippFresh.ObservedAt = &tsCopy
-	}
-	ippFreshOK, ippAgeSec, ippTimeErr := checkFreshTimestamp(ippTS, e.evalTime, e.maxAge, "IPP")
-	e.ippFresh.AgeSeconds = ippAgeSec
-
-	var ippReject string
+	var reject string
 	switch {
 	case e.evalTime.IsZero():
-		ippReject = "evaluation time is zero (invalid or unspecified); time-dependent evaluation rejected"
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownEvalTime, ippReject, SourceReconciler, "", "INFO")
-	case ippTS.IsZero():
-		ippReject = "IPP observation timestamp is zero (missing or uninitialized)"
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
-	case !ippFreshOK:
-		ippReject = ippTimeErr
-		if strings.Contains(ippTimeErr, "stale") {
-			e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, ippReject)
-			e.unknownConditions = appendUnique(e.unknownConditions, fmt.Sprintf("stale IPP observation (age %.1fs); fresh state unknown", ippAgeSec))
-			e.addDiagnostic(CategoryWarning, WarningStaleIPP, ippReject, SourceIPP, "", "NONBLOCKING")
+		reject = "evaluation time is zero (invalid or unspecified); time-dependent evaluation rejected"
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, UnknownEvalTime, reject, SourceReconciler, "", "INFO")
+	case ts.IsZero():
+		reject = fmt.Sprintf("%s observation timestamp is zero (missing or uninitialized)", label)
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
+	case !freshOK:
+		reject = timeErr
+		if staleAsWarning && strings.Contains(timeErr, "stale") {
+			e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, reject)
+			e.unknownConditions = appendUnique(e.unknownConditions, fmt.Sprintf("stale %s observation (age %.1fs); fresh state unknown", label, ageSec))
+			e.addDiagnostic(CategoryWarning, WarningStaleIPP, reject, diagSrc, "", "NONBLOCKING")
 		} else {
-			e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-			e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
+			e.unknownConditions = appendUnique(e.unknownConditions, reject)
+			e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
 		}
-	case e.in.RequireNativeIPP && e.in.IPP.Source != CapabilitySourceNativeIPP:
-		ippReject = fmt.Sprintf("IPP observation source is %q, expected native printer IPP", e.in.IPP.Source)
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
-	case !e.in.IPP.EndpointReachable:
-		ippReject = "IPP endpoint unreachable"
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
-	case !e.in.IPP.QueueAccessible:
-		ippReject = "IPP queue is inaccessible on CUPS server"
-		if e.in.IPP.StatusCode != "" {
-			ippReject = fmt.Sprintf("IPP queue is inaccessible on CUPS server (status: %s)", e.in.IPP.StatusCode)
+	case expectedSource != "" && obs.Source != expectedSource:
+		reject = fmt.Sprintf("%s observation source is %q, expected %q", label, obs.Source, expectedSource)
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
+	case !obs.EndpointReachable:
+		reject = fmt.Sprintf("%s endpoint unreachable", label)
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
+	case !obs.QueueAccessible:
+		reject = fmt.Sprintf("%s queue is inaccessible", label)
+		if obs.StatusCode != "" {
+			reject = fmt.Sprintf("%s queue is inaccessible (status: %s)", label, obs.StatusCode)
 		}
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
-	case isIPPFailureStatus(e.in.IPP.StatusCode):
-		ippReject = fmt.Sprintf("IPP query returned failure status %q", e.in.IPP.StatusCode)
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
-	case e.in.IPP.Error != "":
-		ippReject = fmt.Sprintf("IPP state query failed: %s", e.in.IPP.Error)
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
-	case !e.in.IPP.HasRecognizedStateAttributes():
-		ippReject = "IPP response contains no recognized printer state attributes"
-		e.unknownConditions = appendUnique(e.unknownConditions, ippReject)
-		e.addDiagnostic(CategoryUnknown, UnknownIPP, ippReject, SourceIPP, "", "INFO")
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
+	case isIPPFailureStatus(obs.StatusCode):
+		reject = fmt.Sprintf("%s query returned failure status %q", label, obs.StatusCode)
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
+	case obs.Error != "":
+		reject = fmt.Sprintf("%s state query failed: %s", label, obs.Error)
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
+	case !obs.HasRecognizedStateAttributes():
+		reject = fmt.Sprintf("%s response contains no recognized printer state attributes", label)
+		e.unknownConditions = appendUnique(e.unknownConditions, reject)
+		e.addDiagnostic(CategoryUnknown, diagCode, reject, diagSrc, "", "INFO")
 	default:
-		e.ippValid = true
+		fresh.Available = true
+		fresh.Fresh = true
+		return true, fresh
 	}
-	e.ippFresh.Available = e.ippValid
-	e.ippFresh.Fresh = e.ippValid && ippFreshOK
-	e.ippFresh.Error = ippReject
+	fresh.Error = reject
+	return false, fresh
+}
+
+func (e *evaluatorState) validateSources() {
+	// CUPS IPP validity & freshness (single canonical CUPS path).
+	var cupsObs IPPPrinterStateResult
+	if e.in.CUPSState != nil {
+		cupsObs = *e.in.CUPSState
+	}
+	e.cupsValid, e.cupsFresh = e.validateIPPObservation(cupsObs, CapabilitySourceCUPSQueue, "CUPS", SourceCUPS, UnknownQueueState, false)
+
+	// Native IPP validity & freshness
+	expectedIPPSrc := ""
+	if e.in.RequireNativeIPP {
+		expectedIPPSrc = CapabilitySourceNativeIPP
+	}
+	e.ippValid, e.ippFresh = e.validateIPPObservation(e.in.IPP, expectedIPPSrc, "IPP", SourceIPP, UnknownIPP, true)
 
 	// SNMP validity & freshness: validity overrides must NEVER bypass timestamp validation.
 	snmpTS := e.snmpHealth.UpdatedAt
@@ -539,51 +544,27 @@ func (e *evaluatorState) validateSources() {
 }
 
 func (e *evaluatorState) analyzeCUPS() {
-	if !e.cupsValid {
+	if !e.cupsValid || e.in.CUPSState == nil {
 		e.unknownConditions = appendUnique(e.unknownConditions, "CUPS telemetry unavailable or unverified")
 		e.addDiagnostic(CategoryUnknown, UnknownQueueState, "CUPS queue telemetry is unavailable, stale, or unverified", SourceCUPS, "", "INFO")
 		return
 	}
 
-	c := e.in.CUPS
-	lowerErr := strings.ToLower(c.ErrorMessage)
-	e.cupsJam = c.PaperJam || strings.Contains(lowerErr, "jam")
-	e.cupsCover = c.CoverOpen || strings.Contains(lowerErr, "door open") || strings.Contains(lowerErr, "cover open")
-	e.cupsOutputFull = c.OutputBinFull || strings.Contains(lowerErr, "output bin full")
-	e.cupsPaperEmpty = c.PaperTrayStatus == "EMPTY" ||
-		strings.Contains(lowerErr, "out of paper") ||
-		strings.Contains(lowerErr, "media-empty") ||
-		strings.Contains(lowerErr, "no paper")
-	e.cupsPaperLow = c.PaperTrayStatus == "LOW" || strings.Contains(lowerErr, "paper low")
-
-	if e.cupsJam {
-		e.cupsFaults = append(e.cupsFaults, "paper jam")
-		e.addDiagnostic(CategoryFault, FaultPaperJam, "Paper jam detected via CUPS queue", SourceCUPS, "", "BLOCKING")
+	cs := e.in.CUPSState
+	e.classifyIPPReasons(SourceCUPS, "cups", cs.ParsedReasons, &e.cupsJam, &e.cupsCover, &e.cupsOutputFull, &e.cupsPaperEmpty, &e.cupsPaperLow, &e.cupsFaults, &e.cupsWarnings)
+	if cs.State == IPPPrinterStateStopped {
+		msg := "CUPS queue reports stopped state via IPP"
+		e.cupsFaults = append(e.cupsFaults, "CUPS queue stopped")
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultQueueStopped, label: "cups", message: msg, source: SourceCUPS})
+	} else if cs.State == IPPPrinterStateUnknown || cs.State == "" {
+		msg := "CUPS operational state is missing or unknown"
+		e.unknownConditions = appendUnique(e.unknownConditions, msg)
+		e.addDiagnostic(CategoryUnknown, UnknownQueueState, msg, SourceCUPS, cs.RawState, "INFO")
 	}
-	if e.cupsCover {
-		e.cupsFaults = append(e.cupsFaults, "cover or door open")
-		e.addDiagnostic(CategoryFault, FaultCoverOpen, "Cover or door open detected via CUPS queue", SourceCUPS, "", "BLOCKING")
-	}
-	if e.cupsOutputFull {
-		e.cupsFaults = append(e.cupsFaults, "output bin full")
-		e.addDiagnostic(CategoryFault, FaultOutputBinFull, "Output bin full detected via CUPS queue", SourceCUPS, "", "BLOCKING")
-	}
-	if e.cupsPaperEmpty {
-		e.cupsFaults = append(e.cupsFaults, "out of paper / media empty")
-		e.addDiagnostic(CategoryFault, FaultMediaEmpty, "Out of paper detected via CUPS queue", SourceCUPS, "", "BLOCKING")
-	}
-	if e.cupsPaperLow {
-		e.cupsWarnings = append(e.cupsWarnings, "paper tray low")
-		e.addDiagnostic(CategoryWarning, WarningLowPaper, "Paper tray low reported by CUPS", SourceCUPS, "", "NONBLOCKING")
-	}
-
-	if !c.Online || c.State == "OFFLINE" {
-		e.cupsFaults = append(e.cupsFaults, "CUPS queue offline or disabled")
-		e.addDiagnostic(CategoryFault, FaultQueueOffline, "CUPS printer queue is offline or disabled", SourceCUPS, "", "BLOCKING")
-	} else if c.State == "ERROR" && !e.cupsJam && !e.cupsCover && !e.cupsOutputFull && !e.cupsPaperEmpty {
-		msg := firstNonEmpty(c.ErrorMessage, "CUPS queue reported error")
-		e.cupsFaults = append(e.cupsFaults, fmt.Sprintf("CUPS queue error: %s", msg))
-		e.addDiagnostic(CategoryFault, FaultQueueStopped, msg, SourceCUPS, "", "BLOCKING")
+	if cs.HasHardwareFault && len(e.cupsFaults) == 0 {
+		msg := "Hardware fault reported by CUPS IPP"
+		e.cupsFaults = append(e.cupsFaults, "hardware fault reported by CUPS IPP")
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "cups", message: msg, source: SourceCUPS})
 	}
 }
 
@@ -623,7 +604,9 @@ func (e *evaluatorState) analyzeSNMP() {
 		case "snmp_critical_alert":
 			e.snmpCriticalAlert = true
 		default:
-			e.snmpFaults = append(e.snmpFaults, firstNonEmpty(bf.Message, bf.Code))
+			msg := firstNonEmpty(bf.Message, bf.Code)
+			e.snmpFaults = append(e.snmpFaults, msg)
+			e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
 		}
 	}
 
@@ -644,20 +627,24 @@ func (e *evaluatorState) analyzeSNMP() {
 		e.addDiagnostic(CategoryFault, FaultMediaEmpty, "Paper tray empty reported by SNMP", SourceSNMP, "", "BLOCKING")
 	}
 	if e.snmpDeviceDown {
-		e.snmpFaults = append(e.snmpFaults, "SNMP device status down (hrDeviceStatus=5)")
-		e.addDiagnostic(CategoryFault, FaultHardwareError, "SNMP hrDeviceStatus reports device down (5)", SourceSNMP, "", "BLOCKING")
+		msg := "SNMP device status down (hrDeviceStatus=5)"
+		e.snmpFaults = append(e.snmpFaults, msg)
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
 	}
 	if e.snmpCriticalAlert {
-		e.snmpFaults = append(e.snmpFaults, "SNMP critical hardware alert")
-		e.addDiagnostic(CategoryFault, FaultHardwareError, "SNMP critical alert reported by device", SourceSNMP, "", "BLOCKING")
+		msg := "SNMP critical hardware alert"
+		e.snmpFaults = append(e.snmpFaults, msg)
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
 	}
 	if strings.Contains(lowerErr, "no toner") || strings.Contains(lowerErr, "toner empty") {
-		e.snmpFaults = append(e.snmpFaults, "toner cartridge empty")
-		e.addDiagnostic(CategoryFault, FaultMarkerEmpty, "Toner cartridge empty reported by SNMP", SourceSNMP, "", "BLOCKING")
+		msg := "toner cartridge empty"
+		e.snmpFaults = append(e.snmpFaults, msg)
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultMarkerEmpty, label: "snmp", message: msg, source: SourceSNMP})
 	}
 	if strings.Contains(lowerErr, "service requested") {
-		e.snmpFaults = append(e.snmpFaults, "hardware error: printer service requested")
-		e.addDiagnostic(CategoryFault, FaultHardwareError, "Printer service requested reported by SNMP", SourceSNMP, "", "BLOCKING")
+		msg := "hardware error: printer service requested"
+		e.snmpFaults = append(e.snmpFaults, msg)
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
 	}
 
 	if e.snmpPaperLow {
@@ -687,60 +674,90 @@ func (e *evaluatorState) analyzeSNMP() {
 	}
 }
 
-func (e *evaluatorState) analyzeIPP() {
-	if !e.ippValid {
-		return
-	}
-	for _, r := range e.in.IPP.ParsedReasons {
+func (e *evaluatorState) classifyIPPReasons(
+	src HealthSource,
+	label string,
+	reasons []IPPPrinterReason,
+	jam, cover, outputFull, paperEmpty, paperLow *bool,
+	faults, warnings *[]string,
+) {
+	for _, r := range reasons {
 		kw := strings.ToLower(strings.TrimSpace(r.Keyword))
 		switch kw {
 		case "", "none":
 			continue
 		case "media-jam", "paper-jam":
-			e.ippJam = true
-			e.ippFaults = append(e.ippFaults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryFault, FaultPaperJam, "Paper jam reported by IPP reason", SourceIPP, r.Raw, "BLOCKING")
+			*jam = true
+			*faults = append(*faults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+			e.addDiagnostic(CategoryFault, FaultPaperJam, "Paper jam reported by IPP reason", src, r.Raw, "BLOCKING")
 		case "cover-open", "door-open", "interlock-open":
-			e.ippCover = true
-			e.ippFaults = append(e.ippFaults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryFault, FaultCoverOpen, "Cover/door open reported by IPP reason", SourceIPP, r.Raw, "BLOCKING")
+			*cover = true
+			*faults = append(*faults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+			e.addDiagnostic(CategoryFault, FaultCoverOpen, "Cover/door open reported by IPP reason", src, r.Raw, "BLOCKING")
 		case "output-bin-full", "output-area-full":
-			e.ippOutputFull = true
-			e.ippFaults = append(e.ippFaults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryFault, FaultOutputBinFull, "Output bin full reported by IPP reason", SourceIPP, r.Raw, "BLOCKING")
+			*outputFull = true
+			*faults = append(*faults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+			e.addDiagnostic(CategoryFault, FaultOutputBinFull, "Output bin full reported by IPP reason", src, r.Raw, "BLOCKING")
 		case "media-empty", "media-needed", "input-tray-missing":
-			e.ippPaperEmpty = true
-			e.ippFaults = append(e.ippFaults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryFault, FaultMediaEmpty, "Media empty reported by IPP reason", SourceIPP, r.Raw, "BLOCKING")
+			*paperEmpty = true
+			*faults = append(*faults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+			e.addDiagnostic(CategoryFault, FaultMediaEmpty, "Media empty reported by IPP reason", src, r.Raw, "BLOCKING")
 		case "marker-supply-empty", "toner-empty", "ink-empty", "marker-waste-full":
-			e.ippFaults = append(e.ippFaults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryFault, FaultMarkerEmpty, fmt.Sprintf("Critical marker condition reported by IPP: %s", r.Raw), SourceIPP, r.Raw, "BLOCKING")
+			msg := fmt.Sprintf("%s (reason: %s)", kw, r.Raw)
+			*faults = append(*faults, msg)
+			e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultMarkerEmpty, label: label, message: msg, source: src})
 		case "media-low":
-			e.ippPaperLow = true
-			e.ippWarnings = append(e.ippWarnings, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryWarning, WarningLowPaper, fmt.Sprintf("Nonblocking IPP warning: %s", r.Raw), SourceIPP, r.Raw, "NONBLOCKING")
+			*paperLow = true
+			*warnings = append(*warnings, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+			e.addDiagnostic(CategoryWarning, WarningLowPaper, fmt.Sprintf("Nonblocking IPP warning: %s", r.Raw), src, r.Raw, "NONBLOCKING")
 		case "toner-low", "ink-low", "marker-supply-low", "marker-waste-almost-full":
-			e.ippWarnings = append(e.ippWarnings, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-			e.addDiagnostic(CategoryWarning, WarningLowToner, fmt.Sprintf("Nonblocking IPP warning: %s", r.Raw), SourceIPP, r.Raw, "NONBLOCKING")
+			*warnings = append(*warnings, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+			e.addDiagnostic(CategoryWarning, WarningLowToner, fmt.Sprintf("Nonblocking IPP warning: %s", r.Raw), src, r.Raw, "NONBLOCKING")
 		default:
 			if r.Severity == SeverityError || isInherentlyCriticalIPPKeyword(kw) {
-				e.ippFaults = append(e.ippFaults, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-				e.addDiagnostic(CategoryFault, FaultHardwareError, fmt.Sprintf("Critical fault reported by IPP reason: %s", r.Raw), SourceIPP, r.Raw, "BLOCKING")
+				msg := fmt.Sprintf("%s (reason: %s)", kw, r.Raw)
+				*faults = append(*faults, msg)
+				e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: label, message: msg, source: src})
 			} else {
-				e.ippWarnings = append(e.ippWarnings, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
-				e.addDiagnostic(CategoryWarning, WarningIPPReason, fmt.Sprintf("Nonblocking IPP reason: %s", r.Raw), SourceIPP, r.Raw, "NONBLOCKING")
+				*warnings = append(*warnings, fmt.Sprintf("%s (reason: %s)", kw, r.Raw))
+				e.addDiagnostic(CategoryWarning, WarningIPPReason, fmt.Sprintf("Nonblocking IPP reason: %s", r.Raw), src, r.Raw, "NONBLOCKING")
 			}
 		}
 	}
+}
+
+func (e *evaluatorState) analyzeIPP() {
+	if !e.ippValid {
+		return
+	}
+	e.classifyIPPReasons(SourceIPP, "ipp", e.in.IPP.ParsedReasons, &e.ippJam, &e.ippCover, &e.ippOutputFull, &e.ippPaperEmpty, &e.ippPaperLow, &e.ippFaults, &e.ippWarnings)
 
 	if e.in.IPP.State == IPPPrinterStateStopped && len(e.ippFaults) == 0 {
-		e.ippFaults = append(e.ippFaults, "printer reports stopped state via IPP")
-		e.addDiagnostic(CategoryFault, FaultQueueStopped, "Printer reports stopped state via IPP", SourceIPP, "", "BLOCKING")
+		msg := "printer reports stopped state via IPP"
+		e.ippFaults = append(e.ippFaults, msg)
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultQueueStopped, label: "ipp", message: msg, source: SourceIPP})
 	}
 	if e.in.IPP.HasHardwareFault && len(e.ippFaults) == 0 {
-		e.ippFaults = append(e.ippFaults, "hardware fault reported by IPP")
-		e.addDiagnostic(CategoryFault, FaultHardwareError, "Hardware fault reported by IPP", SourceIPP, "", "BLOCKING")
+		msg := "hardware fault reported by IPP"
+		e.ippFaults = append(e.ippFaults, msg)
+		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "ipp", message: msg, source: SourceIPP})
 	}
+}
+
+func (e *evaluatorState) cupsStateAndOnline() (string, bool) {
+	if e.in.CUPSState != nil {
+		switch e.in.CUPSState.State {
+		case IPPPrinterStateIdle:
+			return "IDLE", e.cupsValid
+		case IPPPrinterStateProcessing:
+			return "PRINTING", e.cupsValid
+		case IPPPrinterStateStopped:
+			return "ERROR", false
+		default:
+			return "UNKNOWN", false
+		}
+	}
+	return "UNKNOWN", false
 }
 
 func (e *evaluatorState) detectContradictions(paperJam, coverOpen, outputFull, paperEmpty bool) {
@@ -749,19 +766,21 @@ func (e *evaluatorState) detectContradictions(paperJam, coverOpen, outputFull, p
 		e.addDiagnostic(CategoryContradiction, code, msg, SourceReconciler, "", "NONBLOCKING")
 	}
 
+	cupsStateStr, cupsOnline := e.cupsStateAndOnline()
+
 	if e.ippValid && e.cupsValid {
-		if e.in.CUPS.State == "PRINTING" && (e.in.IPP.State == IPPPrinterStateIdle || e.in.IPP.State == IPPPrinterStateStopped) {
+		if cupsStateStr == "PRINTING" && (e.in.IPP.State == IPPPrinterStateIdle || e.in.IPP.State == IPPPrinterStateStopped) {
 			record(ContradictionJobState, fmt.Sprintf("contradiction: CUPS reports queue PRINTING while IPP explicitly reports printer-state %q", e.in.IPP.State))
 		}
-		if (e.in.CUPS.State == "IDLE" || e.in.CUPS.State == "READY") && e.in.IPP.State == IPPPrinterStateProcessing {
+		if (cupsStateStr == "IDLE" || cupsStateStr == "READY") && e.in.IPP.State == IPPPrinterStateProcessing {
 			record(ContradictionJobState, "contradiction: CUPS reports queue IDLE/READY while IPP explicitly reports printer-state processing")
 		}
-		if e.in.CUPS.Online && e.in.IPP.State == IPPPrinterStateStopped {
+		if cupsOnline && e.in.IPP.State == IPPPrinterStateStopped {
 			record(ContradictionOnlineStatus, "contradiction: CUPS reports queue online while IPP explicitly reports printer-state stopped")
 		}
 	}
 
-	if e.cupsValid && e.in.CUPS.State == "PRINTING" && (paperJam || coverOpen || outputFull || paperEmpty) {
+	if e.cupsValid && cupsStateStr == "PRINTING" && (paperJam || coverOpen || outputFull || paperEmpty) {
 		record(ContradictionHardwareFault, "contradiction: CUPS reports queue PRINTING while physical hardware fault is confirmed")
 	}
 
@@ -785,14 +804,12 @@ func (e *evaluatorState) detectContradictions(paperJam, coverOpen, outputFull, p
 
 	if e.cupsValid && e.snmpValid && e.snmpHealth.Online {
 		if e.cupsPaperEmpty && e.snmpHealth.PaperTrayStatus == "OK" {
-			record(ContradictionHardwareFault, "contradiction: CUPS reports paper tray EMPTY while SNMP explicitly reports paper tray OK")
-		} else if e.snmpPaperEmpty && e.in.CUPS.PaperTrayStatus == "OK" {
-			record(ContradictionHardwareFault, "contradiction: SNMP reports paper tray EMPTY while CUPS explicitly reports paper tray OK")
+			record(ContradictionHardwareFault, "contradiction: CUPS reports media empty while SNMP explicitly reports paper tray OK")
 		}
 		if e.cupsJam && !e.snmpJam {
 			record(ObservationMismatchHardware, "observation mismatch: CUPS reports paper jam, but SNMP telemetry does not observe a jam condition")
 		}
-		if !e.in.CUPS.Online && e.snmpHealth.Online {
+		if !cupsOnline && cupsStateStr != "UNKNOWN" && e.snmpHealth.Online {
 			record(ContradictionOnlineStatus, "observation mismatch: CUPS reports queue offline while SNMP device communication is online")
 		}
 	}
@@ -838,8 +855,6 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		paperTrayStatus = "LOW"
 	case e.snmpValid && e.snmpHealth.Online && e.snmpHealth.PaperTrayStatus == "OK":
 		paperTrayStatus = "OK"
-	case e.cupsValid && e.in.CUPS.PaperTrayStatus == "OK":
-		paperTrayStatus = "OK"
 	default:
 		paperTrayStatus = "UNKNOWN"
 		e.unknownConditions = appendUnique(e.unknownConditions, "paper tray level unknown")
@@ -859,21 +874,15 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		e.addBlocking(FaultMediaEmpty, "reconciler", "out of paper / media empty", SourceReconciler, "out of paper / media empty")
 	}
 
-	appendExtraFaults := func(faults []string, src HealthSource, label string) {
-		for _, f := range faults {
-			lower := strings.ToLower(f)
-			if strings.Contains(lower, "paper jam") || strings.Contains(lower, "media-jam") ||
-				strings.Contains(lower, "cover") || strings.Contains(lower, "door-open") ||
-				strings.Contains(lower, "output bin full") || strings.Contains(lower, "output-bin-full") ||
-				strings.Contains(lower, "media empty") || strings.Contains(lower, "media-empty") || strings.Contains(lower, "media-needed") {
-				continue
-			}
-			e.addBlocking(FaultHardwareError, label, f, src, f)
+	seenFault := make(map[string]bool, len(e.extraFaults))
+	for _, ef := range e.extraFaults {
+		key := fmt.Sprintf("%s|%s|%s", ef.source, ef.code, ef.message)
+		if seenFault[key] {
+			continue
 		}
+		seenFault[key] = true
+		e.addBlocking(ef.code, ef.label, ef.message, ef.source, ef.message)
 	}
-	appendExtraFaults(e.cupsFaults, SourceCUPS, "cups")
-	appendExtraFaults(e.snmpFaults, SourceSNMP, "snmp")
-	appendExtraFaults(e.ippFaults, SourceIPP, "ipp")
 
 	if paperLow {
 		e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, "paper tray low")
@@ -888,11 +897,14 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 
 	e.detectContradictions(paperJam, coverOpen, outputFull, paperEmpty)
 
+	cupsStateStr, cupsOnline := e.cupsStateAndOnline()
+
 	// Separate operational state determination
 	hasHardwareFault := paperJam || coverOpen || outputFull || paperEmpty ||
 		(e.snmpValid && (e.snmpHealth.State == "ERROR" || e.snmpDeviceDown || e.snmpCriticalAlert)) ||
 		(e.ippValid && e.in.IPP.HasHardwareFault) ||
-		(e.cupsValid && e.in.CUPS.State == "ERROR")
+		(e.cupsValid && e.in.CUPSState != nil && e.in.CUPSState.HasHardwareFault) ||
+		(e.cupsValid && cupsStateStr == "ERROR")
 
 	var effectiveState string
 	var online bool
@@ -904,24 +916,24 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 	case hasHardwareFault:
 		effectiveState = "ERROR"
 		online = false
-	case e.cupsValid && (!e.in.CUPS.Online || e.in.CUPS.State == "OFFLINE"):
+	case e.cupsValid && cupsStateStr != "UNKNOWN" && (!cupsOnline || cupsStateStr == "OFFLINE"):
 		effectiveState = "OFFLINE"
 		online = false
 	case len(e.blockingFaults) > 0:
 		effectiveState = "ERROR"
 		online = false
-	case e.cupsValid && e.in.CUPS.State == "PRINTING":
+	case e.cupsValid && cupsStateStr == "PRINTING":
 		effectiveState = "PRINTING"
 		online = true
-	case e.cupsValid && e.snmpValid && e.snmpHealth.Online && e.snmpHealth.State == "WARMING_UP":
+	case e.cupsValid && cupsStateStr != "" && cupsStateStr != "UNKNOWN" && e.snmpValid && e.snmpHealth.Online && e.snmpHealth.State == "WARMING_UP":
 		effectiveState = "WARMING_UP"
 		online = true
-	case e.cupsValid && (e.in.CUPS.State == "READY" || e.in.CUPS.State == "IDLE"):
+	case e.cupsValid && (cupsStateStr == "READY" || cupsStateStr == "IDLE"):
 		effectiveState = "IDLE"
 		online = true
-	case e.cupsValid && e.in.CUPS.State != "" && e.in.CUPS.State != "UNKNOWN":
-		effectiveState = e.in.CUPS.State
-		online = e.in.CUPS.Online
+	case e.cupsValid && cupsStateStr != "" && cupsStateStr != "UNKNOWN":
+		effectiveState = cupsStateStr
+		online = cupsOnline
 	default:
 		effectiveState = "UNKNOWN"
 		online = false
@@ -934,7 +946,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		evaluatedHealth = contracts.EvaluatedHealthFault
 	case e.evalTime.IsZero() || effectiveState == "UNKNOWN" || effectiveState == "":
 		evaluatedHealth = contracts.EvaluatedHealthUnverified
-	case e.in.RequireCUPS && !e.cupsValid:
+	case e.in.RequireCUPS && (!e.cupsValid || e.in.CUPSState == nil || e.in.CUPSState.State == IPPPrinterStateUnknown):
 		evaluatedHealth = contracts.EvaluatedHealthUnverified
 	case e.in.RequireIPP && (!e.ippValid || e.in.IPP.State == IPPPrinterStateUnknown):
 		evaluatedHealth = contracts.EvaluatedHealthUnverified
@@ -947,10 +959,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 	}
 
 	estimatedSheets := 0
-	if e.cupsValid {
-		estimatedSheets = e.in.CUPS.EstimatedSheets
-	}
-	if estimatedSheets == 0 && e.snmpValid && e.snmpHealth.EstimatedSheets > 0 {
+	if e.snmpValid && e.snmpHealth.EstimatedSheets > 0 {
 		estimatedSheets = e.snmpHealth.EstimatedSheets
 	}
 
@@ -975,16 +984,33 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 	}
 
 	snmpQueried := e.in.SNMPQueried || e.snmpHealth.Online || e.snmpHealth.ErrorMessage != "" || !e.snmpHealth.UpdatedAt.IsZero()
-	cupsQueried := e.in.CUPSQueried || e.cupsValid || !e.in.CUPS.UpdatedAt.IsZero()
+	cupsQueried := e.in.CUPSQueried || e.cupsValid ||
+		(e.in.CUPSState != nil && (!e.in.CUPSState.ObservedAt.IsZero() || e.in.CUPSState.EndpointReachable || e.in.CUPSState.Error != ""))
+	cupsAttrState := cupsStateStr
+	cupsAttrDetails := ""
+	var rawCUPSReasons []string
+	if e.in.CUPSState != nil {
+		cupsAttrState = string(e.in.CUPSState.State)
+		cupsAttrDetails = e.in.CUPSState.Error
+		if len(e.in.CUPSState.RawReasons) > 0 {
+			rawCUPSReasons = append([]string(nil), e.in.CUPSState.RawReasons...)
+		} else {
+			for _, pr := range e.in.CUPSState.ParsedReasons {
+				if pr.Raw != "" {
+					rawCUPSReasons = append(rawCUPSReasons, pr.Raw)
+				}
+			}
+		}
+	}
 
 	attribution := SourceAttribution{
 		CUPS: SubsystemAttribution{
 			Queried:    cupsQueried,
 			Available:  e.cupsValid,
-			State:      e.in.CUPS.State,
+			State:      cupsAttrState,
 			Faults:     e.cupsFaults,
 			Warnings:   e.cupsWarnings,
-			RawDetails: e.in.CUPS.ErrorMessage,
+			RawDetails: cupsAttrDetails,
 		},
 		IPP: SubsystemAttribution{
 			Queried:    !e.in.IPP.ObservedAt.IsZero() || e.in.IPP.EndpointReachable || e.in.IPP.Error != "",
@@ -1030,16 +1056,26 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		}
 	}
 
+	localCUPSAdmission := contracts.AcceptingJobsUnknown
+	if e.cupsValid && e.in.CUPSState != nil && e.in.CUPSState.Source == CapabilitySourceCUPSQueue {
+		switch e.in.CUPSState.AcceptingJobs {
+		case contracts.AcceptingJobsAccepting, contracts.AcceptingJobsNotAccepting:
+			localCUPSAdmission = e.in.CUPSState.AcceptingJobs
+		}
+	}
+
 	return ReconciledHealthResult{
 		EffectiveState:         effectiveState,
 		EvaluatedHealth:        evaluatedHealth,
 		NativeIPPAdmission:     nativeIPPAdmission,
+		LocalCUPSAdmission:     localCUPSAdmission,
 		Online:                 online,
 		BlockingFaults:         e.blockingFaults,
 		NonblockingWarnings:    e.nonblockingWarnings,
 		UnknownConditions:      e.unknownConditions,
 		Contradictions:         e.contradictions,
 		SourceAttribution:      attribution,
+		RawCUPSReasons:         rawCUPSReasons,
 		RawIPPReasons:          rawIPPReasons,
 		PaperJam:               paperJam,
 		CoverOpen:              coverOpen,

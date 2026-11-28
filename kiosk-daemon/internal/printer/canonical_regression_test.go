@@ -261,9 +261,15 @@ func TestCanonicalEvaluator_HPTank1020wRecordedFixture(t *testing.T) {
 		t.Fatalf("unexpected HP Tank 1020w SNMP interpretation: %+v", snmpObs)
 	}
 
-	cupsHealth := parseCUPSHealthOutput([]byte("printer HPTank disabled since ...\n\tmedia-jam-error\n"), 50, now)
-	cupsHealth.UpdatedAt = now
-	cupsValid := true
+	cupsState := ParseIPPPrinterStateWithSource(
+		[]byte("printer-state (enum) = stopped\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n"),
+		CapabilitySourceCUPSQueue,
+		"HPTank",
+		"ipp://localhost:631/printers/HPTank",
+	)
+	cupsState.EndpointReachable = true
+	cupsState.QueueAccessible = true
+	cupsState.ObservedAt = now
 
 	nativeIPP := ParseIPPPrinterStateWithSource(
 		[]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n"),
@@ -276,8 +282,7 @@ func TestCanonicalEvaluator_HPTank1020wRecordedFixture(t *testing.T) {
 	nativeIPP.ObservedAt = now
 
 	res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-		CUPS:             cupsHealth,
-		CUPSValid:        &cupsValid,
+		CUPSState:        &cupsState,
 		CUPSQueried:      true,
 		IPP:              nativeIPP,
 		RequireNativeIPP: true,
@@ -322,15 +327,18 @@ func TestCanonicalEvaluator_HPTank1020wRecordedFixture(t *testing.T) {
 		},
 	}
 	healthyObs := EvaluateSNMPProbe(healthyProbe, 50, now)
-	healthyCUPS := contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: now}
+	healthyCUPS := IPPPrinterStateResult{
+		Source: CapabilitySourceCUPSQueue, Queue: "HPTank", TargetURI: "ipp://localhost:631/printers/HPTank",
+		State: IPPPrinterStateIdle, RawState: "idle", AcceptingJobs: AcceptingJobsAccepting,
+		EndpointReachable: true, QueueAccessible: true, ObservedAt: now,
+	}
 	healthyIPP := IPPPrinterStateResult{
 		Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print",
 		State: IPPPrinterStateIdle, AcceptingJobs: AcceptingJobsAccepting,
 		EndpointReachable: true, QueueAccessible: true, ObservedAt: now,
 	}
 	resHealthy := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-		CUPS:             healthyCUPS,
-		CUPSValid:        &cupsValid,
+		CUPSState:        &healthyCUPS,
 		CUPSQueried:      true,
 		IPP:              healthyIPP,
 		RequireNativeIPP: true,
@@ -351,8 +359,7 @@ func TestCanonicalEvaluator_HPTank1020wRecordedFixture(t *testing.T) {
 
 	// Freshness expiry (> 6s) transitions readiness to UNVERIFIED.
 	resStale := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-		CUPS:             healthyCUPS,
-		CUPSValid:        &cupsValid,
+		CUPSState:        &healthyCUPS,
 		CUPSQueried:      true,
 		IPP:              healthyIPP,
 		RequireNativeIPP: true,
@@ -371,12 +378,15 @@ func TestCanonicalEvaluator_HPTank1020wRecordedFixture(t *testing.T) {
 
 func TestCanonicalHealth_StaggeredSourcesAndValidityOverrides(t *testing.T) {
 	now := time.Now().UTC()
-	cupsTrue := true
 	snmpTrue := true
 
 	t.Run("staggered oldest observation expires at 6s regardless of newer sources", func(t *testing.T) {
 		oldestSNMP := now.Add(-5900 * time.Millisecond)
-		cupsObs := contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: now}
+		cupsObs := IPPPrinterStateResult{
+			Source: CapabilitySourceCUPSQueue, Queue: "HPTank", TargetURI: "ipp://localhost:631/printers/HPTank",
+			State: IPPPrinterStateIdle, RawState: "idle", AcceptingJobs: AcceptingJobsAccepting,
+			EndpointReachable: true, QueueAccessible: true, ObservedAt: now,
+		}
 		ippObs := IPPPrinterStateResult{
 			Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print",
 			State: IPPPrinterStateIdle, AcceptingJobs: AcceptingJobsAccepting,
@@ -388,8 +398,7 @@ func TestCanonicalHealth_StaggeredSourcesAndValidityOverrides(t *testing.T) {
 		}
 
 		resNearExpiry := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             cupsObs,
-			CUPSValid:        &cupsTrue,
+			CUPSState:        &cupsObs,
 			CUPSQueried:      true,
 			IPP:              ippObs,
 			RequireNativeIPP: true,
@@ -420,8 +429,10 @@ func TestCanonicalHealth_StaggeredSourcesAndValidityOverrides(t *testing.T) {
 			EndpointReachable: true, QueueAccessible: true, ObservedAt: now,
 		}
 		resZero := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK"}, // zero UpdatedAt
-			CUPSValid:        &cupsTrue,
+			CUPSState: &IPPPrinterStateResult{
+				Source: CapabilitySourceCUPSQueue, Queue: "HPTank", State: IPPPrinterStateIdle, RawState: "idle",
+				AcceptingJobs: AcceptingJobsAccepting, EndpointReachable: true, QueueAccessible: true, // zero ObservedAt
+			},
 			CUPSQueried:      true,
 			IPP:              ippObs,
 			RequireNativeIPP: true,

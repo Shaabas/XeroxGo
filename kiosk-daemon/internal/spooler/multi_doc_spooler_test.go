@@ -1350,7 +1350,7 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 		HTTPClient:     fileServer.Client(),
 		CUPSQueue:      "TestQueue",
 		CUPSRunner:     runner,
-		MockCUPSHealth: testHealthyCUPSHealth,
+		MockCUPSState: testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 	})
@@ -2667,7 +2667,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 		CUPSQueue:      "MockQueue",
 		CUPSRunner:     mockRunner,
 		SNMPPoller:     snmpPoller,
-		MockCUPSHealth:   testHealthyCUPSHealth,
+		MockCUPSState:   testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
 		MockSNMPHealth:   testHealthySNMPHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},

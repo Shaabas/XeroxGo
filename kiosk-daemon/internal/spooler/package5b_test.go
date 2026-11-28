@@ -146,7 +146,7 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSHealth: testHealthyCUPSHealth,
+		MockCUPSState: testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 		MockCapabilities: &printer.PrinterCapabilities{
@@ -226,7 +226,7 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSHealth: testHealthyCUPSHealth,
+		MockCUPSState: testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 		MockCapabilities: &printer.PrinterCapabilities{
@@ -345,7 +345,7 @@ func TestPackage5B_OldTelemetryAcquisitionOverlappingDownwardCalibration(t *test
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSHealth: testHealthyCUPSHealth,
+		MockCUPSState: testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 	})
@@ -435,7 +435,7 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSHealth: testHealthyCUPSHealth,
+		MockCUPSState: testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth {
 			h := testHealthySNMPHealth(ctx, estimatedSheets)

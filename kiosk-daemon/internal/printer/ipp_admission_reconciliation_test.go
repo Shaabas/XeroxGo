@@ -9,7 +9,19 @@ import (
 
 func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 	now := time.Now().UTC()
-	cupsValid := true
+
+	mkCUPS := func(st IPPPrinterState) *IPPPrinterStateResult {
+		return &IPPPrinterStateResult{
+			Source:            CapabilitySourceCUPSQueue,
+			Queue:             "HPTank",
+			State:             st,
+			RawState:          string(st),
+			AcceptingJobs:     AcceptingJobsAccepting,
+			EndpointReachable: true,
+			QueueAccessible:   true,
+			ObservedAt:        now,
+		}
+	}
 
 	mkSNMP := func(deviceStatus, status int, jam bool) SNMPObservation {
 		return EvaluateSNMPProbe(&SNMPProbeResult{
@@ -28,8 +40,7 @@ func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 	t.Run("PRINTING_with_NOT_ACCEPTING_is_HEALTHY_and_reports_NOT_ACCEPTING", func(t *testing.T) {
 		snmp := mkSNMP(2, 4, false) // running + printing
 		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             contracts.PrinterHealth{Online: true, State: "PRINTING", PaperTrayStatus: "OK", UpdatedAt: now},
-			CUPSValid:        &cupsValid,
+			CUPSState:        mkCUPS(IPPPrinterStateProcessing),
 			CUPSQueried:      true,
 			RequireCUPS:      true,
 			IPP:              IPPPrinterStateResult{Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print", State: IPPPrinterStateProcessing, AcceptingJobs: AcceptingJobsNotAccepting, EndpointReachable: true, QueueAccessible: true, ObservedAt: now},
@@ -57,8 +68,7 @@ func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 
 	t.Run("IDLE_with_NOT_ACCEPTING_is_HEALTHY_and_reports_NOT_ACCEPTING", func(t *testing.T) {
 		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: now},
-			CUPSValid:        &cupsValid,
+			CUPSState:        mkCUPS(IPPPrinterStateIdle),
 			CUPSQueried:      true,
 			RequireCUPS:      true,
 			IPP:              IPPPrinterStateResult{Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print", State: IPPPrinterStateIdle, AcceptingJobs: AcceptingJobsNotAccepting, EndpointReachable: true, QueueAccessible: true, ObservedAt: now},
@@ -79,8 +89,7 @@ func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 
 	t.Run("Expired_or_non_native_IPP_defaults_NativeIPPAdmission_to_UNKNOWN", func(t *testing.T) {
 		expired := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: now},
-			CUPSValid:        &cupsValid,
+			CUPSState:        mkCUPS(IPPPrinterStateIdle),
 			CUPSQueried:      true,
 			RequireCUPS:      true,
 			IPP:              IPPPrinterStateResult{Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print", State: IPPPrinterStateIdle, AcceptingJobs: AcceptingJobsAccepting, EndpointReachable: true, QueueAccessible: true, ObservedAt: now.Add(-15 * time.Second)},
@@ -96,8 +105,7 @@ func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 		}
 
 		nonNative := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:        contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: now},
-			CUPSValid:   &cupsValid,
+			CUPSState:   mkCUPS(IPPPrinterStateIdle),
 			CUPSQueried: true,
 			RequireCUPS: true,
 			IPP:         IPPPrinterStateResult{Source: CapabilitySourceCUPSQueue, Queue: "HPTank", State: IPPPrinterStateIdle, AcceptingJobs: AcceptingJobsAccepting, EndpointReachable: true, QueueAccessible: true, ObservedAt: now},
@@ -114,8 +122,7 @@ func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 
 	t.Run("IPPPrinterStateStopped_still_produces_FAULT_even_when_accepting", func(t *testing.T) {
 		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", UpdatedAt: now},
-			CUPSValid:        &cupsValid,
+			CUPSState:        mkCUPS(IPPPrinterStateIdle),
 			CUPSQueried:      true,
 			RequireCUPS:      true,
 			IPP:              IPPPrinterStateResult{Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print", State: IPPPrinterStateStopped, AcceptingJobs: AcceptingJobsAccepting, EndpointReachable: true, QueueAccessible: true, ObservedAt: now},
@@ -134,8 +141,7 @@ func TestReconciler_NativeIPPAdmissionSemantics(t *testing.T) {
 	t.Run("Physical_fault_during_PRINTING_and_NOT_ACCEPTING_still_produces_FAULT", func(t *testing.T) {
 		snmpJam := mkSNMP(5, 1, true) // down + jammed
 		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-			CUPS:             contracts.PrinterHealth{Online: true, State: "PRINTING", PaperTrayStatus: "OK", UpdatedAt: now},
-			CUPSValid:        &cupsValid,
+			CUPSState:        mkCUPS(IPPPrinterStateProcessing),
 			CUPSQueried:      true,
 			RequireCUPS:      true,
 			IPP:              IPPPrinterStateResult{Source: CapabilitySourceNativeIPP, Queue: "HPTank", TargetURI: "ipp://10.42.0.210:631/ipp/print", State: IPPPrinterStateProcessing, AcceptingJobs: AcceptingJobsNotAccepting, ParsedReasons: []IPPPrinterReason{{Raw: "media-jam-error", Keyword: "media-jam", Severity: SeverityError}}, PaperJam: true, EndpointReachable: true, QueueAccessible: true, ObservedAt: now},

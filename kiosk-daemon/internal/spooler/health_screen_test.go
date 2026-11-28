@@ -356,14 +356,15 @@ func TestHealthScreen_StaleProgressUpdates_CannotOverwriteErrorScreen(t *testing
 // accurately preserved and elevated by the combined health poller.
 func TestHealthScreen_SNMPTimeout_CUPSReasonsPreserved(t *testing.T) {
 	cupsRunner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		// CUPS reports idle with media-jam-error reason
-		out := "printer HPTank is idle.  enabled since Thu Nov 13 10:00:00 2026\n\tPrinter state reasons: media-jam-error"
-		return []byte(out), nil
+		if name == "ipptool" {
+			return []byte("printer-state (enum) = idle\nprinter-state-reasons (keyword) = media-jam-error\nprinter-is-accepting-jobs (boolean) = true\n"), nil
+		}
+		return []byte(""), nil
 	}
 
-	cupsHealth, cupsErr := printer.QueryCUPSHealthDiagnostic(context.Background(), cupsRunner, "HPTank", 100)
+	cupsState, cupsErr := printer.QueryIPPPrinterState(context.Background(), cupsRunner, "HPTank")
 	if cupsErr != nil {
-		t.Fatalf("unexpected CUPS error: %v", cupsErr)
+		t.Fatalf("unexpected CUPS IPP error: %v", cupsErr)
 	}
 	// SNMP target unreachable (canonical dynamic monitor)
 	snmpObs := printer.PollSNMPDynamic(context.Background(), printer.SNMPConfig{
@@ -374,10 +375,8 @@ func TestHealthScreen_SNMPTimeout_CUPSReasonsPreserved(t *testing.T) {
 	}, 100)
 
 	now := time.Now().UTC()
-	cupsValid := true
 	reconciled := printer.EvaluateCanonicalPrinterHealth(printer.CanonicalHealthInput{
-		CUPS:        cupsHealth,
-		CUPSValid:   &cupsValid,
+		CUPSState:   &cupsState,
 		CUPSQueried: true,
 		SNMP:        snmpObs,
 		SNMPQueried: true,
@@ -952,6 +951,12 @@ func TestHealthScreen_JamDuringCUPS_PreservesCUPSJobWithoutCancel(t *testing.T) 
 				return []byte("printer HPTank is idle. enabled since Thu Nov 13 12:00:00 2026"), nil
 			}
 			return []byte(""), nil
+		}
+		if name == "ipptool" && strings.Contains(strings.Join(args, " "), "ipp://localhost:631/printers/HPTank") {
+			if jamReported.Load() {
+				return []byte("printer-state (enum) = stopped\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n"), nil
+			}
+			return []byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"), nil
 		}
 		return []byte(""), nil
 	}
@@ -2605,7 +2610,7 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 		ScreenSink:          func(*image.RGBA) error { return nil },
 		CUPSRunner:          runner,
 		SNMPPoller:          poller,
-		MockCUPSHealth:      testHealthyCUPSHealth,
+		MockCUPSState:      testHealthyCUPSState,
 		MockIPPState:        testHealthyIPPState,
 		MockSNMPHealth:      testHealthySNMPHealth,
 		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
@@ -2728,7 +2733,7 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 		ScreenSink:          func(*image.RGBA) error { return nil },
 		CUPSRunner:          runner,
 		SNMPPoller:          nil, // MISSING ODONOMETER
-		MockCUPSHealth:      testHealthyCUPSHealth,
+		MockCUPSState:      testHealthyCUPSState,
 		MockIPPState:        testHealthyIPPState,
 		MockSNMPHealth:      testHealthySNMPHealth,
 		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
@@ -2848,7 +2853,7 @@ func TestCompletionAccounting_RestartRecovery_WithoutPhysicalProof_PreservesPaus
 		ScreenSink:          func(*image.RGBA) error { return nil },
 		CUPSRunner:          runner,
 		SNMPPoller:          func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockCUPSHealth:      testHealthyCUPSHealth,
+		MockCUPSState:      testHealthyCUPSState,
 		MockIPPState:        testHealthyIPPState,
 		MockSNMPHealth:      testHealthySNMPHealth,
 	}
@@ -2990,7 +2995,7 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 		ScreenSink:          func(*image.RGBA) error { return nil },
 		CUPSRunner:          runner,
 		SNMPPoller:          poller,
-		MockCUPSHealth:      testHealthyCUPSHealth,
+		MockCUPSState:      testHealthyCUPSState,
 		MockIPPState:        testHealthyIPPState,
 		MockSNMPHealth:      testHealthySNMPHealth,
 		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},

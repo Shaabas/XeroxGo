@@ -139,7 +139,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
 		}
@@ -188,7 +188,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -240,7 +240,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -286,7 +286,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -334,7 +334,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		// Fault must NOT be suppressed
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR (fault must not be suppressed)", res.EffectiveState)
@@ -379,7 +379,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		// Fault must NOT be suppressed
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
@@ -417,12 +417,12 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.Online {
 			t.Errorf("expected reconciled Online=false")
 		}
-		if res.EffectiveState != "OFFLINE" {
-			t.Errorf("EffectiveState = %q, want OFFLINE", res.EffectiveState)
+		if res.EffectiveState != "ERROR" {
+			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
 	})
 
@@ -458,7 +458,7 @@ func TestFaultReconciliation_Integration(t *testing.T) {
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if !res.Online {
 			t.Errorf("expected recovered Online=true")
 		}
@@ -563,7 +563,7 @@ func runEmuIgnoreErr(emuScript string, env []string, args ...string) string {
 
 // TestFaultReconciliation_LiveIPPAndSNMP exercises real live IPP queries using ipptool,
 // XeroxGo's ParseIPPPrinterState() parser, real live SNMP queries via PollHealthConfig(),
-// and ReconcilePrinterHealth() across healthy, paper-jam, paper-empty, offline, and recovery.
+// and ReconcilePrinterHealth(testCUPSStateFromLegacy() across healthy), paper-jam, paper-empty, offline, and recovery.
 func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 	checkIPPDependencies(t)
 
@@ -683,7 +683,7 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 			UpdatedAt:       freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
 		}
@@ -734,7 +734,7 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 			UpdatedAt:       freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -788,7 +788,7 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 			UpdatedAt:       freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -849,12 +849,12 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 			UpdatedAt: freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if res.Online {
 			t.Errorf("expected reconciled Online = false")
 		}
-		if res.EffectiveState != "OFFLINE" {
-			t.Errorf("EffectiveState = %q, want OFFLINE", res.EffectiveState)
+		if res.EffectiveState != "ERROR" {
+			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
 		if res.IsReady() {
 			t.Errorf("expected IsReady = false")
@@ -907,7 +907,7 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 			UpdatedAt:       freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cupsHealth, ippHealth, snmpHealth, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsHealth), ippHealth, snmpHealth, evalTime)
 		if !res.Online {
 			t.Errorf("expected reconciled Online = true")
 		}
