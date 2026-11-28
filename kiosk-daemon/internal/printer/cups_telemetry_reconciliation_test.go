@@ -231,4 +231,32 @@ func TestCanonicalCUPSIPP_ReconciliationCoverage(t *testing.T) {
 			t.Fatalf("expected both unrelated critical reasons preserved without substring filtering, got %v", res.BlockingFaults)
 		}
 	})
+
+	t.Run("Missing_or_invalid_CUPS_state_with_SNMP_WARMING_UP_is_UNVERIFIED_while_IDLE_WARMING_UP_is_HEALTHY", func(t *testing.T) {
+		warmingSNMP := EvaluateSNMPProbe(&SNMPProbeResult{
+			TargetHost: "10.42.0.210",
+			Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 3, Status: 1}}, // warning/warming_up
+			Supplies:   []SNMPSupply{{Index: "1.1", Description: "Black", Class: 3, Type: 3, Unit: 19, MaxCapacity: 100, Level: 85}},
+		}, 120, now)
+		warmingSNMP.Health.Online = true
+		warmingSNMP.Health.State = "WARMING_UP"
+
+		// Missing CUPS operational state + SNMP WARMING_UP -> UNVERIFIED (never HEALTHY)
+		missingCUPS := mkCUPS("printer-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+		if r := eval(missingCUPS, healthyNativeIPP, warmingSNMP); r.EvaluatedHealth != contracts.EvaluatedHealthUnverified || r.EffectiveState != "UNKNOWN" {
+			t.Fatalf("expected UNVERIFIED+UNKNOWN for missing CUPS state with SNMP WARMING_UP, got %s %s", r.EvaluatedHealth, r.EffectiveState)
+		}
+
+		// Invalid/unrecognized CUPS operational state + SNMP WARMING_UP -> UNVERIFIED
+		invalidCUPS := mkCUPS("printer-state (enum) = 999\nprinter-is-accepting-jobs (boolean) = true\n")
+		if r := eval(invalidCUPS, healthyNativeIPP, warmingSNMP); r.EvaluatedHealth != contracts.EvaluatedHealthUnverified || r.EffectiveState != "UNKNOWN" {
+			t.Fatalf("expected UNVERIFIED+UNKNOWN for invalid CUPS state with SNMP WARMING_UP, got %s %s", r.EvaluatedHealth, r.EffectiveState)
+		}
+
+		// Known CUPS IDLE + SNMP WARMING_UP -> HEALTHY + WARMING_UP preserved
+		idleCUPS := mkCUPS("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+		if r := eval(idleCUPS, healthyNativeIPP, warmingSNMP); r.EvaluatedHealth != contracts.EvaluatedHealthHealthy || r.EffectiveState != "WARMING_UP" {
+			t.Fatalf("expected HEALTHY+WARMING_UP for known CUPS IDLE + SNMP WARMING_UP, got %s %s", r.EvaluatedHealth, r.EffectiveState)
+		}
+	})
 }

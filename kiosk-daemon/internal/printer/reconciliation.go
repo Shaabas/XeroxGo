@@ -925,7 +925,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 	case e.cupsValid && cupsStateStr == "PRINTING":
 		effectiveState = "PRINTING"
 		online = true
-	case e.cupsValid && e.snmpValid && e.snmpHealth.Online && e.snmpHealth.State == "WARMING_UP":
+	case e.cupsValid && cupsStateStr != "" && cupsStateStr != "UNKNOWN" && e.snmpValid && e.snmpHealth.Online && e.snmpHealth.State == "WARMING_UP":
 		effectiveState = "WARMING_UP"
 		online = true
 	case e.cupsValid && (cupsStateStr == "READY" || cupsStateStr == "IDLE"):
@@ -946,7 +946,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		evaluatedHealth = contracts.EvaluatedHealthFault
 	case e.evalTime.IsZero() || effectiveState == "UNKNOWN" || effectiveState == "":
 		evaluatedHealth = contracts.EvaluatedHealthUnverified
-	case e.in.RequireCUPS && !e.cupsValid:
+	case e.in.RequireCUPS && (!e.cupsValid || e.in.CUPSState == nil || e.in.CUPSState.State == IPPPrinterStateUnknown):
 		evaluatedHealth = contracts.EvaluatedHealthUnverified
 	case e.in.RequireIPP && (!e.ippValid || e.in.IPP.State == IPPPrinterStateUnknown):
 		evaluatedHealth = contracts.EvaluatedHealthUnverified

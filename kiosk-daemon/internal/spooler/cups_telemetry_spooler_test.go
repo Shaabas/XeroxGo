@@ -493,3 +493,151 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 		t.Fatalf("expected calibrated=true sheets=100 preserved, got cal=%v sheets=%d", cal, sheets)
 	}
 }
+
+func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "local_deferred_rec.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore failed: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 100); err != nil {
+		t.Fatalf("ResetPaperTray failed: %v", err)
+	}
+
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	sum := sha256.Sum256(pdfBytes)
+	pdfSum := hex.EncodeToString(sum[:])
+	var downloadHits atomic.Int32
+	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloadHits.Add(1)
+		_, _ = w.Write(pdfBytes)
+	}))
+	defer pdfSrv.Close()
+
+	var localAccepting atomic.Bool // false=NOT_ACCEPTING, true=ACCEPTING
+	var lpCalls atomic.Int32
+	var printedPhase atomic.Int32 // 0=idle, 1=completed
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lp" {
+			lpCalls.Add(1)
+			go func() {
+				time.Sleep(80 * time.Millisecond)
+				printedPhase.Store(1)
+			}()
+			return []byte("request id is HPTank-333 (1 file(s))"), nil
+		}
+		if name == "lpstat" {
+			for i, a := range args {
+				if a == "-W" && i+1 < len(args) {
+					if args[i+1] == "completed" && printedPhase.Load() == 1 {
+						return []byte("HPTank-333 user 1024 Sat Nov 28 23:00:00 2026\n\tjob-completed-successfully"), nil
+					}
+					return []byte(""), nil
+				}
+			}
+			return []byte("printer HPTank is idle. enabled"), nil
+		}
+		if name == "ipptool" {
+			if printedPhase.Load() == 1 {
+				return []byte("job-state (enum) = completed\njob-state-reasons (keyword) = job-completed-successfully\njob-media-sheets-completed (integer) = 2\n"), nil
+			}
+			return []byte("job-state (enum) = processing\njob-state-reasons (keyword) = job-printing\njob-media-sheets-completed (integer) = 1\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-local-rec",
+		StateStore:             st,
+		CUPSQueue:              "HPTank",
+		DownloadDir:            tmpDir,
+		IdleQRContent:          "https://kiosk.test/localrec",
+		HealthPollInterval:     20 * time.Millisecond,
+		ConfiguredTrayCapacity: 250,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		CUPSRunner:             runner,
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			life := int64(1000)
+			if printedPhase.Load() == 1 {
+				life = 1002
+			}
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: life, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			acc := printer.AcceptingJobsNotAccepting
+			if localAccepting.Load() {
+				acc = printer.AcceptingJobsAccepting
+			}
+			return printer.IPPPrinterStateResult{
+				Source: printer.CapabilitySourceCUPSQueue, Queue: queue, State: printer.IPPPrinterStateIdle, RawState: "idle",
+				AcceptingJobs: acc, EndpointReachable: true, QueueAccessible: true, ObservedAt: time.Now().UTC(),
+			}, nil
+		},
+		MockIPPState:   testHealthyIPPState,
+		MockSNMPHealth: testHealthySNMPHealth,
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	localAccepting.Store(false)
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	go func() { _ = client.Run(runCtx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h := client.CurrentHealthSnapshot(ctx); h.EvaluatedHealth == contracts.EvaluatedHealthHealthy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-local-rec-01", OrderID: "ord-local-rec-01", TotalDocuments: 1, KioskID: "kiosk-local-rec",
+		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob failed: %v", err)
+	}
+	client.checkAndAdmitOrder(cmd.OrderID, 1)
+	time.Sleep(80 * time.Millisecond)
+
+	if j, _ := st.GetJob(ctx, cmd.JobID); j == nil || j.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected untouched job to remain DISPATCHED while local CUPS NOT_ACCEPTING, got %+v", j)
+	}
+	if downloadHits.Load() != 0 || lpCalls.Load() != 0 {
+		t.Fatalf("expected 0 downloads and 0 lp calls while deferred, got downloads=%d lp=%d", downloadHits.Load(), lpCalls.Load())
+	}
+
+	// Restore verified ACCEPTING without manually clearing deferredJobs
+	localAccepting.Store(true)
+	client.CheckPrinterHealth(ctx)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if j, _ := st.GetJob(ctx, cmd.JobID); j != nil && j.Status == contracts.JobStatusCompleted {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if j, _ := st.GetJob(ctx, cmd.JobID); j == nil || j.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected deferred job COMPLETED after ACCEPTING restored, got %+v", j)
+	}
+	if lpCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 lp submission, got %d", lpCalls.Load())
+	}
+
+	// Additional healthy telemetry cycles must not resubmit it
+	client.CheckPrinterHealth(ctx)
+	client.CheckPrinterHealth(ctx)
+	time.Sleep(50 * time.Millisecond)
+	if lpCalls.Load() != 1 {
+		t.Fatalf("expected lp submission count to stay 1 after additional healthy cycles, got %d", lpCalls.Load())
+	}
+}
