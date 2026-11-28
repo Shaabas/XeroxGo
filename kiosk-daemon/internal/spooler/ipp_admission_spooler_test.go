@@ -843,3 +843,141 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 	}
 	_ = strings.TrimSpace("")
 }
+
+func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "conc_adm_drain.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore failed: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 100); err != nil {
+		t.Fatalf("ResetPaperTray failed: %v", err)
+	}
+
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	sum := sha256.Sum256(pdfBytes)
+	pdfSum := hex.EncodeToString(sum[:])
+	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(pdfBytes)
+	}))
+	defer pdfSrv.Close()
+
+	var mu sync.Mutex
+	subCounts := make(map[string]int)
+	client, err := NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-conc-adm",
+		StateStore:             st,
+		DownloadDir:            tmpDir,
+		IdleQRContent:          "https://kiosk.test/conc",
+		HealthPollInterval:     15 * time.Millisecond,
+		ConfiguredTrayCapacity: 250,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		CUPSQueue:              "MockQueue",
+		MockCUPSPrint: func(ctx context.Context, queue string, cmd contracts.PrintJobCommand, pdfPath string, onPage func(int)) error {
+			mu.Lock()
+			subCounts[cmd.JobID]++
+			mu.Unlock()
+			if onPage != nil {
+				onPage(cmd.TotalSheets)
+			}
+			return nil
+		},
+		MockHealth: testHealthyMockHealth,
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	cmdDef := contracts.PrintJobCommand{
+		JobID:          "job-conc-def",
+		OrderID:        "ord-conc-def",
+		TotalDocuments: 1,
+		KioskID:        "kiosk-conc-adm",
+		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		SHA256Checksum: pdfSum,
+		TotalPages:     1,
+		TotalSheets:    1,
+		Copies:         1,
+		Duplex:         contracts.DuplexSimplex,
+		StartFromPage:  1,
+	}
+	cmdIn := contracts.PrintJobCommand{
+		JobID:          "job-conc-in",
+		OrderID:        "ord-conc-in",
+		TotalDocuments: 1,
+		KioskID:        "kiosk-conc-adm",
+		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		SHA256Checksum: pdfSum,
+		TotalPages:     1,
+		TotalSheets:    1,
+		Copies:         1,
+		Duplex:         contracts.DuplexSimplex,
+		StartFromPage:  1,
+	}
+	if err := st.SaveJob(ctx, cmdDef, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob cmdDef failed: %v", err)
+	}
+	if err := st.SaveJob(ctx, cmdIn, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob cmdIn failed: %v", err)
+	}
+
+	// Pre-seed deferred job in deferredJobs while healthy ACCEPTING runs concurrently
+	client.deferJobsInOrder([]contracts.PrintJobCommand{cmdDef})
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	go func() { _ = client.Run(runCtx) }()
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					if id%2 == 0 {
+						client.checkAndAdmitOrder(cmdIn.OrderID, 1)
+					} else {
+						client.drainDeferredJobsIfSafe(ctx)
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+			}(g)
+		}
+		wg.Wait()
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock or timeout during concurrent checkAndAdmitOrder vs drainDeferredJobsIfSafe")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		j1, _ := st.GetJob(ctx, cmdDef.JobID)
+		j2, _ := st.GetJob(ctx, cmdIn.JobID)
+		if j1 != nil && j1.Status == contracts.JobStatusCompleted && j2 != nil && j2.Status == contracts.JobStatusCompleted {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	for _, jid := range []string{cmdDef.JobID, cmdIn.JobID} {
+		j, _ := st.GetJob(ctx, jid)
+		if j == nil || j.Status != contracts.JobStatusCompleted {
+			t.Fatalf("expected %s COMPLETED, got %+v", jid, j)
+		}
+		mu.Lock()
+		cnt := subCounts[jid]
+		mu.Unlock()
+		if cnt != 1 {
+			t.Fatalf("expected %s submitted exactly once, got %d", jid, cnt)
+		}
+	}
+}

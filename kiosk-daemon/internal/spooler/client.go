@@ -900,19 +900,13 @@ func (c *Client) Run(ctx context.Context) error {
 				}
 
 				if canResume {
-					if deferAdm, adm := c.shouldDeferForNativeIPPAdmission(ctx); deferAdm {
-						c.deferJobsInOrder(jobsToResume)
-						log.Printf("[SPOOLER] Startup recovery: deferred %d untouched job(s) for order %s (native IPP admission=%s)",
-							len(jobsToResume), oid, adm)
-					} else {
-						c.activeMu.Lock()
-						for _, j := range jobsToResume {
-							c.activeJobs[j.JobID] = true
-						}
-						c.activeMu.Unlock()
-
-						c.enqueueJobs(jobsToResume)
+					c.activeMu.Lock()
+					for _, j := range jobsToResume {
+						c.activeJobs[j.JobID] = true
 					}
+					c.activeMu.Unlock()
+
+					c.enqueueJobs(jobsToResume)
 				} else if len(jobsToResume) > 0 {
 					reason := fmt.Sprintf("startup recovery: order %s has non-contiguous completion gap; manual reconciliation required", oid)
 					log.Printf("[SPOOLER] %s", reason)
@@ -2273,24 +2267,25 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 	}
 
 	// Gate deferred admission on canonical printer readiness, native IPP admission, absence of active fault,
-	// and durable SQLite execution safety BEFORE locking deferredMu so CheckPrinterHealth -> syncCustomerServiceState cannot self-deadlock.
+	// and durable SQLite execution safety BEFORE locking activeMu -> deferredMu.
 	if ok, _ := c.canAdmitFreshPhysicalSubmission(ctx); !ok {
 		return
 	}
 
-	c.deferredMu.Lock()
-	defer c.deferredMu.Unlock()
-
-	if len(c.deferredJobs) == 0 {
+	// Acquire activeMu then deferredMu (canonical lock order) for atomic busy check + transfer.
+	c.activeMu.Lock()
+	if len(c.activeJobs) > 0 {
+		c.activeMu.Unlock()
 		return
 	}
 	if c.pinController != nil && c.pinController.HasActiveTransaction() {
+		c.activeMu.Unlock()
 		return
 	}
-	c.activeMu.Lock()
-	isBusyNow := len(c.activeJobs) > 0
-	c.activeMu.Unlock()
-	if isBusyNow {
+	c.deferredMu.Lock()
+	if len(c.deferredJobs) == 0 {
+		c.deferredMu.Unlock()
+		c.activeMu.Unlock()
 		return
 	}
 
@@ -2301,9 +2296,10 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 		targetOrderID = firstJob.JobID
 	}
 
-	// Collect all jobs belonging to targetOrderID from deferredJobs, and keep the rest
+	// Collect all jobs belonging to targetOrderID from deferredJobs, deduplicated, and keep the rest
 	var orderJobs []contracts.PrintJobCommand
 	var remainingDeferred []contracts.PrintJobCommand
+	seen := make(map[string]bool)
 
 	for _, dj := range c.deferredJobs {
 		djOrderID := dj.OrderID
@@ -2311,7 +2307,10 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 			djOrderID = dj.JobID
 		}
 		if djOrderID == targetOrderID {
-			orderJobs = append(orderJobs, dj)
+			if !seen[dj.JobID] {
+				seen[dj.JobID] = true
+				orderJobs = append(orderJobs, dj)
+			}
 		} else {
 			remainingDeferred = append(remainingDeferred, dj)
 		}
@@ -2322,10 +2321,10 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 		return orderJobs[i].DocumentIndex < orderJobs[j].DocumentIndex
 	})
 
-	c.activeMu.Lock()
 	for _, j := range orderJobs {
 		c.activeJobs[j.JobID] = true
 	}
+	c.deferredMu.Unlock()
 	c.activeMu.Unlock()
 
 	log.Printf("[SPOOLER] Resuming %d deferred jobs for order %s now that kiosk is idle", len(orderJobs), targetOrderID)
@@ -4697,7 +4696,6 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 				Message:   "Ready to print",
 			})
 		}
-		c.drainDeferredJobsIfSafe(ctx)
 		return
 	}
 
