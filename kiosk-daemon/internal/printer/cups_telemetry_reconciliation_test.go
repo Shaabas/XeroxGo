@@ -189,4 +189,46 @@ func TestCanonicalCUPSIPP_ReconciliationCoverage(t *testing.T) {
 			t.Fatalf("expected CUPS source attribution & raw reason preserved, got %+v", jam.SourceAttribution.CUPS)
 		}
 	})
+
+	t.Run("Missing_state_with_valid_acceptance_is_UNVERIFIED_and_empty_enum_rejected", func(t *testing.T) {
+		missingState := mkCUPS("printer-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+		res := eval(missingState, healthyNativeIPP, healthySNMP)
+		if res.EvaluatedHealth != contracts.EvaluatedHealthUnverified || res.EffectiveState != "UNKNOWN" {
+			t.Fatalf("expected UNVERIFIED+UNKNOWN for missing CUPS operational state, got %s %s", res.EvaluatedHealth, res.EffectiveState)
+		}
+
+		emptyEnum := IPPPrinterStateResult{
+			Source:            CapabilitySourceCUPSQueue,
+			Queue:             "HPTank",
+			AcceptingJobs:     AcceptingJobsStatus(""),
+			EndpointReachable: true,
+			QueueAccessible:   true,
+			ObservedAt:        now,
+		}
+		if emptyEnum.HasRecognizedStateAttributes() {
+			t.Fatal("expected HasRecognizedStateAttributes false for empty AcceptingJobs enum")
+		}
+		if r := eval(emptyEnum, healthyNativeIPP, healthySNMP); r.EvaluatedHealth != contracts.EvaluatedHealthUnverified {
+			t.Fatalf("expected UNVERIFIED for empty enum IPP result, got %s", r.EvaluatedHealth)
+		}
+	})
+
+	t.Run("Missing_state_with_explicit_media_jam_error_remains_blocking", func(t *testing.T) {
+		jamMissingState := mkCUPS("printer-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n")
+		res := eval(jamMissingState, healthyNativeIPP, healthySNMP)
+		if res.EvaluatedHealth != contracts.EvaluatedHealthFault || !res.PaperJam {
+			t.Fatalf("expected FAULT+PaperJam when missing state has media-jam-error, got %s jam=%v", res.EvaluatedHealth, res.PaperJam)
+		}
+	})
+
+	t.Run("Unrelated_critical_reasons_with_cover_or_jam_substrings_are_preserved", func(t *testing.T) {
+		res := eval(mkCUPS("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = custom-cover-sensor-calibration-error,rear-jam-door-interlock-error\n"), healthyNativeIPP, healthySNMP)
+		if res.EvaluatedHealth != contracts.EvaluatedHealthFault {
+			t.Fatalf("expected FAULT, got %s", res.EvaluatedHealth)
+		}
+		joined := strings.Join(res.BlockingFaults, " | ")
+		if !strings.Contains(joined, "custom-cover-sensor-calibration-error") || !strings.Contains(joined, "rear-jam-door-interlock-error") {
+			t.Fatalf("expected both unrelated critical reasons preserved without substring filtering, got %v", res.BlockingFaults)
+		}
+	})
 }

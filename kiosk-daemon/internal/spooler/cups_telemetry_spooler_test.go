@@ -306,3 +306,190 @@ func TestSpoolerCanonical_ActivePrint_RealStructuredCUPSRunner(t *testing.T) {
 		t.Fatalf("expected calibrated=true sheets=98, got cal=%v sheets=%d", cal, sheets)
 	}
 }
+
+func TestSpoolerCanonical_AtomicSnapshot_MutuallyExclusiveAcceptanceNeverCombines(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "atomic_snap.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore failed: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 100); err != nil {
+		t.Fatalf("ResetPaperTray failed: %v", err)
+	}
+
+	var cycle atomic.Int32
+	client, err := NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-atomic-snap",
+		StateStore:             st,
+		CUPSQueue:              "HPTank",
+		DownloadDir:            tmpDir,
+		IdleQRContent:          "https://kiosk.test/atomic",
+		ConfiguredTrayCapacity: 250,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			acc := printer.AcceptingJobsNotAccepting
+			if cycle.Load()%2 == 1 {
+				acc = printer.AcceptingJobsAccepting
+			}
+			return printer.IPPPrinterStateResult{
+				Source: printer.CapabilitySourceCUPSQueue, Queue: queue, State: printer.IPPPrinterStateIdle, RawState: "idle",
+				AcceptingJobs: acc, EndpointReachable: true, QueueAccessible: true, ObservedAt: time.Now().UTC(),
+			}, nil
+		},
+		MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			acc := printer.AcceptingJobsAccepting
+			if cycle.Load()%2 == 1 {
+				acc = printer.AcceptingJobsNotAccepting
+			}
+			return printer.IPPPrinterStateResult{
+				Source: printer.CapabilitySourceNativeIPP, Queue: queue, State: printer.IPPPrinterStateIdle, RawState: "idle",
+				AcceptingJobs: acc, EndpointReachable: true, QueueAccessible: true, ObservedAt: time.Now().UTC(),
+			}, nil
+		},
+		MockSNMPHealth: testHealthySNMPHealth,
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	client.CheckPrinterHealth(ctx)
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				cycle.Add(1)
+				client.CheckPrinterHealth(ctx)
+			}
+		}
+	}()
+
+	for i := 0; i < 400; i++ {
+		if ok, reason := client.canAdmitFreshPhysicalSubmission(ctx); ok {
+			close(stop)
+			t.Fatalf("mutually exclusive local/native acceptance combined into accepted submission on iter %d (reason=%q)", i, reason)
+		}
+	}
+	close(stop)
+}
+
+func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "local_hook_flip.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore failed: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 100); err != nil {
+		t.Fatalf("ResetPaperTray failed: %v", err)
+	}
+
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	sum := sha256.Sum256(pdfBytes)
+	pdfSum := hex.EncodeToString(sum[:])
+	var downloadHits atomic.Int32
+	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloadHits.Add(1)
+		_, _ = w.Write(pdfBytes)
+	}))
+	defer pdfSrv.Close()
+
+	var localCUPSMode atomic.Int32 // 0=NOT_ACCEPTING, 2=ACCEPTING, 3=FLIP_ON_HOOK
+	var lpCalls atomic.Int32
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lp" {
+			lpCalls.Add(1)
+			return []byte("request id is HPTank-888 (1 file(s))"), nil
+		}
+		if name == "lpstat" {
+			for i, a := range args {
+				if a == "-W" && i+1 < len(args) && args[i+1] == "not-completed" {
+					return []byte(""), nil
+				}
+			}
+			return []byte("printer HPTank is idle. enabled"), nil
+		}
+		return []byte(""), nil
+	}
+
+	var client *Client
+	client, err = NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-local-hook",
+		StateStore:             st,
+		CUPSQueue:              "HPTank",
+		DownloadDir:            tmpDir,
+		IdleQRContent:          "https://kiosk.test/localhook",
+		HealthPollInterval:     20 * time.Millisecond,
+		ConfiguredTrayCapacity: 250,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		CUPSRunner:             runner,
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			if localCUPSMode.CompareAndSwap(3, 0) && client != nil {
+				client.refreshPrinterHealthTelemetry(ctx)
+			}
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			acc := printer.AcceptingJobsAccepting
+			if localCUPSMode.Load() == 0 {
+				acc = printer.AcceptingJobsNotAccepting
+			}
+			return printer.IPPPrinterStateResult{
+				Source: printer.CapabilitySourceCUPSQueue, Queue: queue, State: printer.IPPPrinterStateIdle, RawState: "idle",
+				AcceptingJobs: acc, EndpointReachable: true, QueueAccessible: true, ObservedAt: time.Now().UTC(),
+			}, nil
+		},
+		MockIPPState:   testHealthyIPPState,
+		MockSNMPHealth: testHealthySNMPHealth,
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	// 1. Local non-acceptance before processing retains DISPATCHED and zero downloads
+	localCUPSMode.Store(0)
+	client.CheckPrinterHealth(ctx)
+	cmdDef := contracts.PrintJobCommand{
+		JobID: "job-local-def", OrderID: "ord-local-def", TotalDocuments: 1, KioskID: "kiosk-local-hook",
+		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	_ = st.SaveJob(ctx, cmdDef, contracts.JobStatusDispatched)
+	client.processJob(ctx, cmdDef)
+	if j, _ := st.GetJob(ctx, cmdDef.JobID); j == nil || j.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected untouched job to retain DISPATCHED, got %+v", j)
+	}
+	if downloadHits.Load() != 0 || lpCalls.Load() != 0 {
+		t.Fatalf("expected 0 downloads and 0 lp calls, got downloads=%d lp=%d", downloadHits.Load(), lpCalls.Load())
+	}
+	client.deferredMu.Lock()
+	client.deferredJobs = nil
+	client.deferredMu.Unlock()
+
+	// 2. Local admission loss at real CUPS pre-submission hook prevents lp and durable submission marking
+	localCUPSMode.Store(2)
+	client.CheckPrinterHealth(ctx)
+	localCUPSMode.Store(3) // next SNMPPoller call inside PrintPDFWithCUPSHooksCustom flips 3 -> 0
+	cmdHook := contracts.PrintJobCommand{
+		JobID: "job-local-hook", OrderID: "ord-local-hook", TotalDocuments: 1, KioskID: "kiosk-local-hook",
+		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	_ = st.SaveJob(ctx, cmdHook, contracts.JobStatusDispatched)
+	client.processJob(ctx, cmdHook)
+	if lpCalls.Load() != 0 {
+		t.Fatalf("expected 0 lp calls on local CUPS pre-submission flip, got %d", lpCalls.Load())
+	}
+	if j, _ := st.GetJob(ctx, cmdHook.JobID); j == nil || j.Status != contracts.JobStatusFailedRefundable || j.SubmittedToPrinter || j.CUPSJobID != "" {
+		t.Fatalf("expected FAILED_REFUNDABLE with SubmittedToPrinter=false and empty CUPSJobID, got %+v", j)
+	}
+	if sheets, cal, _ := st.GetPaperSupply(ctx); !cal || sheets != 100 {
+		t.Fatalf("expected calibrated=true sheets=100 preserved, got cal=%v sheets=%d", cal, sheets)
+	}
+}

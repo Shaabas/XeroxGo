@@ -151,7 +151,7 @@ func TestReconcilePrinterHealth_NormalOperation(t *testing.T) {
 				DrumLifePercent:   92,
 				UpdatedAt:         freshTime,
 			},
-			wantState:     "OFFLINE",
+			wantState:     "ERROR",
 			wantOnline:    false,
 			wantPaperTray: "OK",
 		},
@@ -159,7 +159,7 @@ func TestReconcilePrinterHealth_NormalOperation(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res := ReconcilePrinterHealth(tc.cups, tc.ipp, tc.snmp, evalTime)
+			res := ReconcilePrinterHealth(testCUPSStateFromLegacy(tc.cups), tc.ipp, tc.snmp, evalTime)
 			if res.EffectiveState != tc.wantState {
 				t.Errorf("EffectiveState = %q, want %q", res.EffectiveState, tc.wantState)
 			}
@@ -217,7 +217,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		snmp.State = "ERROR"
 		snmp.ErrorMessage = "paper jam"
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -238,7 +238,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		ipp.PaperJam = true
 		ipp.HasHardwareFault = true
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -288,7 +288,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		snmp.CoverOpen = true
 		snmp.State = "ERROR"
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -309,7 +309,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		ipp.CoverOpen = true
 		ipp.HasHardwareFault = true
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -326,7 +326,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		snmp.OutputBinFull = true
 		snmp.State = "ERROR"
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -347,7 +347,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		ipp.OutputBinFull = true
 		ipp.HasHardwareFault = true
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -364,7 +364,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		snmp.PaperTrayStatus = "EMPTY"
 		snmp.State = "ERROR"
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -385,7 +385,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		ipp.MediaEmpty = true
 		ipp.HasHardwareFault = true
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -402,7 +402,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		snmp.State = "ERROR"
 		snmp.ErrorMessage = "service requested: fuser unit error"
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -419,7 +419,7 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		}
 		ipp.HasHardwareFault = true
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -471,7 +471,7 @@ func TestReconcilePrinterHealth_MultipleSimultaneousFaults(t *testing.T) {
 		UpdatedAt:         freshTime,
 	}
 
-	res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+	res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 	if res.EffectiveState != "ERROR" {
 		t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 	}
@@ -533,7 +533,7 @@ func TestReconcilePrinterHealth_ConfirmedFaultOverridesPrintingState(t *testing.
 		UpdatedAt:         freshTime,
 	}
 
-	res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+	res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 	// State must be overridden to ERROR
 	if res.EffectiveState != "ERROR" {
@@ -589,7 +589,7 @@ func TestReconcilePrinterHealth_IPPReasonSeverityAndIndependentConfirmation(t *t
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR (media-jam is blocking regardless of -warning suffix)", res.EffectiveState)
@@ -613,7 +613,7 @@ func TestReconcilePrinterHealth_IPPReasonSeverityAndIndependentConfirmation(t *t
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
@@ -644,7 +644,7 @@ func TestReconcilePrinterHealth_IPPReasonSeverityAndIndependentConfirmation(t *t
 		snmp.PaperJam = true
 		snmp.State = "ERROR"
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, snmp, evalTime)
 
 		// Independently confirmed by SNMP -> critical blocking fault
 		if res.EffectiveState != "ERROR" {
@@ -672,7 +672,7 @@ func TestReconcilePrinterHealth_IPPReasonSeverityAndIndependentConfirmation(t *t
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
@@ -717,7 +717,7 @@ func TestReconcilePrinterHealth_NonblockingWarnings(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE (low toner is nonblocking)", res.EffectiveState)
@@ -741,7 +741,7 @@ func TestReconcilePrinterHealth_NonblockingWarnings(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
@@ -765,7 +765,7 @@ func TestReconcilePrinterHealth_NonblockingWarnings(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmp, evalTime)
 
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
@@ -814,7 +814,7 @@ func TestReconcilePrinterHealth_StaleAndInvalidIPP(t *testing.T) {
 			ObservedAt:        time.Time{}, // zero timestamp
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 
 		// Zero timestamp IPP must NOT inject active blocking faults
 		if res.EffectiveState != "IDLE" {
@@ -843,7 +843,7 @@ func TestReconcilePrinterHealth_StaleAndInvalidIPP(t *testing.T) {
 			ObservedAt:        evalTime.Add(15 * time.Second), // 15s in the future (> 5s tolerance)
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE (future IPP must be rejected)", res.EffectiveState)
@@ -868,7 +868,7 @@ func TestReconcilePrinterHealth_StaleAndInvalidIPP(t *testing.T) {
 			ObservedAt:        evalTime.Add(-45 * time.Second), // 45s old (> 30s max age)
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), ipp, baseSNMP, evalTime)
 
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE (stale IPP must be rejected)", res.EffectiveState)
@@ -899,10 +899,10 @@ func TestReconcilePrinterHealth_StaleAndInvalidIPP(t *testing.T) {
 		cupsOffline.Online = false
 		cupsOffline.State = "OFFLINE"
 
-		res := ReconcilePrinterHealth(cupsOffline, ipp, baseSNMP, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cupsOffline), ipp, baseSNMP, evalTime)
 
-		if res.EffectiveState != "OFFLINE" {
-			t.Errorf("EffectiveState = %q, want OFFLINE", res.EffectiveState)
+		if res.EffectiveState != "ERROR" {
+			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
 		if res.Online {
 			t.Errorf("expected Online = false")
@@ -946,7 +946,7 @@ func TestReconcilePrinterHealth_UnknownTelemetry(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmpOffline, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmpOffline, evalTime)
 
 		// Must remain IDLE based on CUPS queue readiness
 		if res.EffectiveState != "IDLE" {
@@ -978,7 +978,7 @@ func TestReconcilePrinterHealth_UnknownTelemetry(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(baseCUPS, baseIPP, snmpOther, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(baseCUPS), baseIPP, snmpOther, evalTime)
 
 		if !sliceHasItemContaining(res.UnknownConditions, "hrPrinterStatus 1 'other'") {
 			t.Errorf("expected hrPrinterStatus note in UnknownConditions, got %v", res.UnknownConditions)
@@ -1021,7 +1021,7 @@ func TestReconcilePrinterHealth_CrossSubsystemContradictions(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		// CUPS remains authoritative for execution state when no hardware fault exists
 		if res.EffectiveState != "PRINTING" {
@@ -1066,7 +1066,7 @@ func TestReconcilePrinterHealth_CrossSubsystemContradictions(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		// Fault must NOT be suppressed
 		if res.EffectiveState != "ERROR" {
@@ -1111,7 +1111,7 @@ func TestReconcilePrinterHealth_CrossSubsystemContradictions(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		// Fault must NOT be suppressed
 		if res.EffectiveState != "ERROR" {
@@ -1151,7 +1151,7 @@ func TestReconcilePrinterHealth_CrossSubsystemContradictions(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
@@ -1205,10 +1205,10 @@ func TestReconcilePrinterHealth_DeterministicRepeatedEvaluation(t *testing.T) {
 		UpdatedAt:         freshTime,
 	}
 
-	first := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+	first := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 	for i := 0; i < 50; i++ {
-		subsequent := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		subsequent := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 		if !reflect.DeepEqual(first, subsequent) {
 			t.Fatalf("evaluation %d differed from first:\nfirst: %+v\nsubsequent: %+v", i, first, subsequent)
 		}
@@ -1258,7 +1258,7 @@ func TestReconcilePrinterHealth_InputImmutability(t *testing.T) {
 	ippBefore := ipp
 	snmpBefore := snmp
 
-	_ = ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+	_ = ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 	if !reflect.DeepEqual(cups, cupsBefore) {
 		t.Errorf("cups input was mutated by ReconcilePrinterHealth")
@@ -1303,7 +1303,7 @@ func TestReconcilePrinterHealth_ZeroEvaluationTimeRegression(t *testing.T) {
 		DrumLifePercent:   90,
 	}
 
-	res := ReconcilePrinterHealth(cups, ipp, snmp, time.Time{})
+	res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, time.Time{})
 
 	if res.EffectiveState != "UNKNOWN" {
 		t.Errorf("EffectiveState = %q, want UNKNOWN for zero evalTime", res.EffectiveState)
@@ -1327,7 +1327,7 @@ func TestReconcilePrinterHealth_ZeroEvaluationTimeRegression(t *testing.T) {
 
 	// Assert repeated evaluation on zero evalTime is 100% deterministic
 	for i := 0; i < 20; i++ {
-		repeat := ReconcilePrinterHealth(cups, ipp, snmp, time.Time{})
+		repeat := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, time.Time{})
 		if !reflect.DeepEqual(res, repeat) {
 			t.Fatalf("repeated zero evalTime evaluation differed at iteration %d", i)
 		}
@@ -1371,7 +1371,7 @@ func TestReconcilePrinterHealth_InaccessibleIPPQueueRegression(t *testing.T) {
 		UpdatedAt:         freshTime,
 	}
 
-	res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+	res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 	// Since IPP QueueAccessible is false, IPP data is rejected from establishing active blocking faults
 	if res.EffectiveState != "IDLE" {
@@ -1432,7 +1432,7 @@ func TestReconcilePrinterHealth_FailedIPPStatusAndQueryErrorRegression(t *testin
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
 		}
@@ -1459,7 +1459,7 @@ func TestReconcilePrinterHealth_FailedIPPStatusAndQueryErrorRegression(t *testin
 			ObservedAt:        freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 		if res.EffectiveState != "IDLE" {
 			t.Errorf("EffectiveState = %q, want IDLE", res.EffectiveState)
 		}
@@ -1512,7 +1512,7 @@ func TestReconcilePrinterHealth_MissingVsExplicitlyHealthyObservations(t *testin
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		// Must report definite contradiction because SNMP explicitly reported "OK"
 		if !sliceHasItemContaining(res.Contradictions, "contradiction: IPP reports media empty while SNMP explicitly reports paper tray OK") {
@@ -1554,7 +1554,7 @@ func TestReconcilePrinterHealth_MissingVsExplicitlyHealthyObservations(t *testin
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		// Must report observation mismatch, NOT describe SNMP as "no paper jam" or "healthy sensor reading"
 		if !sliceHasItemContaining(res.Contradictions, "observation mismatch: IPP reports paper jam fault, but SNMP telemetry does not observe a jam condition") {
@@ -1598,7 +1598,7 @@ func TestReconcilePrinterHealth_MissingVsExplicitlyHealthyObservations(t *testin
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime)
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime)
 
 		// Must report observation mismatch, NOT describe IPP as "cover closed"
 		if !sliceHasItemContaining(res.Contradictions, "observation mismatch: SNMP reports cover open fault, but IPP state reasons do not list cover open") {
@@ -1645,7 +1645,7 @@ func TestReconcilePrinterHealth_SourceValidityCUPSContrasts(t *testing.T) {
 			UpdatedAt:       freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime, SourceValidity{
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime, SourceValidity{
 			CUPSValid: false,
 			SNMPValid: false,
 		})
@@ -1680,26 +1680,26 @@ func TestReconcilePrinterHealth_SourceValidityCUPSContrasts(t *testing.T) {
 			UpdatedAt:       freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime, SourceValidity{
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime, SourceValidity{
 			CUPSValid: true,
 			SNMPValid: false,
 		})
 
-		if res.EffectiveState != "OFFLINE" {
-			t.Errorf("EffectiveState = %q, want OFFLINE", res.EffectiveState)
+		if res.EffectiveState != "ERROR" {
+			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
 		if res.Online {
 			t.Error("Online must be false")
 		}
-		hasOffline := false
+		hasStopped := false
 		for _, f := range res.BlockingFaults {
-			if strings.Contains(strings.ToLower(f), "offline") {
-				hasOffline = true
+			if strings.Contains(strings.ToLower(f), "stopped") {
+				hasStopped = true
 				break
 			}
 		}
-		if !hasOffline {
-			t.Errorf("valid offline CUPS must produce queue offline blocking fault: %v", res.BlockingFaults)
+		if !hasStopped {
+			t.Errorf("valid stopped CUPS must produce queue stopped blocking fault: %v", res.BlockingFaults)
 		}
 		if !res.SourceAttribution.CUPS.Available {
 			t.Error("CUPS attribution Available must be true for valid CUPS observation")
@@ -1740,7 +1740,7 @@ func TestReconcilePrinterHealth_SourceValiditySNMPContrasts(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime, SourceValidity{
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime, SourceValidity{
 			CUPSValid: true,
 			SNMPValid: false,
 		})
@@ -1779,7 +1779,7 @@ func TestReconcilePrinterHealth_SourceValiditySNMPContrasts(t *testing.T) {
 			UpdatedAt:         freshTime,
 		}
 
-		res := ReconcilePrinterHealth(cups, ipp, snmp, evalTime, SourceValidity{
+		res := ReconcilePrinterHealth(testCUPSStateFromLegacy(cups), ipp, snmp, evalTime, SourceValidity{
 			CUPSValid: true,
 			SNMPValid: true,
 		})
@@ -1799,3 +1799,58 @@ func TestReconcilePrinterHealth_SourceValiditySNMPContrasts(t *testing.T) {
 	})
 }
 
+
+
+func testCUPSStateFromLegacy(c contracts.PrinterHealth) IPPPrinterStateResult {
+	res := IPPPrinterStateResult{
+		Source:            CapabilitySourceCUPSQueue,
+		Queue:             "BrotherQueue",
+		EndpointReachable: true,
+		QueueAccessible:   true,
+		AcceptingJobs:     AcceptingJobsAccepting,
+		ObservedAt:        c.UpdatedAt,
+	}
+	switch strings.ToUpper(strings.TrimSpace(c.State)) {
+	case "IDLE", "READY":
+		res.State = IPPPrinterStateIdle
+		res.RawState = "idle"
+	case "PRINTING":
+		res.State = IPPPrinterStateProcessing
+		res.RawState = "processing"
+	case "ERROR", "OFFLINE":
+		res.State = IPPPrinterStateStopped
+		res.RawState = "stopped"
+	default:
+		res.State = IPPPrinterStateUnknown
+		res.RawState = ""
+	}
+	if !c.Online && res.State != IPPPrinterStateUnknown {
+		res.State = IPPPrinterStateStopped
+		res.RawState = "stopped"
+	}
+	if c.PaperJam {
+		res.ParsedReasons = append(res.ParsedReasons, IPPPrinterReason{Raw: "media-jam-error", Keyword: "media-jam", Severity: SeverityError})
+		res.RawReasons = append(res.RawReasons, "media-jam-error")
+		res.PaperJam = true
+	}
+	if c.CoverOpen {
+		res.ParsedReasons = append(res.ParsedReasons, IPPPrinterReason{Raw: "cover-open-error", Keyword: "cover-open", Severity: SeverityError})
+		res.RawReasons = append(res.RawReasons, "cover-open-error")
+		res.CoverOpen = true
+	}
+	if c.OutputBinFull {
+		res.ParsedReasons = append(res.ParsedReasons, IPPPrinterReason{Raw: "output-bin-full-error", Keyword: "output-bin-full", Severity: SeverityError})
+		res.RawReasons = append(res.RawReasons, "output-bin-full-error")
+		res.OutputBinFull = true
+	}
+	if strings.EqualFold(c.PaperTrayStatus, "EMPTY") {
+		res.ParsedReasons = append(res.ParsedReasons, IPPPrinterReason{Raw: "media-empty-error", Keyword: "media-empty", Severity: SeverityError})
+		res.RawReasons = append(res.RawReasons, "media-empty-error")
+		res.MediaEmpty = true
+	} else if strings.EqualFold(c.PaperTrayStatus, "LOW") {
+		res.ParsedReasons = append(res.ParsedReasons, IPPPrinterReason{Raw: "media-low-warning", Keyword: "media-low", Severity: SeverityWarning})
+		res.RawReasons = append(res.RawReasons, "media-low-warning")
+		res.MediaLow = true
+	}
+	return res
+}

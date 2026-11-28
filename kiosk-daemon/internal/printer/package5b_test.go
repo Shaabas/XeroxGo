@@ -10,11 +10,15 @@ import (
 func TestPackage5B_SNMPTrayCapacityContradiction(t *testing.T) {
 	now := time.Now().UTC()
 	res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-		CUPS: contracts.PrinterHealth{
-			Online:          true,
-			State:           "IDLE",
-			PaperTrayStatus: "OK",
-			UpdatedAt:       now,
+		CUPSState: &IPPPrinterStateResult{
+			Source:            CapabilitySourceCUPSQueue,
+			Queue:             "HPTank",
+			State:             IPPPrinterStateIdle,
+			RawState:          "idle",
+			AcceptingJobs:     AcceptingJobsAccepting,
+			EndpointReachable: true,
+			QueueAccessible:   true,
+			ObservedAt:        now,
 		},
 		CUPSQueried: true,
 		IPP: IPPPrinterStateResult{
@@ -151,11 +155,15 @@ func TestPackage5B_CapabilityPolicyAndHardwareValidation(t *testing.T) {
 func TestPackage5B_ConservativeCapacityEnforcement(t *testing.T) {
 	now := time.Now().UTC()
 	res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
-		CUPS: contracts.PrinterHealth{
-			Online:          true,
-			State:           "IDLE",
-			PaperTrayStatus: "OK",
-			UpdatedAt:       now,
+		CUPSState: &IPPPrinterStateResult{
+			Source:            CapabilitySourceCUPSQueue,
+			Queue:             "HPTank",
+			State:             IPPPrinterStateIdle,
+			RawState:          "idle",
+			AcceptingJobs:     AcceptingJobsAccepting,
+			EndpointReachable: true,
+			QueueAccessible:   true,
+			ObservedAt:        now,
 		},
 		CUPSQueried: true,
 		IPP: IPPPrinterStateResult{

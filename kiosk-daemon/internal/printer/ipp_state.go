@@ -106,7 +106,8 @@ type IPPPrinterStateResult struct {
 // HasRecognizedStateAttributes returns true if at least one meaningful printer state attribute was parsed.
 func (r IPPPrinterStateResult) HasRecognizedStateAttributes() bool {
 	return r.RawState != "" ||
-		r.AcceptingJobs != AcceptingJobsUnknown ||
+		r.AcceptingJobs == AcceptingJobsAccepting ||
+		r.AcceptingJobs == AcceptingJobsNotAccepting ||
 		len(r.RawReasons) > 0
 }
 
