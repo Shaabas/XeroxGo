@@ -5315,15 +5315,17 @@ func testHealthyMockHealth(ctx context.Context, estimatedSheets int) contracts.P
 	}
 }
 
-func testHealthyCUPSHealth(ctx context.Context, estimatedSheets int) contracts.PrinterHealth {
-	return contracts.PrinterHealth{
-		Online:          true,
-		State:           "IDLE",
-		EvaluatedHealth: contracts.EvaluatedHealthHealthy,
-		PaperTrayStatus: "OK",
-		EstimatedSheets: estimatedSheets,
-		UpdatedAt:       time.Now().UTC(),
-	}
+func testHealthyCUPSState(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+	return printer.IPPPrinterStateResult{
+		Source:            printer.CapabilitySourceCUPSQueue,
+		Queue:             queue,
+		State:             printer.IPPPrinterStateIdle,
+		RawState:          "idle",
+		AcceptingJobs:     printer.AcceptingJobsAccepting,
+		EndpointReachable: true,
+		QueueAccessible:   true,
+		ObservedAt:        time.Now().UTC(),
+	}, nil
 }
 
 func testHealthyIPPState(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {

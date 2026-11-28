@@ -250,12 +250,28 @@ func TestReconcilePrinterHealth_MajorHardwareFaults(t *testing.T) {
 		}
 	})
 
-	t.Run("paper_jam_from_cups_error_string", func(t *testing.T) {
-		cups := baseCUPS
-		cups.State = "ERROR"
-		cups.ErrorMessage = "Printer error: paper jam in tray 1"
+	t.Run("paper_jam_from_cups_ipp_reason", func(t *testing.T) {
+		cupsState := ParseIPPPrinterStateWithSource(
+			[]byte("printer-state (enum) = stopped\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n"),
+			CapabilitySourceCUPSQueue,
+			"HPTank",
+			"ipp://localhost:631/printers/HPTank",
+		)
+		cupsState.EndpointReachable = true
+		cupsState.QueueAccessible = true
+		cupsState.ObservedAt = evalTime
 
-		res := ReconcilePrinterHealth(cups, baseIPP, baseSNMP, evalTime)
+		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:   &cupsState,
+			CUPSQueried: true,
+			IPP:         baseIPP,
+			SNMP:        SNMPObservation{Available: true, Health: baseSNMP, ObservedAt: evalTime},
+			SNMPQueried: true,
+			RequireCUPS: true,
+			RequireIPP:  true,
+			RequireSNMP: true,
+			EvalTime:    evalTime,
+		})
 		if res.EffectiveState != "ERROR" {
 			t.Errorf("EffectiveState = %q, want ERROR", res.EffectiveState)
 		}
@@ -1143,7 +1159,7 @@ func TestReconcilePrinterHealth_CrossSubsystemContradictions(t *testing.T) {
 		if res.PaperTrayStatus != "EMPTY" {
 			t.Errorf("PaperTrayStatus = %q, want EMPTY", res.PaperTrayStatus)
 		}
-		if !sliceHasItemContaining(res.Contradictions, "contradiction: CUPS reports paper tray EMPTY while SNMP explicitly reports paper tray OK") {
+		if !sliceHasItemContaining(res.Contradictions, "contradiction: CUPS reports media empty while SNMP explicitly reports paper tray OK") {
 			t.Errorf("expected paper tray contradiction, got %v", res.Contradictions)
 		}
 	})
@@ -1370,7 +1386,7 @@ func TestReconcilePrinterHealth_InaccessibleIPPQueueRegression(t *testing.T) {
 	if res.SourceAttribution.IPP.Available {
 		t.Errorf("IPP attribution Available must be false for inaccessible queue")
 	}
-	if !sliceHasItemContaining(res.UnknownConditions, "inaccessible on CUPS server") {
+	if !sliceHasItemContaining(res.UnknownConditions, "queue is inaccessible") {
 		t.Errorf("expected inaccessible queue note in UnknownConditions, got %v", res.UnknownConditions)
 	}
 	// Raw diagnostics must still be preserved for auditing (Rule 6)

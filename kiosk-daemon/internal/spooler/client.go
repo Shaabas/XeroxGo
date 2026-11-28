@@ -110,8 +110,7 @@ type ClientConfig struct {
 	TrustedOrigins               []string
 	NativeIPPURI                 string
 	SNMPMonitorFactory           printer.DynamicSessionFactory
-	MockCUPSHealth               func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth
-	MockCUPSHealthDiag           func(ctx context.Context, estimatedSheets int) (contracts.PrinterHealth, error)
+	MockCUPSState                func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error)
 	MockSNMPHealth               func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth
 	MockIPPState                 func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error)
 	JobQueueCapacity             int
@@ -313,7 +312,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 
 	poller := cfg.MockHealth
 	if poller == nil && cfg.MockCUPSPrint != nil && cfg.CUPSRunner == nil &&
-		cfg.MockCUPSHealth == nil && cfg.MockCUPSHealthDiag == nil && cfg.MockSNMPHealth == nil && cfg.MockIPPState == nil {
+		cfg.MockCUPSState == nil && cfg.MockSNMPHealth == nil && cfg.MockIPPState == nil {
 		// Explicit mock CUPS test mode
 		poller = func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth {
 			now := time.Now().UTC()
@@ -2181,6 +2180,23 @@ func (c *Client) validateDownloadURL(rawURL string) error {
 	return nil
 }
 
+func (c *Client) localCUPSAdmissionAllows() (bool, string) {
+	if c.healthPoller != nil {
+		return true, ""
+	}
+	c.snapshotMu.RLock()
+	rec := c.latestSnap.Reconciled
+	hasSnap := c.latestSnap.HasSample
+	c.snapshotMu.RUnlock()
+	if !hasSnap || rec.EvaluatedHealth == "" {
+		return false, "local CUPS queue admission is unverified"
+	}
+	if rec.LocalCUPSAdmission != contracts.AcceptingJobsAccepting {
+		return false, fmt.Sprintf("local CUPS queue admission is %s", rec.LocalCUPSAdmission)
+	}
+	return true, ""
+}
+
 func (c *Client) shouldDeferForNativeIPPAdmission(ctx context.Context) (bool, contracts.AcceptingJobsStatus) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2190,7 +2206,13 @@ func (c *Client) shouldDeferForNativeIPPAdmission(ctx context.Context) (bool, co
 		return false, snap.EffectiveNativeIPPAdmission()
 	}
 	adm := snap.EffectiveNativeIPPAdmission()
-	return adm != contracts.AcceptingJobsAccepting, adm
+	if adm != contracts.AcceptingJobsAccepting {
+		return true, adm
+	}
+	if ok, _ := c.localCUPSAdmissionAllows(); !ok {
+		return true, adm
+	}
+	return false, adm
 }
 
 func (c *Client) hasDeferredOrder(orderID string) bool {
@@ -2239,6 +2261,9 @@ func (c *Client) canAdmitFreshPhysicalSubmission(ctx context.Context) (bool, str
 	}
 	if adm := snap.EffectiveNativeIPPAdmission(); adm != contracts.AcceptingJobsAccepting {
 		return false, fmt.Sprintf("native IPP job admission is %s", adm)
+	}
+	if ok, reason := c.localCUPSAdmissionAllows(); !ok {
+		return false, reason
 	}
 	if safe, safeReason := c.computeExecutionSafety(ctx, ""); !safe {
 		return false, safeReason
@@ -2686,6 +2711,11 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	if adm := admHealth.EffectiveNativeIPPAdmission(); adm != contracts.AcceptingJobsAccepting {
 		c.calibrationMu.Unlock()
 		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("printer admission gate rejected submission: native IPP job admission is %s", adm))
+		return
+	}
+	if ok, cupsAdmReason := c.localCUPSAdmissionAllows(); !ok {
+		c.calibrationMu.Unlock()
+		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("printer admission gate rejected submission: %s", cupsAdmReason))
 		return
 	}
 	if safe, safeReason := c.computeExecutionSafety(ctx, cmd.JobID); !safe {
@@ -4158,7 +4188,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		}
 
 	case strings.TrimSpace(c.cfg.CUPSQueue) == "" && strings.TrimSpace(c.cfg.SNMPTarget) == "" &&
-		c.cfg.MockCUPSHealth == nil && c.cfg.MockCUPSHealthDiag == nil && c.cfg.MockSNMPHealth == nil && c.cfg.MockIPPState == nil:
+		c.cfg.MockCUPSState == nil && c.cfg.MockSNMPHealth == nil && c.cfg.MockIPPState == nil:
 		// Missing production printer configuration must NEVER synthesize healthy/ready state
 		h = contracts.PrinterHealth{
 			Online:                false,
@@ -4184,8 +4214,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 
 		cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
 		var (
-			cupsHealth  contracts.PrinterHealth
-			cupsErr     error
+			cupsState   printer.IPPPrinterStateResult
 			cupsQueried bool
 			nativeIPP   printer.IPPPrinterStateResult
 			snmpObs     printer.SNMPObservation
@@ -4193,18 +4222,24 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		)
 
 		var wg sync.WaitGroup
-		if cupsQ != "" || c.cfg.MockCUPSHealthDiag != nil || c.cfg.MockCUPSHealth != nil {
+		if cupsQ != "" || c.cfg.MockCUPSState != nil {
 			cupsQueried = true
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if c.cfg.MockCUPSHealthDiag != nil {
-					cupsHealth, cupsErr = c.cfg.MockCUPSHealthDiag(acqCtx, sheets)
-				} else if c.cfg.MockCUPSHealth != nil {
-					cupsHealth = c.cfg.MockCUPSHealth(acqCtx, sheets)
-				} else {
-					cupsHealth, cupsErr = printer.QueryCUPSHealthDiagnostic(acqCtx, c.cfg.CUPSRunner, cupsQ, sheets)
+				if c.cfg.MockCUPSState != nil {
+					res, err := c.cfg.MockCUPSState(acqCtx, cupsQ)
+					if err != nil && res.Error == "" {
+						res.Error = err.Error()
+					}
+					cupsState = res
+					return
 				}
+				res, err := printer.QueryIPPPrinterState(acqCtx, c.cfg.CUPSRunner, cupsQ)
+				if err != nil && res.Error == "" {
+					res.Error = err.Error()
+				}
+				cupsState = res
 			}()
 		}
 
@@ -4279,13 +4314,9 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 
 		wg.Wait()
 
-		cupsValid := false
-		var cupsErrStr string
+		var cupsStatePtr *printer.IPPPrinterStateResult
 		if cupsQueried {
-			cupsValid = cupsErr == nil && cupsHealth.State != "" && cupsHealth.State != "UNKNOWN"
-			if cupsErr != nil {
-				cupsErrStr = cupsErr.Error()
-			}
+			cupsStatePtr = &cupsState
 		}
 
 		var snmpValidPtr *bool
@@ -4298,10 +4329,8 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		}
 
 		rec = printer.EvaluateCanonicalPrinterHealth(printer.CanonicalHealthInput{
-			CUPS:             cupsHealth,
-			CUPSValid:        &cupsValid,
+			CUPSState:        cupsStatePtr,
 			CUPSQueried:      cupsQueried,
-			CUPSError:        cupsErrStr,
 			IPP:              nativeIPP,
 			RequireNativeIPP: (c.cfg.MockIPPState == nil),
 			RequireCUPS:      true,
@@ -4340,7 +4369,7 @@ func (c *Client) isSimulationMode() bool {
 	return c.cfg.MockCapabilities != nil ||
 		c.cfg.MockHealth != nil ||
 		c.cfg.MockCUPSPrint != nil ||
-		c.cfg.MockCUPSHealth != nil ||
+		c.cfg.MockCUPSState != nil ||
 		c.cfg.MockIPPState != nil ||
 		c.cfg.MockSNMPHealth != nil ||
 		c.healthPoller != nil

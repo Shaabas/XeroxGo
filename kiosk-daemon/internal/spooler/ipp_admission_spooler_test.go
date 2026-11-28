@@ -498,9 +498,7 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 		CUPSRunner:             runner,
 		SNMPPoller:             snmpPoller,
 		CapabilityPolicy:       &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
-		MockCUPSHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
-			return contracts.PrinterHealth{Online: true, State: "IDLE", PaperTrayStatus: "OK", EstimatedSheets: sheets, UpdatedAt: time.Now().UTC()}
-		},
+		MockCUPSState: testHealthyCUPSState,
 		MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
 			acc := printer.AcceptingJobsAccepting
 			if adm.Load() == 0 {
@@ -710,12 +708,21 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 		CUPSRunner:             runner,
 		SNMPPoller:             snmpPoller,
 		CapabilityPolicy:       &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
-		MockCUPSHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
-			stStr := "IDLE"
+		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			ippSt := printer.IPPPrinterStateIdle
 			if phase.Load() == 1 || phase.Load() == 3 {
-				stStr = "PRINTING"
+				ippSt = printer.IPPPrinterStateProcessing
 			}
-			return contracts.PrinterHealth{Online: true, State: stStr, PaperTrayStatus: "OK", EstimatedSheets: sheets, UpdatedAt: time.Now().UTC()}
+			return printer.IPPPrinterStateResult{
+				Source:            printer.CapabilitySourceCUPSQueue,
+				Queue:             queue,
+				State:             ippSt,
+				RawState:          string(ippSt),
+				AcceptingJobs:     printer.AcceptingJobsAccepting,
+				EndpointReachable: true,
+				QueueAccessible:   true,
+				ObservedAt:        time.Now().UTC(),
+			}, nil
 		},
 		MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
 			ippSt := printer.IPPPrinterStateIdle
