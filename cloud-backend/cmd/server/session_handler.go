@@ -96,15 +96,15 @@ func (s *appServer) checkPrinterCondition(kioskID string) (int, *printerConditio
 		}
 	}
 
-	connected, health, hasHealth, ready, readyReason := s.hub.EvaluateKioskReadiness(kioskID)
+	connected, _, hasHealth, decision := s.hub.EvaluateKioskAvailability(kioskID)
 	if !connected {
 		if s.cfg != nil && s.cfg.devMode && !hasHealth {
 			return 150, nil
 		}
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_OFFLINE",
-			Message:    "kiosk printer is offline or disconnected",
+			Code:       decision.Code,
+			Message:    decision.Reason,
 		}
 	}
 
@@ -114,135 +114,20 @@ func (s *appServer) checkPrinterCondition(kioskID string) (int, *printerConditio
 		}
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "TELEMETRY_MISSING",
-			Message:    "printer health telemetry is not yet available",
+			Code:       decision.Code,
+			Message:    decision.Reason,
 		}
 	}
 
-	if !ready {
-		switch health.EvaluatedHealth {
-		case contracts.EvaluatedHealthFault:
-			msg := "printer hardware error or offline"
-			if health.PaperJam {
-				msg = "printer has a paper jam"
-			} else if health.CoverOpen {
-				msg = "printer cover is open"
-			} else if health.OutputBinFull {
-				msg = "printer output bin is full"
-			} else if health.ErrorMessage != "" {
-				msg = fmt.Sprintf("printer error: %s", health.ErrorMessage)
-			}
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       "PRINTER_ERROR",
-				Message:    msg,
-			}
-		case contracts.EvaluatedHealthUnverified, "":
-			code := "TELEMETRY_UNVERIFIED"
-			if strings.Contains(strings.ToLower(readyReason), "expired") {
-				code = "TELEMETRY_STALE"
-			}
-			msg := health.ErrorMessage
-			if msg == "" {
-				msg = readyReason
-			}
-			if msg == "" {
-				msg = "printer telemetry readiness is unverified"
-			}
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       code,
-				Message:    msg,
-			}
-		}
-
-		if !health.ExecutionSafe {
-			msg := "printer local execution-safety barrier is active"
-			if health.ExecutionSafetyReason != "" {
-				msg = health.ExecutionSafetyReason
-			}
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       "EXECUTION_UNSAFE",
-				Message:    msg,
-			}
-		}
-
+	if !decision.Available {
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_ERROR",
-			Message:    firstNonEmptySessionErr(health.ErrorMessage, readyReason, "printer hardware error or offline"),
+			Code:       decision.Code,
+			Message:    decision.Reason,
 		}
 	}
 
-	// Validate configured capacity and estimated stock consistently
-	if health.ConfiguredTrayCapacity <= 0 {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "MALFORMED_TELEMETRY",
-			Message:    "kiosk reported invalid or non-positive tray capacity",
-		}
-	}
-	if health.EstimatedSheets < 0 || health.EstimatedSheets > health.ConfiguredTrayCapacity {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "MALFORMED_TELEMETRY",
-			Message:    fmt.Sprintf("kiosk estimated sheets %d out of bounds [0, %d]", health.EstimatedSheets, health.ConfiguredTrayCapacity),
-		}
-	}
-
-	// Existing inventory and calibration check
-	tray := strings.ToUpper(strings.TrimSpace(health.PaperTrayStatus))
-	if tray == "UNKNOWN" || !health.InventoryCalibrated {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "PAPER_UNKNOWN",
-			Message:    "printer paper supply is unknown; tray calibration required",
-		}
-	}
-	if tray == "EMPTY" || tray == "CHECK_PRINTER" || health.EstimatedSheets <= 0 {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "INSUFFICIENT_PAPER",
-			Message:    "printer paper tray is empty or low; attendant refill required",
-		}
-	}
-
-	switch health.EffectiveNativeIPPAdmission() {
-	case contracts.AcceptingJobsUnknown:
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "TELEMETRY_UNVERIFIED",
-			Message:    "native IPP job admission is unknown",
-		}
-	case contracts.AcceptingJobsNotAccepting:
-		if strings.ToUpper(strings.TrimSpace(health.State)) != "PRINTING" {
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       "PRINTER_NOT_ACCEPTING",
-				Message:    "printer is not accepting jobs while idle",
-			}
-		}
-	}
-
-	if availOK, availReason := contracts.IsHealthAvailable(health, time.Now().UTC(), contracts.DefaultTelemetryMaxAge); !availOK {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_ERROR",
-			Message:    firstNonEmptySessionErr(availReason, "printer is not available"),
-		}
-	}
-
-	// Conservative capacity enforcement: contradictory physical capacity must not permit
-	// inventory or reservations above the verified physical limit.
-	effectiveStock := contracts.EffectiveInventorySheets(
-		health.EstimatedSheets,
-		health.ConfiguredTrayCapacity,
-		health.InputTrayCapacity,
-		health.InputTrayCapacityKnown,
-	)
-
-	return effectiveStock, nil
+	return decision.EffectiveStock, nil
 }
 
 func validateOrderAgainstPolicy(ord *store.Order, policy contracts.ProductCapabilityPolicy) *printerConditionError {

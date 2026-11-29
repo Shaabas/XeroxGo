@@ -4304,15 +4304,41 @@ ORDER BY created_at_ns ASC;
 // ResetUnacknowledgedDispatchIntents safely reverts unacknowledged SENT dispatch intents
 // back to PENDING status so that network or daemon crashes do not permanently strand orders.
 func (s *Store) ResetUnacknowledgedDispatchIntents(ctx context.Context, kioskID string) error {
+	_, err := s.ResetStaleUnacknowledgedDispatchIntents(ctx, kioskID, 0)
+	return err
+}
+
+// ResetStaleUnacknowledgedDispatchIntents safely reverts unacknowledged SENT dispatch intents
+// (optionally bounded to dispatched_at_ns <= staleBeforeNS when staleBeforeNS > 0) back to PENDING
+// so that lost job_ack frames on a still-connected kiosk or reconnects do not strand orders.
+func (s *Store) ResetStaleUnacknowledgedDispatchIntents(ctx context.Context, kioskID string, staleBeforeNS int64) (int64, error) {
 	if s == nil || s.db == nil {
-		return errors.New("store not initialized")
+		return 0, errors.New("store not initialized")
 	}
 	kioskID = strings.TrimSpace(kioskID)
 	if kioskID == "" {
-		return nil
+		return 0, nil
 	}
 	nowNS := time.Now().UTC().UnixNano()
-	query := s.rebind(`
+	var (
+		res sql.Result
+		err error
+	)
+	if staleBeforeNS > 0 {
+		query := s.rebind(`
+UPDATE dispatch_intents
+SET status = 'PENDING', updated_at_ns = ?
+WHERE kiosk_id = ? AND status = 'SENT' AND (acknowledged_at_ns = 0 OR acknowledged_at_ns IS NULL)
+  AND dispatched_at_ns > 0 AND dispatched_at_ns <= ?
+  AND NOT EXISTS (
+      SELECT 1 FROM orders o
+      WHERE o.order_id = dispatch_intents.order_id
+        AND o.status IN ('PAUSED_ERROR', 'FAILED_REFUNDABLE', 'COMPLETED', 'CANCELED')
+  );
+`)
+		res, err = s.db.ExecContext(ctx, query, nowNS, kioskID, staleBeforeNS)
+	} else {
+		query := s.rebind(`
 UPDATE dispatch_intents
 SET status = 'PENDING', updated_at_ns = ?
 WHERE kiosk_id = ? AND status = 'SENT' AND (acknowledged_at_ns = 0 OR acknowledged_at_ns IS NULL)
@@ -4322,8 +4348,16 @@ WHERE kiosk_id = ? AND status = 'SENT' AND (acknowledged_at_ns = 0 OR acknowledg
         AND o.status IN ('PAUSED_ERROR', 'FAILED_REFUNDABLE', 'COMPLETED', 'CANCELED')
   );
 `)
-	_, err := s.db.ExecContext(ctx, query, nowNS, kioskID)
-	return err
+		res, err = s.db.ExecContext(ctx, query, nowNS, kioskID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, nil
+	}
+	return affected, nil
 }
 
 // GetPendingDispatchOrders returns all PrintJobCommands for a kiosk that need dispatch.

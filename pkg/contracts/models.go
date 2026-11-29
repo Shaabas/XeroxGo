@@ -76,6 +76,7 @@ type PrinterHealth struct {
 	State                  string                   `json:"state"`                     // Operational state: "IDLE", "PRINTING", "WARMING_UP", "ERROR", "OFFLINE", "UNKNOWN"
 	EvaluatedHealth        EvaluatedHealthStatus    `json:"evaluated_health"`          // Canonical readiness: "HEALTHY", "FAULT", "UNVERIFIED"
 	NativeIPPAdmission   AcceptingJobsStatus      `json:"native_ipp_admission,omitempty"` // Native IPP printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
+	LocalCUPSAdmission   AcceptingJobsStatus      `json:"local_cups_admission,omitempty"` // Local CUPS queue printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
 	PaperTrayStatus        string                   `json:"paper_tray_status"`         // "OK", "LOW", "EMPTY", "UNKNOWN"
 	EstimatedSheets        int                      `json:"estimated_sheets"`          // Tracked remaining sheets in tray
 	ConfiguredTrayCapacity int                      `json:"configured_tray_capacity,omitempty"` // Configured physical tray capacity on the kiosk
@@ -101,15 +102,25 @@ type PrinterHealth struct {
 	UpdatedAt              time.Time                `json:"updated_at"`
 }
 
-// EffectiveNativeIPPAdmission returns the normalized native IPP admission state,
-// defaulting missing or unrecognized values to AcceptingJobsUnknown.
-func (h PrinterHealth) EffectiveNativeIPPAdmission() AcceptingJobsStatus {
-	switch h.NativeIPPAdmission {
+func normalizeAcceptingJobsStatus(s AcceptingJobsStatus) AcceptingJobsStatus {
+	switch s {
 	case AcceptingJobsAccepting, AcceptingJobsNotAccepting:
-		return h.NativeIPPAdmission
+		return s
 	default:
 		return AcceptingJobsUnknown
 	}
+}
+
+// EffectiveNativeIPPAdmission returns the normalized native IPP admission state,
+// defaulting missing or unrecognized values to AcceptingJobsUnknown.
+func (h PrinterHealth) EffectiveNativeIPPAdmission() AcceptingJobsStatus {
+	return normalizeAcceptingJobsStatus(h.NativeIPPAdmission)
+}
+
+// EffectiveLocalCUPSAdmission returns the normalized local CUPS admission state,
+// defaulting missing or unrecognized values to AcceptingJobsUnknown.
+func (h PrinterHealth) EffectiveLocalCUPSAdmission() AcceptingJobsStatus {
+	return normalizeAcceptingJobsStatus(h.LocalCUPSAdmission)
 }
 
 type PrintJobCommand struct {

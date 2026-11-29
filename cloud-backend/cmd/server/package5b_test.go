@@ -70,6 +70,7 @@ func makeHealthyHealth(sheets int, capacity int, now time.Time) contracts.Printe
 		State:                  "IDLE",
 		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:        "OK",
 		EstimatedSheets:        sheets,
 		ConfiguredTrayCapacity: capacity,

@@ -96,36 +96,127 @@ func ValidateReadyHealth(h PrinterHealth, now time.Time, maxAge time.Duration) (
 	return true, ""
 }
 
-// IsHealthAvailable evaluates the canonical service availability decision across hardware readiness,
-// execution safety, configured capacity bounds, and calibrated effective paper inventory.
-func IsHealthAvailable(h PrinterHealth, now time.Time, maxAge time.Duration) (bool, string) {
-	if ok, reason := ValidateReadyHealth(h, now, maxAge); !ok {
-		return false, reason
+// AvailabilityDecision captures the canonical customer-service eligibility evaluation
+// along with structured rejection codes and effective paper inventory.
+type AvailabilityDecision struct {
+	Available      bool
+	Code           string
+	Reason         string
+	EffectiveStock int
+}
+
+// EvaluateHealthAvailability evaluates the canonical customer-service availability decision
+// across telemetry freshness, evaluated health, execution safety, blocking hardware states,
+// configured capacity bounds, calibrated effective paper inventory, and native/local admission.
+func EvaluateHealthAvailability(h PrinterHealth, now time.Time, maxAge time.Duration) AvailabilityDecision {
+	if h.EvaluatedHealth == EvaluatedHealthFault {
+		msg := "printer hardware error or offline"
+		if h.PaperJam {
+			msg = "printer has a paper jam"
+		} else if h.CoverOpen {
+			msg = "printer cover is open"
+		} else if h.OutputBinFull {
+			msg = "printer output bin is full"
+		} else if strings.TrimSpace(h.ErrorMessage) != "" {
+			msg = fmt.Sprintf("printer error: %s", h.ErrorMessage)
+		}
+		return AvailabilityDecision{Code: "PRINTER_ERROR", Reason: msg}
+	}
+	if ok, _, reason := ValidateHealthEvidenceFreshness(h, now, maxAge); !ok {
+		code := "TELEMETRY_UNVERIFIED"
+		if strings.Contains(strings.ToLower(reason), "expired") {
+			code = "TELEMETRY_STALE"
+		}
+		return AvailabilityDecision{Code: code, Reason: reason}
+	}
+	if h.EvaluatedHealth != EvaluatedHealthHealthy {
+		return AvailabilityDecision{
+			Code:   "TELEMETRY_UNVERIFIED",
+			Reason: firstNonEmptyFreshness(h.ErrorMessage, fmt.Sprintf("evaluated health is %s", h.EvaluatedHealth)),
+		}
+	}
+	if !h.ExecutionSafe {
+		return AvailabilityDecision{
+			Code:   "EXECUTION_UNSAFE",
+			Reason: firstNonEmptyFreshness(h.ExecutionSafetyReason, "local execution safety barrier active"),
+		}
+	}
+	if !h.Online || h.State == "ERROR" || h.State == "OFFLINE" || h.State == "UNKNOWN" || h.State == "" ||
+		h.PaperJam || h.CoverOpen || h.OutputBinFull || h.PaperTrayStatus == "EMPTY" || len(h.BlockingReasons) > 0 {
+		return AvailabilityDecision{
+			Code:   "PRINTER_ERROR",
+			Reason: firstNonEmptyFreshness(h.ErrorMessage, "printer reported blocking condition"),
+		}
 	}
 	if h.ConfiguredTrayCapacity <= 0 {
-		return false, "kiosk reported invalid or non-positive tray capacity"
+		return AvailabilityDecision{
+			Code:   "MALFORMED_TELEMETRY",
+			Reason: "kiosk reported invalid or non-positive tray capacity",
+		}
 	}
 	if h.EstimatedSheets < 0 || h.EstimatedSheets > h.ConfiguredTrayCapacity {
-		return false, fmt.Sprintf("kiosk estimated sheets %d out of bounds [0, %d]", h.EstimatedSheets, h.ConfiguredTrayCapacity)
+		return AvailabilityDecision{
+			Code:   "MALFORMED_TELEMETRY",
+			Reason: fmt.Sprintf("kiosk estimated sheets %d out of bounds [0, %d]", h.EstimatedSheets, h.ConfiguredTrayCapacity),
+		}
 	}
 	tray := strings.ToUpper(strings.TrimSpace(h.PaperTrayStatus))
 	if tray == "UNKNOWN" || !h.InventoryCalibrated {
-		return false, "printer paper supply is unknown; tray calibration required"
+		return AvailabilityDecision{
+			Code:   "PAPER_UNKNOWN",
+			Reason: "printer paper supply is unknown; tray calibration required",
+		}
 	}
 	if tray == "EMPTY" || tray == "CHECK_PRINTER" || h.EstimatedSheets <= 0 {
-		return false, "printer paper tray is empty or low; attendant refill required"
+		return AvailabilityDecision{
+			Code:   "INSUFFICIENT_PAPER",
+			Reason: "printer paper tray is empty or low; attendant refill required",
+		}
 	}
-	if EffectiveInventorySheets(h.EstimatedSheets, h.ConfiguredTrayCapacity, h.InputTrayCapacity, h.InputTrayCapacityKnown) <= 0 {
-		return false, "effective verified tray inventory is zero"
+	effectiveStock := EffectiveInventorySheets(h.EstimatedSheets, h.ConfiguredTrayCapacity, h.InputTrayCapacity, h.InputTrayCapacityKnown)
+	if effectiveStock <= 0 {
+		return AvailabilityDecision{
+			Code:   "INSUFFICIENT_PAPER",
+			Reason: "effective verified tray inventory is zero",
+		}
 	}
-	adm := h.EffectiveNativeIPPAdmission()
-	if adm == AcceptingJobsUnknown {
-		return false, "native IPP job admission is unknown"
+	switch h.EffectiveNativeIPPAdmission() {
+	case AcceptingJobsUnknown:
+		return AvailabilityDecision{
+			Code:   "TELEMETRY_UNVERIFIED",
+			Reason: "native IPP job admission is unknown",
+		}
+	case AcceptingJobsNotAccepting:
+		if strings.ToUpper(strings.TrimSpace(h.State)) != "PRINTING" {
+			return AvailabilityDecision{
+				Code:   "PRINTER_NOT_ACCEPTING",
+				Reason: "printer is not accepting jobs while idle",
+			}
+		}
 	}
-	if adm == AcceptingJobsNotAccepting && strings.ToUpper(strings.TrimSpace(h.State)) != "PRINTING" {
-		return false, "printer is not accepting jobs while idle"
+	switch h.EffectiveLocalCUPSAdmission() {
+	case AcceptingJobsUnknown:
+		return AvailabilityDecision{
+			Code:   "TELEMETRY_UNVERIFIED",
+			Reason: "local CUPS queue admission is unknown",
+		}
+	case AcceptingJobsNotAccepting:
+		return AvailabilityDecision{
+			Code:   "PRINTER_NOT_ACCEPTING",
+			Reason: "local CUPS queue is not accepting jobs",
+		}
 	}
-	return true, ""
+	return AvailabilityDecision{
+		Available:      true,
+		EffectiveStock: effectiveStock,
+	}
+}
+
+// IsHealthAvailable evaluates the canonical service availability decision across hardware readiness,
+// execution safety, configured capacity bounds, calibrated effective paper inventory, and admission.
+func IsHealthAvailable(h PrinterHealth, now time.Time, maxAge time.Duration) (bool, string) {
+	d := EvaluateHealthAvailability(h, now, maxAge)
+	return d.Available, d.Reason
 }
 
 // BuildUniformEvidenceFreshness constructs a consistent HealthEvidenceFreshness block when all three

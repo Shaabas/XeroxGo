@@ -28,6 +28,7 @@ func TestCloudSessionAdmission_NativeIPPAdmission(t *testing.T) {
 			State:                  state,
 			EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 			NativeIPPAdmission:     adm,
+			LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 			PaperTrayStatus:        "OK",
 			EstimatedSheets:        100,
 			ConfiguredTrayCapacity: 250,

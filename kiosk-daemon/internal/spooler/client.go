@@ -321,6 +321,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 				State:               "IDLE",
 				EvaluatedHealth:     contracts.EvaluatedHealthHealthy,
 				NativeIPPAdmission:  contracts.AcceptingJobsAccepting,
+				LocalCUPSAdmission:  contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:     "OK",
 				EstimatedSheets:     estimatedSheets,
 				InventoryCalibrated: true,
@@ -2192,19 +2193,26 @@ func (c *Client) snapshotWithAdmission(ctx context.Context, ensure bool) (contra
 	return c.currentHealthSnapshotWithAdmission(ctx)
 }
 
+func canAcceptFreshPhysicalAdmission(snap contracts.PrinterHealth) (bool, string) {
+	if adm := snap.EffectiveNativeIPPAdmission(); adm != contracts.AcceptingJobsAccepting {
+		return false, fmt.Sprintf("native IPP job admission is %s", adm)
+	}
+	if localAdm := snap.EffectiveLocalCUPSAdmission(); localAdm != contracts.AcceptingJobsAccepting {
+		return false, fmt.Sprintf("local CUPS queue admission is %s", localAdm)
+	}
+	return true, ""
+}
+
 func (c *Client) shouldDeferForNativeIPPAdmission(ctx context.Context) (bool, contracts.AcceptingJobsStatus) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	snap, localCUPSAdm, hasCanonicalCUPS := c.snapshotWithAdmission(ctx, true)
+	snap, _, _ := c.snapshotWithAdmission(ctx, true)
 	if c.isHardwareFaultActive() || snap.EvaluatedHealth != contracts.EvaluatedHealthHealthy || !snap.ExecutionSafe {
 		return false, snap.EffectiveNativeIPPAdmission()
 	}
 	adm := snap.EffectiveNativeIPPAdmission()
-	if adm != contracts.AcceptingJobsAccepting {
-		return true, adm
-	}
-	if c.healthPoller == nil && (!hasCanonicalCUPS || localCUPSAdm != contracts.AcceptingJobsAccepting) {
+	if ok, _ := canAcceptFreshPhysicalAdmission(snap); !ok {
 		return true, adm
 	}
 	return false, adm
@@ -2247,23 +2255,15 @@ func (c *Client) canAdmitFreshPhysicalSubmission(ctx context.Context) (bool, str
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	snap, localCUPSAdm, hasCanonicalCUPS := c.snapshotWithAdmission(ctx, true)
+	snap, _, _ := c.snapshotWithAdmission(ctx, true)
 	if c.isHardwareFaultActive() {
 		return false, firstNonEmptyString(c.getFaultReason(), "active hardware fault")
 	}
 	if ok, reason := contracts.ValidateReadyHealth(snap, time.Now().UTC(), DefaultTelemetryMaxAge); !ok {
 		return false, reason
 	}
-	if adm := snap.EffectiveNativeIPPAdmission(); adm != contracts.AcceptingJobsAccepting {
-		return false, fmt.Sprintf("native IPP job admission is %s", adm)
-	}
-	if c.healthPoller == nil {
-		if !hasCanonicalCUPS {
-			return false, "local CUPS queue admission is unverified"
-		}
-		if localCUPSAdm != contracts.AcceptingJobsAccepting {
-			return false, fmt.Sprintf("local CUPS queue admission is %s", localCUPSAdm)
-		}
+	if ok, reason := canAcceptFreshPhysicalAdmission(snap); !ok {
+		return false, reason
 	}
 	if safe, safeReason := c.computeExecutionSafety(ctx, ""); !safe {
 		return false, safeReason
@@ -2271,16 +2271,128 @@ func (c *Client) canAdmitFreshPhysicalSubmission(ctx context.Context) (bool, str
 	return true, ""
 }
 
-func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
-	c.deferredMu.Lock()
-	hasDeferred := len(c.deferredJobs) > 0
-	c.deferredMu.Unlock()
-	if !hasDeferred {
-		return
+func (c *Client) selectDeferredOrderCandidateLocked(pinActive bool, activeOrderID string) (string, []contracts.PrintJobCommand, bool) {
+	if len(c.deferredJobs) == 0 {
+		return "", nil, false
+	}
+	var targetOrderID string
+	if pinActive {
+		if strings.TrimSpace(activeOrderID) == "" {
+			return "", nil, false
+		}
+		for _, dj := range c.deferredJobs {
+			if isJobForActiveOrder(dj, activeOrderID) {
+				targetOrderID = dj.OrderID
+				if targetOrderID == "" {
+					targetOrderID = dj.JobID
+				}
+				break
+			}
+		}
+		if targetOrderID == "" {
+			return "", nil, false
+		}
+	} else {
+		firstJob := c.deferredJobs[0]
+		targetOrderID = firstJob.OrderID
+		if targetOrderID == "" {
+			targetOrderID = firstJob.JobID
+		}
 	}
 
-	if c.pinController != nil && c.pinController.HasActiveTransaction() {
-		// Not safe yet; a customer is still actively using the kiosk
+	var orderJobs []contracts.PrintJobCommand
+	seen := make(map[string]bool)
+	for _, dj := range c.deferredJobs {
+		djOrderID := dj.OrderID
+		if djOrderID == "" {
+			djOrderID = dj.JobID
+		}
+		if djOrderID == targetOrderID && !seen[dj.JobID] {
+			seen[dj.JobID] = true
+			orderJobs = append(orderJobs, dj)
+		}
+	}
+	if len(orderJobs) == 0 {
+		return "", nil, false
+	}
+	sort.Slice(orderJobs, func(i, j int) bool {
+		return orderJobs[i].DocumentIndex < orderJobs[j].DocumentIndex
+	})
+	return targetOrderID, orderJobs, true
+}
+
+func (c *Client) isDeferredOrderCompleteAndUnsubmitted(ctx context.Context, orderID string, orderJobs []contracts.PrintJobCommand) bool {
+	if len(orderJobs) == 0 {
+		return false
+	}
+	expectedDocs := orderJobs[0].TotalDocuments
+	if expectedDocs < 1 {
+		expectedDocs = 1
+	}
+
+	if c.cfg.StateStore == nil {
+		return len(orderJobs) >= expectedDocs
+	}
+
+	storedJobs, err := c.cfg.StateStore.GetJobsByOrderID(ctx, orderID)
+	if err != nil {
+		log.Printf("[SPOOLER] Deferral check failed reading durable state for order %s: %v", orderID, err)
+		return false
+	}
+	if len(storedJobs) == 0 {
+		// Unit tests that pre-seed deferredJobs directly without StateStore records.
+		return len(orderJobs) >= expectedDocs
+	}
+
+	byJobID := make(map[string]state.StoredJob, len(storedJobs))
+	completedIdx := make(map[int]bool, len(storedJobs))
+	for _, sj := range storedJobs {
+		byJobID[sj.Command.JobID] = sj
+		if sj.Status == contracts.JobStatusCompleted {
+			completedIdx[sj.Command.DocumentIndex] = true
+		}
+	}
+
+	deferredIdx := make(map[int]bool, len(orderJobs))
+	for _, dj := range orderJobs {
+		sj, exists := byJobID[dj.JobID]
+		if !exists {
+			continue
+		}
+		isUntouched := sj.Status == contracts.JobStatusDispatched &&
+			!sj.SubmittedToPrinter &&
+			sj.CUPSJobID == "" &&
+			sj.SheetsPrinted == 0 &&
+			sj.PagesPrinted == 0
+		if !isUntouched {
+			return false
+		}
+		deferredIdx[dj.DocumentIndex] = true
+	}
+
+	for idx := 0; idx < expectedDocs; idx++ {
+		if !completedIdx[idx] && !deferredIdx[idx] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var pinActive bool
+	var activeOrderID string
+	if c.pinController != nil {
+		pinActive, activeOrderID = c.pinController.ActiveTransaction()
+	}
+
+	c.deferredMu.Lock()
+	candidateOrderID, candidateJobs, found := c.selectDeferredOrderCandidateLocked(pinActive, activeOrderID)
+	c.deferredMu.Unlock()
+	if !found {
 		return
 	}
 
@@ -2291,9 +2403,12 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 		return
 	}
 
-	// Gate deferred admission on canonical printer readiness, native IPP admission, absence of active fault,
+	// Gate deferred admission on canonical printer readiness, native/local admission, absence of active fault,
 	// and durable SQLite execution safety BEFORE locking activeMu -> deferredMu.
 	if ok, _ := c.canAdmitFreshPhysicalSubmission(ctx); !ok {
+		return
+	}
+	if !c.isDeferredOrderCompleteAndUnsubmitted(ctx, candidateOrderID, candidateJobs) {
 		return
 	}
 
@@ -2303,48 +2418,36 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 		c.activeMu.Unlock()
 		return
 	}
-	if c.pinController != nil && c.pinController.HasActiveTransaction() {
+	if c.pinController != nil {
+		pinActive, activeOrderID = c.pinController.ActiveTransaction()
+	} else {
+		pinActive, activeOrderID = false, ""
+	}
+	c.deferredMu.Lock()
+	targetOrderID, orderJobs, ok := c.selectDeferredOrderCandidateLocked(pinActive, activeOrderID)
+	if !ok {
+		c.deferredMu.Unlock()
 		c.activeMu.Unlock()
 		return
 	}
-	c.deferredMu.Lock()
-	if len(c.deferredJobs) == 0 {
+	if targetOrderID != candidateOrderID || len(orderJobs) != len(candidateJobs) {
+		// Candidate changed concurrently; abort transfer and let next cycle re-validate durability.
 		c.deferredMu.Unlock()
 		c.activeMu.Unlock()
 		return
 	}
 
-	// Identify the first deferred order
-	firstJob := c.deferredJobs[0]
-	targetOrderID := firstJob.OrderID
-	if targetOrderID == "" {
-		targetOrderID = firstJob.JobID
-	}
-
-	// Collect all jobs belonging to targetOrderID from deferredJobs, deduplicated, and keep the rest
-	var orderJobs []contracts.PrintJobCommand
 	var remainingDeferred []contracts.PrintJobCommand
-	seen := make(map[string]bool)
-
 	for _, dj := range c.deferredJobs {
 		djOrderID := dj.OrderID
 		if djOrderID == "" {
 			djOrderID = dj.JobID
 		}
-		if djOrderID == targetOrderID {
-			if !seen[dj.JobID] {
-				seen[dj.JobID] = true
-				orderJobs = append(orderJobs, dj)
-			}
-		} else {
+		if djOrderID != targetOrderID {
 			remainingDeferred = append(remainingDeferred, dj)
 		}
 	}
 	c.deferredJobs = remainingDeferred
-
-	sort.Slice(orderJobs, func(i, j int) bool {
-		return orderJobs[i].DocumentIndex < orderJobs[j].DocumentIndex
-	})
 
 	for _, j := range orderJobs {
 		c.activeJobs[j.JobID] = true
@@ -2352,7 +2455,11 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 	c.deferredMu.Unlock()
 	c.activeMu.Unlock()
 
-	log.Printf("[SPOOLER] Resuming %d deferred jobs for order %s now that kiosk is idle", len(orderJobs), targetOrderID)
+	if c.pinController != nil && pinActive {
+		c.pinController.ResetToIdleForOrder(targetOrderID)
+	}
+
+	log.Printf("[SPOOLER] Resuming %d deferred jobs for order %s now that admission is safe", len(orderJobs), targetOrderID)
 	c.enqueueJobs(orderJobs)
 }
 
@@ -2394,31 +2501,30 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		cmd.OrderID = cmd.JobID
 	}
 
-	if c.pinController != nil && c.pinController.HasActiveTransaction() {
-		activeOrderID := c.pinController.ActiveOrderID()
-		if isJobForActiveOrder(cmd, activeOrderID) {
-			// Job belongs to the active transaction (payment succeeded)
-			c.pinController.ResetToIdle()
-		} else {
-			// Unrelated incoming job: MUST NOT clear active transaction screen!
-			// Defer safely without blocking jobWorker or repeatedly re-enqueueing duplicates.
-			c.deferredMu.Lock()
-			alreadyDeferred := false
-			for _, dj := range c.deferredJobs {
-				if dj.JobID == cmd.JobID {
-					alreadyDeferred = true
-					break
+	if c.pinController != nil {
+		if pinActive, activeOrderID := c.pinController.ActiveTransaction(); pinActive {
+			if isJobForActiveOrder(cmd, activeOrderID) {
+				// Job belongs to the active transaction (payment succeeded)
+				c.pinController.ResetToIdleForOrder(activeOrderID)
+			} else {
+				// Unrelated incoming job: MUST NOT clear active transaction screen!
+				// Defer safely without blocking jobWorker or repeatedly re-enqueueing duplicates.
+				c.deferredMu.Lock()
+				alreadyDeferred := false
+				for _, dj := range c.deferredJobs {
+					if dj.JobID == cmd.JobID {
+						alreadyDeferred = true
+						break
+					}
 				}
+				if !alreadyDeferred {
+					c.deferredJobs = append(c.deferredJobs, cmd)
+					log.Printf("[SPOOLER] Deferring unrelated job %s during active PIN transaction (%s)", cmd.JobID, activeOrderID)
+				}
+				c.deferredMu.Unlock()
+				return
 			}
-			if !alreadyDeferred {
-				c.deferredJobs = append(c.deferredJobs, cmd)
-				log.Printf("[SPOOLER] Deferring unrelated job %s during active PIN transaction (%s)", cmd.JobID, activeOrderID)
-			}
-			c.deferredMu.Unlock()
-			return
 		}
-	} else if c.pinController != nil {
-		c.pinController.ResetToIdle()
 	}
 	c.syncCustomerServiceState(ctx)
 
@@ -2673,7 +2779,7 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 
 	c.calibrationMu.Lock()
 	estimatedSheets, isCalibrated, err := c.cfg.StateStore.GetPaperSupply(ctx)
-	admHealth, localCUPSAdm, hasCanonicalCUPS := c.snapshotWithAdmission(ctx, false)
+	admHealth, _, _ := c.snapshotWithAdmission(ctx, false)
 	effectiveSheets := contracts.EffectiveInventorySheets(
 		estimatedSheets,
 		c.configuredTrayCapacity(),
@@ -2708,17 +2814,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("printer readiness gate rejected submission: %s", reason))
 		return
 	}
-	if adm := admHealth.EffectiveNativeIPPAdmission(); adm != contracts.AcceptingJobsAccepting {
+	if ok, reason := canAcceptFreshPhysicalAdmission(admHealth); !ok {
 		c.calibrationMu.Unlock()
-		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("printer admission gate rejected submission: native IPP job admission is %s", adm))
-		return
-	}
-	if c.healthPoller == nil && (!hasCanonicalCUPS || localCUPSAdm != contracts.AcceptingJobsAccepting) {
-		c.calibrationMu.Unlock()
-		reason := "local CUPS queue admission is unverified"
-		if hasCanonicalCUPS {
-			reason = fmt.Sprintf("local CUPS queue admission is %s", localCUPSAdm)
-		}
 		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("printer admission gate rejected submission: %s", reason))
 		return
 	}
@@ -4151,6 +4248,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		h = c.healthPoller(ctx, sheets)
 		rawTrayStatus = h.PaperTrayStatus
 		h.NativeIPPAdmission = h.EffectiveNativeIPPAdmission()
+		h.LocalCUPSAdmission = h.EffectiveLocalCUPSAdmission()
 		h.EstimatedSheets = sheets
 		h.InventoryCalibrated = calibrated
 		h.ExecutionSafe = execSafe
@@ -4524,6 +4622,8 @@ func (c *Client) currentHealthSnapshotWithAdmission(ctx context.Context) (contra
 			Online:                 false,
 			State:                  "UNKNOWN",
 			EvaluatedHealth:        contracts.EvaluatedHealthUnverified,
+			NativeIPPAdmission:     contracts.AcceptingJobsUnknown,
+			LocalCUPSAdmission:     contracts.AcceptingJobsUnknown,
 			PaperTrayStatus:        "UNKNOWN",
 			EstimatedSheets:        sheets,
 			ConfiguredTrayCapacity: c.configuredTrayCapacity(),
@@ -4539,8 +4639,14 @@ func (c *Client) currentHealthSnapshotWithAdmission(ctx context.Context) (contra
 	}
 
 	h := clonePrinterHealth(snap.Health)
-	localCUPSAdm := snap.Reconciled.LocalCUPSAdmission
+	localCUPSAdm := h.EffectiveLocalCUPSAdmission()
 	hasCanonicalCUPS := snap.Reconciled.EvaluatedHealth != ""
+	if hasCanonicalCUPS {
+		localCUPSAdm = snap.Reconciled.LocalCUPSAdmission
+		h.LocalCUPSAdmission = localCUPSAdm
+	} else {
+		h.LocalCUPSAdmission = localCUPSAdm
+	}
 	trayCap := c.configuredTrayCapacity()
 	h.ConfiguredTrayCapacity = trayCap
 	h.EstimatedSheets = contracts.EffectiveInventorySheets(
@@ -4557,6 +4663,7 @@ func (c *Client) currentHealthSnapshotWithAdmission(ctx context.Context) (contra
 		// Preserve original timestamps so reading expired telemetry never extends age.
 		h.Online = false
 		h.NativeIPPAdmission = contracts.AcceptingJobsUnknown
+		h.LocalCUPSAdmission = contracts.AcceptingJobsUnknown
 		localCUPSAdm = contracts.AcceptingJobsUnknown
 		if h.EvaluatedHealth != contracts.EvaluatedHealthFault {
 			h.EvaluatedHealth = contracts.EvaluatedHealthUnverified

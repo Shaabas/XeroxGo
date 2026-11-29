@@ -219,6 +219,7 @@ func (r ReconciledHealthResult) ToContract(
 		State:                  state,
 		EvaluatedHealth:        r.EvaluatedHealth,
 		NativeIPPAdmission:     r.NativeIPPAdmission,
+		LocalCUPSAdmission:     r.LocalCUPSAdmission,
 		PaperTrayStatus:        trayStatus,
 		EstimatedSheets:        effectiveSheets,
 		InventoryCalibrated:    inventoryCalibrated,

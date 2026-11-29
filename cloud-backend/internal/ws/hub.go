@@ -59,12 +59,13 @@ type kioskSession struct {
 	sendMu  sync.Mutex
 	closed  chan struct{}
 
-	healthMu       sync.Mutex
-	latestHealth   *sessionHealthEntry
-	pendingRefill  *pendingRefillOp
-	inventorySeq   uint64
-	expiryTimer    *time.Timer
-	expiryTimerGen uint64
+	healthMu        sync.Mutex
+	latestHealth    *sessionHealthEntry
+	pendingRefill   *pendingRefillOp
+	inventorySeq    uint64
+	expiryTimer     *time.Timer
+	expiryTimerGen  uint64
+	lastSentSweepAt time.Time
 
 	dispatchMu           sync.Mutex
 	initialReconnectDone atomic.Bool
@@ -98,6 +99,16 @@ type Hub struct {
 	invalidations  map[string]*invalidationState
 	closed         atomic.Bool
 	refillSeq      atomic.Uint64
+	staleSentGrace time.Duration
+}
+
+const defaultStaleSentGrace = 5 * time.Second
+
+func (h *Hub) staleSentGraceDuration() time.Duration {
+	if h != nil && h.staleSentGrace > 0 {
+		return h.staleSentGrace
+	}
+	return defaultStaleSentGrace
 }
 
 // NewHub creates and initializes a new cloud WebSocket hub.
@@ -406,14 +417,16 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 			sess.healthMu.Unlock()
 			return
 		}
-		// Equal-timestamp frames may revoke readiness immediately, but must NEVER
-		// extend freshness or restore previously revoked readiness.
+		// Equal-timestamp frames may revoke readiness or eligibility immediately, but must NEVER
+		// extend freshness, restore previously revoked eligibility, or allow a downgrade in one
+		// readiness dimension to inadvertently restore another.
 		if snapshot.UpdatedAt.Equal(prev.health.UpdatedAt) {
-			snapReady, _ := isHealthEntryReady(&sessionHealthEntry{health: snapshot, receivedAt: prev.receivedAt}, now)
-			if snapReady {
+			clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
+			if !downgraded {
 				sess.healthMu.Unlock()
 				return
 			}
+			snapshot = clamped
 			recvAt = prev.receivedAt
 		}
 	}
@@ -461,9 +474,47 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		return
 	}
 
-	if !sess.inactive.Load() && (!wasReady || !sess.initialReconnectDone.Load() || sess.reconcileRetryNeeded.Load()) {
+	sweepInterval := h.staleSentGraceDuration()
+	sweepStaleSent := false
+	if sess.initialReconnectDone.Load() {
+		sess.healthMu.Lock()
+		if !sess.inactive.Load() && (sess.lastSentSweepAt.IsZero() || now.Sub(sess.lastSentSweepAt) >= sweepInterval) {
+			sess.lastSentSweepAt = now
+			sweepStaleSent = true
+		}
+		sess.healthMu.Unlock()
+	}
+
+	needReconcile := !wasReady || !sess.initialReconnectDone.Load() || sess.reconcileRetryNeeded.Load()
+	if sweepStaleSent {
+		resetCount, err := h.resetStaleUnacknowledgedDispatchIntents(ctx, kioskID, sess, now.Add(-sweepInterval).UnixNano())
+		if err != nil {
+			sess.reconcileRetryNeeded.Store(true)
+			log.Printf("[HUB] Failed sweeping stale unacknowledged dispatch intents for kiosk %s: %v", kioskID, err)
+			return
+		}
+		if resetCount > 0 {
+			needReconcile = true
+		}
+	}
+
+	if !sess.inactive.Load() && needReconcile {
 		h.reconcilePendingDispatchOrders(ctx, kioskID, sess)
 	}
+}
+
+func (h *Hub) resetStaleUnacknowledgedDispatchIntents(ctx context.Context, kioskID string, sess *kioskSession, staleBeforeNS int64) (int64, error) {
+	if h.db == nil || !h.isActiveSession(kioskID, sess) {
+		return 0, nil
+	}
+	h.resetMu.Lock()
+	defer h.resetMu.Unlock()
+	if !h.isActiveSession(kioskID, sess) {
+		return 0, nil
+	}
+	resetCtx, resetCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer resetCancel()
+	return h.db.ResetStaleUnacknowledgedDispatchIntents(resetCtx, kioskID, staleBeforeNS)
 }
 
 func (h *Hub) reconcilePendingDispatchOrders(ctx context.Context, kioskID string, sess *kioskSession) {
@@ -547,6 +598,11 @@ func validateHealthPayload(h *contracts.PrinterHealth, now time.Time) error {
 	default:
 		return fmt.Errorf("invalid native_ipp_admission %q", h.NativeIPPAdmission)
 	}
+	switch h.LocalCUPSAdmission {
+	case "", contracts.AcceptingJobsUnknown, contracts.AcceptingJobsAccepting, contracts.AcceptingJobsNotAccepting:
+	default:
+		return fmt.Errorf("invalid local_cups_admission %q", h.LocalCUPSAdmission)
+	}
 	if h.UpdatedAt.IsZero() {
 		return errors.New("updated_at must be non-zero")
 	}
@@ -604,11 +660,127 @@ func (h *Hub) isSessionReadyForDispatch(sess *kioskSession, now time.Time) (bool
 	return isHealthEntryReady(copied, now)
 }
 
+func admissionRestrictiveness(s contracts.AcceptingJobsStatus) int {
+	switch s {
+	case contracts.AcceptingJobsAccepting:
+		return 0
+	case contracts.AcceptingJobsNotAccepting:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func clampEqualTimestampHealth(prev *sessionHealthEntry, snap contracts.PrinterHealth, now time.Time) (contracts.PrinterHealth, bool) {
+	p := prev.health
+	snap.Online = snap.Online && p.Online
+
+	switch p.EvaluatedHealth {
+	case contracts.EvaluatedHealthFault:
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+	case contracts.EvaluatedHealthUnverified, "":
+		if snap.EvaluatedHealth == contracts.EvaluatedHealthHealthy {
+			snap.EvaluatedHealth = p.EvaluatedHealth
+		}
+	}
+
+	if !p.ExecutionSafe {
+		snap.ExecutionSafe = false
+		if strings.TrimSpace(snap.ExecutionSafetyReason) == "" {
+			snap.ExecutionSafetyReason = p.ExecutionSafetyReason
+		}
+	}
+
+	snap.PaperJam = snap.PaperJam || p.PaperJam
+	snap.CoverOpen = snap.CoverOpen || p.CoverOpen
+	snap.OutputBinFull = snap.OutputBinFull || p.OutputBinFull
+	if len(snap.BlockingReasons) == 0 && len(p.BlockingReasons) > 0 {
+		snap.BlockingReasons = append([]contracts.HealthReason(nil), p.BlockingReasons...)
+	}
+
+	if admissionRestrictiveness(p.EffectiveNativeIPPAdmission()) > admissionRestrictiveness(snap.EffectiveNativeIPPAdmission()) {
+		snap.NativeIPPAdmission = p.EffectiveNativeIPPAdmission()
+	}
+	if admissionRestrictiveness(p.EffectiveLocalCUPSAdmission()) > admissionRestrictiveness(snap.EffectiveLocalCUPSAdmission()) {
+		snap.LocalCUPSAdmission = p.EffectiveLocalCUPSAdmission()
+	}
+
+	if snap.InventorySeq <= p.InventorySeq {
+		if !p.InventoryCalibrated {
+			snap.InventoryCalibrated = false
+		}
+		if p.EstimatedSheets < snap.EstimatedSheets {
+			snap.EstimatedSheets = p.EstimatedSheets
+		}
+		if p.ConfiguredTrayCapacity <= 0 {
+			snap.ConfiguredTrayCapacity = p.ConfiguredTrayCapacity
+		}
+		pTray := strings.ToUpper(strings.TrimSpace(p.PaperTrayStatus))
+		if pTray == "UNKNOWN" || pTray == "EMPTY" || pTray == "CHECK_PRINTER" {
+			snap.PaperTrayStatus = p.PaperTrayStatus
+		}
+	}
+
+	prevReady, _ := isHealthEntryReady(prev, now)
+	snapReady, _ := isHealthEntryReady(&sessionHealthEntry{health: snap, receivedAt: prev.receivedAt}, now)
+	prevAvail := contracts.EvaluateHealthAvailability(p, now, DefaultTelemetryFreshnessWindow).Available
+	snapAvail := contracts.EvaluateHealthAvailability(snap, now, DefaultTelemetryFreshnessWindow).Available
+
+	downgraded := (prevReady && !snapReady) ||
+		(prevAvail && !snapAvail) ||
+		(p.Online && !snap.Online) ||
+		(snap.EvaluatedHealth != p.EvaluatedHealth) ||
+		(p.ExecutionSafe && !snap.ExecutionSafe) ||
+		(snap.PaperJam && !p.PaperJam) ||
+		(snap.CoverOpen && !p.CoverOpen) ||
+		(snap.OutputBinFull && !p.OutputBinFull) ||
+		(admissionRestrictiveness(snap.EffectiveNativeIPPAdmission()) > admissionRestrictiveness(p.EffectiveNativeIPPAdmission())) ||
+		(admissionRestrictiveness(snap.EffectiveLocalCUPSAdmission()) > admissionRestrictiveness(p.EffectiveLocalCUPSAdmission())) ||
+		(p.InventoryCalibrated && !snap.InventoryCalibrated) ||
+		(snap.EstimatedSheets < p.EstimatedSheets) ||
+		(strings.ToUpper(strings.TrimSpace(snap.PaperTrayStatus)) != strings.ToUpper(strings.TrimSpace(p.PaperTrayStatus)))
+
+	return snap, downgraded
+}
+
 // EvaluateKioskReadiness returns the canonical connection-bound readiness snapshot and decision
 // for a kiosk so WS dispatch admission and HTTP reservation/release share one source of truth.
 func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health contracts.PrinterHealth, hasHealth bool, ready bool, reason string) {
+	connected, health, hasHealth, ready, reason, _ = h.evaluateKioskReadinessAt(kioskID, time.Now().UTC())
+	return connected, health, hasHealth, ready, reason
+}
+
+// EvaluateKioskAvailability returns the canonical connection-bound snapshot and customer-service
+// availability decision using one snapshot and one evaluation timestamp.
+func (h *Hub) EvaluateKioskAvailability(kioskID string) (connected bool, health contracts.PrinterHealth, hasHealth bool, decision contracts.AvailabilityDecision) {
+	now := time.Now().UTC()
+	var reason string
+	var pendingInvalidation bool
+	connected, health, hasHealth, _, reason, pendingInvalidation = h.evaluateKioskReadinessAt(kioskID, now)
+	if !connected {
+		return false, contracts.PrinterHealth{}, false, contracts.AvailabilityDecision{
+			Code:   "PRINTER_OFFLINE",
+			Reason: firstNonEmpty(reason, "kiosk printer is offline or disconnected"),
+		}
+	}
+	if !hasHealth {
+		return true, contracts.PrinterHealth{}, false, contracts.AvailabilityDecision{
+			Code:   "TELEMETRY_MISSING",
+			Reason: firstNonEmpty(reason, "printer health telemetry is not yet available"),
+		}
+	}
+	if pendingInvalidation {
+		return true, health, true, contracts.AvailabilityDecision{
+			Code:   "PRINTER_ERROR",
+			Reason: "pending unpaid checkout invalidation",
+		}
+	}
+	return true, health, true, contracts.EvaluateHealthAvailability(health, now, DefaultTelemetryFreshnessWindow)
+}
+
+func (h *Hub) evaluateKioskReadinessAt(kioskID string, now time.Time) (connected bool, health contracts.PrinterHealth, hasHealth bool, ready bool, reason string, pendingInvalidation bool) {
 	if h == nil {
-		return false, contracts.PrinterHealth{}, false, false, "hub is nil"
+		return false, contracts.PrinterHealth{}, false, false, "hub is nil", false
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -616,7 +788,7 @@ func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health con
 		sess, ok := h.sessions[kioskID]
 		h.mu.RUnlock()
 		if !ok || sess == nil || sess.inactive.Load() {
-			return false, contracts.PrinterHealth{}, false, false, "kiosk not connected"
+			return false, contracts.PrinterHealth{}, false, false, "kiosk not connected", false
 		}
 
 		sess.healthMu.Lock()
@@ -640,13 +812,12 @@ func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health con
 		}
 
 		if !hasEntry {
-			return true, contracts.PrinterHealth{}, false, false, "no telemetry received on active connection"
+			return true, contracts.PrinterHealth{}, false, false, "no telemetry received on active connection", false
 		}
 		if h.hasPendingInvalidation(kioskID) {
-			return true, copied, true, false, "pending unpaid checkout invalidation"
+			return true, copied, true, false, "pending unpaid checkout invalidation", true
 		}
 
-		now := time.Now().UTC()
 		entryCopy := &sessionHealthEntry{health: copied, receivedAt: receivedAt}
 		ready, reason = isHealthEntryReady(entryCopy, now)
 
@@ -655,6 +826,8 @@ func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health con
 			if copied.EvaluatedHealth != contracts.EvaluatedHealthFault {
 				copied.EvaluatedHealth = contracts.EvaluatedHealthUnverified
 			}
+			copied.NativeIPPAdmission = contracts.AcceptingJobsUnknown
+			copied.LocalCUPSAdmission = contracts.AcceptingJobsUnknown
 			if copied.EvidenceFreshness != nil {
 				ef := *copied.EvidenceFreshness
 				ef.CUPS.Fresh = false
@@ -666,9 +839,9 @@ func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health con
 				copied.ErrorMessage = firstNonEmpty(freshErr, "printer health telemetry expired")
 			}
 		}
-		return true, copied, true, ready, reason
+		return true, copied, true, ready, reason, false
 	}
-	return false, contracts.PrinterHealth{}, false, false, "kiosk not connected"
+	return false, contracts.PrinterHealth{}, false, false, "kiosk not connected", false
 }
 
 // IsKioskReadyForDispatch returns true iff the kiosk has an active session whose latest valid

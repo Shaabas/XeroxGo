@@ -11,6 +11,7 @@ func baseAvailableHealth(now time.Time) PrinterHealth {
 		State:                  "IDLE",
 		EvaluatedHealth:        EvaluatedHealthHealthy,
 		NativeIPPAdmission:     AcceptingJobsAccepting,
+		LocalCUPSAdmission:     AcceptingJobsAccepting,
 		PaperTrayStatus:        "OK",
 		EstimatedSheets:        100,
 		ConfiguredTrayCapacity: 250,
@@ -76,6 +77,49 @@ func TestNativeIPPAdmission_ValidateReadyAndIsHealthAvailable(t *testing.T) {
 			if ok, _ := IsHealthAvailable(h, now, DefaultTelemetryMaxAge); ok {
 				t.Fatalf("expected IsHealthAvailable false for NativeIPPAdmission=%q", val)
 			}
+		}
+	})
+
+	t.Run("LocalCUPS_admission_combinations_during_IDLE_and_PRINTING", func(t *testing.T) {
+		// PRINTING + Native NOT_ACCEPTING + Local ACCEPTING -> available
+		h := baseAvailableHealth(now)
+		h.State = "PRINTING"
+		h.NativeIPPAdmission = AcceptingJobsNotAccepting
+		h.LocalCUPSAdmission = AcceptingJobsAccepting
+		if d := EvaluateHealthAvailability(h, now, DefaultTelemetryMaxAge); !d.Available {
+			t.Fatalf("expected available for PRINTING + Native NOT_ACCEPTING + Local ACCEPTING, got %+v", d)
+		}
+
+		// PRINTING + Native ACCEPTING + Local NOT_ACCEPTING -> blocked (PRINTER_NOT_ACCEPTING)
+		h.NativeIPPAdmission = AcceptingJobsAccepting
+		h.LocalCUPSAdmission = AcceptingJobsNotAccepting
+		if d := EvaluateHealthAvailability(h, now, DefaultTelemetryMaxAge); d.Available || d.Code != "PRINTER_NOT_ACCEPTING" {
+			t.Fatalf("expected PRINTER_NOT_ACCEPTING for PRINTING + Local NOT_ACCEPTING, got %+v", d)
+		}
+
+		// IDLE + Native ACCEPTING + Local NOT_ACCEPTING -> blocked (PRINTER_NOT_ACCEPTING)
+		h.State = "IDLE"
+		if d := EvaluateHealthAvailability(h, now, DefaultTelemetryMaxAge); d.Available || d.Code != "PRINTER_NOT_ACCEPTING" {
+			t.Fatalf("expected PRINTER_NOT_ACCEPTING for IDLE + Local NOT_ACCEPTING, got %+v", d)
+		}
+
+		// Missing, UNKNOWN, or bogus LocalCUPSAdmission -> blocked (TELEMETRY_UNVERIFIED)
+		for _, val := range []AcceptingJobsStatus{"", AcceptingJobsUnknown, AcceptingJobsStatus("BOGUS")} {
+			h := baseAvailableHealth(now)
+			h.LocalCUPSAdmission = val
+			if got := h.EffectiveLocalCUPSAdmission(); got != AcceptingJobsUnknown {
+				t.Fatalf("EffectiveLocalCUPSAdmission(%q) = %q, want UNKNOWN", val, got)
+			}
+			if d := EvaluateHealthAvailability(h, now, DefaultTelemetryMaxAge); d.Available || d.Code != "TELEMETRY_UNVERIFIED" {
+				t.Fatalf("expected TELEMETRY_UNVERIFIED for LocalCUPSAdmission=%q, got %+v", val, d)
+			}
+		}
+	})
+
+	t.Run("Expired_telemetry_returns_TELEMETRY_STALE", func(t *testing.T) {
+		h := baseAvailableHealth(now.Add(-DefaultTelemetryMaxAge - time.Second))
+		if d := EvaluateHealthAvailability(h, now, DefaultTelemetryMaxAge); d.Available || d.Code != "TELEMETRY_STALE" {
+			t.Fatalf("expected TELEMETRY_STALE for expired telemetry, got %+v", d)
 		}
 	})
 }
