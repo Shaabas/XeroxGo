@@ -92,12 +92,15 @@ func sendTestReadyHealth(ctx context.Context, t *testing.T, hub *Hub, conn *webs
 	t.Helper()
 	now := time.Now().UTC()
 	h := contracts.PrinterHealth{
-		Online:              true,
-		State:               "IDLE",
-		EvaluatedHealth:     contracts.EvaluatedHealthHealthy,
-		PaperTrayStatus:     "OK",
-		EstimatedSheets:     250,
-		InventoryCalibrated: true,
+		Online:                 true,
+		State:                  "IDLE",
+		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+		PaperTrayStatus:        "OK",
+		EstimatedSheets:        250,
+		ConfiguredTrayCapacity: 250,
+		InventoryCalibrated:    true,
 		ExecutionSafe:       true,
 		TonerLevelPercent:   90,
 		TonerLevelKnown:     true,

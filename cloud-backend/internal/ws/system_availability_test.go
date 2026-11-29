@@ -138,6 +138,104 @@ func TestEqualTimestampTelemetry_MonotonicAndNonRestoring(t *testing.T) {
 	}
 }
 
+func TestEqualTimestampTelemetry_MixedRestorationCounterexamples(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	t.Run("IDLE_NOT_ACCEPTING_cannot_restore_via_PRINTING_with_sheet_downgrade", func(t *testing.T) {
+		hub := NewHub(nil)
+		kioskID := "kiosk-eq-mix-1"
+		sess := &kioskSession{kioskID: kioskID, closed: make(chan struct{})}
+		hub.mu.Lock()
+		hub.sessions[kioskID] = sess
+		hub.mu.Unlock()
+
+		h0 := makeAvailableHealth(now)
+		h0.State = "IDLE"
+		h0.NativeIPPAdmission = contracts.AcceptingJobsNotAccepting
+		h0.LocalCUPSAdmission = contracts.AcceptingJobsAccepting
+		h0.EstimatedSheets = 100
+		hub.handleHealthMessage(ctx, kioskID, sess, &h0)
+
+		if _, _, _, av := hub.EvaluateKioskAvailability(kioskID); av.Available {
+			t.Fatal("expected initial IDLE+NOT_ACCEPTING to be unavailable")
+		}
+
+		// Equal-timestamp incoming: PRINTING + 99 sheets (stock downgrade + state change)
+		h1 := h0
+		h1.State = "PRINTING"
+		h1.EstimatedSheets = 99
+		hub.handleHealthMessage(ctx, kioskID, sess, &h1)
+
+		_, _, _, avAfter := hub.EvaluateKioskAvailability(kioskID)
+		if avAfter.Available {
+			t.Fatal("equal-timestamp PRINTING+99 sheets must NOT restore availability from IDLE+NOT_ACCEPTING")
+		}
+	})
+
+	t.Run("Revoked_freshness_capacity_and_calibration_cannot_be_restored_on_equal_timestamp", func(t *testing.T) {
+		hub := NewHub(nil)
+		kioskID := "kiosk-eq-mix-2"
+		sess := &kioskSession{kioskID: kioskID, closed: make(chan struct{})}
+		hub.mu.Lock()
+		hub.sessions[kioskID] = sess
+		hub.mu.Unlock()
+
+		h0 := makeAvailableHealth(now)
+		h0.InventorySeq = 3
+		h0.InventoryCalibrated = false
+		h0.PaperTrayStatus = "UNKNOWN"
+		h0.InputTrayCapacity = 150
+		h0.InputTrayCapacityKnown = true
+		hub.handleHealthMessage(ctx, kioskID, sess, &h0)
+
+		// Attempt to restore calibration and larger physical capacity while dropping EstimatedSheets
+		h1 := makeAvailableHealth(now)
+		h1.InventorySeq = 3
+		h1.InventoryCalibrated = true
+		h1.PaperTrayStatus = "OK"
+		h1.InputTrayCapacity = 250
+		h1.InputTrayCapacityKnown = true
+		h1.EstimatedSheets = 90
+		hub.handleHealthMessage(ctx, kioskID, sess, &h1)
+
+		_, got, _, av := hub.EvaluateKioskAvailability(kioskID)
+		if av.Available {
+			t.Fatal("equal-timestamp frame must not restore calibration")
+		}
+		if got.InventoryCalibrated {
+			t.Fatal("expected InventoryCalibrated=false preserved")
+		}
+		if got.InputTrayCapacity != 150 {
+			t.Fatalf("expected smaller physical capacity 150 preserved, got %d", got.InputTrayCapacity)
+		}
+	})
+}
+
+func TestIsKioskReadyForDispatch_NotBlockedByPendingUnpaidInvalidation(t *testing.T) {
+	hub := NewHub(nil)
+	ctx := context.Background()
+	kioskID := "kiosk-disp-inv"
+	sess := &kioskSession{kioskID: kioskID, closed: make(chan struct{})}
+	hub.mu.Lock()
+	hub.sessions[kioskID] = sess
+	hub.mu.Unlock()
+
+	h0 := makeAvailableHealth(time.Now().UTC())
+	hub.handleHealthMessage(ctx, kioskID, sess, &h0)
+
+	hub.invalidationMu.Lock()
+	hub.bumpInvalidationLocked(kioskID)
+	hub.invalidationMu.Unlock()
+
+	if _, _, _, ready, _ := hub.EvaluateKioskReadiness(kioskID); ready {
+		t.Fatal("expected EvaluateKioskReadiness false while pending unpaid invalidation exists")
+	}
+	if dispReady, reason := hub.IsKioskReadyForDispatch(kioskID); !dispReady {
+		t.Fatalf("expected IsKioskReadyForDispatch true despite pending unpaid invalidation, got false (%s)", reason)
+	}
+}
+
 func TestEvaluateKioskAvailability_ExpiryInvalidatesBothAdmissions(t *testing.T) {
 	hub := NewHub(nil)
 	ctx := context.Background()
@@ -312,5 +410,48 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 	}
 	if cancCount != 0 {
 		t.Fatalf("CANCELED job_canc must NEVER be replayed, got count=%d", cancCount)
+	}
+
+	// Simulate job_ack arriving for job-ord_unack -> retries must cease immediately on subsequent telemetry frames
+	if err := st.MarkDispatchIntentAcknowledgedForKiosk(ctx, kioskID, "job-ord_unack"); err != nil {
+		t.Fatalf("MarkDispatchIntentAcknowledgedForKiosk: %v", err)
+	}
+	mu.Lock()
+	countBeforeAck := received["job-ord_unack"]
+	mu.Unlock()
+
+	time.Sleep(110 * time.Millisecond)
+	h3 := makeAvailableHealth(time.Now().UTC())
+	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h3}); err != nil {
+		t.Fatalf("write h3: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	mu.Lock()
+	countAfterAck := received["job-ord_unack"]
+	mu.Unlock()
+	if countAfterAck != countBeforeAck {
+		t.Fatalf("expected no further retries after job_ack; before=%d after=%d", countBeforeAck, countAfterAck)
+	}
+
+	// Verify AuthorizeAndMarkDispatchSent rejects COMPLETED, ACKNOWLEDGED, CANCELED, and unknown statuses before sendFn runs
+	if _, err := st.DB().ExecContext(ctx, `UPDATE dispatch_intents SET status = 'COMPLETED' WHERE job_id = 'job-ord_unack';`); err != nil {
+		t.Fatalf("set COMPLETED: %v", err)
+	}
+	for _, tc := range []struct {
+		ordID string
+		jobID string
+	}{
+		{"ord_unack", "job-ord_unack"}, // COMPLETED
+		{"ord_acked", "job-ord_acked"}, // ACKNOWLEDGED
+	} {
+		called := false
+		err := st.AuthorizeAndMarkDispatchSent(ctx, tc.ordID, tc.jobID, kioskID, true, func() error {
+			called = true
+			return nil
+		})
+		if err == nil || called {
+			t.Fatalf("expected AuthorizeAndMarkDispatchSent to reject %s before sendFn; err=%v called=%v", tc.jobID, err, called)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -247,5 +248,134 @@ func TestPaymentCapture_UnavailableTelemetry_AndDispatchPreservation(t *testing.
 	resReplay := confirmDemo(attOK)
 	if resReplay.Code != http.StatusOK {
 		t.Fatalf("expected idempotent 200 OK on already-paid attempt replay, got %d: %s", resReplay.Code, resReplay.Body.String())
+	}
+}
+
+func TestPaymentConfirmation_StockCommitmentAfterQR_AndFailure(t *testing.T) {
+	app, server, st, secret := setupPaperTestServer(t)
+	ctx := context.Background()
+	kioskID := "kiosk-pay-commit"
+	now := time.Now().UTC()
+
+	seedTestOrder(t, st, "ord_commit_main", kioskID, "5301", 10, contracts.JobStatusPendingPayment, 1000, now.Add(15*time.Minute))
+
+	hOK := contracts.PrinterHealth{
+		Online:                 true,
+		State:                  "IDLE",
+		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+		PaperTrayStatus:        "OK",
+		EstimatedSheets:        15,
+		ConfiguredTrayCapacity: 250,
+		InventoryCalibrated:    true,
+		ExecutionSafe:          true,
+		TonerLevelPercent:      90,
+		TonerLevelKnown:        true,
+		DrumLifePercent:        95,
+		DrumLifeKnown:          true,
+		InputTrayLevel:         15,
+		InputTrayLevelKnown:    true,
+		InputTrayCapacity:      250,
+		InputTrayCapacityKnown: true,
+		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, contracts.DefaultTelemetryMaxAge),
+		UpdatedAt:              now,
+	}
+	conn, cancel := connectKioskWithHealth(t, server.URL, kioskID, hOK)
+	defer func() {
+		cancel()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
+
+	claimOrder := func(orderID string) string {
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/k/%s/orders/%s/claim", server.URL, kioskID, orderID), nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("claim %s failed: err=%v", orderID, err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			var errBody map[string]any
+			_ = json.NewDecoder(res.Body).Decode(&errBody)
+			t.Fatalf("claim %s failed: status=%d body=%+v", orderID, res.StatusCode, errBody)
+		}
+		var sessResp sessionResponse
+		_ = json.NewDecoder(res.Body).Decode(&sessResp)
+		return sessResp.SessionID
+	}
+
+	sessMain := claimOrder("ord_commit_main")
+	reqInit, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/k/%s/sessions/%s/initiate-payment", server.URL, kioskID, sessMain), nil)
+	reqInit.Header.Set("Authorization", "Bearer "+secret)
+	resInit, err := http.DefaultClient.Do(reqInit)
+	if err != nil || resInit.StatusCode != http.StatusOK {
+		t.Fatalf("initiate ord_commit_main failed: err=%v status=%v", err, resInit)
+	}
+	var payResp map[string]any
+	_ = json.NewDecoder(resInit.Body).Decode(&payResp)
+	resInit.Body.Close()
+	demoToken, _ := payResp["demo_token"].(string)
+
+	// Another order reserves 5 of 15 sheets (15 - 10 = 5 >= 5, so its claim succeeds),
+	// and tray inventory then recalibrates to 14 sheets -> leaving 14 - 5 = 9 < 10 for ord_commit_main.
+	seedTestOrder(t, st, "ord_commit_other", kioskID, "5302", 5, contracts.JobStatusPendingPayment, 1000, now.Add(15*time.Minute))
+	_ = claimOrder("ord_commit_other")
+
+	hRecal := hOK
+	hRecal.EstimatedSheets = 14
+	hRecal.InputTrayLevel = 14
+	hRecal.InventorySeq = 2
+	hRecal.UpdatedAt = time.Now().UTC()
+	hRecal.EvidenceFreshness = contracts.BuildUniformEvidenceFreshness(hRecal.UpdatedAt, contracts.DefaultTelemetryMaxAge)
+	_ = wsjson.Write(ctx, conn, wireMsg{Type: "health", Health: &hRecal})
+	time.Sleep(50 * time.Millisecond)
+
+	confirmDemo := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/demo-pay/%s/pay", token), strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		app.handleDemoPaymentSubmit(rec, req, token)
+		return rec
+	}
+
+	// 1. Insufficient effective stock after QR creation -> 409 INSUFFICIENT_PAPER
+	recInsuff := confirmDemo(demoToken)
+	if recInsuff.Code != http.StatusConflict {
+		t.Fatalf("expected 409 INSUFFICIENT_PAPER after competing reservation, got %d: %s", recInsuff.Code, recInsuff.Body.String())
+	}
+
+	// Mark competing order completed so its 5-sheet commitment is freed
+	if err := st.UpdateOrderStatus(ctx, "ord_commit_other", contracts.JobStatusCompleted); err != nil {
+		t.Fatalf("complete ord_commit_other: %v", err)
+	}
+
+	// 2. Commitment query failure -> fails closed with 500 DATABASE_ERROR
+	st.FaultInjectCommitmentQuery = errors.New("simulated commitment query failure")
+	recDBErr := confirmDemo(demoToken)
+	st.FaultInjectCommitmentQuery = nil
+	if recDBErr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 DATABASE_ERROR on commitment query failure, got %d: %s", recDBErr.Code, recDBErr.Body.String())
+	}
+
+	// 3. With fault cleared and stock sufficient -> 200 OK
+	recOK := confirmDemo(demoToken)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK once stock sufficient and fault cleared, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+
+	// 4. Subsequent unavailability must not break idempotent replay of already captured payment
+	hEmpty := hOK
+	hEmpty.EstimatedSheets = 0
+	hEmpty.PaperTrayStatus = "EMPTY"
+	hEmpty.UpdatedAt = time.Now().UTC()
+	hEmpty.EvidenceFreshness = contracts.BuildUniformEvidenceFreshness(hEmpty.UpdatedAt, contracts.DefaultTelemetryMaxAge)
+	_ = wsjson.Write(ctx, conn, wireMsg{Type: "health", Health: &hEmpty})
+	time.Sleep(50 * time.Millisecond)
+
+	recReplay := confirmDemo(demoToken)
+	if recReplay.Code != http.StatusOK {
+		t.Fatalf("expected idempotent 200 OK replay for already-captured payment despite subsequent empty tray, got %d: %s", recReplay.Code, recReplay.Body.String())
 	}
 }

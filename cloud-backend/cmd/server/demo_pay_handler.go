@@ -540,17 +540,33 @@ func (s *appServer) handleDemoPaymentSubmit(w http.ResponseWriter, r *http.Reque
 		unlockReserve := s.lockKioskReservation(att.KioskID)
 		defer unlockReserve()
 
-		if _, condErr := s.checkPrinterCondition(att.KioskID); condErr != nil {
+		if condErr := s.checkOrderAvailabilityAndPaperCommitment(r.Context(), att.KioskID, order, now); condErr != nil {
+			status := http.StatusServiceUnavailable
+			code := "SERVICE_UNAVAILABLE"
+			msg := "service is temporarily unavailable"
+			title := "Service Unavailable"
+			pageMsg := "Kiosk printing is temporarily unavailable. Please try again shortly."
+			if condErr.StatusCode == http.StatusInternalServerError || condErr.Code == "INSUFFICIENT_PAPER" {
+				status = condErr.StatusCode
+				code = condErr.Code
+				msg = condErr.Message
+				pageMsg = condErr.Message
+				if condErr.Code == "INSUFFICIENT_PAPER" {
+					title = "Insufficient Paper"
+				} else {
+					title = "Database Error"
+				}
+			}
 			if isJSONRequest(r) {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
+				w.WriteHeader(status)
 				_ = json.NewEncoder(w).Encode(map[string]string{
-					"error": "service is temporarily unavailable",
-					"code":  "SERVICE_UNAVAILABLE",
+					"error": msg,
+					"code":  code,
 				})
 				return
 			}
-			s.renderDemoErrorPage(w, http.StatusServiceUnavailable, "Service Unavailable", "Kiosk printing is temporarily unavailable. Please try again shortly.")
+			s.renderDemoErrorPage(w, status, title, pageMsg)
 			return
 		}
 	}

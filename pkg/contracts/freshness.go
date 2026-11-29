@@ -78,22 +78,44 @@ func ValidateHealthEvidenceFreshness(
 	return true, oldestObserved, ""
 }
 
-// ValidateReadyHealth validates both canonical evidence freshness and absence of blocking states/faults.
-func ValidateReadyHealth(h PrinterHealth, now time.Time, maxAge time.Duration) (bool, string) {
+func evaluateReadyHealth(h PrinterHealth, now time.Time, maxAge time.Duration) (ok bool, code string, reason string) {
+	if h.EvaluatedHealth == EvaluatedHealthFault {
+		msg := "printer hardware error or offline"
+		if h.PaperJam {
+			msg = "printer has a paper jam"
+		} else if h.CoverOpen {
+			msg = "printer cover is open"
+		} else if h.OutputBinFull {
+			msg = "printer output bin is full"
+		} else if strings.TrimSpace(h.ErrorMessage) != "" {
+			msg = fmt.Sprintf("printer error: %s", h.ErrorMessage)
+		}
+		return false, "PRINTER_ERROR", msg
+	}
 	if ok, _, reason := ValidateHealthEvidenceFreshness(h, now, maxAge); !ok {
-		return false, reason
+		code := "TELEMETRY_UNVERIFIED"
+		if strings.Contains(strings.ToLower(reason), "expired") {
+			code = "TELEMETRY_STALE"
+		}
+		return false, code, reason
 	}
 	if h.EvaluatedHealth != EvaluatedHealthHealthy {
-		return false, firstNonEmptyFreshness(h.ErrorMessage, fmt.Sprintf("evaluated health is %s", h.EvaluatedHealth))
+		return false, "TELEMETRY_UNVERIFIED", firstNonEmptyFreshness(h.ErrorMessage, fmt.Sprintf("evaluated health is %s", h.EvaluatedHealth))
 	}
 	if !h.ExecutionSafe {
-		return false, firstNonEmptyFreshness(h.ExecutionSafetyReason, "local execution safety barrier active")
+		return false, "EXECUTION_UNSAFE", firstNonEmptyFreshness(h.ExecutionSafetyReason, "local execution safety barrier active")
 	}
 	if !h.Online || h.State == "ERROR" || h.State == "OFFLINE" || h.State == "UNKNOWN" || h.State == "" ||
 		h.PaperJam || h.CoverOpen || h.OutputBinFull || h.PaperTrayStatus == "EMPTY" || len(h.BlockingReasons) > 0 {
-		return false, firstNonEmptyFreshness(h.ErrorMessage, "printer reported blocking condition")
+		return false, "PRINTER_ERROR", firstNonEmptyFreshness(h.ErrorMessage, "printer reported blocking condition")
 	}
-	return true, ""
+	return true, "", ""
+}
+
+// ValidateReadyHealth validates both canonical evidence freshness and absence of blocking states/faults.
+func ValidateReadyHealth(h PrinterHealth, now time.Time, maxAge time.Duration) (bool, string) {
+	ok, _, reason := evaluateReadyHealth(h, now, maxAge)
+	return ok, reason
 }
 
 // AvailabilityDecision captures the canonical customer-service eligibility evaluation
@@ -109,44 +131,8 @@ type AvailabilityDecision struct {
 // across telemetry freshness, evaluated health, execution safety, blocking hardware states,
 // configured capacity bounds, calibrated effective paper inventory, and native/local admission.
 func EvaluateHealthAvailability(h PrinterHealth, now time.Time, maxAge time.Duration) AvailabilityDecision {
-	if h.EvaluatedHealth == EvaluatedHealthFault {
-		msg := "printer hardware error or offline"
-		if h.PaperJam {
-			msg = "printer has a paper jam"
-		} else if h.CoverOpen {
-			msg = "printer cover is open"
-		} else if h.OutputBinFull {
-			msg = "printer output bin is full"
-		} else if strings.TrimSpace(h.ErrorMessage) != "" {
-			msg = fmt.Sprintf("printer error: %s", h.ErrorMessage)
-		}
-		return AvailabilityDecision{Code: "PRINTER_ERROR", Reason: msg}
-	}
-	if ok, _, reason := ValidateHealthEvidenceFreshness(h, now, maxAge); !ok {
-		code := "TELEMETRY_UNVERIFIED"
-		if strings.Contains(strings.ToLower(reason), "expired") {
-			code = "TELEMETRY_STALE"
-		}
+	if ok, code, reason := evaluateReadyHealth(h, now, maxAge); !ok {
 		return AvailabilityDecision{Code: code, Reason: reason}
-	}
-	if h.EvaluatedHealth != EvaluatedHealthHealthy {
-		return AvailabilityDecision{
-			Code:   "TELEMETRY_UNVERIFIED",
-			Reason: firstNonEmptyFreshness(h.ErrorMessage, fmt.Sprintf("evaluated health is %s", h.EvaluatedHealth)),
-		}
-	}
-	if !h.ExecutionSafe {
-		return AvailabilityDecision{
-			Code:   "EXECUTION_UNSAFE",
-			Reason: firstNonEmptyFreshness(h.ExecutionSafetyReason, "local execution safety barrier active"),
-		}
-	}
-	if !h.Online || h.State == "ERROR" || h.State == "OFFLINE" || h.State == "UNKNOWN" || h.State == "" ||
-		h.PaperJam || h.CoverOpen || h.OutputBinFull || h.PaperTrayStatus == "EMPTY" || len(h.BlockingReasons) > 0 {
-		return AvailabilityDecision{
-			Code:   "PRINTER_ERROR",
-			Reason: firstNonEmptyFreshness(h.ErrorMessage, "printer reported blocking condition"),
-		}
 	}
 	if h.ConfiguredTrayCapacity <= 0 {
 		return AvailabilityDecision{

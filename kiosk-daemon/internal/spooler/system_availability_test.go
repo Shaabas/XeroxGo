@@ -67,7 +67,7 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 	defer srv.Close()
 
 	var mu sync.Mutex
-	cupsAdm := contracts.AcceptingJobsNotAccepting
+	cupsAdm := contracts.AcceptingJobsAccepting
 	var submissions atomic.Int32
 
 	src := input.NewSimulatedSource(16)
@@ -134,6 +134,9 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 		t.Fatalf("NewClient: %v", err)
 	}
 	client.pinController = pinCtrl
+	// Acquire initial healthy ACCEPTING telemetry before customer transaction starts
+	client.CheckPrinterHealth(ctx)
+
 	workerCtx, cancelWorker := context.WithCancel(ctx)
 	defer cancelWorker()
 	go client.jobWorker(workerCtx)
@@ -152,7 +155,13 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 		t.Fatalf("expected active PIN transaction for ord-own, got active=%v ord=%q", active, ord)
 	}
 
-	// Persist and defer ord-own while LocalCUPSAdmission is NOT_ACCEPTING
+	// Flip LocalCUPSAdmission to NOT_ACCEPTING via telemetry refresh (without clearing pinCtrl via SetAvailability)
+	// and admit ord-own through checkAndAdmitOrder so it is durably persisted and deferred.
+	mu.Lock()
+	cupsAdm = contracts.AcceptingJobsNotAccepting
+	mu.Unlock()
+	client.refreshPrinterHealthTelemetry(ctx)
+
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job_own_1",
 		OrderID:        "ord-own",
@@ -170,8 +179,18 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
 	}
-	client.CheckPrinterHealth(ctx)
-	client.deferJobsInOrder([]contracts.PrintJobCommand{cmd})
+	client.checkAndAdmitOrder("ord-own", 1)
+
+	// Explicitly assert matching transaction remains active and job is deferred immediately before draining
+	if active, ord := pinCtrl.ActiveTransaction(); !active || ord != "ord-own" {
+		t.Fatalf("expected ord-own transaction to remain active before drain, got active=%v ord=%q", active, ord)
+	}
+	client.deferredMu.Lock()
+	defCount := len(client.deferredJobs)
+	client.deferredMu.Unlock()
+	if defCount != 1 {
+		t.Fatalf("expected 1 deferred job for ord-own before drain, got %d", defCount)
+	}
 
 	// While NOT_ACCEPTING, drainDeferredJobsIfSafe must NOT enqueue
 	client.drainDeferredJobsIfSafe(ctx)
@@ -179,11 +198,11 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 		t.Fatalf("expected 0 submissions while NOT_ACCEPTING, got %d", submissions.Load())
 	}
 
-	// Restore LocalCUPSAdmission to ACCEPTING -> own order MUST drain even while pinCtrl has active transaction for ord-own!
+	// Restore LocalCUPSAdmission to ACCEPTING -> own order MUST drain immediately while pinCtrl has ord-own active!
 	mu.Lock()
 	cupsAdm = contracts.AcceptingJobsAccepting
 	mu.Unlock()
-	client.CheckPrinterHealth(ctx)
+	client.refreshPrinterHealthTelemetry(ctx)
 	client.drainDeferredJobsIfSafe(ctx)
 
 	deadline = time.Now().Add(3 * time.Second)
@@ -293,6 +312,9 @@ func TestSpooler_UnrelatedDeferredOrder_DoesNotInterruptActivePINTransaction(t *
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
 	}
+	if err := st.SaveJob(ctx, unrelatedCmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob unrelatedCmd: %v", err)
+	}
 	client.deferJobsInOrder([]contracts.PrintJobCommand{unrelatedCmd})
 	client.CheckPrinterHealth(ctx)
 	client.drainDeferredJobsIfSafe(ctx)
@@ -304,12 +326,21 @@ func TestSpooler_UnrelatedDeferredOrder_DoesNotInterruptActivePINTransaction(t *
 		t.Fatalf("unrelated deferred order must NOT be enqueued during active PIN transaction, got %d", len(client.jobQueue))
 	}
 
-	// ResetToIdleForOrder with wrong orderID must NOT clear ord-cust
+	// TakeOverForExecution / ResetToIdleForOrder with wrong orderID must NOT clear ord-cust
+	if pinCtrl.TakeOverForExecution("ord-other") {
+		t.Fatal("TakeOverForExecution(ord-other) must not clear active transaction for ord-cust")
+	}
 	if pinCtrl.ResetToIdleForOrder("ord-other") {
 		t.Fatal("ResetToIdleForOrder(ord-other) must not clear active transaction for ord-cust")
 	}
-	if !pinCtrl.HasActiveTransaction() {
-		t.Fatal("active transaction for ord-cust should remain active")
+	if !pinCtrl.HasActiveTransaction() || pinCtrl.IsBlocked() {
+		t.Fatal("active transaction for ord-cust should remain active and unblocked")
+	}
+
+	// processJob for an unrelated order must defer without clearing ord-cust
+	client.processJob(ctx, unrelatedCmd)
+	if !pinCtrl.HasActiveTransaction() || pinCtrl.ActiveOrderID() != "ord-cust" {
+		t.Fatal("processJob for unrelated order must not clear ord-cust")
 	}
 
 	// Once ord-cust finishes/resets, ord-other can drain
@@ -319,5 +350,96 @@ func TestSpooler_UnrelatedDeferredOrder_DoesNotInterruptActivePINTransaction(t *
 	client.drainDeferredJobsIfSafe(ctx)
 	if len(client.jobQueue) != 1 {
 		t.Fatalf("expected ord-other to drain once PIN transaction ended, got queued=%d", len(client.jobQueue))
+	}
+}
+
+func TestSpooler_DrainDeferredJobs_FailsClosedOnMissingOrIncompleteDurableState(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "fail_closed_def.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	_ = st.ResetPaperTray(ctx, 50)
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-fc-def",
+		CUPSQueue:              "MockPrinter",
+		IdleQRContent:          "https://kiosk.test/qr",
+		ConfiguredTrayCapacity: 250,
+		DownloadDir:            tmpDir,
+		StateStore:             st,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		MockHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
+			now := time.Now().UTC()
+			return contracts.PrinterHealth{
+				Online:                 true,
+				State:                  "IDLE",
+				EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+				NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+				LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+				PaperTrayStatus:        "OK",
+				EstimatedSheets:        sheets,
+				ConfiguredTrayCapacity: 250,
+				InventoryCalibrated:    true,
+				ExecutionSafe:          true,
+				TonerLevelPercent:      90,
+				TonerLevelKnown:        true,
+				DrumLifePercent:        95,
+				DrumLifeKnown:          true,
+				EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, DefaultTelemetryMaxAge),
+				UpdatedAt:              now,
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.CheckPrinterHealth(ctx)
+
+	// 1. Non-persisted command in deferredJobs must fail closed
+	nonPersisted := contracts.PrintJobCommand{
+		JobID:          "job-nonpersisted",
+		OrderID:        "ord-nonpersisted",
+		DocumentIndex:  0,
+		TotalDocuments: 1,
+		KioskID:        "kiosk-fc-def",
+		TotalPages:     1,
+		TotalSheets:    1,
+		Copies:         1,
+		Duplex:         contracts.DuplexSimplex,
+		StartFromPage:  1,
+	}
+	client.deferJobsInOrder([]contracts.PrintJobCommand{nonPersisted})
+	client.drainDeferredJobsIfSafe(ctx)
+	if len(client.jobQueue) != 0 {
+		t.Fatalf("expected non-persisted deferred job to fail closed, got queued=%d", len(client.jobQueue))
+	}
+
+	// 2. Incomplete multi-doc order (doc 0 of 2) must fail closed
+	client.deferredMu.Lock()
+	client.deferredJobs = nil
+	client.deferredMu.Unlock()
+	incomplete := contracts.PrintJobCommand{
+		JobID:          "job-inc-0",
+		OrderID:        "ord-inc",
+		DocumentIndex:  0,
+		TotalDocuments: 2,
+		KioskID:        "kiosk-fc-def",
+		TotalPages:     1,
+		TotalSheets:    1,
+		Copies:         1,
+		Duplex:         contracts.DuplexSimplex,
+		StartFromPage:  1,
+	}
+	if err := st.SaveJob(ctx, incomplete, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob incomplete: %v", err)
+	}
+	client.deferJobsInOrder([]contracts.PrintJobCommand{incomplete})
+	client.drainDeferredJobsIfSafe(ctx)
+	if len(client.jobQueue) != 0 {
+		t.Fatalf("expected incomplete multi-doc deferred order to fail closed, got queued=%d", len(client.jobQueue))
 	}
 }

@@ -228,6 +228,13 @@ func TestPackage5C_ProlongedDatabaseOutageRecoversAfterRetryBudgetExhausted(t *t
 
 	sendTestReadyHealth(ctx, t, hub, conn, kioskID)
 
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !hub.hasPendingInvalidation(kioskID) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if hub.hasPendingInvalidation(kioskID) {
 		t.Fatalf("expected pending invalidation cleared after DB recovery + telemetry lifecycle event")
 	}

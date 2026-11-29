@@ -311,6 +311,27 @@ func (c *Controller) ResetToIdleForOrder(orderID string) bool {
 	return true
 }
 
+// TakeOverForExecution atomically verifies that either no customer transaction is active
+// or the active transaction belongs to expectedOrderID, clears any matching transaction,
+// and blocks new customer interaction for print execution. Returns false without modifying
+// state if a different customer transaction is active.
+func (c *Controller) TakeOverForExecution(expectedOrderID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state != StateIdle {
+		if strings.TrimSpace(expectedOrderID) == "" || c.activeOrderIDLocked() != expectedOrderID {
+			return false
+		}
+		c.blocked = true
+		c.blockReason = "kiosk is currently printing"
+		c.resetToIdleLocked()
+		return true
+	}
+	c.blocked = true
+	c.blockReason = "kiosk is currently printing"
+	return true
+}
+
 func (c *Controller) resetToIdleLocked() {
 	c.pruneCompletedTrackersLocked()
 	c.stopInactivityTimerLocked()

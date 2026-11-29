@@ -671,6 +671,23 @@ func admissionRestrictiveness(s contracts.AcceptingJobsStatus) int {
 	}
 }
 
+func clampEqualTimestampSourceFreshness(prev, snap contracts.SourceFreshness) contracts.SourceFreshness {
+	if !prev.Available {
+		snap.Available = false
+	}
+	if !prev.Fresh {
+		snap.Fresh = false
+	}
+	if prev.ObservedAt == nil || prev.ObservedAt.IsZero() {
+		snap.ObservedAt = nil
+		snap.Fresh = false
+	} else if snap.ObservedAt == nil || snap.ObservedAt.IsZero() || snap.ObservedAt.After(*prev.ObservedAt) {
+		obs := *prev.ObservedAt
+		snap.ObservedAt = &obs
+	}
+	return snap
+}
+
 func clampEqualTimestampHealth(prev *sessionHealthEntry, snap contracts.PrinterHealth, now time.Time) (contracts.PrinterHealth, bool) {
 	p := prev.health
 	snap.Online = snap.Online && p.Online
@@ -705,15 +722,33 @@ func clampEqualTimestampHealth(prev *sessionHealthEntry, snap contracts.PrinterH
 		snap.LocalCUPSAdmission = p.EffectiveLocalCUPSAdmission()
 	}
 
+	// Clamp freshness evidence monotonically so equal-timestamp frames cannot restore freshness.
+	if p.EvidenceFreshness == nil {
+		snap.EvidenceFreshness = nil
+	} else if snap.EvidenceFreshness != nil {
+		ef := *snap.EvidenceFreshness
+		ef.CUPS = clampEqualTimestampSourceFreshness(p.EvidenceFreshness.CUPS, ef.CUPS)
+		ef.NativeIPP = clampEqualTimestampSourceFreshness(p.EvidenceFreshness.NativeIPP, ef.NativeIPP)
+		ef.SNMP = clampEqualTimestampSourceFreshness(p.EvidenceFreshness.SNMP, ef.SNMP)
+		snap.EvidenceFreshness = &ef
+	}
+
+	// Clamp configured and effective physical capacity conservatively.
+	if p.ConfiguredTrayCapacity <= 0 || snap.ConfiguredTrayCapacity > p.ConfiguredTrayCapacity {
+		snap.ConfiguredTrayCapacity = p.ConfiguredTrayCapacity
+	}
+	if p.InputTrayCapacityKnown && (!snap.InputTrayCapacityKnown || (p.InputTrayCapacity > 0 && (snap.InputTrayCapacity <= 0 || snap.InputTrayCapacity > p.InputTrayCapacity))) {
+		snap.InputTrayCapacityKnown = true
+		snap.InputTrayCapacity = p.InputTrayCapacity
+	}
+
+	// Preserve authoritative InventorySeq semantics while preventing calibration/stock restoration at same/older seq.
 	if snap.InventorySeq <= p.InventorySeq {
 		if !p.InventoryCalibrated {
 			snap.InventoryCalibrated = false
 		}
 		if p.EstimatedSheets < snap.EstimatedSheets {
 			snap.EstimatedSheets = p.EstimatedSheets
-		}
-		if p.ConfiguredTrayCapacity <= 0 {
-			snap.ConfiguredTrayCapacity = p.ConfiguredTrayCapacity
 		}
 		pTray := strings.ToUpper(strings.TrimSpace(p.PaperTrayStatus))
 		if pTray == "UNKNOWN" || pTray == "EMPTY" || pTray == "CHECK_PRINTER" {
@@ -722,12 +757,31 @@ func clampEqualTimestampHealth(prev *sessionHealthEntry, snap contracts.PrinterH
 	}
 
 	prevReady, _ := isHealthEntryReady(prev, now)
-	snapReady, _ := isHealthEntryReady(&sessionHealthEntry{health: snap, receivedAt: prev.receivedAt}, now)
 	prevAvail := contracts.EvaluateHealthAvailability(p, now, DefaultTelemetryFreshnessWindow).Available
+	// An equal-timestamp frame must never restore service availability (e.g. IDLE -> PRINTING
+	// while NativeIPPAdmission is NOT_ACCEPTING alongside a sheet-count drop).
+	if !prevAvail {
+		if p.State == "ERROR" || p.State == "OFFLINE" || p.State == "UNKNOWN" || p.State == "" ||
+			(p.State != "PRINTING" && strings.ToUpper(strings.TrimSpace(snap.State)) == "PRINTING") {
+			snap.State = p.State
+		}
+	}
+
+	snapReady, _ := isHealthEntryReady(&sessionHealthEntry{health: snap, receivedAt: prev.receivedAt}, now)
 	snapAvail := contracts.EvaluateHealthAvailability(snap, now, DefaultTelemetryFreshnessWindow).Available
+	if !prevAvail && snapAvail {
+		// Fail closed: never allow an equal-timestamp frame to transition unavailable -> available.
+		return snap, false
+	}
+
+	prevEffCap := contracts.EffectiveTrayCapacity(p.ConfiguredTrayCapacity, p.InputTrayCapacity, p.InputTrayCapacityKnown)
+	snapEffCap := contracts.EffectiveTrayCapacity(snap.ConfiguredTrayCapacity, snap.InputTrayCapacity, snap.InputTrayCapacityKnown)
+	prevFresh, _, _ := contracts.ValidateHealthEvidenceFreshness(p, now, DefaultTelemetryFreshnessWindow)
+	snapFresh, _, _ := contracts.ValidateHealthEvidenceFreshness(snap, now, DefaultTelemetryFreshnessWindow)
 
 	downgraded := (prevReady && !snapReady) ||
 		(prevAvail && !snapAvail) ||
+		(prevFresh && !snapFresh) ||
 		(p.Online && !snap.Online) ||
 		(snap.EvaluatedHealth != p.EvaluatedHealth) ||
 		(p.ExecutionSafe && !snap.ExecutionSafe) ||
@@ -738,6 +792,8 @@ func clampEqualTimestampHealth(prev *sessionHealthEntry, snap contracts.PrinterH
 		(admissionRestrictiveness(snap.EffectiveLocalCUPSAdmission()) > admissionRestrictiveness(p.EffectiveLocalCUPSAdmission())) ||
 		(p.InventoryCalibrated && !snap.InventoryCalibrated) ||
 		(snap.EstimatedSheets < p.EstimatedSheets) ||
+		(snap.ConfiguredTrayCapacity < p.ConfiguredTrayCapacity) ||
+		(snapEffCap < prevEffCap) ||
 		(strings.ToUpper(strings.TrimSpace(snap.PaperTrayStatus)) != strings.ToUpper(strings.TrimSpace(p.PaperTrayStatus)))
 
 	return snap, downgraded
@@ -746,7 +802,11 @@ func clampEqualTimestampHealth(prev *sessionHealthEntry, snap contracts.PrinterH
 // EvaluateKioskReadiness returns the canonical connection-bound readiness snapshot and decision
 // for a kiosk so WS dispatch admission and HTTP reservation/release share one source of truth.
 func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health contracts.PrinterHealth, hasHealth bool, ready bool, reason string) {
-	connected, health, hasHealth, ready, reason, _ = h.evaluateKioskReadinessAt(kioskID, time.Now().UTC())
+	var pendingInvalidation bool
+	connected, health, hasHealth, ready, reason, pendingInvalidation = h.evaluateKioskReadinessAt(kioskID, time.Now().UTC())
+	if pendingInvalidation {
+		return connected, health, hasHealth, false, "pending unpaid checkout invalidation"
+	}
 	return connected, health, hasHealth, ready, reason
 }
 
@@ -814,9 +874,7 @@ func (h *Hub) evaluateKioskReadinessAt(kioskID string, now time.Time) (connected
 		if !hasEntry {
 			return true, contracts.PrinterHealth{}, false, false, "no telemetry received on active connection", false
 		}
-		if h.hasPendingInvalidation(kioskID) {
-			return true, copied, true, false, "pending unpaid checkout invalidation", true
-		}
+		pendingInvalidation = h.hasPendingInvalidation(kioskID)
 
 		entryCopy := &sessionHealthEntry{health: copied, receivedAt: receivedAt}
 		ready, reason = isHealthEntryReady(entryCopy, now)
@@ -839,15 +897,16 @@ func (h *Hub) evaluateKioskReadinessAt(kioskID string, now time.Time) (connected
 				copied.ErrorMessage = firstNonEmpty(freshErr, "printer health telemetry expired")
 			}
 		}
-		return true, copied, true, ready, reason, false
+		return true, copied, true, ready, reason, pendingInvalidation
 	}
 	return false, contracts.PrinterHealth{}, false, false, "kiosk not connected", false
 }
 
 // IsKioskReadyForDispatch returns true iff the kiosk has an active session whose latest valid
 // telemetry is fresh within 6s (both observation and server receipt), HEALTHY, and ExecutionSafe.
+// It is not blocked solely by pending unpaid-checkout invalidation.
 func (h *Hub) IsKioskReadyForDispatch(kioskID string) (bool, string) {
-	_, _, _, ready, reason := h.EvaluateKioskReadiness(kioskID)
+	_, _, _, ready, reason, _ := h.evaluateKioskReadinessAt(kioskID, time.Now().UTC())
 	return ready, reason
 }
 

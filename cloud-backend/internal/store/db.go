@@ -4099,7 +4099,7 @@ func (s *Store) AuthorizeAndMarkDispatchSent(ctx context.Context, orderID, jobID
 	if intentOrderID != orderID || intentKioskID != kioskID {
 		return fmt.Errorf("dispatch intent %s ownership mismatch (order=%q/%q, kiosk=%q/%q)", jobID, intentOrderID, orderID, intentKioskID, kioskID)
 	}
-	if intentStatus == "CANCELED" || intentStatus == "ACKNOWLEDGED" {
+	if intentStatus != "PENDING" && intentStatus != "SENT" {
 		return fmt.Errorf("dispatch intent for job %s is %s", jobID, intentStatus)
 	}
 
@@ -4320,42 +4320,24 @@ func (s *Store) ResetStaleUnacknowledgedDispatchIntents(ctx context.Context, kio
 		return 0, nil
 	}
 	nowNS := time.Now().UTC().UnixNano()
-	var (
-		res sql.Result
-		err error
-	)
-	if staleBeforeNS > 0 {
-		query := s.rebind(`
+	query := s.rebind(`
 UPDATE dispatch_intents
 SET status = 'PENDING', updated_at_ns = ?
 WHERE kiosk_id = ? AND status = 'SENT' AND (acknowledged_at_ns = 0 OR acknowledged_at_ns IS NULL)
-  AND dispatched_at_ns > 0 AND dispatched_at_ns <= ?
+  AND (? <= 0 OR (dispatched_at_ns > 0 AND dispatched_at_ns <= ?))
   AND NOT EXISTS (
       SELECT 1 FROM orders o
       WHERE o.order_id = dispatch_intents.order_id
         AND o.status IN ('PAUSED_ERROR', 'FAILED_REFUNDABLE', 'COMPLETED', 'CANCELED')
   );
 `)
-		res, err = s.db.ExecContext(ctx, query, nowNS, kioskID, staleBeforeNS)
-	} else {
-		query := s.rebind(`
-UPDATE dispatch_intents
-SET status = 'PENDING', updated_at_ns = ?
-WHERE kiosk_id = ? AND status = 'SENT' AND (acknowledged_at_ns = 0 OR acknowledged_at_ns IS NULL)
-  AND NOT EXISTS (
-      SELECT 1 FROM orders o
-      WHERE o.order_id = dispatch_intents.order_id
-        AND o.status IN ('PAUSED_ERROR', 'FAILED_REFUNDABLE', 'COMPLETED', 'CANCELED')
-  );
-`)
-		res, err = s.db.ExecContext(ctx, query, nowNS, kioskID)
-	}
+	res, err := s.db.ExecContext(ctx, query, nowNS, kioskID, staleBeforeNS, staleBeforeNS)
 	if err != nil {
 		return 0, err
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return 0, nil
+		return 0, err
 	}
 	return affected, nil
 }
