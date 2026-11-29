@@ -1603,13 +1603,26 @@ func (c *Client) checkAndAdmitOrder(orderID string, totalDocs int) {
 	}
 
 	isBusy := len(c.activeJobs) > 0
-	if isBusy || deferForAdmission {
+	deferForPIN := false
+	if !isBusy && !deferForAdmission && c.pinController != nil {
+		expectedOwner := orderID
+		if pinActive, activeOrderID := c.pinController.ActiveTransaction(); pinActive && len(toQueue) > 0 && isJobForActiveOrder(toQueue[0], activeOrderID) {
+			expectedOwner = activeOrderID
+		}
+		if !c.pinController.TakeOverForExecution(expectedOwner) {
+			deferForPIN = true
+		}
+	}
+	if isBusy || deferForAdmission || deferForPIN {
 		// Defer uncompleted documents in strict index order
 		c.deferredJobs = append(c.deferredJobs, toQueue...)
 		c.deferredMu.Unlock()
 		c.activeMu.Unlock()
 		if isBusy {
 			log.Printf("[SPOOLER] Order %s uncompleted documents (%d..%d of %d) deferred; kiosk is busy",
+				orderID, toQueue[0].DocumentIndex+1, totalDocs, totalDocs)
+		} else if deferForPIN {
+			log.Printf("[SPOOLER] Order %s uncompleted documents (%d..%d of %d) deferred; active customer PIN transaction owns kiosk",
 				orderID, toQueue[0].DocumentIndex+1, totalDocs, totalDocs)
 		} else {
 			log.Printf("[SPOOLER] Order %s uncompleted documents (%d..%d of %d) deferred; native IPP job admission is %s",
@@ -2409,10 +2422,16 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 	}
 
 	// Validate transaction ownership and block new customer interaction atomically before committing transfer.
-	if c.pinController != nil && !c.pinController.TakeOverForExecution(targetOrderID) {
-		c.deferredMu.Unlock()
-		c.activeMu.Unlock()
-		return
+	if c.pinController != nil {
+		expectedOwner := targetOrderID
+		if pinActive && len(orderJobs) > 0 && isJobForActiveOrder(orderJobs[0], activeOrderID) {
+			expectedOwner = activeOrderID
+		}
+		if !c.pinController.TakeOverForExecution(expectedOwner) {
+			c.deferredMu.Unlock()
+			c.activeMu.Unlock()
+			return
+		}
 	}
 
 	var remainingDeferred []contracts.PrintJobCommand
@@ -4763,11 +4782,10 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ready, reason, snap := c.effectiveCustomerServiceReadiness(ctx)
+
 	c.activeMu.Lock()
 	hasActiveJobs := len(c.activeJobs) > 0
-	c.activeMu.Unlock()
-
-	ready, reason, snap := c.effectiveCustomerServiceReadiness(ctx)
 	if c.pinController != nil {
 		pinReady := ready && !hasActiveJobs
 		pinReason := reason
@@ -4776,6 +4794,7 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 		}
 		c.pinController.SetAvailability(pinReady, pinReason)
 	}
+	c.activeMu.Unlock()
 
 	if ctx.Err() != nil {
 		return

@@ -4324,7 +4324,7 @@ func (s *Store) ResetStaleUnacknowledgedDispatchIntents(ctx context.Context, kio
 UPDATE dispatch_intents
 SET status = 'PENDING', updated_at_ns = ?
 WHERE kiosk_id = ? AND status = 'SENT' AND (acknowledged_at_ns = 0 OR acknowledged_at_ns IS NULL)
-  AND (? <= 0 OR (dispatched_at_ns > 0 AND dispatched_at_ns <= ?))
+  AND (CAST(? AS BIGINT) <= 0 OR (dispatched_at_ns > 0 AND dispatched_at_ns <= ?))
   AND NOT EXISTS (
       SELECT 1 FROM orders o
       WHERE o.order_id = dispatch_intents.order_id

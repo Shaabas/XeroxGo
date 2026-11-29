@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -453,5 +454,127 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 		if err == nil || called {
 			t.Fatalf("expected AuthorizeAndMarkDispatchSent to reject %s before sendFn; err=%v called=%v", tc.jobID, err, called)
 		}
+	}
+}
+
+func TestUnacknowledgedDispatchRecovery_AckRacingWithRetry(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "ws_ack_race.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-ack-race"
+	ordID := "ord_ack_race"
+	jobID := "job-" + ordID
+	now := time.Now().UTC()
+
+	if err := st.CreateOrder(ctx, store.Order{
+		OrderID:      ordID,
+		Status:       contracts.JobStatusPendingPayment,
+		PricePaise:   300,
+		TotalPages:   1,
+		TotalSheets:  1,
+		ColorMode:    "BW",
+		PINExpiresAt: now.Add(10 * time.Minute),
+		Documents: []store.OrderDocument{{
+			JobID: jobID, OrderID: ordID, DocumentIndex: 0,
+			OriginalFilename: "doc.pdf", DownloadURL: "https://example.com/" + ordID + ".pdf", SHA256Checksum: "deadbeef",
+			Duplex: contracts.DuplexSimplex, ColorMode: "BW",
+			TotalPages: 1, TotalSheets: 1, Copies: 1, PricePaise: 300,
+		}},
+		Command: contracts.PrintJobCommand{
+			JobID: jobID, OrderID: ordID, KioskID: kioskID, DisplayCode: "9201",
+			DownloadURL: "https://example.com/" + ordID + ".pdf", SHA256Checksum: "deadbeef",
+			TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, ColorMode: "BW", StartFromPage: 1,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+	sess, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordID, 50, 2*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSessionWithPaperCheck: %v", err)
+	}
+	if _, err := st.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+		OrderID: ordID, PaymentID: "pay_" + ordID, KioskID: kioskID, SessionID: sess.SessionID,
+		Provider: "DEMO", Status: "captured", AmountPaise: 300,
+	}, now); err != nil {
+		t.Fatalf("CapturePaymentAndCheckDispatch: %v", err)
+	}
+
+	// Transition to SENT, then race MarkDispatchIntentAcknowledgedForKiosk concurrently with stale-SENT recovery sweep
+	if err := st.AuthorizeAndMarkDispatchSent(ctx, ordID, jobID, kioskID, true, func() error { return nil }); err != nil {
+		t.Fatalf("initial AuthorizeAndMarkDispatchSent: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.staleSentGrace = 20 * time.Millisecond
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?kiosk_id=" + kioskID
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	var deliveries atomic.Int32
+	go func() {
+		for {
+			var msg wireMessage
+			if err := wsjson.Read(ctx, conn, &msg); err != nil {
+				return
+			}
+			if msg.Type == "job" && msg.Job != nil && msg.Job.JobID == jobID {
+				deliveries.Add(1)
+				_ = wsjson.Write(ctx, conn, wireMessage{Type: "job_ack", Progress: &contracts.JobProgressEvent{JobID: jobID, KioskID: kioskID}})
+			}
+		}
+	}()
+
+	// Trigger initial health frame so initialReconnectDone=true, then wait past staleSentGrace
+	// and race an explicit ACK with telemetry-triggered stale-SENT sweep.
+	h1 := makeAvailableHealth(time.Now().UTC())
+	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h1}); err != nil {
+		t.Fatalf("write h1: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = st.MarkDispatchIntentAcknowledgedForKiosk(ctx, kioskID, jobID)
+	}()
+	go func() {
+		defer wg.Done()
+		h2 := makeAvailableHealth(time.Now().UTC())
+		_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h2})
+	}()
+	wg.Wait()
+	time.Sleep(60 * time.Millisecond)
+
+	// Subsequent stale-SENT sweeps must reset 0 rows and deliver 0 additional times
+	deliveriesBefore := deliveries.Load()
+	time.Sleep(40 * time.Millisecond)
+	h3 := makeAvailableHealth(time.Now().UTC())
+	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h3}); err != nil {
+		t.Fatalf("write h3: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if deliveries.Load() != deliveriesBefore {
+		t.Fatalf("expected 0 deliveries after ACK, before=%d after=%d", deliveriesBefore, deliveries.Load())
+	}
+	intents, err := st.GetDispatchIntentsByOrder(ctx, ordID)
+	if err != nil || len(intents) != 1 || intents[0].Status != "ACKNOWLEDGED" {
+		t.Fatalf("expected ACKNOWLEDGED status preserved, got %+v err=%v", intents, err)
+	}
+	affected, err := st.ResetStaleUnacknowledgedDispatchIntents(ctx, kioskID, time.Now().UTC().Add(time.Minute).UnixNano())
+	if err != nil || affected != 0 {
+		t.Fatalf("expected 0 rows reset after ACK race, got affected=%d err=%v", affected, err)
 	}
 }
