@@ -1581,14 +1581,14 @@ write_fault_control_state() {
     python3 "${SCRIPT_DIR}/fault_control.py" write "$EMU_FAULT_STATE_FILE" "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline"
 }
 
-# Live UDP SNMP query for hrPrinterStatus.1 and hrPrinterDetectedErrorState.1
+# Live UDP SNMP query for .1.3.6.1.2.1.25.3.5.1.1.1 (hrPrinterStatus) and .1.3.6.1.2.1.25.3.5.1.2.1 (hrPrinterDetectedErrorState)
 # Exit codes: 0=parsed, 1=observed UDP timeout, 2=snmpget missing, 3=command/config/parse error
 query_snmp_live_state() {
     if ! command -v snmpget >/dev/null 2>&1; then
         return 2
     fi
     local raw rc=0
-    raw=$(snmpget -v2c -c "$SNMP_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" \
+    raw=$(snmpget -On -Oe -Ox -v2c -c "$SNMP_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" \
         1.3.6.1.2.1.25.3.5.1.1.1 1.3.6.1.2.1.25.3.5.1.2.1 2>&1) || rc=$?
     if [[ $rc -ne 0 ]]; then
         if [[ "$raw" =~ Timeout:[[:space:]]*No[[:space:]]+Response ]] || [[ "$raw" =~ No[[:space:]]+Response[[:space:]]+from ]]; then
@@ -1600,51 +1600,60 @@ query_snmp_live_state() {
     python3 - "$raw" << 'PY'
 import re, sys
 raw = sys.argv[1]
-lines = raw.splitlines()
+lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
 if len(lines) < 2:
     sys.exit(3)
+
+STATUS_OID = ".1.3.6.1.2.1.25.3.5.1.1.1"
+ERROR_OID = ".1.3.6.1.2.1.25.3.5.1.2.1"
+
 st_val = "missing"
+err_present = "false"
+b0, b1 = 0, 0
+seen_st = False
+seen_err = False
+
 for line in lines:
-    if "hrPrinterStatus.1" in line:
-        if "No Such" in line or "Wrong Type" in line or "NULL" in line:
+    oid, sep, rhs = line.partition(" = ")
+    if not sep:
+        continue
+    oid = oid.strip()
+    rhs = rhs.strip()
+    if oid == STATUS_OID:
+        seen_st = True
+        if "No Such" in rhs or "Wrong Type" in rhs or rhs == "NULL":
             st_val = "missing"
         else:
-            m_st = re.search(r'INTEGER:\s*(?:[a-zA-Z]+\()?(\d+)', line)
+            m_st = re.fullmatch(r'INTEGER:\s*(\d+)', rhs)
             if not m_st:
                 sys.exit(3)
             st_val = m_st.group(1)
-
-err_present = "false"
-b0, b1 = 0, 0
-flags = []
-seen_err = False
-for line in lines:
-    if "hrPrinterDetectedErrorState.1" in line:
+    elif oid == ERROR_OID:
         seen_err = True
-        if "No Such" in line or "Wrong Type" in line or "NULL" in line:
+        if "No Such" in rhs or "Wrong Type" in rhs or rhs == "NULL":
             err_present = "false"
-        elif "Hex-STRING:" in line:
-            hx = line.split("Hex-STRING:", 1)[1].strip().split()
-            if len(hx) >= 1:
+        elif rhs in ('""', 'Hex-STRING:', 'STRING: ""', 'STRING:'):
+            err_present = "false"
+        elif rhs.startswith("Hex-STRING:"):
+            hx = rhs.split("Hex-STRING:", 1)[1].strip().split()
+            if not hx:
+                err_present = "false"
+            else:
                 try:
                     b0 = int(hx[0], 16)
                     b1 = int(hx[1], 16) if len(hx) >= 2 else 0
                 except ValueError:
                     sys.exit(3)
-                err_present = "true"
-        elif 'STRING: ""' in line or ' = ""' in line or line.rstrip().endswith('STRING:'):
-            err_present = "false"
-        elif "STRING:" in line:
-            s = line.split("STRING:", 1)[1].strip().strip('"')
-            if len(s) >= 1:
-                b0 = ord(s[0])
-                b1 = ord(s[1]) if len(s) >= 2 else 0
+                if not (0 <= b0 <= 255 and 0 <= b1 <= 255):
+                    sys.exit(3)
                 err_present = "true"
         else:
             sys.exit(3)
-if not seen_err:
+
+if not (seen_st and seen_err):
     sys.exit(3)
 
+flags = []
 bit_names0 = [(0x80,"lowPaper"),(0x40,"noPaper"),(0x20,"lowToner"),(0x10,"noToner"),(0x08,"doorOpen"),(0x04,"jammed"),(0x02,"offline"),(0x01,"serviceRequested")]
 bit_names1 = [(0x80,"inputTrayMissing"),(0x40,"outputTrayMissing"),(0x20,"markerSupplyMissing"),(0x10,"outputNearFull"),(0x08,"outputFull"),(0x04,"inputTrayEmpty"),(0x02,"overduePreventMaint")]
 for mask, name in bit_names0:

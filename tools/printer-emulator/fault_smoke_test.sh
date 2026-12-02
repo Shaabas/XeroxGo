@@ -446,7 +446,7 @@ snmp_rec_st=$(query_snmp_status)
 snmp_rec_err=$(query_snmp_error)
 
 assert_test "Test 7: IPP restored with same PID and none reasons" '[[ "$pid_after_off_rec" == "$pid_before_off" ]] && [[ "$ipp_rec_reasons" == "none" ]]'
-assert_test "Test 7: SNMP restored to idle(3) with no errors" '[[ "$snmp_rec_st" =~ idle\(3\) ]] && [[ "$snmp_rec_err" =~ "00 00" ]]'
+assert_test "Test 7: SNMP restored to idle(3) with no errors" '[[ "$snmp_rec_st" =~ idle\(3\) || "$snmp_rec_st" =~ INTEGER:\ 3 ]] && [[ "$snmp_rec_err" =~ "00 00" ]]'
 
 # -------------------------------------------------------------
 echo ""
@@ -1286,6 +1286,30 @@ build_path_without "ipptool" "$no_ipp_bin"
 no_ipp_rc=0
 PATH="$no_ipp_bin" "$FAULT_CLI" set paper-empty >/dev/null 2>&1 || no_ipp_rc=$?
 assert_test "Test 17d: Missing ipptool fails before mutating SNMP or fault state" '[[ $no_ipp_rc -eq 2 ]] && [[ "$(query_snmp_error)" =~ "00 00" ]] && grep -q "\"scenario\": \"healthy\"" "$TEST_FAULT_STATE"'
+
+# 9. MIB-independent (MIBS='') live observations and fault transitions
+MIBS='' "$FAULT_CLI" clear >/dev/null
+mib_empty_healthy=$(MIBS='' "$FAULT_CLI" status)
+MIBS='' "$FAULT_CLI" set paper-empty >/dev/null
+mib_empty_pe=$(MIBS='' "$FAULT_CLI" status)
+MIBS='' "$FAULT_CLI" set recovery >/dev/null
+mib_empty_rec=$(MIBS='' "$FAULT_CLI" status)
+MIBS='' "$FAULT_CLI" set --target snmp paper-jam >/dev/null
+mib_empty_jam=$(MIBS='' "$FAULT_CLI" status)
+MIBS='' "$FAULT_CLI" clear >/dev/null
+
+# 1-byte and 2-byte error-state observations under MIBS=''
+"$EMULATOR" snmp-set -status other -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:40 >/dev/null
+mib_empty_1b=$(MIBS='' "$FAULT_CLI" status)
+"$EMULATOR" snmp-set -status other -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:0408 >/dev/null
+mib_empty_2b=$(MIBS='' "$FAULT_CLI" status)
+MIBS='' "$FAULT_CLI" clear >/dev/null
+
+assert_test "Test 17d: MIBS='' healthy status reports HEALTHY" 'echo "$mib_empty_healthy" | grep -q "HEALTHY"'
+assert_test "Test 17d: MIBS='' paper-empty transition reports PAPER-EMPTY agreement" 'echo "$mib_empty_pe" | grep -q "PAPER-EMPTY"'
+assert_test "Test 17d: MIBS='' recovery restores HEALTHY" 'echo "$mib_empty_rec" | grep -q "HEALTHY"'
+assert_test "Test 17d: MIBS='' SNMP-only paper-jam reports CONTRADICTION" 'echo "$mib_empty_jam" | grep -q "CONTRADICTION"'
+assert_test "Test 17d: MIBS='' 1-byte and 2-byte error states parsed accurately" 'echo "$mib_empty_1b" | grep -q "flags=noPaper" && echo "$mib_empty_2b" | grep -q "flags=jammed,outputFull"'
 
 # -------------------------------------------------------------
 echo ""
