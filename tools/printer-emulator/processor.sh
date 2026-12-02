@@ -12,6 +12,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EMU_IPP_PROFILE="${EMU_IPP_PROFILE:-generic}"
 FAULT_STATE="${EMU_FAULT_STATE_FILE:-${SCRIPT_DIR}/fault_state.json}"
 JOB_NAME="${IPP_JOB_NAME:-unknown}"
 USER_NAME="${IPP_JOB_ORIGINATING_USER_NAME:-unknown}"
@@ -60,7 +61,9 @@ emit_fault_reasons() {
     fi
 }
 
-emit_fault_reasons
+if [[ "$EMU_IPP_PROFILE" != "hp-1020w" ]]; then
+    emit_fault_reasons
+fi
 
 # Track produced print artifact in spool directory manifest
 if [[ -n "${1:-}" ]]; then
@@ -103,7 +106,7 @@ cleanup_active_marker() {
 }
 trap cleanup_active_marker EXIT INT TERM
 
-if [[ "$JOB_NAME" != "XeroxGoFaultSync" ]] && [[ "$USER_NAME" != "XeroxGoFaultSync" ]]; then
+if [[ "$EMU_IPP_PROFILE" != "hp-1020w" ]] && [[ "$JOB_NAME" != "XeroxGoFaultSync" ]] && [[ "$USER_NAME" != "XeroxGoFaultSync" ]]; then
     # 1. Announce active job processing with authoritative job-specific marker written atomically
     write_active_marker "processing"
 
@@ -113,7 +116,9 @@ if [[ "$JOB_NAME" != "XeroxGoFaultSync" ]] && [[ "$USER_NAME" != "XeroxGoFaultSy
         max_wait_tenths=${EMU_GATE_TIMEOUT_TENTHS:-50}
         elapsed=0
         while [[ ! -f "$release_file" ]] && [[ $elapsed -lt $max_wait_tenths ]]; do
-            emit_fault_reasons
+            if [[ "$EMU_IPP_PROFILE" != "hp-1020w" ]]; then
+    emit_fault_reasons
+fi
             sleep 0.1
             elapsed=$((elapsed + 1))
         done
@@ -121,14 +126,17 @@ if [[ "$JOB_NAME" != "XeroxGoFaultSync" ]] && [[ "$USER_NAME" != "XeroxGoFaultSy
 fi
 
 # Simulate printing delay if printing scenario is active and this is not an internal sync job
-if [[ "$JOB_NAME" != "XeroxGoFaultSync" ]] && [[ "$USER_NAME" != "XeroxGoFaultSync" ]] && [[ -f "$FAULT_STATE" ]]; then
+if [[ "$EMU_IPP_PROFILE" != "hp-1020w" ]] && [[ "$JOB_NAME" != "XeroxGoFaultSync" ]] && [[ "$USER_NAME" != "XeroxGoFaultSync" ]] && [[ -f "$FAULT_STATE" ]]; then
     if grep -q '"hold_job": true' "$FAULT_STATE" 2>/dev/null || grep -q '"scenario": "printing"' "$FAULT_STATE" 2>/dev/null; then
         sleep 2
     fi
 fi
 
-# Log completion details to stderr (captured by ippeveprinter log)
+# Log completion details to stderr (captured by ippeveprinter log) and optional processor log
 echo "[PRINT-PROCESSOR] Job completed successfully: name='${JOB_NAME}' user='${USER_NAME}' format='${CONTENT_TYPE}'" >&2
+if [[ -n "${EMU_PROCESSOR_LOG_FILE:-}" ]]; then
+    echo "[PRINT-PROCESSOR] Job completed successfully: name='${JOB_NAME}' user='${USER_NAME}' format='${CONTENT_TYPE}'" >> "$EMU_PROCESSOR_LOG_FILE"
+fi
 cleanup_active_marker
 
 exit 0

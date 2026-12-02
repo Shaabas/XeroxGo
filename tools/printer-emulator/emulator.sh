@@ -28,10 +28,16 @@ SPOOL_MARKER_NAME=".xeroxgo_emulator_spool"
 SPOOL_MANIFEST_NAME=".xeroxgo_emulator_manifest"
 
 # Unified Profile configuration (generic | hp-1020w)
+EMU_PROFILE_EXPLICIT=false
+if [[ -n "${EMU_PROFILE:-}" ]]; then
+    EMU_PROFILE_EXPLICIT=true
+fi
 EMU_PROFILE="${EMU_PROFILE:-generic}"
 IPP_PROFILE="${IPP_PROFILE:-}"
 SNMP_PROFILE="${SNMP_PROFILE:-}"
 CLI_PROFILE=""
+IPP_PROFILE_EXPLICIT=false
+SNMP_PROFILE_EXPLICIT=false
 EFFECTIVE_IPP_PROFILE="generic"
 EFFECTIVE_SNMP_PROFILE="generic"
 HP_IPP_CONF="${SCRIPT_DIR}/profiles/hp-1020w.ipp.conf"
@@ -67,14 +73,25 @@ resolve_profiles() {
     local base_profile="${CLI_PROFILE:-$EMU_PROFILE}"
     validate_profile_name "$base_profile" "profile" || return 1
 
+    if [[ -n "$CLI_PROFILE" || "$EMU_PROFILE_EXPLICIT" == "true" || -n "$IPP_PROFILE" ]]; then
+        IPP_PROFILE_EXPLICIT=true
+    fi
+    if [[ -n "$CLI_PROFILE" || "$EMU_PROFILE_EXPLICIT" == "true" || -n "$SNMP_PROFILE" ]]; then
+        SNMP_PROFILE_EXPLICIT=true
+    fi
+
     EFFECTIVE_IPP_PROFILE="${IPP_PROFILE:-$base_profile}"
     EFFECTIVE_SNMP_PROFILE="${SNMP_PROFILE:-$base_profile}"
 
     validate_profile_name "$EFFECTIVE_IPP_PROFILE" "IPP_PROFILE" || return 1
     validate_profile_name "$EFFECTIVE_SNMP_PROFILE" "SNMP_PROFILE" || return 1
 
-    # Keep SNMP_PROFILE synchronized with resolved effective SNMP profile for responder invocations
-    SNMP_PROFILE="$EFFECTIVE_SNMP_PROFILE"
+    # Preserve canonical SNMP reset semantics: only forward -profile when explicitly requested
+    if [[ "$SNMP_PROFILE_EXPLICIT" == "true" ]]; then
+        SNMP_PROFILE="$EFFECTIVE_SNMP_PROFILE"
+    else
+        SNMP_PROFILE=""
+    fi
     return 0
 }
 
@@ -82,8 +99,102 @@ get_ipp_profile_meta_file() {
     echo "${EMU_PID_FILE}.profile"
 }
 
-get_snmp_profile_meta_file() {
-    echo "${SNMP_PID_FILE}.profile"
+# Authoritative running IPP profile resolution: cross-checks sidecar metadata against /proc/<pid>/cmdline.
+# Fails closed on missing, invalid, or contradictory metadata.
+resolve_running_ipp_profile() {
+    if ! is_running; then
+        return 1
+    fi
+
+    local pid
+    pid=$(get_pid)
+    if [[ -z "$pid" || ! -r "/proc/${pid}/cmdline" ]]; then
+        echo "ERROR: Cannot inspect running IPP emulator process (PID: ${pid:-unknown})." >&2
+        return 1
+    fi
+
+    local cmdline cmdline_profile=""
+    cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+    if [[ "$cmdline" == *"-a "*"hp-1020w.ipp.conf"* && "$cmdline" == *"-r off"* ]]; then
+        cmdline_profile="hp-1020w"
+    elif [[ "$cmdline" == *"-f "* ]]; then
+        cmdline_profile="generic"
+    else
+        echo "ERROR: Unable to determine running IPP profile from PID ${pid} command line." >&2
+        return 1
+    fi
+
+    local ipp_meta_file
+    ipp_meta_file=$(get_ipp_profile_meta_file)
+    if [[ ! -f "$ipp_meta_file" ]]; then
+        echo "ERROR: Running IPP profile metadata '${ipp_meta_file}' is missing for PID ${pid}." >&2
+        return 1
+    fi
+
+    local meta_profile
+    meta_profile=$(tr -d ' \t\r\n' < "$ipp_meta_file" 2>/dev/null || true)
+    if [[ -z "$meta_profile" ]]; then
+        echo "ERROR: Running IPP profile metadata '${ipp_meta_file}' is empty for PID ${pid}." >&2
+        return 1
+    fi
+
+    if ! validate_profile_name "$meta_profile" "running IPP profile metadata"; then
+        return 1
+    fi
+
+    if [[ "$meta_profile" != "$cmdline_profile" ]]; then
+        echo "ERROR: Running IPP profile metadata ('${meta_profile}') contradicts process command line ('${cmdline_profile}') for PID ${pid}." >&2
+        return 1
+    fi
+
+    echo "$cmdline_profile"
+    return 0
+}
+
+verify_hp_loopback_listeners() {
+    local pid="$1"
+    local port="$2"
+
+    if ! command -v ss >/dev/null 2>&1; then
+        echo "ERROR: 'ss' command is required to verify HP loopback socket isolation." >&2
+        return 1
+    fi
+
+    local ss_out
+    if ! ss_out=$(ss -tlnp 2>/dev/null); then
+        echo "ERROR: Failed to inspect TCP listening sockets via 'ss -tlnp'." >&2
+        return 1
+    fi
+
+    local pid_lines
+    pid_lines=$(echo "$ss_out" | grep -E "pid=${pid}(,|\))" || true)
+    if [[ -z "$pid_lines" ]]; then
+        echo "ERROR: No TCP listening sockets found for HP ippeveprinter PID ${pid}." >&2
+        return 1
+    fi
+
+    local addr
+    while IFS= read -r addr; do
+        [[ -n "$addr" ]] || continue
+        if [[ ! "$addr" =~ ^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\]):${port}$ ]]; then
+            echo "ERROR: HP IPP process (PID ${pid}) bound non-loopback or unexpected listener '${addr}' (expected loopback port ${port})." >&2
+            return 1
+        fi
+    done <<< "$(echo "$pid_lines" | awk '{print $4}')"
+
+    return 0
+}
+
+get_canonical_snmp_profile() {
+    if [[ ! -f "$SNMP_STATE_FILE" ]]; then
+        return 1
+    fi
+    ensure_snmp_responder_binary
+    local json_out
+    if ! json_out=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null); then
+        return 1
+    fi
+    python3 -c "import json, sys; d=json.load(sys.stdin); p=d.get('profile',''); print(p) if p else sys.exit(1)" <<< "$json_out" 2>/dev/null
 }
 
 # Locate ippeveprinter binary
@@ -460,23 +571,21 @@ cmd_start() {
         return 1
     fi
 
-    # Check if already running
+    # Check if already running (fail closed on missing/corrupt/inconsistent profile metadata)
     if is_running; then
-        local pid
+        local pid running_profile
         pid=$(get_pid)
-        local ipp_meta_file
-        ipp_meta_file=$(get_ipp_profile_meta_file)
-        if [[ -f "$ipp_meta_file" ]]; then
-            local running_profile
-            running_profile=$(cat "$ipp_meta_file" 2>/dev/null || true)
-            if [[ -n "$running_profile" && "$running_profile" != "$EFFECTIVE_IPP_PROFILE" ]]; then
-                echo "ERROR: IPP printer emulator is already running (PID: ${pid}) with profile '${running_profile}', which conflicts with requested profile '${EFFECTIVE_IPP_PROFILE}'." >&2
-                echo "Stop the running emulator first before switching profiles." >&2
-                release_lock
-                return 1
-            fi
+        if ! running_profile=$(resolve_running_ipp_profile); then
+            release_lock
+            return 1
         fi
-        echo "IPP printer emulator is already running (PID: ${pid}) at ipp://${EMU_HOST}:${EMU_PORT}/ipp/print (profile: ${EFFECTIVE_IPP_PROFILE})"
+        if [[ "$running_profile" != "$EFFECTIVE_IPP_PROFILE" ]]; then
+            echo "ERROR: IPP printer emulator is already running (PID: ${pid}) with profile '${running_profile}', which conflicts with requested profile '${EFFECTIVE_IPP_PROFILE}'." >&2
+            echo "Stop the running emulator first before switching profiles." >&2
+            release_lock
+            return 1
+        fi
+        echo "IPP printer emulator is already running (PID: ${pid}) at ipp://${EMU_HOST}:${EMU_PORT}/ipp/print (profile: ${running_profile})"
         release_lock
         return 0
     fi
@@ -512,6 +621,10 @@ cmd_start() {
     # Assemble ippeveprinter arguments based on effective IPP profile
     local args=()
     if [[ "$EFFECTIVE_IPP_PROFILE" == "hp-1020w" ]]; then
+        if ! validate_loopback_host "$EMU_HOST"; then
+            release_lock
+            return 1
+        fi
         if [[ ! -f "$HP_IPP_CONF" || ! -r "$HP_IPP_CONF" ]]; then
             echo "ERROR: HP IPP profile configuration not found or unreadable at '${HP_IPP_CONF}'." >&2
             release_lock
@@ -548,11 +661,13 @@ cmd_start() {
 
     args+=("$EMU_NAME")
 
+    export EMU_IPP_PROFILE="$EFFECTIVE_IPP_PROFILE"
     export EMU_FAULT_STATE_FILE
     export EMU_JOB_ACTIVE_FILE="${EMU_JOB_ACTIVE_FILE:-}"
     export EMU_JOB_GATE_FILE="${EMU_JOB_GATE_FILE:-}"
     export EMU_JOB_RELEASE_FILE="${EMU_JOB_RELEASE_FILE:-}"
     export EMU_GATE_TIMEOUT_TENTHS="${EMU_GATE_TIMEOUT_TENTHS:-50}"
+    export EMU_PROCESSOR_LOG_FILE="${EMU_PROCESSOR_LOG_FILE:-}"
 
     # Start ippeveprinter in background
     "$ippeveprinter_bin" "${args[@]}" > "$EMU_LOG_FILE" 2>&1 &
@@ -593,6 +708,21 @@ cmd_start() {
         return 1
     fi
 
+    if [[ "$EFFECTIVE_IPP_PROFILE" == "hp-1020w" ]]; then
+        if ! verify_hp_loopback_listeners "$emu_pid" "$EMU_PORT"; then
+            if kill -0 "$emu_pid" 2>/dev/null; then
+                kill "$emu_pid" 2>/dev/null || true
+                sleep 0.2
+                if kill -0 "$emu_pid" 2>/dev/null; then
+                    kill -9 "$emu_pid" 2>/dev/null || true
+                fi
+            fi
+            rm -f "$EMU_PID_FILE" "$(get_ipp_profile_meta_file)"
+            release_lock
+            return 1
+        fi
+    fi
+
     echo "$EFFECTIVE_IPP_PROFILE" > "$(get_ipp_profile_meta_file)"
 
     echo "IPP printer emulator started (PID: ${emu_pid})"
@@ -601,15 +731,15 @@ cmd_start() {
     echo "  Spool Dir:   ${EMU_SPOOL_DIR}"
     echo "  Log File:    ${EMU_LOG_FILE}"
 
-    # Re-apply active fault state if configured
-    if [[ -f "$EMU_FAULT_STATE_FILE" ]]; then
+    # Re-apply active generic fault state only in generic mode (HP is isolated from generic IPP fault state)
+    if [[ "$EFFECTIVE_IPP_PROFILE" == "generic" ]] && [[ -f "$EMU_FAULT_STATE_FILE" ]]; then
         local ipp_off
         ipp_off=$(get_fault_state_field "ipp_offline" "false")
         if [[ "$ipp_off" == "true" ]]; then
             echo "Applying active offline fault to IPP emulator (SIGSTOP)..."
             kill -STOP "$emu_pid" 2>/dev/null || true
             echo "$emu_pid" > "$EMU_IPP_PAUSED_FILE"
-        elif [[ "$EFFECTIVE_IPP_PROFILE" == "generic" ]]; then
+        else
             sync_ipp_state "$EMU_HOST" "$EMU_PORT"
         fi
     fi
@@ -682,25 +812,19 @@ cmd_stop() {
 
 cmd_status() {
     if is_running; then
-        local pid
+        local pid display_ipp_profile display_snmp_profile
         pid=$(get_pid)
-        local display_ipp_profile="$EFFECTIVE_IPP_PROFILE"
-        local ipp_meta_file
-        ipp_meta_file=$(get_ipp_profile_meta_file)
-        if [[ -f "$ipp_meta_file" ]]; then
-            local recorded_profile
-            recorded_profile=$(cat "$ipp_meta_file" 2>/dev/null || true)
-            if [[ -n "$recorded_profile" ]]; then
-                display_ipp_profile="$recorded_profile"
-            fi
+        if ! display_ipp_profile=$(resolve_running_ipp_profile); then
+            return 1
         fi
+        display_snmp_profile=$(get_canonical_snmp_profile 2>/dev/null || echo "$EFFECTIVE_SNMP_PROFILE")
         if [[ -n "$pid" ]] && is_process_paused "$pid"; then
             echo "Status: RUNNING (PID: ${pid}, PAUSED/OFFLINE)"
         else
             echo "Status: RUNNING (PID: ${pid})"
         fi
         echo "  IPP Profile:  ${display_ipp_profile}"
-        echo "  SNMP Profile: ${EFFECTIVE_SNMP_PROFILE}"
+        echo "  SNMP Profile: ${display_snmp_profile}"
         echo "  Endpoint:     ipp://${EMU_HOST}:${EMU_PORT}/ipp/print"
         echo "  Spool Dir:    ${EMU_SPOOL_DIR}"
         echo "  Log File:     ${EMU_LOG_FILE}"
@@ -738,6 +862,16 @@ cmd_setup_cups() {
     if ! is_running; then
         echo "Notice: Emulator is not running. Starting emulator first..."
         cmd_start
+    else
+        local running_profile
+        if ! running_profile=$(resolve_running_ipp_profile); then
+            return 1
+        fi
+        if [[ "$IPP_PROFILE_EXPLICIT" == "true" && "$EFFECTIVE_IPP_PROFILE" != "$running_profile" ]]; then
+            echo "ERROR: Requested IPP profile '${EFFECTIVE_IPP_PROFILE}' conflicts with running IPP profile '${running_profile}'." >&2
+            return 1
+        fi
+        EFFECTIVE_IPP_PROFILE="$running_profile"
     fi
 
     local expected_uri="ipp://${EMU_HOST}:${EMU_PORT}/ipp/print"
@@ -975,7 +1109,7 @@ cmd_cleanup() {
             echo "ERROR: Failed to safely stop SNMP emulator process during cleanup. Preserving metadata." >&2
             return 1
         fi
-        rm -f "$SNMP_PID_FILE" "$(get_snmp_profile_meta_file)" "$SNMP_LOG_FILE" "$SNMP_STATE_FILE"
+        rm -f "$SNMP_PID_FILE" "$SNMP_LOG_FILE" "$SNMP_STATE_FILE"
         rm -rf "$SNMP_LOCK_DIR" 2>/dev/null || true
     fi
 
@@ -1125,26 +1259,25 @@ cmd_start_snmp() {
     }
 
     if is_snmp_running; then
-        local pid
+        local pid running_snmp_profile
         pid=$(get_snmp_pid)
-        local snmp_meta_file
-        snmp_meta_file=$(get_snmp_profile_meta_file)
-        if [[ -f "$snmp_meta_file" ]]; then
-            local running_snmp_profile
-            running_snmp_profile=$(cat "$snmp_meta_file" 2>/dev/null || true)
-            if [[ -n "$running_snmp_profile" && "$running_snmp_profile" != "$EFFECTIVE_SNMP_PROFILE" ]]; then
-                echo "ERROR: SNMP printer emulator is already running (PID: ${pid}) with profile '${running_snmp_profile}', which conflicts with requested profile '${EFFECTIVE_SNMP_PROFILE}'." >&2
-                echo "Stop the running SNMP responder first before switching profiles." >&2
-                release_snmp_lock
-                return 1
-            fi
+        if ! running_snmp_profile=$(get_canonical_snmp_profile); then
+            echo "ERROR: SNMP printer emulator is running (PID: ${pid}), but canonical SNMP state profile cannot be inspected." >&2
+            release_snmp_lock
+            return 1
         fi
-        echo "SNMP printer emulator is already running (PID: ${pid}) on ${SNMP_HOST}:${SNMP_PORT} (profile: ${EFFECTIVE_SNMP_PROFILE})"
+        if [[ "$SNMP_PROFILE_EXPLICIT" == "true" && "$running_snmp_profile" != "$EFFECTIVE_SNMP_PROFILE" ]]; then
+            echo "ERROR: SNMP printer emulator is already running (PID: ${pid}) with profile '${running_snmp_profile}', which conflicts with requested profile '${EFFECTIVE_SNMP_PROFILE}'." >&2
+            echo "Stop the running SNMP responder first before switching profiles." >&2
+            release_snmp_lock
+            return 1
+        fi
+        echo "SNMP printer emulator is already running (PID: ${pid}) on ${SNMP_HOST}:${SNMP_PORT} (profile: ${running_snmp_profile})"
         release_snmp_lock
         return 0
     fi
 
-    # Clean stale PID and profile metadata files if present
+    # Clean stale PID file if present
     if [[ -f "$SNMP_PID_FILE" ]]; then
         local old_pid
         old_pid=$(cat "$SNMP_PID_FILE" 2>/dev/null || true)
@@ -1152,7 +1285,6 @@ cmd_start_snmp() {
             rm -f "$SNMP_PID_FILE"
         fi
     fi
-    rm -f "$(get_snmp_profile_meta_file)"
 
     # Check if UDP port is in use
     if is_udp_port_in_use "$SNMP_PORT"; then
@@ -1212,10 +1344,11 @@ cmd_start_snmp() {
         return 1
     fi
 
-    echo "$EFFECTIVE_SNMP_PROFILE" > "$(get_snmp_profile_meta_file)"
+    local actual_snmp_profile
+    actual_snmp_profile=$(get_canonical_snmp_profile 2>/dev/null || echo "$EFFECTIVE_SNMP_PROFILE")
 
     echo "SNMP printer emulator started (PID: ${snmp_pid})"
-    echo "  SNMP Profile: ${EFFECTIVE_SNMP_PROFILE}"
+    echo "  SNMP Profile: ${actual_snmp_profile}"
     echo "  Endpoint:     ${SNMP_HOST}:${SNMP_PORT} (UDP)"
     echo "  Community:    ${SNMP_COMMUNITY}"
     echo "  State File:   ${SNMP_STATE_FILE}"
@@ -1273,25 +1406,16 @@ cmd_stop_snmp() {
         fi
     fi
 
-    rm -f "$SNMP_PID_FILE" "$(get_snmp_profile_meta_file)"
+    rm -f "$SNMP_PID_FILE"
     echo "SNMP printer emulator stopped."
     return 0
 }
 
 cmd_status_snmp() {
     if is_snmp_running; then
-        local pid
+        local pid display_snmp_profile
         pid=$(get_snmp_pid)
-        local display_snmp_profile="$EFFECTIVE_SNMP_PROFILE"
-        local snmp_meta_file
-        snmp_meta_file=$(get_snmp_profile_meta_file)
-        if [[ -f "$snmp_meta_file" ]]; then
-            local recorded_snmp_profile
-            recorded_snmp_profile=$(cat "$snmp_meta_file" 2>/dev/null || true)
-            if [[ -n "$recorded_snmp_profile" ]]; then
-                display_snmp_profile="$recorded_snmp_profile"
-            fi
-        fi
+        display_snmp_profile=$(get_canonical_snmp_profile 2>/dev/null || echo "unknown")
         echo "SNMP Status: RUNNING (PID: ${pid})"
         echo "  SNMP Profile: ${display_snmp_profile}"
         echo "  Endpoint:     ${SNMP_HOST}:${SNMP_PORT} (UDP)"
@@ -1318,7 +1442,7 @@ cmd_cleanup_snmp() {
         echo "ERROR: Failed to safely stop SNMP emulator process. Refusing to remove PID or state metadata for safety." >&2
         return 1
     fi
-    rm -f "$SNMP_PID_FILE" "$(get_snmp_profile_meta_file)" "$SNMP_LOG_FILE" "$SNMP_STATE_FILE"
+    rm -f "$SNMP_PID_FILE" "$SNMP_LOG_FILE" "$SNMP_STATE_FILE"
     rm -rf "$SNMP_LOCK_DIR" 2>/dev/null || true
     echo "SNMP cleanup complete. Verified emulator resources removed."
     return 0
@@ -1600,10 +1724,34 @@ cmd_fault_set() {
             ;;
     esac
 
+    # Authoritative running profile resolution and mismatch guard (before any state/SNMP/CUPS mutations)
+    local active_ipp_profile="$EFFECTIVE_IPP_PROFILE"
+    if is_running; then
+        if ! active_ipp_profile=$(resolve_running_ipp_profile); then
+            return 1
+        fi
+        if [[ "$IPP_PROFILE_EXPLICIT" == "true" && "$EFFECTIVE_IPP_PROFILE" != "$active_ipp_profile" ]]; then
+            echo "ERROR: Requested IPP profile '${EFFECTIVE_IPP_PROFILE}' conflicts with running IPP profile '${active_ipp_profile}'." >&2
+            return 1
+        fi
+    fi
+
+    if [[ "$target" == "both" || "$target" == "snmp" ]] && is_snmp_running; then
+        local running_snmp_profile
+        if ! running_snmp_profile=$(get_canonical_snmp_profile); then
+            echo "ERROR: SNMP responder is running, but canonical SNMP state profile cannot be inspected." >&2
+            return 1
+        fi
+        if [[ "$SNMP_PROFILE_EXPLICIT" == "true" && "$EFFECTIVE_SNMP_PROFILE" != "$running_snmp_profile" ]]; then
+            echo "ERROR: Requested SNMP profile '${EFFECTIVE_SNMP_PROFILE}' conflicts with running SNMP profile '${running_snmp_profile}'." >&2
+            return 1
+        fi
+    fi
+
     # Reject unsupported IPP dynamic fault operations under hp-1020w before mutating any state or queues
-    if [[ "$EFFECTIVE_IPP_PROFILE" == "hp-1020w" ]]; then
+    if [[ "$active_ipp_profile" == "hp-1020w" ]]; then
         if [[ "$target" == "both" || "$target" == "ipp" || -n "$opt_ipp" ]]; then
-            echo "ERROR: Dynamic IPP fault injection is not supported when IPP_PROFILE=hp-1020w." >&2
+            echo "ERROR: Dynamic IPP fault injection is not supported when running/configured IPP profile is 'hp-1020w'." >&2
             echo "The HP native IPP profile (ippeveprinter -a) does not support generic dynamic IPP fault mutations." >&2
             echo "Use '--target snmp' to inject SNMP faults without mutating IPP." >&2
             return 1
@@ -1896,9 +2044,18 @@ cmd_fault_status() {
     snmp_off=$(get_fault_state_field "snmp_offline" "false")
     updated_at=$(get_fault_state_field "updated_at" "unknown")
 
+    local status_ipp_profile="$EFFECTIVE_IPP_PROFILE"
+    if is_running; then
+        if ! status_ipp_profile=$(resolve_running_ipp_profile); then
+            return 1
+        fi
+    fi
+    local status_snmp_profile
+    status_snmp_profile=$(get_canonical_snmp_profile 2>/dev/null || echo "$EFFECTIVE_SNMP_PROFILE")
+
     echo "Configured Fault Scenario: ${scen}"
-    echo "  IPP Profile:  ${EFFECTIVE_IPP_PROFILE}"
-    echo "  SNMP Profile: ${EFFECTIVE_SNMP_PROFILE}"
+    echo "  IPP Profile:  ${status_ipp_profile}"
+    echo "  SNMP Profile: ${status_snmp_profile}"
     echo "  Target:       ${target}"
     echo "  IPP Target:   ${ipp_scen} (reasons: ${ipp_reasons}, offline: ${ipp_off})"
     echo "  SNMP Target:  ${snmp_scen} (offline: ${snmp_off})"

@@ -486,11 +486,12 @@ The emulator supports unified hardware profile selection across both IPP (`ippev
 
 Supported profiles: `generic` (default) and `hp-1020w`.
 
-Precedence (highest to lowest):
-1. `--profile <name>` CLI option (sets base profile for both IPP and SNMP unless overridden per subsystem)
-2. `EMU_PROFILE=<name>` environment variable (base profile for both IPP and SNMP)
-3. Subsystem-specific overrides: `IPP_PROFILE=<name>` and `SNMP_PROFILE=<name>`
-4. Default: `generic`
+Selection precedence:
+1. **Subsystem-specific overrides** (`IPP_PROFILE=<name>`, `SNMP_PROFILE=<name>`) override the unified base profile for their respective subsystem.
+2. **Unified base profile**: `--profile <name>` CLI option overrides `EMU_PROFILE=<name>` environment variable; otherwise defaults to `generic`.
+3. **Authoritative runtime state**:
+   - **IPP:** Operations against an already-running IPP emulator resolve the authoritative running profile from the live process command line cross-checked against `${EMU_PID_FILE}.profile` (failing closed if missing, invalid, or contradictory). Omitted profile flags respect the running HP profile; conflicting explicit selections are rejected before mutations.
+   - **SNMP:** `snmp_state.json` holds the canonical SNMP profile identity. Unqualified `snmp-reset` restores the existing state's profile; explicit `SNMP_PROFILE=<name>` or `--profile <name>` with `snmp-reset` switches profiles.
 
 Examples:
 ```bash
@@ -504,16 +505,20 @@ cd tools/printer-emulator
 EMU_PROFILE=hp-1020w ./emulator.sh start
 EMU_PROFILE=hp-1020w ./emulator.sh setup-cups
 
-# Mixed subsystem profiles
+# Independent subsystem overrides (IPP_PROFILE / SNMP_PROFILE override EMU_PROFILE / --profile)
 IPP_PROFILE=hp-1020w SNMP_PROFILE=generic ./emulator.sh start
 ```
 
-### Guardrails & Limitations (`hp-1020w`)
+### Attribute Provenance & Known Limitations (`hp-1020w`)
 
-- **Profile Mismatch Protection:** Starting an already-running IPP or SNMP daemon with a conflicting profile fails with a non-zero exit code. Stop the daemon before switching profiles.
-- **No Generic `-f`/`-s`/`-2` Overrides:** When `IPP_PROFILE=hp-1020w`, `ippeveprinter` is launched with `-a profiles/hp-1020w.ipp.conf -r off` (suppressing Avahi DNS-SD advertisements while remaining reachable on loopback IPP). Generic `EMU_FORMATS`, `EMU_SPEED`, and `EMU_DUPLEX` flags are ignored because `ippeveprinter -a` rejects `-f`, `-s`, and `-2`.
-- **Document Formats & `application/PCLm` Limitation:** `ippeveprinter -a` automatically injects `application/octet-stream,image/pwg-raster,image/urf` and rejects `application/pdf` and `application/postscript` (`client-error-document-format-not-supported`). Real CUPS queues created via `setup-cups` (`-m everywhere -o printer-error-policy=abort-job`) automatically convert PDF jobs to `image/urf` or `image/pwg-raster` before sending to the HP emulator. `application/PCLm` cannot be advertised via `ippeveprinter -a` (documented E0 limitation).
-- **Dynamic IPP Faults Rejected:** `fault set` rejects dynamic IPP fault mutations (`--target both`, `--target ipp`, or `--ipp`) when `IPP_PROFILE=hp-1020w` before mutating state files, SNMP state, or CUPS queues. Use `--target snmp` for SNMP-only fault injection under `hp-1020w`.
+- **Captured Hardware Attributes (`profiles/hp-1020w.ipp.conf`):** `printer-make-and-model` (`HP LaserJet Tank 1020`), `printer-device-id` (`PRN:381V6A`), `printer-firmware-name` (`Formatter`), `printer-firmware-string-version` / `printer-firmware-version` (`20211116`), `mopria-certified` (`2.1`), `color-supported` (`false`), `print-color-mode-*` (`monochrome`), `pages-per-minute` (`23`), `printer-resolution-*` (`300dpi,600dpi`), `urf-supported`, `copies-*` (`1-99`, default `1`), `sides-*` (`one-sided`), `multiple-document-jobs-supported` (`false`), `media-default`/`media-ready` (`iso_a4_210x297mm`), `media-source-supported`, `media-type-supported`, `marker-levels` (`93,0`), `printer-input-tray` (`150` sheet capacities), `printer-output-tray` (`125` sheet capacity), `printer-supply`, `printer-supply-description` (`HP W1580A`).
+- **Synthetic / Standardized Fields:** `media-col-default`/`ready`/`database` 4.23 mm (`423`) margins, representative `media-supported` subset (`iso_a4_210x297mm`, `na_letter_8.5x11in`, `na_legal_8.5x14in`), and `pwg-raster-document-resolution-supported` / `pwg-raster-document-type-supported` (required by CUPS `-m everywhere` PPD generation).
+- **Runtime-Generated Attributes (`ippeveprinter -a`):** `document-format-default` (`application/octet-stream`), `document-format-supported` (`application/octet-stream,image/pwg-raster,image/urf`), `printer-state`, `printer-state-reasons`, `printer-alert`, and `printer-is-accepting-jobs` are managed by `ippeveprinter` at runtime.
+- **Unsupported Hardware Behavior / Limitations:**
+  - `application/PCLm` cannot be advertised via `ippeveprinter -a` (documented E0 limitation).
+  - Direct `application/pdf` `Print-Job` requests are rejected by `ippeveprinter` with `client-error-attributes-or-values-not-supported` (`"Unsupported document-format mimeMediaType value."`). Real CUPS queues created via `setup-cups` (`-m everywhere -o printer-error-policy=abort-job`) convert PDF jobs to `image/urf` or `image/pwg-raster` before dispatch.
+  - Dynamic HP IPP fault injection (`fault set` targeting `both` or `ipp`) is not supported in E1B and is rejected before mutating state, SNMP, or CUPS queues (does not reproduce full HP hardware fault lifecycle; use `--target snmp` for SNMP-only testing).
+  - `ippeveprinter` launches with `-a profiles/hp-1020w.ipp.conf -r off` on loopback only (verified via `ss -tlnp` across IPv4/IPv6 listeners; generic `EMU_FORMATS`, `EMU_SPEED`, `EMU_DUPLEX` flags are omitted).
 
 ### HP Native IPP Integration Test
 
