@@ -36,6 +36,10 @@ const (
 	oidSubtreePrtMarker            = "1.3.6.1.2.1.43.10.2.1"
 	oidPrtMarkerUnitPrefix         = "1.3.6.1.2.1.43.10.2.1.3."
 	oidPrtMarkerLifePrefix         = "1.3.6.1.2.1.43.10.2.1.4."
+	oidPrtInputDimUnit             = "1.3.6.1.2.1.43.8.2.1.8.1.1"
+	oidPrtInputMaxCapacity         = "1.3.6.1.2.1.43.8.2.1.9.1.1"
+	oidPrtInputCurrentLevel        = "1.3.6.1.2.1.43.8.2.1.10.1.1"
+	oidPrtMarkerCounterUnit        = "1.3.6.1.2.1.43.10.2.1.3.1.1"
 	oidSubtreePrtSupplies          = "1.3.6.1.2.1.43.11.1.1"
 	oidPrtSupplyTypePrefix         = "1.3.6.1.2.1.43.11.1.1.5."
 	oidPrtSupplyMaxPrefix          = "1.3.6.1.2.1.43.11.1.1.8."
@@ -444,6 +448,32 @@ func (s *StateStore) GetStateChecked() (RuntimeState, error) {
 
 func (s *StateStore) UpdateState(fn func(*RuntimeState) error) error {
 	return s.UpdateStateForProfile("", fn)
+}
+
+func (s *StateStore) UpdateExistingStateForProfile(expectedProfile string, fn func(*RuntimeState) error) error {
+	return s.withFileLock(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		st, sum, err := s.loadFromDiskLocked(expectedProfile)
+		if err != nil {
+			s.loadErr = err
+			return err
+		}
+		s.state = st
+		s.lastHash = sum
+		s.loadErr = nil
+
+		next := s.state.Clone()
+		if err := fn(&next); err != nil {
+			return err
+		}
+		if err := next.NormalizeAndValidate(); err != nil {
+			return err
+		}
+		s.state = next
+		return s.saveLocked()
+	})
 }
 
 func (s *StateStore) UpdateStateForProfile(expectedProfile string, fn func(*RuntimeState) error) error {
@@ -1108,7 +1138,7 @@ func printState(state RuntimeState, w io.Writer) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "Usage: %s <serve|get|set|reset> [options]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s <serve|get|set|reset|commit-impression> [options]\n", os.Args[0])
 		os.Exit(1)
 	}
 	switch os.Args[1] {
@@ -1120,6 +1150,8 @@ func main() {
 		cmdSet(os.Args[2:])
 	case "reset":
 		cmdReset(os.Args[2:])
+	case "commit-impression":
+		cmdCommitImpression(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command %q\n", os.Args[1])
 		os.Exit(1)
@@ -1204,6 +1236,7 @@ func cmdSet(args []string) {
 	tonerMax := fs.Int("toner-max", -999, "Toner max capacity")
 	drumLevel := fs.Int("drum-level", -999, "Drum/OPC level")
 	drumMax := fs.Int("drum-max", -999, "Drum/OPC max capacity")
+	paperLevel := fs.Int("paper-level", -999, "Synthetic paper tray level (0..max capacity)")
 	omitOID := fs.String("omit-oid", "", "OID to omit")
 	unomitOID := fs.String("unomit-oid", "", "OID to restore")
 	clearOmitted := fs.Bool("clear-omitted", false, "Restore all omitted OIDs")
@@ -1367,6 +1400,27 @@ func cmdSet(args []string) {
 				if err := s.upsertEntry(OIDEntry{OID: oidPrtSupplyMaxPrefix + dIdx, Type: TypeInteger, Value: *drumMax}); err != nil {
 					return err
 				}
+			}
+		}
+
+		if provided["paper-level"] {
+			maxEntry := s.findEntry(oidPrtInputMaxCapacity)
+			if maxEntry == nil || maxEntry.Omitted || maxEntry.Type != TypeInteger {
+				return fmt.Errorf("canonical tray capacity (%s) is missing or invalid", oidPrtInputMaxCapacity)
+			}
+			maxCap, err := toInt32(maxEntry.Value)
+			if err != nil || maxCap <= 0 {
+				return fmt.Errorf("invalid canonical tray capacity: %v", maxEntry.Value)
+			}
+			curEntry := s.findEntry(oidPrtInputCurrentLevel)
+			if curEntry == nil || curEntry.Omitted || curEntry.Type != TypeInteger {
+				return fmt.Errorf("canonical tray level (%s) is missing or invalid", oidPrtInputCurrentLevel)
+			}
+			if *paperLevel < 0 || *paperLevel > maxCap {
+				return fmt.Errorf("invalid -paper-level %d (must be 0..%d)", *paperLevel, maxCap)
+			}
+			if err := s.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: *paperLevel}); err != nil {
+				return err
 			}
 		}
 
@@ -1540,4 +1594,130 @@ func cmdReset(args []string) {
 	}
 	fmt.Printf("State reset to immutable profile %q.\n", fresh.Profile)
 	printState(fresh, os.Stdout)
+}
+
+type ImpressionCommitResult struct {
+	Profile    string `json:"profile"`
+	Counter    uint32 `json:"counter"`
+	PaperLevel int    `json:"paper_level"`
+	PaperMax   int    `json:"paper_max"`
+}
+
+var errPaperEmpty = fmt.Errorf("paper tray inventory is empty (0 sheets)")
+
+func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommitResult, error) {
+	var res ImpressionCommitResult
+	err := s.UpdateExistingStateForProfile(expectedProfile, func(st *RuntimeState) error {
+		if st.Profile != ProfileHP1020W {
+			return fmt.Errorf("synthetic impression commit requires profile %q, got %q", ProfileHP1020W, st.Profile)
+		}
+		if st.Offline {
+			return fmt.Errorf("execution blocked: SNMP state is offline")
+		}
+		stEntry := st.findEntry(oidHrPrinterStatus)
+		if stEntry == nil || stEntry.Omitted || stEntry.Type != TypeInteger {
+			return fmt.Errorf("execution blocked: hrPrinterStatus (%s) missing or invalid", oidHrPrinterStatus)
+		}
+		stVal, err := toInt32(stEntry.Value)
+		if err != nil || (stVal != 1 && stVal != 3 && stVal != 4) {
+			return fmt.Errorf("execution blocked: hrPrinterStatus=%d is not ready/printing", stVal)
+		}
+		b0, b1, errPresent := st.errorBytes()
+		if !errPresent {
+			return fmt.Errorf("execution blocked: hrPrinterDetectedErrorState (%s) missing or invalid", oidHrPrinterDetectedErrorState)
+		}
+		const blockingB0 = FlagNoPaper | FlagJammed | FlagDoorOpen | FlagOffline | FlagServiceRequested
+		const blockingB1 = FlagInputTrayMissing | FlagInputTrayEmpty
+		if (b0&blockingB0) != 0 || (b1&blockingB1) != 0 {
+			return fmt.Errorf("execution blocked: active SNMP error bits [0x%02x, 0x%02x]", b0, b1)
+		}
+
+		unitEntry := st.findEntry(oidPrtMarkerCounterUnit)
+		if unitEntry == nil || unitEntry.Omitted || unitEntry.Type != TypeInteger {
+			return fmt.Errorf("canonical marker counter unit (%s) missing or invalid", oidPrtMarkerCounterUnit)
+		}
+		unitVal, err := toInt32(unitEntry.Value)
+		if err != nil || unitVal != 7 {
+			return fmt.Errorf("unsupported marker counter unit %d (expected 7=impressions)", unitVal)
+		}
+
+		lifeEntry := st.findEntry(oidPrtMarkerLifeCount)
+		if lifeEntry == nil || lifeEntry.Omitted || lifeEntry.Type != TypeCounter32 {
+			return fmt.Errorf("canonical marker lifetime counter (%s) missing or invalid", oidPrtMarkerLifeCount)
+		}
+		curCounter, err := toUint32(lifeEntry.Value)
+		if err != nil {
+			return fmt.Errorf("invalid canonical marker lifetime counter: %w", err)
+		}
+
+		dimEntry := st.findEntry(oidPrtInputDimUnit)
+		if dimEntry == nil || dimEntry.Omitted || dimEntry.Type != TypeInteger {
+			return fmt.Errorf("canonical tray unit (%s) missing or invalid", oidPrtInputDimUnit)
+		}
+		maxEntry := st.findEntry(oidPrtInputMaxCapacity)
+		if maxEntry == nil || maxEntry.Omitted || maxEntry.Type != TypeInteger {
+			return fmt.Errorf("canonical tray capacity (%s) missing or invalid", oidPrtInputMaxCapacity)
+		}
+		maxCap, err := toInt32(maxEntry.Value)
+		if err != nil || maxCap <= 0 {
+			return fmt.Errorf("invalid canonical tray capacity: %v", maxEntry.Value)
+		}
+
+		curPaperEntry := st.findEntry(oidPrtInputCurrentLevel)
+		if curPaperEntry == nil || curPaperEntry.Omitted || curPaperEntry.Type != TypeInteger {
+			return fmt.Errorf("canonical paper inventory (%s) missing or omitted", oidPrtInputCurrentLevel)
+		}
+		curPaper, err := toInt32(curPaperEntry.Value)
+		if err != nil {
+			return fmt.Errorf("invalid canonical paper inventory: %v", curPaperEntry.Value)
+		}
+		if curPaper == 0 {
+			return errPaperEmpty
+		}
+		if curPaper < 0 || curPaper > maxCap {
+			return fmt.Errorf("canonical paper inventory %d is uninitialized or out of bounds (1..%d)", curPaper, maxCap)
+		}
+
+		nextCounter := curCounter + 1 // Intentional uint32 Counter32 rollover
+		nextPaper := curPaper - 1
+
+		if err := st.upsertEntry(OIDEntry{OID: oidPrtMarkerLifeCount, Type: TypeCounter32, Value: nextCounter}); err != nil {
+			return err
+		}
+		if err := st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: nextPaper}); err != nil {
+			return err
+		}
+		res = ImpressionCommitResult{
+			Profile:    st.Profile,
+			Counter:    nextCounter,
+			PaperLevel: nextPaper,
+			PaperMax:   maxCap,
+		}
+		return nil
+	})
+	return res, err
+}
+
+func cmdCommitImpression(args []string) {
+	fs := flag.NewFlagSet("commit-impression", flag.ExitOnError)
+	stateFile := fs.String("state", "snmp_state.json", "Path to JSON state file")
+	profile := fs.String("profile", ProfileHP1020W, "Expected printer profile")
+	_ = fs.Parse(args)
+
+	store, err := OpenExistingStateStore(*stateFile, *profile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to open existing SNMP state: %v\n", err)
+		os.Exit(1)
+	}
+	res, err := store.CommitHPImpression(*profile)
+	if err != nil {
+		if err == errPaperEmpty {
+			fmt.Fprintf(os.Stderr, "PAPER_EMPTY: %v\n", err)
+			os.Exit(4)
+		}
+		fmt.Fprintf(os.Stderr, "ERROR: Synthetic impression commit failed: %v\n", err)
+		os.Exit(1)
+	}
+	out, _ := json.Marshal(res)
+	fmt.Println(string(out))
 }

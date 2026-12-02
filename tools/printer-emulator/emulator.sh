@@ -41,6 +41,14 @@ SNMP_PROFILE_EXPLICIT=false
 EFFECTIVE_IPP_PROFILE="generic"
 EFFECTIVE_SNMP_PROFILE="generic"
 HP_IPP_CONF="${SCRIPT_DIR}/profiles/hp-1020w.ipp.conf"
+EMU_EXECUTION_MODE="${EMU_EXECUTION_MODE:-transport}"
+case "$EMU_EXECUTION_MODE" in
+    transport|synthetic) ;;
+    *)
+        echo "ERROR: Invalid EMU_EXECUTION_MODE '${EMU_EXECUTION_MODE}'. Must be 'transport' or 'synthetic'." >&2
+        exit 1
+        ;;
+esac
 
 # SNMP emulator configuration with environment variable overrides
 SNMP_HOST="${SNMP_HOST:-127.0.0.1}"
@@ -661,11 +669,29 @@ cmd_start() {
 
     args+=("$EMU_NAME")
 
+    if [[ "$EMU_EXECUTION_MODE" == "synthetic" ]]; then
+        if [[ "$EFFECTIVE_IPP_PROFILE" != "hp-1020w" ]]; then
+            echo "ERROR: EMU_EXECUTION_MODE=synthetic requires IPP profile 'hp-1020w' (got '${EFFECTIVE_IPP_PROFILE}')." >&2
+            release_lock
+            return 1
+        fi
+        ensure_snmp_responder_binary
+    fi
+
+    export EMU_EXECUTION_MODE
     export EMU_IPP_PROFILE="$EFFECTIVE_IPP_PROFILE"
+    export EMU_HOST
+    export EMU_PORT
     export EMU_FAULT_STATE_FILE
+    export EMU_SNMP_STATE_FILE="$SNMP_STATE_FILE"
+    export EMU_SNMP_RESPONDER_BIN="${SCRIPT_DIR}/snmp_responder"
     export EMU_JOB_ACTIVE_FILE="${EMU_JOB_ACTIVE_FILE:-}"
     export EMU_JOB_GATE_FILE="${EMU_JOB_GATE_FILE:-}"
     export EMU_JOB_RELEASE_FILE="${EMU_JOB_RELEASE_FILE:-}"
+    export EMU_STEP_GATE_FILE="${EMU_STEP_GATE_FILE:-}"
+    export EMU_STEP_RELEASE_FILE="${EMU_STEP_RELEASE_FILE:-}"
+    export EMU_PAUSE_AFTER_IMPRESSION="${EMU_PAUSE_AFTER_IMPRESSION:-}"
+    export EMU_IMPRESSION_INTERVAL_MS="${EMU_IMPRESSION_INTERVAL_MS:-0}"
     export EMU_GATE_TIMEOUT_TENTHS="${EMU_GATE_TIMEOUT_TENTHS:-50}"
     export EMU_PROCESSOR_LOG_FILE="${EMU_PROCESSOR_LOG_FILE:-}"
 

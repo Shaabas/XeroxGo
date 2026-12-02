@@ -16,6 +16,7 @@ CONTENT_TYPE="${CONTENT_TYPE:-unknown}"
 IPP_JOB_NUM="${IPP_JOB_ID:-unknown}"
 COMPLETED_CLEANLY=false
 INTERRUPTED=false
+IMPRESSIONS_COMMITTED=0
 
 write_active_marker() {
     local target_state="$1"
@@ -30,6 +31,7 @@ IPP_JOB_ID=${IPP_JOB_NUM}
 USER_NAME=${USER_NAME}
 PID=$$
 STATE=${target_state}
+IMPRESSIONS_COMPLETED=${IMPRESSIONS_COMMITTED}
 TIMESTAMP=$(date +%s%N)
 STATE_EOF
             mv -f "$tmp_marker" "$EMU_JOB_ACTIVE_FILE"
@@ -120,6 +122,103 @@ if [[ -n "${EMU_JOB_GATE_FILE:-}" ]] && [[ -f "$EMU_JOB_GATE_FILE" ]]; then
         sleep 0.1
         elapsed=$((elapsed + 1))
     done
+fi
+
+has_blocking_fault_intent() {
+    if [[ ! -f "$FAULT_STATE" ]]; then
+        return 1
+    fi
+    local parsed
+    if ! parsed=$(python3 "$FAULT_CONTROL" read "$FAULT_STATE" 2>/dev/null); then
+        return 0
+    fi
+    local _scen _tgt ipp_scen _snmp_scen ipp_reasons ipp_off _upd
+    IFS='|' read -r _scen _tgt ipp_scen _snmp_scen ipp_reasons ipp_off _upd <<< "$parsed"
+    if [[ "$ipp_off" == "true" ]]; then
+        return 0
+    fi
+    case "$ipp_scen" in
+        paper-jam|cover-open|paper-empty|stopped) return 0 ;;
+    esac
+    if [[ "$ipp_reasons" =~ (media-jam|cover-open|media-empty|input-tray-missing|paused) ]]; then
+        return 0
+    fi
+    return 1
+}
+
+if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
+    if [[ "${EMU_IPP_PROFILE:-}" != "hp-1020w" ]]; then
+        echo "[PRINT-PROCESSOR] ERROR: Synthetic execution requires EMU_IPP_PROFILE=hp-1020w (got '${EMU_IPP_PROFILE:-unset}')." >&2
+        exit 1
+    fi
+    if [[ -z "${EMU_SNMP_STATE_FILE:-}" || ! -f "$EMU_SNMP_STATE_FILE" ]]; then
+        echo "[PRINT-PROCESSOR] ERROR: Synthetic execution requires existing SNMP state file '${EMU_SNMP_STATE_FILE:-unset}'." >&2
+        exit 1
+    fi
+    if [[ -z "${EMU_SNMP_RESPONDER_BIN:-}" || ! -x "$EMU_SNMP_RESPONDER_BIN" ]]; then
+        echo "[PRINT-PROCESSOR] ERROR: Synthetic execution requires executable snmp_responder at '${EMU_SNMP_RESPONDER_BIN:-unset}'." >&2
+        exit 1
+    fi
+    if [[ -z "${1:-}" || ! -f "$1" ]]; then
+        echo "[PRINT-PROCESSOR] ERROR: Synthetic execution requires a readable raster document." >&2
+        exit 1
+    fi
+
+    job_sides="${IPP_SIDES:-${IPP_SIDES_DEFAULT:-unknown}}"
+    raster_meta=$(python3 "${SCRIPT_DIR}/raster_info.py" "$1" "$CONTENT_TYPE" "$job_sides") || exit 1
+    page_count=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pages"])' "$raster_meta") || exit 1
+    if [[ ! "$page_count" =~ ^[0-9]+$ || "$page_count" -lt 1 ]]; then
+        echo "[PRINT-PROCESSOR] ERROR: Invalid raster page count '${page_count}'." >&2
+        exit 1
+    fi
+
+    imp=1
+    while [[ $imp -le $page_count ]]; do
+        if [[ "$INTERRUPTED" == "true" ]]; then
+            exit 143
+        fi
+        emit_fault_reasons || exit 1
+        if has_blocking_fault_intent; then
+            echo "[PRINT-PROCESSOR] Execution halted before impression ${imp}/${page_count} due to active blocking fault." >&2
+            exit 1
+        fi
+
+        commit_rc=0
+        "$EMU_SNMP_RESPONDER_BIN" commit-impression -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null || commit_rc=$?
+        if [[ $commit_rc -eq 4 ]]; then
+            echo 'STATE: +media-empty-error' >&2
+            if [[ -n "${EMU_HOST:-}" && -n "${EMU_PORT:-}" ]]; then
+                python3 "$FAULT_CONTROL" media "$EMU_HOST" "$EMU_PORT" empty >/dev/null 2>&1 || true
+            fi
+            "$EMU_SNMP_RESPONDER_BIN" set -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w -status other -set-error no_paper >/dev/null 2>&1 || true
+            echo "[PRINT-PROCESSOR] Paper depleted before impression ${imp}/${page_count}." >&2
+            exit 1
+        elif [[ $commit_rc -ne 0 ]]; then
+            echo "[PRINT-PROCESSOR] Atomic impression commit failed before impression ${imp}/${page_count} (rc=${commit_rc})." >&2
+            exit 1
+        fi
+
+        IMPRESSIONS_COMMITTED=$imp
+        write_active_marker "processing"
+        echo "ATTR: job-impressions-completed=${imp}" >&2
+
+        if [[ -n "${EMU_PAUSE_AFTER_IMPRESSION:-}" && "$imp" -eq "$EMU_PAUSE_AFTER_IMPRESSION" ]] || [[ -n "${EMU_STEP_GATE_FILE:-}" && -f "$EMU_STEP_GATE_FILE" ]]; then
+            step_rel="${EMU_STEP_RELEASE_FILE:-${EMU_STEP_GATE_FILE:-${EMU_JOB_ACTIVE_FILE:-/tmp/emu_step}}.release}"
+            max_step_ticks=$(( ${EMU_GATE_TIMEOUT_TENTHS:-50} * 2 ))
+            step_tick=0
+            while [[ ! -f "$step_rel" ]] && [[ $step_tick -lt $max_step_ticks ]]; do
+                emit_fault_reasons || true
+                sleep 0.05
+                step_tick=$((step_tick + 1))
+            done
+        elif [[ "${EMU_IMPRESSION_INTERVAL_MS:-0}" -gt 0 ]]; then
+            sleep "$(awk "BEGIN{printf \"%.3f\", ${EMU_IMPRESSION_INTERVAL_MS}/1000}")"
+        fi
+        imp=$((imp + 1))
+    done
+elif [[ "${EMU_EXECUTION_MODE:-transport}" != "transport" ]]; then
+    echo "[PRINT-PROCESSOR] ERROR: Unsupported EMU_EXECUTION_MODE '${EMU_EXECUTION_MODE}'." >&2
+    exit 1
 fi
 
 completion_msg="[PRINT-PROCESSOR] Job completed successfully: name='${JOB_NAME}' user='${USER_NAME}' format='${CONTENT_TYPE}'"

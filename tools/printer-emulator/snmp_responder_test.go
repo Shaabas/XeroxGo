@@ -902,3 +902,83 @@ func TestResetAndProfileMutationSerialization(t *testing.T) {
 		t.Errorf("expected generic profile, got %q", store.GetState().Profile)
 	}
 }
+
+func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
+	tempDir := t.TempDir()
+	stateFile := filepath.Join(tempDir, "hp_exec.json")
+
+	// Reset to immutable hp-1020w profile (tray level=-2, max=150, counter=68544, unit=7)
+	store, err := NewStateStore(stateFile, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore failed: %v", err)
+	}
+
+	// 1. Uninitialized paper level (-2) must fail closed without advancing counter
+	if _, err := store.CommitHPImpression(ProfileHP1020W); err == nil {
+		t.Fatalf("expected CommitHPImpression to fail on uninitialized paper level -2")
+	}
+
+	// 2. Load 2 sheets and clear captured noPaper error, commit 2 impressions -> counter 68546, paper 0
+	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		if err := st.writeErrorBytes(0, 0, false); err != nil {
+			return err
+		}
+		return st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: 2})
+	}); err != nil {
+		t.Fatalf("load paper failed: %v", err)
+	}
+	r1, err := store.CommitHPImpression(ProfileHP1020W)
+	if err != nil || r1.Counter != 68545 || r1.PaperLevel != 1 {
+		t.Fatalf("impression 1 mismatch: res=%+v err=%v", r1, err)
+	}
+	r2, err := store.CommitHPImpression(ProfileHP1020W)
+	if err != nil || r2.Counter != 68546 || r2.PaperLevel != 0 {
+		t.Fatalf("impression 2 mismatch (final sheet allowed): res=%+v err=%v", r2, err)
+	}
+
+	// 3. Third impression at 0 sheets must return errPaperEmpty and leave counter at 68546
+	if _, err := store.CommitHPImpression(ProfileHP1020W); err != errPaperEmpty {
+		t.Fatalf("expected errPaperEmpty at 0 sheets, got %v", err)
+	}
+	reloaded, err := OpenExistingStateStore(stateFile, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("OpenExistingStateStore failed: %v", err)
+	}
+	reloadedState := reloaded.GetState()
+	if v, _ := toUint32(reloadedState.findEntry(oidPrtMarkerLifeCount).Value); v != 68546 {
+		t.Fatalf("counter changed on failed impression: got %d, want 68546", v)
+	}
+
+	// 4. Blocking fault (jammed) prevents commit
+	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		_ = st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: 10})
+		return st.writeErrorBytes(FlagJammed, 0, false)
+	}); err != nil {
+		t.Fatalf("set jam failed: %v", err)
+	}
+	if _, err := store.CommitHPImpression(ProfileHP1020W); err == nil {
+		t.Fatalf("expected CommitHPImpression to fail when jammed")
+	}
+
+	// 5. Counter32 rollover (4294967295 -> 0)
+	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		_ = st.writeErrorBytes(0, 0, false)
+		return st.upsertEntry(OIDEntry{OID: oidPrtMarkerLifeCount, Type: TypeCounter32, Value: ^uint32(0)})
+	}); err != nil {
+		t.Fatalf("set max uint32 failed: %v", err)
+	}
+	rRoll, err := store.CommitHPImpression(ProfileHP1020W)
+	if err != nil || rRoll.Counter != 0 || rRoll.PaperLevel != 9 {
+		t.Fatalf("Counter32 rollover mismatch: res=%+v err=%v", rRoll, err)
+	}
+
+	// 6. Generic profile rejected
+	genFile := filepath.Join(tempDir, "gen.json")
+	genStore, err := NewStateStore(genFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("NewStateStore generic failed: %v", err)
+	}
+	if _, err := genStore.CommitHPImpression(ProfileHP1020W); err == nil {
+		t.Fatalf("expected generic profile to fail CommitHPImpression")
+	}
+}
