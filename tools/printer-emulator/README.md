@@ -537,3 +537,34 @@ IPP_PROFILE=hp-1020w SNMP_PROFILE=generic ./emulator.sh start
 cd tools/printer-emulator
 ./hp_ipp_smoke_test.sh
 ```
+
+---
+
+## 13. Deterministic HP Synthetic Print Execution (E2B)
+
+Opt-in synthetic physical-output execution for the `hp-1020w` profile (`EMU_EXECUTION_MODE=synthetic`). Default `EMU_EXECUTION_MODE=transport` preserves transport-only behavior.
+
+### Requirements & Paper Loading
+- Effective IPP profile `hp-1020w` and canonical SNMP runtime profile `hp-1020w`.
+- Valid existing SNMP runtime state with explicitly loaded paper inventory (`0..150`):
+  ```bash
+  ./emulator.sh --profile hp-1020w start-snmp
+  ./emulator.sh --profile hp-1020w snmp-set -paper-level 150
+  ./emulator.sh --profile hp-1020w fault clear
+  EMU_EXECUTION_MODE=synthetic ./emulator.sh --profile hp-1020w start
+  ```
+- Simplex raster document (`image/urf` or `image/pwg-raster`) validated page-by-page by `raster_info.py`.
+- Each impression executes one atomic `snmp_responder commit-impression` transaction (incrementing `1.3.6.1.2.1.43.10.2.1.4.1.1` with Counter32 rollover and decrementing `1.3.6.1.2.1.43.8.2.1.10.1.1`) before publishing `ATTR: job-impressions-completed=<n>` to `ippeveprinter`.
+- Fault clearance does not silently refill canonical paper inventory or replay interrupted jobs.
+
+### HP Execution Smoke Test
+
+```bash
+cd tools/printer-emulator
+./hp_execution_smoke_test.sh
+```
+
+### Observed Production Reconciliation Considerations (E2B)
+
+- **CUPS false-completion on native job-history loss:** When `ippeveprinter` is terminated (`SIGKILL`) after accepting an IPP job and restarted without job history, CUPS's `ipp` backend interprets `client-error-not-found` as `completed` even if only partial physical impressions were committed.
+- **Final-sheet depletion vs. completion verification:** When a job consumes the final available sheet (`1 -> 0`), `commit-impression` and `processor.sh` immediately establish `noPaper` (`0x40`) and `media-empty` telemetry; production post-completion verification that requires zero error telemetry at job completion may reject a completed job that exhausted the tray on its final sheet.

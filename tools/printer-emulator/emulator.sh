@@ -41,6 +41,14 @@ SNMP_PROFILE_EXPLICIT=false
 EFFECTIVE_IPP_PROFILE="generic"
 EFFECTIVE_SNMP_PROFILE="generic"
 HP_IPP_CONF="${SCRIPT_DIR}/profiles/hp-1020w.ipp.conf"
+EMU_EXECUTION_MODE="${EMU_EXECUTION_MODE:-transport}"
+case "$EMU_EXECUTION_MODE" in
+    transport|synthetic) ;;
+    *)
+        echo "ERROR: Invalid EMU_EXECUTION_MODE '${EMU_EXECUTION_MODE}'. Must be 'transport' or 'synthetic'." >&2
+        exit 1
+        ;;
+esac
 
 # SNMP emulator configuration with environment variable overrides
 SNMP_HOST="${SNMP_HOST:-127.0.0.1}"
@@ -661,11 +669,33 @@ cmd_start() {
 
     args+=("$EMU_NAME")
 
+    if [[ "$EMU_EXECUTION_MODE" == "synthetic" ]]; then
+        if [[ "$EFFECTIVE_IPP_PROFILE" != "hp-1020w" ]]; then
+            echo "ERROR: EMU_EXECUTION_MODE=synthetic requires IPP profile 'hp-1020w' (got '${EFFECTIVE_IPP_PROFILE}')." >&2
+            release_lock
+            return 1
+        fi
+        ensure_snmp_responder_binary
+    fi
+
+    export EMU_EXECUTION_MODE
     export EMU_IPP_PROFILE="$EFFECTIVE_IPP_PROFILE"
+    export EMU_HOST
+    export EMU_PORT
+    export EMU_PID_FILE
     export EMU_FAULT_STATE_FILE
+    export EMU_SNMP_STATE_FILE="$SNMP_STATE_FILE"
+    export EMU_SNMP_RESPONDER_BIN="${SCRIPT_DIR}/snmp_responder"
     export EMU_JOB_ACTIVE_FILE="${EMU_JOB_ACTIVE_FILE:-}"
     export EMU_JOB_GATE_FILE="${EMU_JOB_GATE_FILE:-}"
     export EMU_JOB_RELEASE_FILE="${EMU_JOB_RELEASE_FILE:-}"
+    export EMU_STEP_GATE_FILE="${EMU_STEP_GATE_FILE:-}"
+    export EMU_STEP_RELEASE_FILE="${EMU_STEP_RELEASE_FILE:-}"
+    export EMU_JOB_SPECIFIC_BARRIER="${EMU_JOB_SPECIFIC_BARRIER:-false}"
+    export EMU_COMMIT_LOCK_TIMEOUT_SEC="${EMU_COMMIT_LOCK_TIMEOUT_SEC:-5}"
+    export EMU_PAUSE_AFTER_IMPRESSION="${EMU_PAUSE_AFTER_IMPRESSION:-}"
+    export EMU_PAUSE_AFTER_COMMIT_AT="${EMU_PAUSE_AFTER_COMMIT_AT:-}"
+    export EMU_IMPRESSION_INTERVAL_MS="${EMU_IMPRESSION_INTERVAL_MS:-0}"
     export EMU_GATE_TIMEOUT_TENTHS="${EMU_GATE_TIMEOUT_TENTHS:-50}"
     export EMU_PROCESSOR_LOG_FILE="${EMU_PROCESSOR_LOG_FILE:-}"
 
@@ -1864,6 +1894,24 @@ _cmd_fault_set_locked() {
         fi
     fi
 
+    # Reject clearing to healthy when canonical HP paper inventory is explicitly 0 (requires explicit paper loading)
+    if [[ "$snmp_scen" == "healthy" ]] && [[ "$target" == "both" || "$target" == "snmp" ]] && [[ -f "$SNMP_STATE_FILE" ]]; then
+        local cur_hp_paper=""
+        cur_hp_paper=$(cmd_snmp_get -json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("profile") == "hp-1020w":
+    for e in d.get("entries", []):
+        if e.get("oid") == "1.3.6.1.2.1.43.8.2.1.10.1.1" and not e.get("omitted"):
+            print(e.get("value"))
+            break
+' 2>/dev/null || true)
+        if [[ "$cur_hp_paper" == "0" ]]; then
+            echo "ERROR: Cannot clear fault to healthy while canonical HP paper inventory is 0 (load paper explicitly with 'snmp-set -paper-level <1..150>')." >&2
+            return 1
+        fi
+    fi
+
     # Enforce native IPP & SNMP preconditions BEFORE any state/SNMP/CUPS mutation
     if [[ "$target" == "both" || "$target" == "snmp" ]]; then
         if ! is_snmp_running; then
@@ -1904,10 +1952,19 @@ _cmd_fault_set_locked() {
         local pid
         pid=$(get_pid)
 
+        local _commit_lock_fd
+        exec {_commit_lock_fd}>"${EMU_FAULT_STATE_FILE}.commit.lock"
+        if ! flock -x "$_commit_lock_fd"; then
+            eval "exec ${_commit_lock_fd}>&-"
+            echo "ERROR: Failed to acquire execution commit lock." >&2
+            return 1
+        fi
         if ! write_fault_control_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline"; then
+            eval "exec ${_commit_lock_fd}>&-"
             echo "ERROR: Failed to persist fault control state '${EMU_FAULT_STATE_FILE}'." >&2
             return 1
         fi
+        eval "exec ${_commit_lock_fd}>&-"
 
         if [[ "$ipp_offline" == "true" ]]; then
             if ! is_process_paused "$pid"; then
@@ -1979,10 +2036,19 @@ _cmd_fault_set_locked() {
             fi
         fi
     else
+        local _commit_lock_fd
+        exec {_commit_lock_fd}>"${EMU_FAULT_STATE_FILE}.commit.lock"
+        if ! flock -x "$_commit_lock_fd"; then
+            eval "exec ${_commit_lock_fd}>&-"
+            echo "ERROR: Failed to acquire execution commit lock." >&2
+            return 1
+        fi
         if ! write_fault_control_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$prev_ipp_reasons" "$prev_ipp_off"; then
+            eval "exec ${_commit_lock_fd}>&-"
             echo "ERROR: Failed to persist fault control state '${EMU_FAULT_STATE_FILE}'." >&2
             return 1
         fi
+        eval "exec ${_commit_lock_fd}>&-"
     fi
 
     # Apply SNMP subsystem mutations and verify complete postconditions
