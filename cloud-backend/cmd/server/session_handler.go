@@ -96,15 +96,15 @@ func (s *appServer) checkPrinterCondition(kioskID string) (int, *printerConditio
 		}
 	}
 
-	connected, health, hasHealth, ready, readyReason := s.hub.EvaluateKioskReadiness(kioskID)
+	connected, _, hasHealth, decision := s.hub.EvaluateKioskAvailability(kioskID)
 	if !connected {
 		if s.cfg != nil && s.cfg.devMode && !hasHealth {
 			return 150, nil
 		}
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_OFFLINE",
-			Message:    "kiosk printer is offline or disconnected",
+			Code:       decision.Code,
+			Message:    decision.Reason,
 		}
 	}
 
@@ -114,135 +114,60 @@ func (s *appServer) checkPrinterCondition(kioskID string) (int, *printerConditio
 		}
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "TELEMETRY_MISSING",
-			Message:    "printer health telemetry is not yet available",
+			Code:       decision.Code,
+			Message:    decision.Reason,
 		}
 	}
 
-	if !ready {
-		switch health.EvaluatedHealth {
-		case contracts.EvaluatedHealthFault:
-			msg := "printer hardware error or offline"
-			if health.PaperJam {
-				msg = "printer has a paper jam"
-			} else if health.CoverOpen {
-				msg = "printer cover is open"
-			} else if health.OutputBinFull {
-				msg = "printer output bin is full"
-			} else if health.ErrorMessage != "" {
-				msg = fmt.Sprintf("printer error: %s", health.ErrorMessage)
-			}
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       "PRINTER_ERROR",
-				Message:    msg,
-			}
-		case contracts.EvaluatedHealthUnverified, "":
-			code := "TELEMETRY_UNVERIFIED"
-			if strings.Contains(strings.ToLower(readyReason), "expired") {
-				code = "TELEMETRY_STALE"
-			}
-			msg := health.ErrorMessage
-			if msg == "" {
-				msg = readyReason
-			}
-			if msg == "" {
-				msg = "printer telemetry readiness is unverified"
-			}
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       code,
-				Message:    msg,
-			}
-		}
-
-		if !health.ExecutionSafe {
-			msg := "printer local execution-safety barrier is active"
-			if health.ExecutionSafetyReason != "" {
-				msg = health.ExecutionSafetyReason
-			}
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       "EXECUTION_UNSAFE",
-				Message:    msg,
-			}
-		}
-
+	if !decision.Available {
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_ERROR",
-			Message:    firstNonEmptySessionErr(health.ErrorMessage, readyReason, "printer hardware error or offline"),
+			Code:       decision.Code,
+			Message:    decision.Reason,
 		}
 	}
 
-	// Validate configured capacity and estimated stock consistently
-	if health.ConfiguredTrayCapacity <= 0 {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "MALFORMED_TELEMETRY",
-			Message:    "kiosk reported invalid or non-positive tray capacity",
-		}
+	return decision.EffectiveStock, nil
+}
+
+func (s *appServer) checkOrderAvailabilityAndPaperCommitment(ctx context.Context, kioskID string, ord *store.Order, now time.Time) *printerConditionError {
+	stock, condErr := s.checkPrinterCondition(kioskID)
+	if condErr != nil {
+		return condErr
 	}
-	if health.EstimatedSheets < 0 || health.EstimatedSheets > health.ConfiguredTrayCapacity {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "MALFORMED_TELEMETRY",
-			Message:    fmt.Sprintf("kiosk estimated sheets %d out of bounds [0, %d]", health.EstimatedSheets, health.ConfiguredTrayCapacity),
+	if ord == nil {
+		return &printerConditionError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "MISSING_ORDER_DATA",
+			Message:    "order data is missing or unavailable",
 		}
 	}
 
-	// Existing inventory and calibration check
-	tray := strings.ToUpper(strings.TrimSpace(health.PaperTrayStatus))
-	if tray == "UNKNOWN" || !health.InventoryCalibrated {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "PAPER_UNKNOWN",
-			Message:    "printer paper supply is unknown; tray calibration required",
+	committedSheets, cErr := s.db.GetCommittedPaperSheets(ctx, kioskID, ord.OrderID, now)
+	if cErr != nil {
+		log.Printf("[AVAILABILITY] Failed to query paper commitments for kiosk %s order %s: %v", kioskID, ord.OrderID, cErr)
+		return &printerConditionError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "DATABASE_ERROR",
+			Message:    "failed to verify paper commitments",
 		}
 	}
-	if tray == "EMPTY" || tray == "CHECK_PRINTER" || health.EstimatedSheets <= 0 {
-		return 0, &printerConditionError{
+
+	reqSheets := ord.TotalSheets
+	if reqSheets <= 0 {
+		reqSheets = ord.Command.TotalSheets
+	}
+	if reqSheets <= 0 {
+		reqSheets = 1
+	}
+	if (stock - committedSheets) < reqSheets {
+		return &printerConditionError{
 			StatusCode: http.StatusConflict,
 			Code:       "INSUFFICIENT_PAPER",
-			Message:    "printer paper tray is empty or low; attendant refill required",
+			Message:    "insufficient paper in kiosk tray to fulfill order",
 		}
 	}
-
-	switch health.EffectiveNativeIPPAdmission() {
-	case contracts.AcceptingJobsUnknown:
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "TELEMETRY_UNVERIFIED",
-			Message:    "native IPP job admission is unknown",
-		}
-	case contracts.AcceptingJobsNotAccepting:
-		if strings.ToUpper(strings.TrimSpace(health.State)) != "PRINTING" {
-			return 0, &printerConditionError{
-				StatusCode: http.StatusConflict,
-				Code:       "PRINTER_NOT_ACCEPTING",
-				Message:    "printer is not accepting jobs while idle",
-			}
-		}
-	}
-
-	if availOK, availReason := contracts.IsHealthAvailable(health, time.Now().UTC(), contracts.DefaultTelemetryMaxAge); !availOK {
-		return 0, &printerConditionError{
-			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_ERROR",
-			Message:    firstNonEmptySessionErr(availReason, "printer is not available"),
-		}
-	}
-
-	// Conservative capacity enforcement: contradictory physical capacity must not permit
-	// inventory or reservations above the verified physical limit.
-	effectiveStock := contracts.EffectiveInventorySheets(
-		health.EstimatedSheets,
-		health.ConfiguredTrayCapacity,
-		health.InputTrayCapacity,
-		health.InputTrayCapacityKnown,
-	)
-
-	return effectiveStock, nil
+	return nil
 }
 
 func validateOrderAgainstPolicy(ord *store.Order, policy contracts.ProductCapabilityPolicy) *printerConditionError {
@@ -614,44 +539,13 @@ func (s *appServer) handleInitiatePayment(w http.ResponseWriter, r *http.Request
 	unlockReserve := s.lockKioskReservation(kioskID)
 	defer unlockReserve()
 
-	// Revalidate printer condition and fresh stock before initiating payment
-	stock, condErr := s.checkPrinterCondition(kioskID)
-	if condErr != nil {
+	// Revalidate printer condition, fresh stock, and other active commitments before initiating payment
+	if condErr := s.checkOrderAvailabilityAndPaperCommitment(r.Context(), kioskID, ord, now); condErr != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(condErr.StatusCode)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"error": condErr.Message,
 			"code":  condErr.Code,
-		})
-		return
-	}
-
-	// Verify paper supply against other commitments
-	committedSheets, cErr := s.db.GetCommittedPaperSheets(r.Context(), kioskID, orderID, now)
-	if cErr != nil {
-		log.Printf("[INITIATE-PAYMENT] Failed to query paper commitments: %v", cErr)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error": "failed to verify paper commitments",
-			"code":  "DATABASE_ERROR",
-		})
-		return
-	}
-
-	reqSheets := ord.TotalSheets
-	if reqSheets <= 0 {
-		reqSheets = ord.Command.TotalSheets
-	}
-	if reqSheets <= 0 {
-		reqSheets = 1
-	}
-	if (stock - committedSheets) < reqSheets {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error": "insufficient paper in kiosk tray to fulfill order",
-			"code":  "INSUFFICIENT_PAPER",
 		})
 		return
 	}

@@ -76,6 +76,12 @@ func connectKioskWithHealth(t *testing.T, srvURL, kioskID string, initialHealth 
 		initialHealth.ExecutionSafe = true
 		initialHealth.TonerLevelKnown = true
 		initialHealth.DrumLifeKnown = true
+		if initialHealth.NativeIPPAdmission == "" {
+			initialHealth.NativeIPPAdmission = contracts.AcceptingJobsAccepting
+		}
+		if initialHealth.LocalCUPSAdmission == "" {
+			initialHealth.LocalCUPSAdmission = contracts.AcceptingJobsAccepting
+		}
 		if initialHealth.EvidenceFreshness == nil {
 			initialHealth.EvidenceFreshness = contracts.BuildUniformEvidenceFreshness(initialHealth.UpdatedAt, contracts.DefaultTelemetryMaxAge)
 		}
@@ -99,6 +105,7 @@ func sendTestHealthyStatus(ctx context.Context, t *testing.T, hub *ws.Hub, conn 
 		State:               "IDLE",
 		EvaluatedHealth:     contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:  contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:  contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:     "OK",
 		EstimatedSheets:        250,
 		ConfiguredTrayCapacity: 250,
@@ -236,6 +243,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		State:                  "IDLE",
 		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:        "UNKNOWN",
 		EstimatedSheets:        100,
 		ConfiguredTrayCapacity: 250,
@@ -268,6 +276,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		State:                  "IDLE",
 		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:        "OK",
 		EstimatedSheets:        0,
 		ConfiguredTrayCapacity: 250,
@@ -300,6 +309,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		State:                  "IDLE",
 		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:        "LOW",
 		EstimatedSheets:        5,
 		ConfiguredTrayCapacity: 250,
@@ -332,6 +342,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		State:                  "IDLE",
 		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:        "OK",
 		EstimatedSheets:        50,
 		ConfiguredTrayCapacity: 250,

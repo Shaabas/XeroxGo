@@ -365,6 +365,7 @@ func buildMockHealthPoller(mockState *mockPrinterState) func(ctx context.Context
 			Online:             true,
 			State:              "IDLE",
 			NativeIPPAdmission: contracts.AcceptingJobsAccepting,
+			LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 			PaperTrayStatus:    "OK",
 			EstimatedSheets:   estimatedSheets,
 			TonerLevelPercent: 95,

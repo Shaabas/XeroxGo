@@ -188,6 +188,17 @@ func (c *Controller) HasActiveTransaction() bool {
 	return c.state != StateIdle
 }
 
+// ActiveTransaction atomically returns whether a user is actively in a PIN or payment flow
+// along with the associated order ID, if any.
+func (c *Controller) ActiveTransaction() (bool, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == StateIdle {
+		return false, ""
+	}
+	return true, c.activeOrderIDLocked()
+}
+
 // ActiveOrderID returns the order ID associated with the active transaction, if any.
 func (c *Controller) ActiveOrderID() string {
 	c.mu.Lock()
@@ -283,6 +294,42 @@ func (c *Controller) ResetToIdle() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.resetToIdleLocked()
+}
+
+// ResetToIdleForOrder resets the controller to StateIdle only if the currently active
+// transaction belongs to orderID, preventing concurrent transactions for other orders from being cleared.
+func (c *Controller) ResetToIdleForOrder(orderID string) bool {
+	if strings.TrimSpace(orderID) == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == StateIdle || c.activeOrderIDLocked() != orderID {
+		return false
+	}
+	c.resetToIdleLocked()
+	return true
+}
+
+// TakeOverForExecution atomically verifies that either no customer transaction is active
+// or the active transaction belongs to expectedOrderID, clears any matching transaction,
+// and blocks new customer interaction for print execution. Returns false without modifying
+// state if a different customer transaction is active.
+func (c *Controller) TakeOverForExecution(expectedOrderID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state != StateIdle {
+		if strings.TrimSpace(expectedOrderID) == "" || c.activeOrderIDLocked() != expectedOrderID {
+			return false
+		}
+		c.blocked = true
+		c.blockReason = "kiosk is currently printing"
+		c.resetToIdleLocked()
+		return true
+	}
+	c.blocked = true
+	c.blockReason = "kiosk is currently printing"
+	return true
 }
 
 func (c *Controller) resetToIdleLocked() {

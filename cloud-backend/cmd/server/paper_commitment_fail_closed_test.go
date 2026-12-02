@@ -24,6 +24,7 @@ func TestPackage03_InitiatePayment_PaperCommitmentQueryError_FailsClosed(t *test
 		State:                  "IDLE",
 		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
 		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:        "OK",
 		EstimatedSheets:        500,
 		ConfiguredTrayCapacity: 500,
