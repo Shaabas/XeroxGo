@@ -333,7 +333,8 @@ else
 fi
 
 # SNMP-only fault mutation succeeds and does not alter HP IPP
-rm -f "$EMU_FAULT_STATE_FILE"
+rm -f "$EMU_FAULT_STATE_FILE" "$GATE_FILE"
+unset EMU_JOB_GATE_FILE
 if "$EMULATOR" fault set --target snmp paper-jam >/dev/null 2>&1; then
     pass "fault set --target snmp paper-jam succeeded (omitted --profile respected running HP)"
 else
@@ -341,7 +342,7 @@ else
 fi
 "$EMULATOR" fault set --target snmp healthy >/dev/null 2>&1
 
-# 6. Native Get-Printer-Attributes assertions
+# 6. Native Get-Printer-Attributes assertions (captured initial attributes before /media mutation)
 attrs_out=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>&1)
 echo "$attrs_out" > "${EVIDENCE_DIR}/hp_native_attrs.txt"
 
@@ -371,6 +372,32 @@ assert_attr_regex "printer-supply-description = HP W1580A" 'printer-supply-descr
 assert_attr_regex "input-tray capacities = 150" 'printer-input-tray \(1setOf octetString\) = .*maxcapacity=150;.*name=manual.*maxcapacity=150;.*name=tray-1'
 assert_attr_regex "output-tray capacity = 125" 'printer-output-tray \(octetString\) = .*maxcapacity=125;'
 assert_attr_regex "exact document-format-supported" 'document-format-supported \(1setOf mimeMediaType\) = application/octet-stream,image/pwg-raster,image/urf$'
+
+# HP native media-empty & restart-free recovery via /media (unified E2A fault controller)
+if "$EMULATOR" fault set paper-empty >/dev/null 2>&1; then
+    hp_empty_attrs=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>&1)
+    echo "$hp_empty_attrs" > "${EVIDENCE_DIR}/hp_media_empty_attrs.txt"
+    if echo "$hp_empty_attrs" | grep -q "media-empty"; then
+        pass "HP native paper-empty observed via /media without artificial print jobs"
+    else
+        fail "HP native paper-empty did not report media-empty in IPP attributes"
+    fi
+else
+    fail "HP fault set paper-empty failed"
+fi
+
+if "$EMULATOR" fault set recovery >/dev/null 2>&1; then
+    hp_rec_attrs=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>&1)
+    echo "$hp_rec_attrs" > "${EVIDENCE_DIR}/hp_media_recovered_attrs.txt"
+    hp_pid_after_rec=$(cat "$EMU_PID_FILE")
+    if [[ "$hp_pid_after_rec" == "$hp_pid" ]] && echo "$hp_rec_attrs" | grep -qE 'printer-state-reasons \(keyword\) = none'; then
+        pass "HP native recovery cleared media-empty without restarting PID ${hp_pid}"
+    else
+        fail "HP native recovery failed or restarted PID (${hp_pid} -> ${hp_pid_after_rec})"
+    fi
+else
+    fail "HP fault set recovery failed"
+fi
 
 # 7. Direct PDF rejection (exact observed IPP status)
 cat > "${TEST_TMP}/direct_pdf.test" << 'EOF'

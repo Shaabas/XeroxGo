@@ -731,19 +731,6 @@ cmd_start() {
     echo "  Spool Dir:   ${EMU_SPOOL_DIR}"
     echo "  Log File:    ${EMU_LOG_FILE}"
 
-    # Re-apply active generic fault state only in generic mode (HP is isolated from generic IPP fault state)
-    if [[ "$EFFECTIVE_IPP_PROFILE" == "generic" ]] && [[ -f "$EMU_FAULT_STATE_FILE" ]]; then
-        local ipp_off
-        ipp_off=$(get_fault_state_field "ipp_offline" "false")
-        if [[ "$ipp_off" == "true" ]]; then
-            echo "Applying active offline fault to IPP emulator (SIGSTOP)..."
-            kill -STOP "$emu_pid" 2>/dev/null || true
-            echo "$emu_pid" > "$EMU_IPP_PAUSED_FILE"
-        else
-            sync_ipp_state "$EMU_HOST" "$EMU_PORT"
-        fi
-    fi
-
     release_lock
     return 0
 }
@@ -1476,167 +1463,195 @@ cmd_snmp_reset() {
 }
 
 # -----------------------------------------------------------------------------
-# Coordinated Fault Controller Functions
+# Coordinated Fault Controller Functions (E2A: Probe-Free, Capability-Bounded)
 # -----------------------------------------------------------------------------
 
-verify_ipp_attributes() {
+query_ipp_live_state() {
     local host="${1:-$EMU_HOST}"
     local port="${2:-$EMU_PORT}"
-    local scenario="${3:-}"
-
-    if [[ -z "$scenario" ]]; then
-        scenario=$(get_fault_state_field "ipp_scenario" "healthy")
-    fi
-
     if ! command -v ipptool >/dev/null 2>&1; then
-        echo "ERROR: ipptool command not found in PATH." >&2
         return 1
     fi
-
-    local matched=false
-    local cur_state="" cur_reasons="" attrs_out=""
-    for _ in {1..25}; do
-        attrs_out=$(ipptool -tv "ipp://${host}:${port}/ipp/print" get-printer-attributes.test 2>&1) || true
-        cur_state=$(echo "$attrs_out" | awk '/printer-state \(enum\)/ {print $NF}')
-        cur_reasons=$(echo "$attrs_out" | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' || true)
-
-        case "$scenario" in
-            healthy|recovery|clear)
-                if [[ "$cur_reasons" == "none" ]] && [[ "$cur_state" == "idle" || "$cur_state" == "3" ]]; then
-                    matched=true
-                    break
-                fi
-                ;;
-            paper-jam)
-                if [[ "$cur_reasons" =~ media-jam ]]; then
-                    matched=true
-                    break
-                fi
-                ;;
-            cover-open)
-                if [[ "$cur_reasons" =~ cover-open ]]; then
-                    matched=true
-                    break
-                fi
-                ;;
-            paper-empty)
-                if [[ "$cur_reasons" =~ media-empty ]]; then
-                    matched=true
-                    break
-                fi
-                ;;
-            stopped)
-                if [[ "$cur_reasons" =~ paused ]]; then
-                    matched=true
-                    break
-                fi
-                ;;
-            printing)
-                matched=true
-                break
-                ;;
-            offline)
-                matched=true
-                break
-                ;;
-            *)
-                matched=true
-                break
-                ;;
-        esac
-        sleep 0.1
-    done
-
-    if [[ "$matched" != "true" ]]; then
-        echo "ERROR: IPP attribute verification failed. Expected scenario '${scenario}', but live IPP attributes report reasons='${cur_reasons}', state='${cur_state}'." >&2
+    local attrs_out
+    if ! attrs_out=$(timeout 2 ipptool -T 2 -tv "ipp://${host}:${port}/ipp/print" get-printer-attributes.test 2>/dev/null); then
         return 1
     fi
-
+    local cur_state cur_reasons cur_accepting
+    cur_state=$(echo "$attrs_out" | awk '/printer-state \(enum\)/ {print $NF; exit}')
+    cur_reasons=$(echo "$attrs_out" | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' | head -n 1 || true)
+    cur_accepting=$(echo "$attrs_out" | awk '/printer-is-accepting-jobs \(boolean\)/ {print $NF; exit}')
+    echo "${cur_state:-unknown}|${cur_reasons:-none}|${cur_accepting:-unknown}"
     return 0
 }
 
-sync_ipp_state() {
-    local host="${1:-$EMU_HOST}"
-    local port="${2:-$EMU_PORT}"
-    local expected_scenario="${3:-}"
-    local sample_pdf="${SCRIPT_DIR}/testdata/sample.pdf"
+set_ipp_media_level() {
+    local mode="$1" # empty | full
+    local host="${2:-$EMU_HOST}"
+    local port="${3:-$EMU_PORT}"
+    python3 - "$host" "$port" "$mode" << 'PY'
+import re, sys, urllib.parse, urllib.request
 
-    if ! is_running; then
-        echo "ERROR: IPP emulator is not running on ${host}:${port}. Cannot synchronize state." >&2
-        return 1
-    fi
+host, port, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+base = f"http://{host}:{port}/media"
+html = urllib.request.urlopen(base, timeout=3).read().decode("utf-8", "replace")
+params = {}
+for m in re.finditer(r'<select\s+name="([^"]+)">(.*?)</select>', html, re.S):
+    name, body = m.group(1), m.group(2)
+    if name.startswith("level"):
+        if mode == "empty":
+            params[name] = "0"
+        else:
+            pos_val = None
+            for opt in re.finditer(r'<option(?:\s+value="([^"]*)")?[^>]*>(.*?)</option>', body, re.S):
+                val = opt.group(1) if opt.group(1) is not None else re.sub(r'<[^>]+>', '', opt.group(2)).strip()
+                try:
+                    if int(val) > 0:
+                        pos_val = val
+                        break
+                except ValueError:
+                    pass
+            params[name] = pos_val or "125"
+    else:
+        sel = re.search(r'<option[^>]*selected[^>]*>(.*?)</option>', body, re.S)
+        val = re.sub(r'<[^>]+>', '', sel.group(1)).strip() if sel else ""
+        if val == "None":
+            val = ""
+        params[name] = val
 
-    local pid
-    pid=$(get_pid)
-    if [[ -n "$pid" ]] && is_process_paused "$pid"; then
-        echo "ERROR: IPP emulator process (PID: ${pid}) is paused via SIGSTOP. Cannot synchronize state." >&2
-        return 1
-    fi
+if not params:
+    sys.stderr.write("ERROR: /media form did not expose tray controls.\n")
+    sys.exit(1)
 
-    if [[ ! -f "$sample_pdf" ]]; then
-        echo "ERROR: Sample PDF document not found at '${sample_pdf}'." >&2
-        return 1
-    fi
-
-    if ! command -v ipptool >/dev/null 2>&1; then
-        echo "ERROR: ipptool command not found in PATH." >&2
-        return 1
-    fi
-
-    local test_file="${SCRIPT_DIR}/sync_probe.test"
-    if [[ ! -f "$test_file" ]]; then
-        echo "ERROR: IPP sync probe test file '${test_file}' not found." >&2
-        return 1
-    fi
-
-    local probe_out probe_rc=0
-    probe_out=$(ipptool -tv -f "$sample_pdf" "ipp://${host}:${port}/ipp/print" "$test_file" 2>&1) || probe_rc=$?
-    if [[ $probe_rc -ne 0 ]]; then
-        echo "ERROR: IPP state synchronization probe failed (exit code ${probe_rc}):" >&2
-        echo "$probe_out" >&2
-        return 1
-    fi
-
-    # Requirement 5: Verify actual IPP attributes after injection
-    verify_ipp_attributes "$host" "$port" "$expected_scenario"
+urllib.request.urlopen(base + "?" + urllib.parse.urlencode(params), timeout=3).read()
+PY
 }
 
-get_fault_state_field() {
-    local field="$1"
-    local default="${2:-}"
-    if [[ ! -f "$EMU_FAULT_STATE_FILE" ]]; then
-        echo "$default"
-        return 0
+wait_for_ipp_reasons() {
+    local expected_mode="$1" # healthy | paper-empty | active-reason:<kw>
+    local host="${2:-$EMU_HOST}"
+    local port="${3:-$EMU_PORT}"
+    local info="" cur_state="" cur_reasons=""
+    for _ in {1..25}; do
+        if info=$(query_ipp_live_state "$host" "$port"); then
+            IFS='|' read -r cur_state cur_reasons _ <<< "$info"
+            case "$expected_mode" in
+                healthy)
+                    if [[ "$cur_reasons" == "none" ]] && [[ "$cur_state" == "idle" || "$cur_state" == "3" || "$cur_state" == "processing" || "$cur_state" == "4" ]]; then
+                        return 0
+                    fi
+                    ;;
+                paper-empty)
+                    if [[ "$cur_reasons" =~ media-empty ]]; then
+                        return 0
+                    fi
+                    ;;
+                active-reason:*)
+                    local kw="${expected_mode#active-reason:}"
+                    if [[ "$cur_reasons" =~ $kw ]]; then
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+        sleep 0.1
+    done
+    echo "ERROR: Live IPP observation mismatch for '${expected_mode}' (observed state='${cur_state:-unreachable}', reasons='${cur_reasons:-unknown}')." >&2
+    return 1
+}
+
+is_active_processor_job() {
+    if [[ -n "${EMU_JOB_ACTIVE_FILE:-}" ]] && [[ -f "$EMU_JOB_ACTIVE_FILE" ]]; then
+        local marker_state marker_pid
+        marker_state=$(sed -n 's/^STATE=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
+        marker_pid=$(sed -n 's/^PID=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
+        if [[ "$marker_state" == "processing" ]] && [[ -n "$marker_pid" ]] && kill -0 "$marker_pid" 2>/dev/null; then
+            local pid_cmdline pid_comm
+            pid_cmdline=$(tr '\0' ' ' < "/proc/${marker_pid}/cmdline" 2>/dev/null || true)
+            pid_comm=$(cat "/proc/${marker_pid}/comm" 2>/dev/null || ps -p "$marker_pid" -o comm= 2>/dev/null || true)
+            if [[ "$pid_cmdline" =~ processor\.sh ]] || [[ "$pid_comm" =~ processor ]]; then
+                return 0
+            fi
+        fi
     fi
-    python3 -c "import json, sys; data = json.load(open(sys.argv[1])); v = data.get(sys.argv[2], sys.argv[3]); print(json.dumps(v) if isinstance(v, (list, dict)) else v)" "$EMU_FAULT_STATE_FILE" "$field" "$default" 2>/dev/null || echo "$default"
+    return 1
 }
 
-write_fault_state() {
-    local scenario="$1"
-    local target="$2"
-    local ipp_scen="$3"
-    local snmp_scen="$4"
-    local ipp_reasons="$5"
-    local ipp_offline="$6"
-    local snmp_offline="$7"
-    local hold_job="$8"
+read_fault_control_state() {
+    python3 - "$EMU_FAULT_STATE_FILE" << 'PY'
+import json, os, sys
 
-    local ts
-    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+path = sys.argv[1]
+if not os.path.isfile(path):
+    sys.exit(2)
 
-    cat > "$EMU_FAULT_STATE_FILE" << EOF
-{
-  "scenario": "${scenario}",
-  "target": "${target}",
-  "ipp_scenario": "${ipp_scen}",
-  "snmp_scenario": "${snmp_scen}",
-  "ipp_reasons": ${ipp_reasons},
-  "ipp_offline": ${ipp_offline},
-  "snmp_offline": ${snmp_offline},
-  "hold_job": ${hold_job},
-  "updated_at": "${ts}"
+valid_scenarios = {"healthy", "printing", "paper-empty", "paper-jam", "cover-open", "stopped", "offline", "recovery", "clear"}
+valid_targets = {"both", "ipp", "snmp"}
+
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    scen = data["scenario"]
+    tgt = data["target"]
+    ipp_scen = data["ipp_scenario"]
+    snmp_scen = data["snmp_scenario"]
+    reasons = data["ipp_reasons"]
+    ipp_off = data["ipp_offline"]
+    updated = data["updated_at"]
+    if scen not in valid_scenarios or tgt not in valid_targets:
+        sys.exit(1)
+    if ipp_scen not in valid_scenarios or snmp_scen not in valid_scenarios:
+        sys.exit(1)
+    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
+        sys.exit(1)
+    if not isinstance(ipp_off, bool) or not isinstance(updated, str) or not updated:
+        sys.exit(1)
+    print(f"{scen}|{tgt}|{ipp_scen}|{snmp_scen}|{json.dumps(reasons)}|{str(ipp_off).lower()}|{updated}")
+except Exception:
+    sys.exit(1)
+PY
 }
-EOF
+
+write_fault_control_state() {
+    local scenario="$1" target="$2" ipp_scen="$3" snmp_scen="$4" ipp_reasons="$5" ipp_offline="$6"
+    python3 - "$EMU_FAULT_STATE_FILE" "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline" << 'PY'
+import fcntl, json, os, sys, tempfile
+from datetime import datetime, timezone
+
+path, scen, tgt, ipp_scen, snmp_scen, reasons_raw, ipp_off_raw = sys.argv[1:8]
+reasons = json.loads(reasons_raw)
+if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
+    raise ValueError("invalid ipp_reasons")
+ipp_off = ipp_off_raw.lower() == "true"
+
+parent = os.path.dirname(os.path.abspath(path))
+os.makedirs(parent, exist_ok=True)
+lock_path = path + ".lock"
+payload = {
+    "scenario": scen,
+    "target": tgt,
+    "ipp_scenario": ipp_scen,
+    "snmp_scenario": snmp_scen,
+    "ipp_reasons": reasons,
+    "ipp_offline": ipp_off,
+    "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+
+with open(lock_path, "w", encoding="utf-8") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    fd, tmp = tempfile.mkstemp(prefix=".fault_state_", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            json.dump(payload, tf, indent=2)
+            tf.write("\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+PY
 }
 
 cmd_fault_set() {
@@ -1647,46 +1662,19 @@ cmd_fault_set() {
     local opt_counter=""
     local opt_toner=""
     local opt_drum=""
-    local opt_speed=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --target)
-                target="$2"
-                shift 2
-                ;;
-            --ipp)
-                opt_ipp="$2"
-                shift 2
-                ;;
-            --snmp)
-                opt_snmp="$2"
-                shift 2
-                ;;
-            --counter)
-                opt_counter="$2"
-                shift 2
-                ;;
-            --toner)
-                opt_toner="$2"
-                shift 2
-                ;;
-            --drum)
-                opt_drum="$2"
-                shift 2
-                ;;
-            --speed)
-                opt_speed="$2"
-                shift 2
-                ;;
-            --fault-state)
-                EMU_FAULT_STATE_FILE="$2"
-                shift 2
-                ;;
+            --target) target="$2"; shift 2 ;;
+            --ipp) opt_ipp="$2"; shift 2 ;;
+            --snmp) opt_snmp="$2"; shift 2 ;;
+            --counter) opt_counter="$2"; shift 2 ;;
+            --toner) opt_toner="$2"; shift 2 ;;
+            --drum) opt_drum="$2"; shift 2 ;;
+            --fault-state) EMU_FAULT_STATE_FILE="$2"; shift 2 ;;
             *)
                 if [[ -z "$scenario" ]]; then
-                    scenario="$1"
-                    shift
+                    scenario="$1"; shift
                 else
                     echo "Unexpected argument for fault set: $1" >&2
                     return 1
@@ -1703,30 +1691,26 @@ cmd_fault_set() {
 
     if [[ -n "$scenario" ]]; then
         case "$scenario" in
-            healthy|printing|paper-empty|paper-jam|cover-open|stopped|offline|recovery|clear)
-                ;;
+            healthy|printing|paper-empty|paper-jam|cover-open|stopped|offline|recovery|clear) ;;
             *)
                 echo "ERROR: Unknown fault scenario '${scenario}'." >&2
                 echo "Valid scenarios: healthy, printing, paper-empty, paper-jam, cover-open, stopped, offline, recovery, clear" >&2
                 return 1
                 ;;
         esac
-    else
-        scenario=$(get_fault_state_field "scenario" "healthy")
     fi
 
     case "$target" in
-        both|ipp|snmp)
-            ;;
+        both|ipp|snmp) ;;
         *)
             echo "ERROR: Invalid target '${target}'. Must be 'both', 'ipp', or 'snmp'." >&2
             return 1
             ;;
     esac
 
-    # Authoritative running profile resolution and mismatch guard (before any state/SNMP/CUPS mutations)
-    local active_ipp_profile="$EFFECTIVE_IPP_PROFILE"
+    # Authoritative running profile checks before any mutations
     if is_running; then
+        local active_ipp_profile
         if ! active_ipp_profile=$(resolve_running_ipp_profile); then
             return 1
         fi
@@ -1748,260 +1732,158 @@ cmd_fault_set() {
         fi
     fi
 
-    # Reject unsupported IPP dynamic fault operations under hp-1020w before mutating any state or queues
-    if [[ "$active_ipp_profile" == "hp-1020w" ]]; then
-        if [[ "$target" == "both" || "$target" == "ipp" || -n "$opt_ipp" ]]; then
-            echo "ERROR: Dynamic IPP fault injection is not supported when running/configured IPP profile is 'hp-1020w'." >&2
-            echo "The HP native IPP profile (ippeveprinter -a) does not support generic dynamic IPP fault mutations." >&2
-            echo "Use '--target snmp' to inject SNMP faults without mutating IPP." >&2
+    # Read prior control state (strict validation if file exists)
+    local prev_scen="healthy" prev_ipp="healthy" prev_snmp="healthy" prev_ipp_reasons="[]" prev_ipp_off="false"
+    if [[ -f "$EMU_FAULT_STATE_FILE" ]]; then
+        local parsed_state
+        if ! parsed_state=$(read_fault_control_state); then
+            echo "ERROR: Existing fault control state '${EMU_FAULT_STATE_FILE}' is corrupt or invalid." >&2
             return 1
         fi
+        IFS='|' read -r prev_scen _ prev_ipp prev_snmp prev_ipp_reasons prev_ipp_off _ <<< "$parsed_state"
     fi
 
-    local prev_ipp
-    prev_ipp=$(get_fault_state_field "ipp_scenario" "healthy")
-    local prev_ipp_reasons
-    prev_ipp_reasons=$(get_fault_state_field "ipp_reasons" "[]")
-    local prev_snmp
-    prev_snmp=$(get_fault_state_field "snmp_scenario" "healthy")
+    if [[ -z "$scenario" ]]; then
+        scenario="$prev_scen"
+    fi
 
     local ipp_scen="$prev_ipp"
     local snmp_scen="$prev_snmp"
-
     if [[ -n "$opt_ipp" ]]; then
         ipp_scen="$opt_ipp"
     elif [[ "$target" == "both" || "$target" == "ipp" ]]; then
         ipp_scen="$scenario"
     fi
-
     if [[ -n "$opt_snmp" ]]; then
         snmp_scen="$opt_snmp"
     elif [[ "$target" == "both" || "$target" == "snmp" ]]; then
         snmp_scen="$scenario"
     fi
 
-    local ipp_reasons='[]'
-    local ipp_offline=false
-    local snmp_offline=false
-    local hold_job=false
-
-    # IPP state configuration
+    local ipp_reasons='[]' ipp_offline=false
     case "$ipp_scen" in
-        healthy|recovery|clear)
-            ipp_scen="healthy"
-            ipp_reasons='[]'
-            ipp_offline=false
-            hold_job=false
-            ;;
-        printing)
-            ipp_reasons='[]'
-            ipp_offline=false
-            hold_job=true
-            ;;
-        paper-empty)
-            ipp_reasons='["media-empty"]'
-            ipp_offline=false
-            hold_job=false
-            ;;
-        paper-jam)
-            ipp_reasons='["media-jam"]'
-            ipp_offline=false
-            hold_job=false
-            ;;
-        cover-open)
-            ipp_reasons='["cover-open"]'
-            ipp_offline=false
-            hold_job=false
-            ;;
-        stopped)
-            ipp_reasons='["paused"]'
-            ipp_offline=false
-            hold_job=false
-            ;;
-        offline)
-            ipp_offline=true
-            hold_job=false
-            ipp_scen="$prev_ipp"
-            ipp_reasons="$prev_ipp_reasons"
-            ;;
+        healthy|recovery|clear) ipp_scen="healthy"; ipp_reasons='[]'; ipp_offline=false ;;
+        printing)               ipp_reasons='[]'; ipp_offline=false ;;
+        paper-empty)            ipp_reasons='["media-empty"]'; ipp_offline=false ;;
+        paper-jam)              ipp_reasons='["media-jam"]'; ipp_offline=false ;;
+        cover-open)             ipp_reasons='["cover-open"]'; ipp_offline=false ;;
+        stopped)                ipp_reasons='["paused"]'; ipp_offline=false ;;
+        offline)                ipp_offline=true; ipp_scen="$prev_ipp"; ipp_reasons="$prev_ipp_reasons" ;;
         *)
             echo "ERROR: Unknown IPP scenario '${ipp_scen}'." >&2
             return 1
             ;;
     esac
 
-    # SNMP state configuration
     local snmp_args=()
     case "$snmp_scen" in
-        healthy|recovery|clear)
-            snmp_scen="healthy"
-            snmp_offline=false
-            snmp_args=(-status idle -clear-all-errors -cover-status 4 -offline false)
-            ;;
-        printing)
-            snmp_offline=false
-            snmp_args=(-status printing -clear-all-errors -cover-status 4 -offline false)
-            ;;
-        paper-empty)
-            snmp_offline=false
-            snmp_args=(-status other -clear-all-errors -set-error no_paper -cover-status 4 -offline false)
-            ;;
-        paper-jam)
-            snmp_offline=false
-            snmp_args=(-status other -clear-all-errors -set-error paper_jam -cover-status 4 -offline false)
-            ;;
-        cover-open)
-            snmp_offline=false
-            snmp_args=(-status other -clear-all-errors -set-error cover_open -cover-status 3 -offline false)
-            ;;
-        stopped)
-            snmp_offline=false
-            snmp_args=(-status other -offline false)
-            ;;
-        offline)
-            snmp_offline=true
-            snmp_args=(-offline true)
-            ;;
+        healthy|recovery|clear) snmp_scen="healthy"; snmp_args=(-status idle -clear-all-errors -cover-status 4 -offline false) ;;
+        printing)               snmp_args=(-status printing -clear-all-errors -cover-status 4 -offline false) ;;
+        paper-empty)            snmp_args=(-status other -clear-all-errors -set-error no_paper -cover-status 4 -offline false) ;;
+        paper-jam)              snmp_args=(-status other -clear-all-errors -set-error paper_jam -cover-status 4 -offline false) ;;
+        cover-open)             snmp_args=(-status other -clear-all-errors -set-error cover_open -cover-status 3 -offline false) ;;
+        stopped)                snmp_args=(-status other -offline false) ;;
+        offline)                snmp_args=(-offline true) ;;
         *)
             echo "ERROR: Unknown SNMP scenario '${snmp_scen}'." >&2
             return 1
             ;;
     esac
 
-    # Apply IPP subsystem mutations
+    local active_in_processor=false
+    if is_active_processor_job; then
+        active_in_processor=true
+    fi
+
+    local has_owned_cups=false
+    if [[ -n "$EMU_CUPS_QUEUE" ]] && lpstat -p "$EMU_CUPS_QUEUE" >/dev/null 2>&1; then
+        if verify_cups_queue_ownership "$EMU_CUPS_QUEUE" >/dev/null 2>&1; then
+            has_owned_cups=true
+        fi
+    fi
+
+    # Enforce native IPP capability boundary BEFORE any state/SNMP/CUPS mutation
+    if [[ "$target" == "both" || "$target" == "ipp" || -n "$opt_ipp" ]]; then
+        if [[ "$ipp_offline" != "true" ]] && [[ "$ipp_scen" == "paper-jam" || "$ipp_scen" == "cover-open" || "$ipp_scen" == "printing" ]]; then
+            if [[ "$active_in_processor" != "true" ]]; then
+                echo "ERROR: IPP scenario '${ipp_scen}' is unsupported in idle context (no active genuine job in processor.sh)." >&2
+                echo "Native ippeveprinter cannot represent '${ipp_scen}' without an active job or artificial print job." >&2
+                echo "Use '--target snmp' for SNMP-only simulation, or inject during an active genuine job." >&2
+                return 1
+            fi
+        fi
+        if [[ "$ipp_offline" != "true" ]] && [[ "$ipp_scen" == "stopped" ]] && [[ "$active_in_processor" != "true" ]] && [[ "$has_owned_cups" != "true" ]]; then
+            echo "ERROR: IPP scenario 'stopped' is unsupported in idle standalone IPP without an owned CUPS queue." >&2
+            echo "Standalone ippeveprinter cannot enter native state 5 (stopped) when idle; use '--target snmp' or set up an owned CUPS queue." >&2
+            return 1
+        fi
+    fi
+
+    # Apply IPP subsystem mutations (no artificial print jobs, no engine restarts)
     if [[ "$target" == "both" || "$target" == "ipp" ]]; then
+        if ! is_running; then
+            echo "ERROR: IPP emulator is not running. Cannot apply IPP fault '${ipp_scen}'." >&2
+            return 1
+        fi
+        local pid
+        pid=$(get_pid)
+
+        write_fault_control_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline"
+
         if [[ "$ipp_offline" == "true" ]]; then
-            # Freeze IPP process via SIGSTOP to simulate network/host communication loss
-            write_fault_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline" "$snmp_offline" "$hold_job"
-            if is_running; then
-                local pid
-                pid=$(get_pid)
-                if [[ -n "$pid" ]] && ! is_process_paused "$pid"; then
-                    kill -STOP "$pid" 2>/dev/null || true
-                    echo "$pid" > "$EMU_IPP_PAUSED_FILE"
-                fi
+            if ! is_process_paused "$pid"; then
+                kill -STOP "$pid" 2>/dev/null || true
+                echo "$pid" > "$EMU_IPP_PAUSED_FILE"
             fi
         else
-            # Unpause if process was previously paused (offline recovery)
-            if is_running; then
-                local pid
-                pid=$(get_pid)
-                if [[ -n "$pid" ]] && (is_process_paused "$pid" || [[ -f "$EMU_IPP_PAUSED_FILE" ]]); then
-                    kill -CONT "$pid" 2>/dev/null || true
-                    rm -f "$EMU_IPP_PAUSED_FILE"
-                fi
+            if is_process_paused "$pid" || [[ -f "$EMU_IPP_PAUSED_FILE" ]]; then
+                kill -CONT "$pid" 2>/dev/null || true
+                rm -f "$EMU_IPP_PAUSED_FILE"
             fi
 
-            # If media-empty was active and we are transitioning away, ippeveprinter's in-memory
-            # media-empty wait loop must be cleared via a fast restart (< 0.1s).
-            local need_restart=false
-            if [[ "$ipp_scen" != "paper-empty" ]]; then
-                if [[ "$prev_ipp" == "paper-empty" || "$prev_ipp_reasons" =~ media-empty ]]; then
-                    need_restart=true
-                elif is_running; then
-                    sleep 0.1
-                    local cur_attrs
-                    cur_attrs=$(timeout 1 ipptool -T 1 "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>/dev/null || true)
-                    if [[ "$cur_attrs" =~ media-empty || "$cur_attrs" =~ media-needed ]]; then
-                        need_restart=true
-                    fi
-                fi
-            fi
-
-            write_fault_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline" "$snmp_offline" "$hold_job"
-
-            local active_in_processor=false
-            if [[ -n "${EMU_JOB_ACTIVE_FILE:-}" ]] && [[ -f "$EMU_JOB_ACTIVE_FILE" ]]; then
-                local marker_state marker_pid marker_job
-                marker_state=$(sed -n 's/^STATE=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
-                marker_pid=$(sed -n 's/^PID=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
-                marker_job=$(sed -n 's/^JOB_NAME=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
-
-                # Strictly reject stale markers (STATE != processing) and dead PIDs (Requirement 9)
-                if [[ "$marker_state" == "processing" ]] && [[ -n "$marker_pid" ]] && kill -0 "$marker_pid" 2>/dev/null; then
-                    local pid_cmdline pid_comm
-                    pid_cmdline=$(tr '\0' ' ' < "/proc/${marker_pid}/cmdline" 2>/dev/null || true)
-                    pid_comm=$(cat "/proc/${marker_pid}/comm" 2>/dev/null || ps -p "$marker_pid" -o comm= 2>/dev/null || true)
-                    # Strictly reject unrelated shell processes or reused PIDs: cmdline must reference processor.sh
-                    if [[ "$pid_cmdline" =~ processor\.sh ]] || [[ "$pid_comm" =~ processor ]]; then
-                        active_in_processor=true
-                    fi
-                fi
-            fi
-
-            if [[ "$need_restart" == "true" ]] && is_running; then
-                if ! cmd_stop; then
-                    echo "ERROR: Failed to stop IPP emulator during paper-empty recovery." >&2
+            if [[ "$ipp_scen" == "paper-empty" ]]; then
+                if ! set_ipp_media_level "empty" "$EMU_HOST" "$EMU_PORT" || ! wait_for_ipp_reasons "paper-empty" "$EMU_HOST" "$EMU_PORT"; then
+                    echo "ERROR: Native IPP media depletion failed or was not observed." >&2
                     return 1
-                fi
-                if ! cmd_start; then
-                    echo "ERROR: Failed to restart IPP emulator during paper-empty recovery." >&2
-                    return 1
-                fi
-            elif [[ "$active_in_processor" == "true" ]]; then
-                # An active print job is currently running in processor.sh.
-                # Writing fault state triggers processor.sh to emit filter protocol STATE messages directly.
-                # Submitting an external sync probe would fail with server-error-busy because ippeveprinter is busy.
-                # Verify live IPP attributes updated by active processor.
-                verify_ipp_attributes "$EMU_HOST" "$EMU_PORT" "$ipp_scen"
-            else
-                # Synchronize state attributes via ippeveprinter filter protocol
-                if ! sync_ipp_state "$EMU_HOST" "$EMU_PORT" "$ipp_scen"; then
-                    echo "ERROR: Failed to synchronize IPP fault state." >&2
-                    return 1
-                fi
-            fi
-
-            # Requirement 7: Never report successful recovery if the endpoint remains unavailable or retains the fault
-            if [[ "$scenario" == "recovery" || "$scenario" == "healthy" ]]; then
-                if ! verify_ipp_attributes "$EMU_HOST" "$EMU_PORT" "healthy"; then
-                    echo "ERROR: Recovery verification failed. IPP endpoint is unavailable or retains faults." >&2
-                    return 1
-                fi
-            fi
-
-            # Requirement 8 & 9: Before cupsdisable or cupsenable, verify queue ownership using metadata,
-            # queue name and actual device URI. Refuse to modify any queue whose ownership cannot be verified.
-            if [[ "$ipp_scen" == "stopped" ]]; then
-                if command -v cupsdisable >/dev/null 2>&1 && [[ -n "$EMU_CUPS_QUEUE" ]] && lpstat -p "$EMU_CUPS_QUEUE" >/dev/null 2>&1; then
-                    if verify_cups_queue_ownership "$EMU_CUPS_QUEUE"; then
-                        cupsdisable "$EMU_CUPS_QUEUE" 2>/dev/null || true
-                    else
-                        echo "Warning: Refusing to disable unverified CUPS queue '${EMU_CUPS_QUEUE}'." >&2
-                    fi
                 fi
             elif [[ "$ipp_scen" == "healthy" ]]; then
-                if command -v cupsenable >/dev/null 2>&1 && [[ -n "$EMU_CUPS_QUEUE" ]] && lpstat -p "$EMU_CUPS_QUEUE" >/dev/null 2>&1; then
-                    if verify_cups_queue_ownership "$EMU_CUPS_QUEUE"; then
-                        cupsenable "$EMU_CUPS_QUEUE" 2>/dev/null || true
-                    else
-                        echo "Warning: Refusing to enable unverified CUPS queue '${EMU_CUPS_QUEUE}'." >&2
+                if [[ "$active_in_processor" != "true" ]]; then
+                    set_ipp_media_level "full" "$EMU_HOST" "$EMU_PORT" || {
+                        echo "ERROR: Failed to replenish native IPP media via /media." >&2
+                        return 1
+                    }
+                fi
+                if [[ "$has_owned_cups" == "true" ]]; then
+                    cupsenable "$EMU_CUPS_QUEUE" 2>/dev/null || true
+                fi
+                if [[ "$active_in_processor" != "true" ]]; then
+                    if ! wait_for_ipp_reasons "healthy" "$EMU_HOST" "$EMU_PORT"; then
+                        echo "ERROR: Native IPP recovery incomplete without engine restart (unrecoverable active-job reason remains in ippeveprinter)." >&2
+                        return 1
                     fi
                 fi
+            elif [[ "$active_in_processor" == "true" ]]; then
+                case "$ipp_scen" in
+                    paper-jam)  wait_for_ipp_reasons "active-reason:media-jam" "$EMU_HOST" "$EMU_PORT" || return 1 ;;
+                    cover-open) wait_for_ipp_reasons "active-reason:cover-open" "$EMU_HOST" "$EMU_PORT" || return 1 ;;
+                    stopped)    wait_for_ipp_reasons "active-reason:paused" "$EMU_HOST" "$EMU_PORT" || return 1 ;;
+                esac
+            fi
+
+            if [[ "$ipp_scen" == "stopped" ]] && [[ "$has_owned_cups" == "true" ]]; then
+                cupsdisable "$EMU_CUPS_QUEUE" 2>/dev/null || true
             fi
         fi
     else
-        # Only SNMP targeted: preserve existing IPP state in fault_state.json
-        local cur_ipp_reasons
-        cur_ipp_reasons=$(get_fault_state_field "ipp_reasons" "[]")
-        local cur_ipp_off
-        cur_ipp_off=$(get_fault_state_field "ipp_offline" "false")
-        local cur_hold
-        cur_hold=$(get_fault_state_field "hold_job" "false")
-        write_fault_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$cur_ipp_reasons" "$cur_ipp_off" "$snmp_offline" "$cur_hold"
+        write_fault_control_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$prev_ipp_reasons" "$prev_ipp_off"
     fi
 
     # Apply SNMP subsystem mutations
     if [[ "$target" == "both" || "$target" == "snmp" ]]; then
-        if [[ -n "$opt_counter" ]]; then
-            snmp_args+=(-counter "$opt_counter")
-        fi
-        if [[ -n "$opt_toner" ]]; then
-            snmp_args+=(-toner-level "$opt_toner" -toner-max 100)
-        fi
-        if [[ -n "$opt_drum" ]]; then
-            snmp_args+=(-drum-level "$opt_drum" -drum-max 100)
-        fi
+        if [[ -n "$opt_counter" ]]; then snmp_args+=(-counter "$opt_counter"); fi
+        if [[ -n "$opt_toner" ]]; then snmp_args+=(-toner-level "$opt_toner" -toner-max 100); fi
+        if [[ -n "$opt_drum" ]]; then snmp_args+=(-drum-level "$opt_drum" -drum-max 100); fi
+
         if ! cmd_snmp_set "${snmp_args[@]}"; then
             echo "ERROR: Failed to update SNMP emulator state." >&2
             return 1
@@ -2020,8 +1902,8 @@ cmd_fault_set() {
     echo "Coordinated Fault Injected:"
     echo "  Scenario:      ${scenario}"
     echo "  Target:        ${target}"
-    echo "  IPP State:     ${ipp_scen} (reasons: ${ipp_reasons}, offline: ${ipp_offline})"
-    echo "  SNMP State:    ${snmp_scen} (offline: ${snmp_offline})"
+    echo "  IPP Intent:    ${ipp_scen} (reasons: ${ipp_reasons}, offline: ${ipp_offline})"
+    echo "  SNMP Intent:   ${snmp_scen}"
     return 0
 }
 
@@ -2034,15 +1916,17 @@ cmd_fault_status() {
     echo "  XeroxGo Coordinated Fault Controller Status"
     echo "============================================================"
 
-    local scen target ipp_scen snmp_scen ipp_reasons ipp_off snmp_off updated_at
-    scen=$(get_fault_state_field "scenario" "healthy")
-    target=$(get_fault_state_field "target" "both")
-    ipp_scen=$(get_fault_state_field "ipp_scenario" "healthy")
-    snmp_scen=$(get_fault_state_field "snmp_scenario" "healthy")
-    ipp_reasons=$(get_fault_state_field "ipp_reasons" "[]")
-    ipp_off=$(get_fault_state_field "ipp_offline" "false")
-    snmp_off=$(get_fault_state_field "snmp_offline" "false")
-    updated_at=$(get_fault_state_field "updated_at" "unknown")
+    local scen="UNKNOWN" target="unknown" ipp_scen="unknown" snmp_scen="unknown" ipp_reasons="[]" ipp_off="unknown" updated_at="unknown"
+    local control_state_status="VALID"
+    if [[ ! -f "$EMU_FAULT_STATE_FILE" ]]; then
+        control_state_status="MISSING"
+        scen="MISSING"
+    elif ! parsed_ctrl=$(read_fault_control_state); then
+        control_state_status="CORRUPT"
+        scen="CORRUPT"
+    else
+        IFS='|' read -r scen target ipp_scen snmp_scen ipp_reasons ipp_off updated_at <<< "$parsed_ctrl"
+    fi
 
     local status_ipp_profile="$EFFECTIVE_IPP_PROFILE"
     if is_running; then
@@ -2053,12 +1937,12 @@ cmd_fault_status() {
     local status_snmp_profile
     status_snmp_profile=$(get_canonical_snmp_profile 2>/dev/null || echo "$EFFECTIVE_SNMP_PROFILE")
 
-    echo "Configured Fault Scenario: ${scen}"
+    echo "Configured Fault Intent (${control_state_status}): ${scen}"
     echo "  IPP Profile:  ${status_ipp_profile}"
     echo "  SNMP Profile: ${status_snmp_profile}"
     echo "  Target:       ${target}"
-    echo "  IPP Target:   ${ipp_scen} (reasons: ${ipp_reasons}, offline: ${ipp_off})"
-    echo "  SNMP Target:  ${snmp_scen} (offline: ${snmp_off})"
+    echo "  IPP Intent:   ${ipp_scen} (reasons: ${ipp_reasons}, offline: ${ipp_off})"
+    echo "  SNMP Intent:  ${snmp_scen}"
     echo "  Updated At:   ${updated_at}"
     echo ""
 
@@ -2148,6 +2032,8 @@ cmd_fault_status() {
     echo "--- Coordinated Telemetry Analysis ---"
     if [[ "$snmp_comm" == "ERROR" || "$snmp_comm" == "UNKNOWN" ]]; then
         echo "  Status: [ERROR] SNMP state inspection failed or unavailable (fail-closed; comm=${snmp_comm})."
+    elif [[ "$control_state_status" == "CORRUPT" ]]; then
+        echo "  Status: [ERROR] Fault control state is corrupt (fail-closed; refusing to confirm healthy)."
     elif [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "OFFLINE" ]]; then
         echo "  Status: [AGREEMENT] Both IPP and SNMP are OFFLINE (IPP TCP unresponsive, SNMP UDP dropped)."
     elif [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "ONLINE" ]]; then
@@ -2168,8 +2054,10 @@ cmd_fault_status() {
         if echo "$snmp_flags" | grep -qiE "door|cover"; then snmp_cover=true; fi
         if echo "$snmp_flags" | grep -qiE "nopaper|no_paper|empty"; then snmp_empty=true; fi
 
-        if [[ "$scen" == "printing" || "$snmp_status_val" == "4" ]]; then
+        if [[ "$live_ipp_state" == "processing" || "$live_ipp_state" == "4" ]] && [[ "$snmp_status_val" == "4" ]]; then
             echo "  Status: [AGREEMENT] Both IPP and SNMP report PRINTING."
+        elif [[ "$snmp_status_val" == "4" && "$live_ipp_state" != "processing" && "$live_ipp_state" != "4" ]]; then
+            echo "  Status: [CONTRADICTION] SNMP reports PRINTING (4), but IPP state is '${live_ipp_state:-unknown}'."
         elif [[ "$ipp_jam" == "true" && "$snmp_jam" == "true" ]]; then
             echo "  Status: [AGREEMENT] Both IPP and SNMP report PAPER-JAM."
         elif [[ "$ipp_cover" == "true" && "$snmp_cover" == "true" ]]; then
@@ -2190,6 +2078,8 @@ cmd_fault_status() {
             echo "  Status: [CONTRADICTION] SNMP reports paper-empty, but IPP reports healthy (${live_ipp_reasons})."
         elif [[ "$ipp_paused_r" == "true" ]]; then
             echo "  Status: [IPP-STOPPED] IPP reports paused reason (state: ${live_ipp_state})."
+        elif [[ "$control_state_status" == "MISSING" ]]; then
+            echo "  Status: [UNINITIALIZED-CONTROL] Live IPP and SNMP report clear telemetry, but fault control state is missing (unconfirmed)."
         else
             echo "  Status: [AGREEMENT] Both IPP and SNMP report HEALTHY / IDLE."
         fi

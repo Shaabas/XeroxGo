@@ -185,7 +185,16 @@ command -v snmpget >/dev/null 2>&1 || { echo "ERROR: snmpget not found" >&2; exi
 
 # Helper to query IPP attributes
 query_ipp_reasons() {
-    ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>/dev/null | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' || echo "ERROR"
+    local r=""
+    for _ in {1..5}; do
+        r=$(ipptool -T 2 -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>/dev/null | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' | head -n 1 || true)
+        if [[ -n "$r" ]]; then
+            echo "$r"
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "ERROR"
 }
 
 query_ipp_state() {
@@ -205,12 +214,84 @@ query_snmp_counter() {
     snmpget -v2c -c "$TEST_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.43.10.2.1.4.1.1 2>/dev/null || echo "TIMEOUT"
 }
 
+count_native_ipp_jobs() {
+    local get_jobs_test="${TEST_DIR}/get_jobs_count.test"
+    cat > "$get_jobs_test" << 'EOF'
+{
+    NAME "Get-Jobs count"
+    OPERATION Get-Jobs
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR name requesting-user-name $user
+    ATTR keyword which-jobs all
+    STATUS successful-ok
+}
+EOF
+    ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" "$get_jobs_test" 2>/dev/null | grep -c 'job-id (integer) =' || true
+}
+
+start_gated_genuine_job() {
+    local gate_file="$1"
+    local release_file="$2"
+    local active_file="$3"
+    rm -f "$release_file" "$active_file"
+    touch "$gate_file"
+    local pj_test="${TEST_DIR}/genuine_print_job.test"
+    cat > "$pj_test" << 'EOF'
+{
+    NAME "Genuine gated Print-Job"
+    OPERATION Print-Job
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR name requesting-user-name $user
+    ATTR name job-name "E2AGenuineFaultJob"
+    ATTR mimeMediaType document-format application/pdf
+    FILE $filename
+    STATUS successful-ok
+}
+EOF
+    ipptool -f "${SCRIPT_DIR}/testdata/sample.pdf" "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" "$pj_test" >/dev/null 2>&1 &
+    GATED_JOB_CLIENT_PID=$!
+    for _ in $(seq 1 50); do
+        if [[ -f "$active_file" ]] && grep -q '^STATE=processing$' "$active_file" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+release_gated_genuine_job() {
+    local gate_file="$1"
+    local release_file="$2"
+    touch "$release_file"
+    if [[ -n "${GATED_JOB_CLIENT_PID:-}" ]]; then
+        wait "$GATED_JOB_CLIENT_PID" 2>/dev/null || true
+        unset GATED_JOB_CLIENT_PID
+    fi
+    rm -f "$gate_file" "$release_file"
+}
+
+export EMU_JOB_ACTIVE_FILE="${TEST_DIR}/job_active.state"
+export EMU_JOB_GATE_FILE="${TEST_DIR}/job_gate.flag"
+export EMU_JOB_RELEASE_FILE="${TEST_DIR}/job_gate.release"
+export EMU_GATE_TIMEOUT_TENTHS=100
+
 # -------------------------------------------------------------
 echo "--- Test 1: Start IPP and SNMP emulators and verify initial healthy agreement ---"
 "$EMULATOR" start
 "$EMULATOR" start-snmp
+"$FAULT_CLI" clear >/dev/null
+
+INITIAL_IPP_PID=$(cat "$TEST_IPP_PID")
+INITIAL_JOB_COUNT=$(count_native_ipp_jobs)
 
 assert_test "Test 1: Initial IPP and SNMP startup" '[[ -f "$TEST_IPP_PID" ]] && [[ -f "$TEST_SNMP_PID" ]]'
+assert_test "Test 1: Zero artificial jobs on startup + fault clear" '[[ "$INITIAL_JOB_COUNT" -eq 0 ]]'
 
 STATUS_OUT=$("$FAULT_CLI" status)
 echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP report HEALTHY" && t1_agree=true || t1_agree=false
@@ -218,111 +299,133 @@ assert_test "Test 1: Initial coordinated status reports HEALTHY agreement" '$t1_
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 2: Coordinated paper-jam scenario ---"
-"$FAULT_CLI" set paper-jam
-sleep 0.2
+echo "--- Test 2: Idle paper-jam rejected; active genuine-job paper-jam agreed ---"
+idle_jam_rc=0
+"$FAULT_CLI" set paper-jam >/dev/null 2>&1 || idle_jam_rc=$?
+snmp_err_after_rejected=$(query_snmp_error)
+assert_test "Test 2: Idle paper-jam rejected before mutation" '[[ $idle_jam_rc -ne 0 ]]'
+assert_test "Test 2: SNMP untouched on rejected idle paper-jam" '[[ "$snmp_err_after_rejected" =~ "00 00" ]]'
 
-ipp_reasons=$(query_ipp_reasons)
-snmp_err=$(query_snmp_error)
-snmp_st=$(query_snmp_status)
+"$EMULATOR" stop >/dev/null 2>&1
+"$EMULATOR" start >/dev/null 2>&1
+INITIAL_IPP_PID=$(cat "$TEST_IPP_PID")
 
-echo "  Live IPP reasons: ${ipp_reasons}"
-echo "  Live SNMP status: ${snmp_st}"
-echo "  Live SNMP error:  ${snmp_err}"
+if start_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE" "$EMU_JOB_ACTIVE_FILE"; then
+    "$FAULT_CLI" set paper-jam
+    ipp_reasons=$(query_ipp_reasons)
+    snmp_err=$(query_snmp_error)
+    STATUS_OUT=$("$FAULT_CLI" status)
+    echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP report PAPER-JAM" && t2_agree=true || t2_agree=false
+    release_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE"
+else
+    t2_agree=false
+    ipp_reasons="none"
+    snmp_err=""
+fi
 
-STATUS_OUT=$("$FAULT_CLI" status)
-echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP report PAPER-JAM" && t2_agree=true || t2_agree=false
-
-assert_test "Test 2: IPP reports media-jam-report" '[[ "$ipp_reasons" =~ media-jam ]]'
-assert_test "Test 2: SNMP reports error byte 0 bit 5 (jammed 0x04)" '[[ "$snmp_err" =~ "04 00" || "$snmp_err" =~ "jam" ]]'
+assert_test "Test 2: Active genuine-job IPP reports media-jam" '[[ "$ipp_reasons" =~ media-jam ]]'
+assert_test "Test 2: SNMP reports jammed (0x04)" '[[ "$snmp_err" =~ "04 00" || "$snmp_err" =~ "jam" ]]'
 assert_test "Test 2: Coordinated status reports PAPER-JAM agreement" '$t2_agree'
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 3: Coordinated cover-open scenario ---"
-"$FAULT_CLI" set cover-open
-sleep 0.2
+echo "--- Test 3: Idle cover-open rejected; active genuine-job cover-open agreed ---"
+"$FAULT_CLI" set --target snmp healthy >/dev/null
+"$EMULATOR" stop >/dev/null 2>&1
+"$EMULATOR" start >/dev/null 2>&1
+"$FAULT_CLI" clear >/dev/null
 
-ipp_reasons=$(query_ipp_reasons)
-snmp_err=$(query_snmp_error)
+idle_cov_rc=0
+"$FAULT_CLI" set cover-open >/dev/null 2>&1 || idle_cov_rc=$?
+assert_test "Test 3: Idle cover-open rejected before mutation" '[[ $idle_cov_rc -ne 0 ]]'
 
-echo "  Live IPP reasons: ${ipp_reasons}"
-echo "  Live SNMP error:  ${snmp_err}"
+if start_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE" "$EMU_JOB_ACTIVE_FILE"; then
+    "$FAULT_CLI" set cover-open
+    ipp_reasons=$(query_ipp_reasons)
+    snmp_err=$(query_snmp_error)
+    STATUS_OUT=$("$FAULT_CLI" status)
+    echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP report COVER-OPEN" && t3_agree=true || t3_agree=false
+    release_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE"
+else
+    t3_agree=false
+    ipp_reasons="none"
+    snmp_err=""
+fi
 
-STATUS_OUT=$("$FAULT_CLI" status)
-echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP report COVER-OPEN" && t3_agree=true || t3_agree=false
-
-assert_test "Test 3: IPP reports cover-open-report" '[[ "$ipp_reasons" =~ cover-open ]]'
-assert_test "Test 3: SNMP reports doorOpen / cover error (0x08)" '[[ "$snmp_err" =~ "08 00" || "$snmp_err" =~ "doorOpen" ]]'
+assert_test "Test 3: Active genuine-job IPP reports cover-open" '[[ "$ipp_reasons" =~ cover-open ]]'
+assert_test "Test 3: SNMP reports doorOpen (0x08)" '[[ "$snmp_err" =~ "08 00" || "$snmp_err" =~ "doorOpen" ]]'
 assert_test "Test 3: Coordinated status reports COVER-OPEN agreement" '$t3_agree'
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 4: Coordinated paper-empty scenario ---"
-"$FAULT_CLI" set paper-empty
-sleep 0.2
+echo "--- Test 4: Idle paper-empty via /media & restart-free recovery ---"
+"$EMULATOR" stop >/dev/null 2>&1
+"$EMULATOR" start >/dev/null 2>&1
+"$FAULT_CLI" clear >/dev/null
+pid_before_empty=$(cat "$TEST_IPP_PID")
+jobs_before_empty=$(count_native_ipp_jobs)
 
+"$FAULT_CLI" set paper-empty
 ipp_reasons=$(query_ipp_reasons)
 snmp_err=$(query_snmp_error)
-
-echo "  Live IPP reasons: ${ipp_reasons}"
-echo "  Live SNMP error:  ${snmp_err}"
-
+jobs_during_empty=$(count_native_ipp_jobs)
 STATUS_OUT=$("$FAULT_CLI" status)
 echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP report PAPER-EMPTY" && t4_agree=true || t4_agree=false
 
-assert_test "Test 4: IPP reports media-empty-report" '[[ "$ipp_reasons" =~ media-empty ]]'
-assert_test "Test 4: SNMP reports noPaper error (0x40)" '[[ "$snmp_err" =~ "40 00" || "$snmp_err" =~ "noPaper" ]]'
+assert_test "Test 4: IPP reports media-empty-report via /media" '[[ "$ipp_reasons" =~ media-empty ]]'
+assert_test "Test 4: SNMP reports noPaper (0x40)" '[[ "$snmp_err" =~ "40 00" || "$snmp_err" =~ "noPaper" ]]'
 assert_test "Test 4: Coordinated status reports PAPER-EMPTY agreement" '$t4_agree'
+assert_test "Test 4: Zero artificial jobs created during paper-empty" '[[ "$jobs_during_empty" -eq "$jobs_before_empty" ]]'
+
+"$FAULT_CLI" set recovery
+pid_after_recovery=$(cat "$TEST_IPP_PID")
+ipp_rec_reasons=$(query_ipp_reasons)
+jobs_after_recovery=$(count_native_ipp_jobs)
+assert_test "Test 4: Recovery cleared media-empty without restarting IPP PID" '[[ "$pid_after_recovery" == "$pid_before_empty" ]] && [[ "$ipp_rec_reasons" == "none" ]]'
+assert_test "Test 4: Recovery created zero artificial print jobs" '[[ "$jobs_after_recovery" -eq "$jobs_before_empty" ]]'
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 5: Coordinated printing scenario ---"
-"$FAULT_CLI" set printing
-sleep 0.2
+echo "--- Test 5: Idle printing rejected; SNMP-only printing reports contradiction ---"
+idle_print_rc=0
+"$FAULT_CLI" set printing >/dev/null 2>&1 || idle_print_rc=$?
+assert_test "Test 5: Idle printing rejected before mutation" '[[ $idle_print_rc -ne 0 ]]'
 
+"$FAULT_CLI" set --target snmp printing
 snmp_st=$(query_snmp_status)
-echo "  Live SNMP status: ${snmp_st}"
-
-assert_test "Test 5: SNMP reports printing(4) status" '[[ "$snmp_st" =~ printing\(4\) || "$snmp_st" =~ "4" ]]'
-
-# -------------------------------------------------------------
-echo ""
-echo "--- Test 6: Coordinated stopped scenario ---"
-"$FAULT_CLI" set stopped
-sleep 0.2
-
-ipp_reasons=$(query_ipp_reasons)
-snmp_st=$(query_snmp_status)
-echo "  Live IPP reasons: ${ipp_reasons}"
-echo "  Live SNMP status: ${snmp_st}"
-
 STATUS_OUT=$("$FAULT_CLI" status)
-echo "$STATUS_OUT" | grep -q "Status: \[IPP-STOPPED\]" && t6_stop=true || t6_stop=false
-echo "$STATUS_OUT" | grep -q "Limitation note: Standalone ippeveprinter" && t6_note=true || t6_note=false
-
-assert_test "Test 6: IPP reports paused reason" '[[ "$ipp_reasons" =~ paused ]]'
-assert_test "Test 6: Standalone limitation note documented truthfully" '$t6_note'
+echo "$STATUS_OUT" | grep -q "Status: \[CONTRADICTION\] SNMP reports PRINTING" && t5_contra=true || t5_contra=false
+assert_test "Test 5: SNMP-only printing sets printing(4)" '[[ "$snmp_st" =~ printing\(4\) || "$snmp_st" =~ "4" ]]'
+assert_test "Test 5: fault status reports CONTRADICTION (does not infer agreement)" '$t5_contra'
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 7: Coordinated offline and recovery scenario ---"
+echo "--- Test 6: Idle stopped without owned CUPS queue rejected; SNMP-only stopped works ---"
+idle_stop_rc=0
+"$FAULT_CLI" set stopped >/dev/null 2>&1 || idle_stop_rc=$?
+assert_test "Test 6: Idle stopped without owned CUPS queue rejected" '[[ $idle_stop_rc -ne 0 ]]'
+
+"$FAULT_CLI" set --target snmp stopped
+snmp_st=$(query_snmp_status)
+assert_test "Test 6: SNMP-only stopped sets other(1)" '[[ "$snmp_st" =~ other\(1\) || "$snmp_st" =~ "1" ]]'
+
+# -------------------------------------------------------------
+echo ""
+echo "--- Test 7: Coordinated offline and recovery scenario (PID preserved) ---"
+"$FAULT_CLI" clear >/dev/null
+pid_before_off=$(cat "$TEST_IPP_PID")
 "$FAULT_CLI" set offline
 sleep 0.2
 
-# IPP socket should not respond (timeout after 1 second)
 ipp_unresp=false
 if ! timeout 1 ipptool -T 1 "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test >/dev/null 2>&1; then
     ipp_unresp=true
 fi
-
-# SNMP query should timeout (UDP packets dropped)
 snmp_unresp=false
 snmp_res=$(query_snmp_status)
 if [[ "$snmp_res" =~ "TIMEOUT" || "$snmp_res" =~ "No Response" ]]; then
     snmp_unresp=true
 fi
-
 STATUS_OUT=$("$FAULT_CLI" status)
 echo "$STATUS_OUT" | grep -q "Status: \[AGREEMENT\] Both IPP and SNMP are OFFLINE" && t7_agree=true || t7_agree=false
 
@@ -330,49 +433,31 @@ assert_test "Test 7: IPP TCP socket unresponsive during offline (SIGSTOP)" '$ipp
 assert_test "Test 7: SNMP UDP requests dropped during offline" '$snmp_unresp'
 assert_test "Test 7: Coordinated status reports OFFLINE agreement" '$t7_agree'
 
-echo "Restoring from offline via recovery scenario..."
 "$FAULT_CLI" set recovery
-sleep 0.5
-
+pid_after_off_rec=$(cat "$TEST_IPP_PID")
 ipp_rec_reasons=$(query_ipp_reasons)
 snmp_rec_st=$(query_snmp_status)
 snmp_rec_err=$(query_snmp_error)
 
-echo "  Restored IPP reasons: ${ipp_rec_reasons}"
-echo "  Restored SNMP status:  ${snmp_rec_st}"
-echo "  Restored SNMP error:   ${snmp_rec_err}"
-
-assert_test "Test 7: IPP restored to responsive idle with none reasons" '[[ "$ipp_rec_reasons" == "none" ]]'
+assert_test "Test 7: IPP restored with same PID and none reasons" '[[ "$pid_after_off_rec" == "$pid_before_off" ]] && [[ "$ipp_rec_reasons" == "none" ]]'
 assert_test "Test 7: SNMP restored to idle(3) with no errors" '[[ "$snmp_rec_st" =~ idle\(3\) ]] && [[ "$snmp_rec_err" =~ "00 00" ]]'
 
 # -------------------------------------------------------------
 echo ""
 echo "--- Test 8: Independent target fault injection (disagreement simulation) ---"
-echo "Injecting IPP-only paper-jam..."
-"$FAULT_CLI" set --target ipp paper-jam
-sleep 0.2
-
+"$FAULT_CLI" set --target ipp paper-empty
 ipp_reasons=$(query_ipp_reasons)
 snmp_err=$(query_snmp_error)
-echo "  Live IPP reasons: ${ipp_reasons}"
-echo "  Live SNMP error:  ${snmp_err}"
-
 STATUS_OUT=$("$FAULT_CLI" status)
-echo "$STATUS_OUT" | grep -q "Status: \[CONTRADICTION\] IPP reports paper-jam" && t8_ipp_contra=true || t8_ipp_contra=false
+echo "$STATUS_OUT" | grep -q "Status: \[CONTRADICTION\] IPP reports paper-empty" && t8_ipp_contra=true || t8_ipp_contra=false
 
-assert_test "Test 8: IPP-only fault produces media-jam-report in IPP" '[[ "$ipp_reasons" =~ media-jam ]]'
+assert_test "Test 8: IPP-only paper-empty produces media-empty-report in IPP" '[[ "$ipp_reasons" =~ media-empty ]]'
 assert_test "Test 8: SNMP remains healthy with 00 00 error" '[[ "$snmp_err" =~ "00 00" ]]'
 assert_test "Test 8: Coordinated status reports IPP CONTRADICTION" '$t8_ipp_contra'
 
-echo "Injecting SNMP-only paper-jam..."
 "$FAULT_CLI" set --ipp healthy --snmp paper-jam
-sleep 0.2
-
 ipp_reasons=$(query_ipp_reasons)
 snmp_err=$(query_snmp_error)
-echo "  Live IPP reasons: ${ipp_reasons}"
-echo "  Live SNMP error:  ${snmp_err}"
-
 STATUS_OUT=$("$FAULT_CLI" status)
 echo "$STATUS_OUT" | grep -q "Status: \[CONTRADICTION\] SNMP reports paper-jam" && t8_snmp_contra=true || t8_snmp_contra=false
 
@@ -384,49 +469,28 @@ assert_test "Test 8: Coordinated status reports SNMP CONTRADICTION" '$t8_snmp_co
 echo ""
 echo "--- Test 9: Deterministic odometer and consumable control ---"
 "$FAULT_CLI" set healthy --counter 9876 --toner 25 --drum 60
-sleep 0.2
-
 cnt_out=$(query_snmp_counter)
-echo "  Odometer count: ${cnt_out}"
 assert_test "Test 9: Odometer set deterministically to 9876" '[[ "$cnt_out" =~ "9876" ]]'
 
-# Send a sync probe / job
 "$FAULT_CLI" set healthy
-sleep 0.2
 cnt_out_after=$(query_snmp_counter)
-echo "  Odometer count after sync job: ${cnt_out_after}"
-assert_test "Test 9: Odometer did NOT auto-increment from sync probe/CUPS" '[[ "$cnt_out_after" =~ "9876" ]]'
+assert_test "Test 9: Odometer did NOT auto-increment from fault commands" '[[ "$cnt_out_after" =~ "9876" ]]'
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 10: Restart persistence across daemon stops ---"
-"$FAULT_CLI" set cover-open
-sleep 0.2
-
-echo "Stopping IPP and SNMP daemons..."
-"$EMULATOR" stop
-"$EMULATOR" stop-snmp
-
-echo "Restarting IPP and SNMP daemons..."
-"$EMULATOR" start
-"$EMULATOR" start-snmp
-sleep 0.5
-
-ipp_restored_reasons=$(query_ipp_reasons)
-snmp_restored_err=$(query_snmp_error)
-
-echo "  Restored IPP reasons: ${ipp_restored_reasons}"
-echo "  Restored SNMP error:  ${snmp_restored_err}"
-
-assert_test "Test 10: IPP restored cover-open-report on restart" '[[ "$ipp_restored_reasons" =~ cover-open ]]'
-assert_test "Test 10: SNMP restored doorOpen error on restart" '[[ "$snmp_restored_err" =~ "08 00" || "$snmp_restored_err" =~ "doorOpen" ]]'
+echo "--- Test 10: Startup does not submit artificial print jobs ---"
+"$FAULT_CLI" set paper-empty >/dev/null
+"$EMULATOR" stop >/dev/null 2>&1
+"$EMULATOR" start >/dev/null 2>&1
+jobs_after_start=$(count_native_ipp_jobs)
+assert_test "Test 10: Restart creates zero artificial print jobs" '[[ "$jobs_after_start" -eq 0 ]]'
+"$FAULT_CLI" clear >/dev/null
 
 # -------------------------------------------------------------
 echo ""
 echo "--- Test 11: fault clear command restores healthy state ---"
+"$FAULT_CLI" set paper-empty >/dev/null
 "$FAULT_CLI" clear
-sleep 0.2
-
 ipp_clear_reasons=$(query_ipp_reasons)
 snmp_clear_err=$(query_snmp_error)
 STATUS_OUT=$("$FAULT_CLI" status)
@@ -438,15 +502,24 @@ assert_test "Test 11: Coordinated status reports HEALTHY agreement" '$t11_clear'
 
 # -------------------------------------------------------------
 echo ""
-echo "--- Test 12: Regression — Failed probe detection when emulator is stopped ---"
+echo "--- Test 12: Regression — Failed media control & missing/corrupt control state ---"
+rm -f "$EMU_FAULT_STATE_FILE"
+missing_ctrl_out=$("$FAULT_CLI" status)
+echo "$missing_ctrl_out" | grep -q "Status: \[UNINITIALIZED-CONTROL\]" && t12_missing=true || t12_missing=false
+assert_test "Test 12: Missing fault control state never reports confirmed HEALTHY" '$t12_missing'
+
+echo "{corrupt json" > "$EMU_FAULT_STATE_FILE"
+corrupt_ctrl_out=$("$FAULT_CLI" status)
+echo "$corrupt_ctrl_out" | grep -q "Status: \[ERROR\] Fault control state is corrupt" && t12_corrupt=true || t12_corrupt=false
+assert_test "Test 12: Corrupt fault control state fails closed" '$t12_corrupt'
+rm -f "$EMU_FAULT_STATE_FILE"
+"$FAULT_CLI" clear >/dev/null
+
 "$EMULATOR" stop >/dev/null 2>&1 || true
+stopped_empty_rc=0
+"$FAULT_CLI" set paper-empty >/dev/null 2>&1 || stopped_empty_rc=$?
+assert_test "Test 12: fault set paper-empty returns non-zero when emulator is stopped" '[[ $stopped_empty_rc -ne 0 ]]'
 
-probe_fail_rc=0
-"$FAULT_CLI" set paper-jam >/dev/null 2>&1 || probe_fail_rc=$?
-
-assert_test "Test 12: fault set returns non-zero when probe fails" '[[ $probe_fail_rc -ne 0 ]]'
-
-# Restart emulators for next tests
 "$EMULATOR" start >/dev/null 2>&1
 "$FAULT_CLI" clear >/dev/null 2>&1
 
@@ -457,10 +530,8 @@ echo "--- Test 13: Regression — Failed recovery detection when emulator is sto
 
 recovery_fail_rc=0
 "$FAULT_CLI" set recovery >/dev/null 2>&1 || recovery_fail_rc=$?
-
 assert_test "Test 13: fault set recovery returns non-zero when endpoint is unavailable" '[[ $recovery_fail_rc -ne 0 ]]'
 
-# Restart emulators for next tests
 "$EMULATOR" start >/dev/null 2>&1
 "$FAULT_CLI" clear >/dev/null 2>&1
 

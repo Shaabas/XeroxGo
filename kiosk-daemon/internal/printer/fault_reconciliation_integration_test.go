@@ -695,10 +695,78 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 		}
 	})
 
-	// 2. Paper-Jam Scenario
+	// 2. Paper-Jam Scenario (E2A: idle paper-jam rejected; genuine active-job paper-jam agreed)
 	t.Run("Scenario_PaperJam", func(t *testing.T) {
-		if out, err := runEmu(t, emuScript, emuEnv, "fault-set", "paper-jam"); err != nil {
-			t.Fatalf("fault-set paper-jam failed: %v (%s)", err, out)
+		if out, err := runEmu(t, emuScript, emuEnv, "fault-set", "paper-jam"); err == nil {
+			t.Fatalf("expected idle fault-set paper-jam to be rejected under E2A, got success (%s)", out)
+		}
+
+		gateFile := filepath.Join(tempDir, "reconcile_gate.flag")
+		releaseFile := filepath.Join(tempDir, "reconcile_gate.release")
+		activeFile := filepath.Join(tempDir, "reconcile_active.state")
+		if err := os.WriteFile(gateFile, []byte("gate\n"), 0644); err != nil {
+			t.Fatalf("failed to create gate file: %v", err)
+		}
+		_ = os.Remove(releaseFile)
+		_ = os.Remove(activeFile)
+
+		// Restart IPP with gate env vars so a genuine Print-Job stays active while fault-set runs
+		if out, err := runEmu(t, emuScript, emuEnv, "stop"); err != nil {
+			t.Fatalf("failed to stop IPP before gated active job: %v (%s)", err, out)
+		}
+		gatedEnv := append(append([]string(nil), emuEnv...),
+			fmt.Sprintf("EMU_JOB_ACTIVE_FILE=%s", activeFile),
+			fmt.Sprintf("EMU_JOB_GATE_FILE=%s", gateFile),
+			fmt.Sprintf("EMU_JOB_RELEASE_FILE=%s", releaseFile),
+			"EMU_GATE_TIMEOUT_TENTHS=100",
+		)
+		if out, err := runEmu(t, emuScript, gatedEnv, "start"); err != nil {
+			t.Fatalf("failed to start gated IPP: %v (%s)", err, out)
+		}
+
+		pjTest := filepath.Join(tempDir, "reconcile_pj.test")
+		pjContent := `{
+			NAME "Genuine Active Print-Job"
+			OPERATION Print-Job
+			GROUP operation-attributes-tag
+			ATTR charset attributes-charset utf-8
+			ATTR naturalLanguage attributes-natural-language en
+			ATTR uri printer-uri $uri
+			ATTR name requesting-user-name $user
+			ATTR name job-name "ReconcileJamJob"
+			ATTR mimeMediaType document-format application/pdf
+			FILE $filename
+			STATUS successful-ok
+		}`
+		if err := os.WriteFile(pjTest, []byte(pjContent), 0644); err != nil {
+			t.Fatalf("failed to write Print-Job test: %v", err)
+		}
+		samplePDF := filepath.Join(filepath.Dir(emuScript), "testdata", "sample.pdf")
+		pjCmd := exec.CommandContext(ctx, "ipptool", "-f", samplePDF, ippURI, pjTest)
+		if err := pjCmd.Start(); err != nil {
+			t.Fatalf("failed to start genuine Print-Job: %v", err)
+		}
+		defer func() {
+			_ = os.WriteFile(releaseFile, []byte("release\n"), 0644)
+			_ = pjCmd.Wait()
+			_ = os.Remove(gateFile)
+			_ = os.Remove(releaseFile)
+		}()
+
+		activeReady := false
+		for i := 0; i < 50; i++ {
+			if data, err := os.ReadFile(activeFile); err == nil && strings.Contains(string(data), "STATE=processing") {
+				activeReady = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !activeReady {
+			t.Fatalf("genuine Print-Job did not enter active processing state")
+		}
+
+		if out, err := runEmu(t, emuScript, gatedEnv, "fault-set", "paper-jam"); err != nil {
+			t.Fatalf("active-job fault-set paper-jam failed: %v (%s)", err, out)
 		}
 
 		evalTime := time.Now()
@@ -746,6 +814,17 @@ func TestFaultReconciliation_LiveIPPAndSNMP(t *testing.T) {
 		}
 		if res.IsReady() {
 			t.Errorf("expected IsReady = false")
+		}
+
+		// Release gated job and restart IPP to clear active-job filter reason cleanly for Scenario_PaperEmpty
+		_ = os.WriteFile(releaseFile, []byte("release\n"), 0644)
+		_ = pjCmd.Wait()
+		_ = os.Remove(gateFile)
+		if out, err := runEmu(t, emuScript, emuEnv, "stop"); err != nil {
+			t.Fatalf("failed to stop IPP after gated job: %v (%s)", err, out)
+		}
+		if out, err := runEmu(t, emuScript, emuEnv, "start"); err != nil {
+			t.Fatalf("failed to restart clean IPP: %v (%s)", err, out)
 		}
 	})
 
