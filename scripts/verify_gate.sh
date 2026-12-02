@@ -146,7 +146,7 @@ echo ""
 # Gate 5 — Race-Enabled Test Suite
 # -----------------------------------------------------------------------------
 echo "=== Gate 5: Race-Enabled Test Suite ==="
-if go test -v -race ./pkg/contracts/... ./cloud-backend/... ./kiosk-daemon/...; then
+if go test -v -race ./pkg/contracts/... ./cloud-backend/... ./kiosk-daemon/... && (cd tools/printer-emulator && GOWORK=off go test -race -count=1 ./...); then
     echo "Gate 5 PASSED: All tests passed with race detector enabled."
 else
     echo "Gate 5 FAILED: Tests failed."

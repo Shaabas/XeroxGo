@@ -1309,25 +1309,11 @@ func setupMockCUPSBin(t *testing.T) (string, string, int) {
 	stateFile := filepath.Join(cupsDir, "snmp_state.json")
 	pidFile := filepath.Join(cupsDir, "snmp.pid")
 
-	initState := `{
-  "sys_descr": "Brother DCP-T310",
-  "hr_printer_status": 3,
-  "error_byte_0": 0,
-  "error_byte_1": 0,
-  "marker_life_count": 1000,
-  "toner_level": 85,
-  "toner_max": 100,
-  "drum_level": 95,
-  "drum_max": 100
-}`
-	if err := os.WriteFile(stateFile, []byte(initState), 0644); err != nil {
-		t.Fatalf("failed to write initial snmp state: %v", err)
-	}
-
 	snmpBin := getE2ESNMPResponderBinary(t)
 	snmpCmd := exec.Command(snmpBin, "serve",
 		"-port", "0",
 		"-port-file", portFile,
+		"-profile", "generic",
 		"-state", stateFile,
 		"-pid", pidFile,
 	)
@@ -1429,9 +1415,9 @@ elif [ "$POLL" -eq 2 ]; then
     STATE_FILE="$MOCK_CUPS_DIR/snmp_state.json"
     if [ -f "$STATE_FILE" ]; then
         if [ "$JOB_NUM" = "1" ]; then
-            sed -i 's/"marker_life_count": [0-9]*/"marker_life_count": 1001/' "$STATE_FILE"
+            "` + snmpBin + `" set -state "$STATE_FILE" -counter 1001 >/dev/null
         else
-            sed -i 's/"marker_life_count": [0-9]*/"marker_life_count": 1005/' "$STATE_FILE"
+            "` + snmpBin + `" set -state "$STATE_FILE" -counter 1005 >/dev/null
         fi
     fi
     cat << EOF

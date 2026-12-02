@@ -784,6 +784,48 @@ fi
 
 # -------------------------------------------------------------
 echo ""
+echo "--- Test 17b: Fail-closed fault-status and status-snmp regression ---"
+"$EMULATOR" fault set healthy >/dev/null
+status_healthy=$("$EMULATOR" fault status)
+assert_test "Test 17b: Healthy generic state reports HEALTHY" 'echo "$status_healthy" | grep -q "HEALTHY"'
+
+"$EMULATOR" snmp-set -omit-oid 1.3.6.1.2.1.25.3.5.1.2.1 >/dev/null
+status_omitted=$("$EMULATOR" fault status)
+assert_test "Test 17b: Omitted error-state OID does not report HEALTHY" '! echo "$status_omitted" | grep -q "HEALTHY" && echo "$status_omitted" | grep -q "UNKNOWN"'
+
+"$EMULATOR" snmp-set -unomit-oid 1.3.6.1.2.1.25.3.5.1.2.1 >/dev/null
+"$EMULATOR" snmp-set -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString: >/dev/null
+status_empty_err=$("$EMULATOR" fault status)
+assert_test "Test 17b: Empty error-state payload does not report HEALTHY" '! echo "$status_empty_err" | grep -q "HEALTHY" && echo "$status_empty_err" | grep -q "UNKNOWN"'
+
+"$EMULATOR" snmp-set -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=Integer:0 >/dev/null
+status_wrong_type=$("$EMULATOR" fault status)
+assert_test "Test 17b: Wrong-type error-state OID does not report HEALTHY" '! echo "$status_wrong_type" | grep -q "HEALTHY" && echo "$status_wrong_type" | grep -q "UNKNOWN"'
+
+"$EMULATOR" snmp-set -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:0000 >/dev/null
+status_restored=$("$EMULATOR" fault status)
+assert_test "Test 17b: Restoring valid clear telemetry restores HEALTHY" 'echo "$status_restored" | grep -q "HEALTHY"'
+
+# Missing / corrupt state inspection must return nonzero and never report HEALTHY
+saved_snmp_state=$(cat "$TEST_SNMP_STATE")
+rm -f "$TEST_SNMP_STATE"
+rc_missing=0
+"$EMULATOR" status-snmp >/dev/null 2>&1 || rc_missing=$?
+assert_test "Test 17b: status-snmp on missing state returns nonzero" '[[ "$rc_missing" -ne 0 ]]'
+status_missing=$("$EMULATOR" fault status)
+assert_test "Test 17b: fault status on missing state reports ERROR and not HEALTHY" '! echo "$status_missing" | grep -q "HEALTHY" && echo "$status_missing" | grep -q "ERROR"'
+
+printf '{corrupt-json' > "$TEST_SNMP_STATE"
+rc_corrupt=0
+"$EMULATOR" status-snmp >/dev/null 2>&1 || rc_corrupt=$?
+assert_test "Test 17b: status-snmp on corrupt state returns nonzero" '[[ "$rc_corrupt" -ne 0 ]]'
+status_corrupt=$("$EMULATOR" fault status)
+assert_test "Test 17b: fault status on corrupt state reports ERROR and not HEALTHY" '! echo "$status_corrupt" | grep -q "HEALTHY" && echo "$status_corrupt" | grep -q "ERROR"'
+
+printf '%s' "$saved_snmp_state" > "$TEST_SNMP_STATE"
+
+# -------------------------------------------------------------
+echo ""
 echo "--- Test 18: Safe cleanup of all emulator resources ---"
 "$EMULATOR" cleanup
 

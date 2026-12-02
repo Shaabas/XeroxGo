@@ -249,16 +249,22 @@ When using `ippeveprinter` as a development and test harness, note the following
 
 ---
 
-## 9. Local SNMP Printer Emulator (SNMPv2c)
+## 9. Local SNMP Printer Emulator (SNMPv1 / SNMPv2c)
 
-To complement IPP Everywhere emulation with accurate physical hardware telemetry, a local SNMPv2c responder daemon is provided in `snmp_responder.go`.
+To complement IPP Everywhere emulation with accurate physical hardware telemetry, a local SNMPv1/SNMPv2c responder daemon is provided in `snmp_responder.go` and `profiles.go`, backed by embedded immutable JSON profiles in `profiles/`.
 
 ### Architecture & Safety Guarantees
 - **Pure Loopback:** Binds strictly to `127.0.0.1` / `localhost` on an unprivileged UDP port (default `1161`). Safely rejects any non-loopback bind address.
-- **Protocol Compliance:** Uses `github.com/gosnmp/gosnmp` to decode and encode standard SNMPv2c packets with strict ASN.1 typing without custom BER parsers.
-- **Separate State:** State is stored in an isolated JSON file (`snmp_state.json`), completely separated from production databases and logs.
-- **Dynamic Reloading:** State changes made via `snmp-set` take effect immediately without needing server restarts.
-- **Safety Protections:** Port collision detection, PID ownership verification before signaling, and safe cleanup prevent interfering with host services or unrelated processes.
+- **Protocol Compliance:** Uses `github.com/gosnmp/gosnmp` to decode and encode standard SNMPv1 (`GetRequest`, `GetNextRequest`, `noSuchName` + `ErrorIndex`) and SNMPv2c (`GetRequest`, `GetNextRequest`, `GetBulkRequest`, `NoSuchInstance`, `EndOfMibView`) packets.
+- **Canonical Typed OID State:** `snmp_state.json` stores a single sorted list of typed OID entries (`Integer`, `Counter32`, `TimeTicks`, `OctetString` with optional `hex`, `ObjectIdentifier`, `IpAddress`) and an explicit `omitted` flag for reversible missing-OID fault injection.
+- **Immutable Profiles (`generic`, `hp-1020w`):**
+  - `generic` (default): synthetic idle printer (marker `1.1`, unit `8` sheets, life `1000`, toner `1.1` = `85/100` unit `19`, OPC `1.2` = `95/100` type `9` unit `19`).
+  - `hp-1020w`: sanitized capture of the HP LaserJet Tank 1020w (25 Nov 2026 Diagnostics PDF Appendices A/B/C), including sparse supplies (`1.1` toner = `93`, `1.5` OPC = `0`, `1.2` absent), `1` impression counter (`7`, `68544`, power-on `0`), single-byte `0x40` error state, `-2` unknown tray levels, alert `1.10` (`801`, `TRAY EMPTY`, `Integer 0`), and coexisting HP enterprise `Ready` strings.
+- **Profile Selection, Persistence & Reset Semantics:**
+  - Pass `-profile generic` or `-profile hp-1020w` (or `SNMP_PROFILE=hp-1020w` in `emulator.sh`).
+  - Existing state files reject mismatched `-profile` flags without silently overwriting; `reset` restores the state file's selected profile (or `-profile <name>` if explicitly specified).
+  - State writes use `flock` serialization and atomic temp-file rename.
+  - `-omit-oid` / `-unomit-oid` toggle `omitted` without deleting entries; `-printer-index`, `-marker-index`, `-supply-index`, `-drum-index`, `-cover-index` re-index their respective MIB subtree columns; `-set-oid <oid>=<type>:<value>` mutates a single typed OID without altering unrelated entries.
 
 ### Supported MIB OIDs & ASN.1 Types
 
