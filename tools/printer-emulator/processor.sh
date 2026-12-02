@@ -16,6 +16,7 @@ CONTENT_TYPE="${CONTENT_TYPE:-unknown}"
 IPP_JOB_NUM="${IPP_JOB_ID:-unknown}"
 COMPLETED_CLEANLY=false
 INTERRUPTED=false
+INTERRUPTION_FINALIZED=false
 BLOCKING_INTERRUPTION_OBSERVED=false
 IMPRESSIONS_COMMITTED=0
 ORIG_PPID="${PPID:-}"
@@ -70,6 +71,10 @@ STATE_EOF
 
 finalize_controlled_interruption() {
     local reason="${1:-interrupted}"
+    if [[ "$INTERRUPTION_FINALIZED" == "true" ]]; then
+        return 0
+    fi
+    INTERRUPTION_FINALIZED=true
     BLOCKING_INTERRUPTION_OBSERVED=true
     COMPLETED_CLEANLY=false
     if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" && -x "${EMU_SNMP_RESPONDER_BIN:-}" && -f "${EMU_SNMP_STATE_FILE:-}" ]]; then
@@ -255,18 +260,13 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
     imp=1
     while [[ $imp -le $page_count ]]; do
         if [[ "$INTERRUPTED" == "true" || "$BLOCKING_INTERRUPTION_OBSERVED" == "true" ]]; then
-            finalize_controlled_interruption "sticky-blocking-fault"
             exit 143
         fi
         if ! verify_parent_engine_alive; then
             echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) terminated before impression ${imp}/${page_count}." >&2
-            finalize_controlled_interruption "parent-death"
             exit 1
         fi
-        emit_fault_reasons || {
-            finalize_controlled_interruption "fault-state-read-error"
-            exit 1
-        }
+        emit_fault_reasons || exit 1
 
         # Synchronize final fault authorization, parent ownership check, and atomic output transaction
         commit_rc=0
@@ -286,15 +286,12 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
 
         if [[ $commit_rc -eq 11 ]]; then
             echo "[PRINT-PROCESSOR] ERROR: Failed to acquire commit lock '${commit_lock_file}' before impression ${imp}/${page_count}." >&2
-            finalize_controlled_interruption "commit-lock-failure"
             exit 1
         elif [[ $commit_rc -eq 12 ]]; then
             echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) lost ownership under commit lock before impression ${imp}/${page_count}." >&2
-            finalize_controlled_interruption "parent-death-under-lock"
             exit 1
         elif [[ $commit_rc -eq 10 ]]; then
             echo "[PRINT-PROCESSOR] Execution halted before impression ${imp}/${page_count} due to active blocking fault." >&2
-            finalize_controlled_interruption "blocking-fault"
             exit 1
         elif [[ $commit_rc -eq 4 ]]; then
             echo 'STATE: +media-empty-error' >&2
@@ -304,11 +301,9 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
                 fi
             fi
             echo "[PRINT-PROCESSOR] Paper depleted before impression ${imp}/${page_count}." >&2
-            finalize_controlled_interruption "paper-depletion"
             exit 1
         elif [[ $commit_rc -ne 0 ]]; then
             echo "[PRINT-PROCESSOR] Atomic impression commit failed before impression ${imp}/${page_count} (rc=${commit_rc})." >&2
-            finalize_controlled_interruption "commit-failure"
             exit 1
         fi
 
@@ -329,7 +324,6 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
             if [[ -n "${EMU_HOST:-}" && -n "${EMU_PORT:-}" ]]; then
                 if ! python3 "$FAULT_CONTROL" media "$EMU_HOST" "$EMU_PORT" empty >/dev/null; then
                     echo "[PRINT-PROCESSOR] ERROR: Failed to publish IPP media-empty telemetry upon final-sheet depletion." >&2
-                    finalize_controlled_interruption "depletion-publication-failure"
                     exit 1
                 fi
             fi
@@ -342,7 +336,6 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
             while [[ ! -f "$step_rel" ]] && [[ $step_tick -lt $max_step_ticks ]]; do
                 if ! verify_parent_engine_alive; then
                     echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) terminated during step barrier." >&2
-                    finalize_controlled_interruption "parent-death-barrier"
                     exit 1
                 fi
                 emit_fault_reasons || { BLOCKING_INTERRUPTION_OBSERVED=true; }
@@ -354,13 +347,11 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
             done
             if [[ ! -f "$step_rel" ]]; then
                 echo "[PRINT-PROCESSOR] ERROR: Deterministic step barrier timed out waiting for '${step_rel}'." >&2
-                finalize_controlled_interruption "step-barrier-timeout"
                 exit 1
             fi
             rm -f "$step_rel"
             if [[ "$BLOCKING_INTERRUPTION_OBSERVED" == "true" ]]; then
                 echo "[PRINT-PROCESSOR] Refusing to resume after sticky blocking interruption during barrier." >&2
-                finalize_controlled_interruption "sticky-barrier-fault"
                 exit 1
             fi
         elif [[ "${EMU_IMPRESSION_INTERVAL_MS:-0}" -gt 0 ]]; then
@@ -370,7 +361,8 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
     done
 
     if ! "$EMU_SNMP_RESPONDER_BIN" finish-execution -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null; then
-        echo "[PRINT-PROCESSOR] WARNING: Uncertain terminal SNMP state on completion (finish-execution failed)." >&2
+        echo "[PRINT-PROCESSOR] ERROR: Terminal SNMP state publication failed (finish-execution failed); failing closed." >&2
+        exit 1
     fi
 elif [[ "${EMU_EXECUTION_MODE:-transport}" != "transport" ]]; then
     echo "[PRINT-PROCESSOR] ERROR: Unsupported EMU_EXECUTION_MODE '${EMU_EXECUTION_MODE}'." >&2

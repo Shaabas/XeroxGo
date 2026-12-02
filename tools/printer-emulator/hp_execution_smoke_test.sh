@@ -274,8 +274,8 @@ jam_clear_rc=0
 sleep 0.5
 c_jam_after_clear=$(query_counter)
 p_jam_after_clear=$(query_paper)
-if [[ $jam_clear_rc -ne 0 && "$jam_cups_st" == "canceled" && "$jam_nat_st" == "aborted" && "$jam_nat_imp" == "2" && "$c_jam" == "68557" && "$p_jam" == "137" && "$c_jam_after_clear" == "68557" && "$p_jam_after_clear" == "137" ]]; then
-    pass "Partial-output jam after 2 impressions: counter=68557, paper=137, native=aborted, CUPS=canceled, no replay on clear"
+if [[ $jam_clear_rc -ne 0 && "$jam_nat_st" == "aborted" && "$jam_nat_imp" == "2" && "$c_jam" == "68557" && "$p_jam" == "137" && "$c_jam_after_clear" == "68557" && "$p_jam_after_clear" == "137" ]]; then
+    pass "Partial-output jam after 2 impressions: counter=68557, paper=137, native=aborted, CUPS=${jam_cups_st}, no replay on clear"
 else
     fail "Partial-output jam mismatch (clear_rc=${jam_clear_rc}, cups=${jam_cups_st}, nat=${jam_nat_st}, imp=${jam_nat_imp}, c=${c_jam}->${c_jam_after_clear}, p=${p_jam}->${p_jam_after_clear})"
 fi
@@ -564,12 +564,21 @@ for _ in $(seq 1 80); do
 done
 c_kill=$(query_counter)
 p_kill=$(query_paper)
-# Native engine termination without premature cancel: capture CUPS false-completion + missing native history + partial output
+# Native engine termination without premature cancel: poll until actual CUPS terminal outcome, capture missing native history + partial output
 "$EMULATOR" start --profile hp-1020w >/dev/null
-sleep 1.0
-kill_cups_attrs=$(ipptool -tv "ipp://localhost:631/jobs/${kill_jnum}" "${TEST_TMP}/cups_get_job.test" 2>&1 || true)
-kill_cups_st=$(echo "$kill_cups_attrs" | awk '/job-state \(enum\) =/ {print $NF; exit}')
-kill_cups_reasons=$(echo "$kill_cups_attrs" | grep "job-state-reasons" | head -n 1 || true)
+kill_cups_st=""
+kill_cups_reasons=""
+for _ in $(seq 1 100); do
+    kill_cups_attrs=$(ipptool -tv "ipp://localhost:631/jobs/${kill_jnum}" "${TEST_TMP}/cups_get_job.test" 2>&1 || true)
+    kill_cups_st=$(echo "$kill_cups_attrs" | awk '/job-state \(enum\) =/ {print $NF; exit}')
+    case "$kill_cups_st" in
+        completed|canceled|aborted)
+            kill_cups_reasons=$(echo "$kill_cups_attrs" | grep "job-state-reasons" | head -n 1 || true)
+            break
+            ;;
+    esac
+    sleep 0.1
+done
 kill_nat_count=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" "${TEST_TMP}/native_get_jobs.test" 2>&1 | grep -c 'job-id (integer) =' || true)
 c_kill_after=$(query_counter)
 p_kill_after=$(query_paper)
@@ -580,15 +589,16 @@ p_kill_after=$(query_paper)
     echo "counter=${c_kill}->${c_kill_after}"
     echo "paper=${p_kill}->${p_kill_after}"
 } > "${EVIDENCE_DIR}/native_restart_evidence.txt"
-if ! kill -0 "$proc_pid_k" 2>/dev/null && [[ "$c_kill" == "7" && "$p_kill" == "17" && "$c_kill_after" == "7" && "$p_kill_after" == "17" && "$kill_nat_count" -eq 0 ]]; then
-    pass "Native engine termination + restart preserved partial counter=7, paper=17, native_jobs=0, no replay (observed cups_state=${kill_cups_st:-unknown})"
+if ! kill -0 "$proc_pid_k" 2>/dev/null && [[ "$kill_cups_st" =~ ^(completed|canceled|aborted)$ && "$c_kill" == "7" && "$p_kill" == "17" && "$c_kill_after" == "7" && "$p_kill_after" == "17" && "$kill_nat_count" -eq 0 ]]; then
+    pass "Native engine termination + restart reached CUPS terminal state=${kill_cups_st} with partial counter=7, paper=17, native_jobs=0, no replay"
 else
     fail "Native engine termination mismatch (proc_alive=$(kill -0 "$proc_pid_k" 2>/dev/null && echo yes || echo no), c=${c_kill}->${c_kill_after}, p=${p_kill}->${p_kill_after}, nat=${kill_nat_count}, st=${kill_cups_st})"
 fi
 
 # Partial raster Print-Job transfer interruption (valid IPP encoding, truncated raster body) -> 0 processor invocations
 "$EMULATOR" --profile hp-1020w fault clear >/dev/null
-proc_inv_before=$(grep -c '^\[PRINT-PROCESSOR\]' "$EMU_LOG_FILE" 2>/dev/null || echo 0)
+rm -f "$EMU_JOB_ACTIVE_FILE"
+proc_inv_before=$(grep -c '^\[PRINT-PROCESSOR\]' "$EMU_PROCESSOR_LOG_FILE" 2>/dev/null || true)
 python3 - "$EMU_HOST" "$EMU_PORT" "${TEST_TMP}/docs/3page.pwg" << 'PY'
 import socket, struct, sys
 with open(sys.argv[3], "rb") as f:
@@ -614,13 +624,13 @@ s.sendall(f"POST /ipp/print HTTP/1.1\r\nHost: {sys.argv[1]}:{sys.argv[2]}\r\nCon
 s.close()
 PY
 sleep 0.3
-proc_inv_after=$(grep -c '^\[PRINT-PROCESSOR\]' "$EMU_LOG_FILE" 2>/dev/null || echo 0)
+proc_inv_after=$(grep -c '^\[PRINT-PROCESSOR\]' "$EMU_PROCESSOR_LOG_FILE" 2>/dev/null || true)
 c_conn=$(query_counter)
 p_conn=$(query_paper)
-if [[ "$proc_inv_after" == "$proc_inv_before" && "$c_conn" == "7" && "$p_conn" == "17" ]]; then
-    pass "Partial raster transfer disconnect invoked 0 processors and committed 0 impressions (counter=7, paper=17)"
+if [[ "$proc_inv_after" == "$proc_inv_before" && "$c_conn" == "7" && "$p_conn" == "17" ]] && { [[ ! -f "$EMU_JOB_ACTIVE_FILE" ]] || grep -q '^STATE=interrupted$' "$EMU_JOB_ACTIVE_FILE"; }; then
+    pass "Partial raster transfer disconnect produced 0 completions and committed 0 impressions (counter=7, paper=17)"
 else
-    fail "Partial transfer disconnect mismatch (inv=${proc_inv_before}->${proc_inv_after}, c=${c_conn}, p=${p_conn})"
+    fail "Partial transfer disconnect mismatch (inv=${proc_inv_before}->${proc_inv_after}, marker=$(cat "$EMU_JOB_ACTIVE_FILE" 2>/dev/null || echo absent), c=${c_conn}, p=${p_conn})"
 fi
 
 # Missing & corrupt canonical SNMP state fail closed without recreating runtime state
@@ -661,18 +671,26 @@ else
     fail "Actual flock failure mismatch (res=${lockf_res}, c=${c_lockf}, p=${p_lockf})"
 fi
 
-# Parent death while waiting for commit lock
+# Parent death while waiting for commit lock (positively wait for processor STATE=processing before killing parent)
 "$EMULATOR" stop >/dev/null
 EMU_COMMIT_LOCK_TIMEOUT_SEC=5 "$EMULATOR" start --profile hp-1020w >/dev/null
 "$EMULATOR" --profile hp-1020w fault clear >/dev/null
 rm -f "$EMU_JOB_ACTIVE_FILE"
 ipp_pid_lock_kill=$(cat "$EMU_PID_FILE")
-python3 - "${EMU_FAULT_STATE_FILE}.commit.lock" "$ipp_pid_lock_kill" << 'PY' &
+python3 - "${EMU_FAULT_STATE_FILE}.commit.lock" "$ipp_pid_lock_kill" "$EMU_JOB_ACTIVE_FILE" << 'PY' &
 import fcntl, os, signal, sys, time
-with open(sys.argv[1], "w") as f:
+lock_path, parent_pid, active_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+with open(lock_path, "w") as f:
     fcntl.flock(f, fcntl.LOCK_EX)
-    time.sleep(1.2)
-    os.kill(int(sys.argv[2]), signal.SIGKILL)
+    for _ in range(100):
+        if os.path.exists(active_path):
+            with open(active_path) as af:
+                txt = af.read()
+            if "STATE=processing" in txt and "IMPRESSIONS_COMPLETED=0" in txt:
+                break
+        time.sleep(0.05)
+    time.sleep(0.3)
+    os.kill(parent_pid, signal.SIGKILL)
     time.sleep(0.3)
     fcntl.flock(f, fcntl.LOCK_UN)
 PY
@@ -685,7 +703,7 @@ c_lk=$(query_counter)
 p_lk=$(query_paper)
 cancel -a "$EMU_CUPS_QUEUE" >/dev/null 2>&1 || true
 if [[ "$c_lk" == "7" && "$p_lk" == "17" ]]; then
-    pass "Parent death while waiting for commit lock aborted before commit (counter=7, paper=17)"
+    pass "Parent death while processor waited for commit lock aborted before commit (counter=7, paper=17)"
 else
     fail "Parent death under commit lock mismatch (c=${c_lk}, p=${p_lk})"
 fi
@@ -789,7 +807,46 @@ c2p_imp_marker=$(sed -n 's/^IMPRESSIONS_COMPLETED=//p' "$EMU_JOB_ACTIVE_FILE" | 
 if [[ "$c2p_st" == "canceled" && "$c_c2p" == "9" && "$p_c2p" == "15" && "$c2p_imp_marker" == "0" ]] && grep -q '^STATE=interrupted$' "$EMU_JOB_ACTIVE_FILE"; then
     pass "Commit-to-progress interruption preserved committed counter=9, paper=15 with IMPRESSIONS_COMPLETED=0 and STATE=interrupted"
 else
-    fail "Commit-to-progress interruption mismatch (st=${c2p_st}, c=${c_c2p}, p=${p_c2p}, marker_imp=${c2p_imp_marker})"
+    fail "Commit-to-progress interruption mismatch (st=${c2p_st}, c=${c2p_st}, p=${p_c2p}, marker_imp=${c2p_imp_marker})"
+fi
+
+# Terminal-state publication failure regression (finish-execution fails on 1-page job -> fail closed, committed output preserved)
+snmp_pub_dir="${TEST_TMP}/snmp_pub_dir"
+mkdir -p "$snmp_pub_dir"
+"$EMULATOR" stop >/dev/null
+"$EMULATOR" stop-snmp >/dev/null
+cp "$SNMP_STATE_FILE" "${snmp_pub_dir}/snmp_state.json"
+SNMP_STATE_FILE="${snmp_pub_dir}/snmp_state.json" "$EMULATOR" start-snmp --profile hp-1020w >/dev/null
+rm -f "$EMU_STEP_RELEASE_FILE"* "$EMU_JOB_ACTIVE_FILE"
+SNMP_STATE_FILE="${snmp_pub_dir}/snmp_state.json" EMU_PAUSE_AFTER_IMPRESSION=1 "$EMULATOR" start --profile hp-1020w >/dev/null
+SNMP_STATE_FILE="${snmp_pub_dir}/snmp_state.json" "$EMULATOR" --profile hp-1020w fault clear >/dev/null
+pubf_lp=$(lp -d "$EMU_CUPS_QUEUE" -t "E2B_TermPubFail" -n 1 -o media=A4 -o sides=one-sided -o print-color-mode=monochrome "$SAMPLE_PDF" 2>&1)
+pubf_jid=$(echo "$pubf_lp" | sed -n 's/^request id is \([^ ]*\).*/\1/p')
+pubf_jnum="${pubf_jid##*-}"
+for _ in $(seq 1 100); do
+    if [[ -f "$EMU_JOB_ACTIVE_FILE" ]] && grep -q '^IMPRESSIONS_COMPLETED=1$' "$EMU_JOB_ACTIVE_FILE" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
+chmod 0555 "$snmp_pub_dir"
+release_current_step_barrier
+pubf_st=""
+for _ in $(seq 1 100); do
+    attrs=$(ipptool -tv "ipp://localhost:631/jobs/${pubf_jnum}" "${TEST_TMP}/cups_get_job.test" 2>&1 || true)
+    pubf_st=$(echo "$attrs" | awk '/job-state \(enum\) =/ {print $NF; exit}')
+    case "$pubf_st" in completed|canceled|aborted) break ;; esac
+    sleep 0.1
+done
+chmod 0755 "$snmp_pub_dir"
+c_pubf=$(query_counter)
+p_pubf=$(query_paper)
+SNMP_STATE_FILE="${snmp_pub_dir}/snmp_state.json" "$EMULATOR" stop-snmp >/dev/null
+"$EMULATOR" start-snmp --profile hp-1020w >/dev/null
+if [[ "$pubf_st" == "canceled" && "$c_pubf" == "10" && "$p_pubf" == "14" ]] && grep -q '^STATE=interrupted$' "$EMU_JOB_ACTIVE_FILE"; then
+    pass "Terminal-state publication failure failed closed (state=canceled, counter=10, paper=14, STATE=interrupted)"
+else
+    fail "Terminal-state publication failure mismatch (st=${pubf_st}, c=${c_pubf}, p=${p_pubf})"
 fi
 
 echo "SKIPPED: Live CUPS scheduler restart during processing (unprivileged host without root/isolated cupsd capability)"

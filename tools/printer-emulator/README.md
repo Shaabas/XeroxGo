@@ -563,3 +563,8 @@ Opt-in synthetic physical-output execution for the `hp-1020w` profile (`EMU_EXEC
 cd tools/printer-emulator
 ./hp_execution_smoke_test.sh
 ```
+
+### Observed Production Reconciliation Considerations (E2B)
+
+- **CUPS false-completion on native job-history loss:** When `ippeveprinter` is terminated (`SIGKILL`) after accepting an IPP job and restarted without job history, CUPS's `ipp` backend interprets `client-error-not-found` as `completed` even if only partial physical impressions were committed.
+- **Final-sheet depletion vs. completion verification:** When a job consumes the final available sheet (`1 -> 0`), `commit-impression` and `processor.sh` immediately establish `noPaper` (`0x40`) and `media-empty` telemetry; production post-completion verification that requires zero error telemetry at job completion may reject a completed job that exhausted the tray on its final sheet.
