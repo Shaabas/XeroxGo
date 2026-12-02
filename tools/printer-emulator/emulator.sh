@@ -692,6 +692,7 @@ cmd_start() {
     export EMU_STEP_GATE_FILE="${EMU_STEP_GATE_FILE:-}"
     export EMU_STEP_RELEASE_FILE="${EMU_STEP_RELEASE_FILE:-}"
     export EMU_JOB_SPECIFIC_BARRIER="${EMU_JOB_SPECIFIC_BARRIER:-false}"
+    export EMU_COMMIT_LOCK_FILE="${EMU_COMMIT_LOCK_FILE:-}"
     export EMU_PAUSE_AFTER_IMPRESSION="${EMU_PAUSE_AFTER_IMPRESSION:-}"
     export EMU_IMPRESSION_INTERVAL_MS="${EMU_IMPRESSION_INTERVAL_MS:-0}"
     export EMU_GATE_TIMEOUT_TENTHS="${EMU_GATE_TIMEOUT_TENTHS:-50}"
@@ -1889,6 +1890,24 @@ _cmd_fault_set_locked() {
         if ! command -v ipptool >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
             echo "ERROR: Required tools 'ipptool' and 'timeout' must be in PATH for IPP verification." >&2
             return 2
+        fi
+    fi
+
+    # Reject clearing to healthy when canonical HP paper inventory is explicitly 0 (requires explicit paper loading)
+    if [[ "$snmp_scen" == "healthy" ]] && [[ "$target" == "both" || "$target" == "snmp" ]] && [[ -f "$SNMP_STATE_FILE" ]]; then
+        local cur_hp_paper=""
+        cur_hp_paper=$(cmd_snmp_get -json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("profile") == "hp-1020w":
+    for e in d.get("entries", []):
+        if e.get("oid") == "1.3.6.1.2.1.43.8.2.1.10.1.1" and not e.get("omitted"):
+            print(e.get("value"))
+            break
+' 2>/dev/null || true)
+        if [[ "$cur_hp_paper" == "0" ]]; then
+            echo "ERROR: Cannot clear fault to healthy while canonical HP paper inventory is 0 (load paper explicitly with 'snmp-set -paper-level <1..150>')." >&2
+            return 1
         fi
     fi
 

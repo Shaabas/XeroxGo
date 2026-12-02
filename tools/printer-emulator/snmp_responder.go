@@ -451,32 +451,14 @@ func (s *StateStore) UpdateState(fn func(*RuntimeState) error) error {
 }
 
 func (s *StateStore) UpdateExistingStateForProfile(expectedProfile string, fn func(*RuntimeState) error) error {
-	return s.withFileLock(func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		st, sum, err := s.loadFromDiskLocked(expectedProfile)
-		if err != nil {
-			s.loadErr = err
-			return err
-		}
-		s.state = st
-		s.lastHash = sum
-		s.loadErr = nil
-
-		next := s.state.Clone()
-		if err := fn(&next); err != nil {
-			return err
-		}
-		if err := next.NormalizeAndValidate(); err != nil {
-			return err
-		}
-		s.state = next
-		return s.saveLocked()
-	})
+	return s.updateStateWithLock(expectedProfile, false, fn)
 }
 
 func (s *StateStore) UpdateStateForProfile(expectedProfile string, fn func(*RuntimeState) error) error {
+	return s.updateStateWithLock(expectedProfile, true, fn)
+}
+
+func (s *StateStore) updateStateWithLock(expectedProfile string, allowInit bool, fn func(*RuntimeState) error) error {
 	return s.withFileLock(func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -485,7 +467,7 @@ func (s *StateStore) UpdateStateForProfile(expectedProfile string, fn func(*Runt
 			s.state = st
 			s.lastHash = sum
 			s.loadErr = nil
-		} else if !os.IsNotExist(err) {
+		} else if !allowInit || !os.IsNotExist(err) {
 			s.loadErr = err
 			return err
 		} else {
@@ -1624,7 +1606,7 @@ func validateHPExecutionPreconditions(st *RuntimeState) (byte, byte, error) {
 		return 0, 0, fmt.Errorf("execution blocked: hrPrinterStatus (%s) missing or invalid", oidHrPrinterStatus)
 	}
 	stVal, err := toInt32(stEntry.Value)
-	if err != nil || (stVal != 1 && stVal != 3 && stVal != 4) {
+	if err != nil || (stVal != 3 && stVal != 4) {
 		return 0, 0, fmt.Errorf("execution blocked: hrPrinterStatus=%d is not ready/printing", stVal)
 	}
 	b0, b1, errPresent := st.errorBytes()
@@ -1641,6 +1623,19 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 	var res ImpressionCommitResult
 	var depleted bool
 	err := s.UpdateExistingStateForProfile(expectedProfile, func(st *RuntimeState) error {
+		curPaperEntry := st.findEntry(oidPrtInputCurrentLevel)
+		if curPaperEntry != nil && !curPaperEntry.Omitted && curPaperEntry.Type == TypeInteger {
+			if cp, cpErr := toInt32(curPaperEntry.Value); cpErr == nil && cp == 0 && st.Profile == ProfileHP1020W && !st.Offline {
+				b0Cur, b1Cur, errPresent := st.errorBytes()
+				if errPresent && (b0Cur&^(nonBlockingB0|FlagNoPaper)) == 0 && (b1Cur&^nonBlockingB1) == 0 {
+					depleted = true
+					if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 1}); err != nil {
+						return err
+					}
+					return st.writeErrorBytes(b0Cur|FlagNoPaper, b1Cur, b1Cur != 0)
+				}
+			}
+		}
 		b0, b1, err := validateHPExecutionPreconditions(st)
 		if err != nil {
 			return err
@@ -1681,7 +1676,7 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 			return fmt.Errorf("invalid canonical tray capacity: %v", maxEntry.Value)
 		}
 
-		curPaperEntry := st.findEntry(oidPrtInputCurrentLevel)
+		curPaperEntry = st.findEntry(oidPrtInputCurrentLevel)
 		if curPaperEntry == nil || curPaperEntry.Omitted || curPaperEntry.Type != TypeInteger {
 			return fmt.Errorf("canonical paper inventory (%s) missing or omitted", oidPrtInputCurrentLevel)
 		}
@@ -1704,8 +1699,18 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 		nextCounter := curCounter + 1 // Intentional uint32 Counter32 rollover
 		nextPaper := curPaper - 1
 
-		if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 4}); err != nil {
-			return err
+		if nextPaper == 0 {
+			// Final available sheet committed: atomically establish zero inventory and paper-empty telemetry
+			if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 1}); err != nil {
+				return err
+			}
+			if err := st.writeErrorBytes(b0|FlagNoPaper, b1, b1 != 0); err != nil {
+				return err
+			}
+		} else {
+			if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 4}); err != nil {
+				return err
+			}
 		}
 		if err := st.upsertEntry(OIDEntry{OID: oidPrtMarkerLifeCount, Type: TypeCounter32, Value: nextCounter}); err != nil {
 			return err
@@ -1730,16 +1735,28 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 	return res, nil
 }
 
-func (s *StateStore) FinishHPExecution(expectedProfile string) error {
+func (s *StateStore) FinishHPExecution(expectedProfile string, interrupted bool) error {
 	return s.UpdateExistingStateForProfile(expectedProfile, func(st *RuntimeState) error {
 		if _, _, err := validateHPExecutionPreconditions(st); err != nil {
-			// Preserve independently injected fault / offline state without overwriting
+			// Preserve independently injected fault / offline / depleted state without overwriting
+			return nil
+		}
+		curPaperEntry := st.findEntry(oidPrtInputCurrentLevel)
+		if curPaperEntry == nil || curPaperEntry.Omitted || curPaperEntry.Type != TypeInteger {
+			return nil
+		}
+		curPaper, err := toInt32(curPaperEntry.Value)
+		if err != nil || curPaper <= 0 {
 			return nil
 		}
 		stEntry := st.findEntry(oidHrPrinterStatus)
 		if stEntry != nil && !stEntry.Omitted {
 			if stVal, err := toInt32(stEntry.Value); err == nil && stVal == 4 {
-				return st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 3})
+				target := 3
+				if interrupted {
+					target = 1 // Controlled interruption: leave printing(4) without claiming idle(3)
+				}
+				return st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: target})
 			}
 		}
 		return nil
@@ -1750,6 +1767,7 @@ func cmdFinishExecution(args []string) {
 	fs := flag.NewFlagSet("finish-execution", flag.ExitOnError)
 	stateFile := fs.String("state", "snmp_state.json", "Path to JSON state file")
 	profile := fs.String("profile", ProfileHP1020W, "Expected printer profile")
+	interrupted := fs.Bool("interrupted", false, "Job ended via controlled interruption")
 	_ = fs.Parse(args)
 
 	store, err := OpenExistingStateStore(*stateFile, *profile)
@@ -1757,7 +1775,7 @@ func cmdFinishExecution(args []string) {
 		fmt.Fprintf(os.Stderr, "ERROR: Failed to open existing SNMP state: %v\n", err)
 		os.Exit(1)
 	}
-	if err := store.FinishHPExecution(*profile); err != nil {
+	if err := store.FinishHPExecution(*profile, *interrupted); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: Failed to finish synthetic execution state: %v\n", err)
 		os.Exit(1)
 	}

@@ -918,8 +918,11 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 		t.Fatalf("expected CommitHPImpression to fail on uninitialized paper level -2")
 	}
 
-	// 2. Load 2 sheets and clear captured noPaper error, commit 2 impressions -> counter 68546, paper 0
+	// 2. Load 2 sheets, set status=idle(3), clear noPaper, commit 2 impressions -> counter 68546, paper 0, atomic noPaper on final sheet
 	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 3}); err != nil {
+			return err
+		}
 		if err := st.writeErrorBytes(0, 0, false); err != nil {
 			return err
 		}
@@ -934,6 +937,10 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 	r2, err := store.CommitHPImpression(ProfileHP1020W)
 	if err != nil || r2.Counter != 68546 || r2.PaperLevel != 0 {
 		t.Fatalf("impression 2 mismatch (final sheet allowed): res=%+v err=%v", r2, err)
+	}
+	stAfterFinal := store.GetState()
+	if b0, _, ok := stAfterFinal.errorBytes(); !ok || (b0&FlagNoPaper) == 0 {
+		t.Fatalf("expected immediate noPaper bit after committing final sheet, got b0=0x%02x ok=%v", b0, ok)
 	}
 
 	// 3. Third impression at 0 sheets must return errPaperEmpty, atomically set noPaper+status=1, and leave counter at 68546
@@ -976,8 +983,9 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 		}
 	}
 
-	// 5. Wrong tray unit (!= 8) is rejected
+	// 6. Wrong tray unit (!= 8) and non-ready hrPrinterStatus=1 (stopped) are rejected
 	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		_ = st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 3})
 		_ = st.writeErrorBytes(0, 0, false)
 		return st.upsertEntry(OIDEntry{OID: oidPrtInputDimUnit, Type: TypeInteger, Value: 3})
 	}); err != nil {
@@ -986,9 +994,19 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 	if _, err := store.CommitHPImpression(ProfileHP1020W); err == nil {
 		t.Fatalf("expected CommitHPImpression to fail for tray unit != 8")
 	}
-
-	// 6. Counter32 rollover (4294967295 -> 0), printing->idle FinishHPExecution
 	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		_ = st.upsertEntry(OIDEntry{OID: oidPrtInputDimUnit, Type: TypeInteger, Value: 8})
+		return st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 1})
+	}); err != nil {
+		t.Fatalf("set stopped status failed: %v", err)
+	}
+	if _, err := store.CommitHPImpression(ProfileHP1020W); err == nil {
+		t.Fatalf("expected CommitHPImpression to fail for stopped hrPrinterStatus=1")
+	}
+
+	// 7. Counter32 rollover (4294967295 -> 0), printing->idle FinishHPExecution, and controlled interruption
+	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		_ = st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 3})
 		_ = st.upsertEntry(OIDEntry{OID: oidPrtInputDimUnit, Type: TypeInteger, Value: 8})
 		_ = st.writeErrorBytes(0, 0, false)
 		return st.upsertEntry(OIDEntry{OID: oidPrtMarkerLifeCount, Type: TypeCounter32, Value: ^uint32(0)})
@@ -1003,7 +1021,7 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 	if stVal, _ := toInt32(st1.findEntry(oidHrPrinterStatus).Value); stVal != 4 {
 		t.Fatalf("expected hrPrinterStatus=4 (printing) after commit, got %d", stVal)
 	}
-	if err := store.FinishHPExecution(ProfileHP1020W); err != nil {
+	if err := store.FinishHPExecution(ProfileHP1020W, false); err != nil {
 		t.Fatalf("FinishHPExecution failed: %v", err)
 	}
 	st2 := store.GetState()

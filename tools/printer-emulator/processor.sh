@@ -32,11 +32,18 @@ verify_parent_engine_alive() {
     if [[ -n "${EMU_PID_FILE:-}" && -f "$EMU_PID_FILE" ]]; then
         local file_pid
         file_pid=$(cat "$EMU_PID_FILE" 2>/dev/null || true)
-        if [[ -n "$file_pid" && "$file_pid" != "$ORIG_PPID" ]]; then
+        if [[ -z "$file_pid" || "$file_pid" != "$ORIG_PPID" ]]; then
             return 1
         fi
+    elif [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
+        return 1
     fi
     return 0
+}
+
+current_step_release_file() {
+    local base_rel="${EMU_STEP_RELEASE_FILE:-${EMU_STEP_GATE_FILE:-${EMU_JOB_ACTIVE_FILE:-/tmp/emu_step}}.release}"
+    echo "${base_rel}.${ORIG_PPID:-0}.${IPP_JOB_NUM:-$$}"
 }
 
 write_active_marker() {
@@ -53,6 +60,7 @@ USER_NAME=${USER_NAME}
 PID=$$
 STATE=${target_state}
 IMPRESSIONS_COMPLETED=${IMPRESSIONS_COMMITTED}
+STEP_RELEASE_FILE=$(current_step_release_file)
 TIMESTAMP=$(date +%s%N)
 STATE_EOF
             mv -f "$tmp_marker" "$EMU_JOB_ACTIVE_FILE"
@@ -64,6 +72,10 @@ handle_signal() {
     local sig="${1:-TERM}"
     INTERRUPTED=true
     COMPLETED_CLEANLY=false
+    BLOCKING_INTERRUPTION_OBSERVED=true
+    if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" && -x "${EMU_SNMP_RESPONDER_BIN:-}" && -f "${EMU_SNMP_STATE_FILE:-}" ]]; then
+        "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
+    fi
     write_active_marker "interrupted"
     echo "[PRINT-PROCESSOR] Job interrupted by SIG${sig}: name='${JOB_NAME}' user='${USER_NAME}'" >&2
     if [[ "$sig" == "INT" ]]; then
@@ -135,14 +147,32 @@ fi
 
 # Hold execution if test gate file is present until release file is created (bounded timeout)
 if [[ -n "${EMU_JOB_GATE_FILE:-}" ]] && [[ -f "$EMU_JOB_GATE_FILE" ]]; then
-    release_file="${EMU_JOB_RELEASE_FILE:-${EMU_JOB_GATE_FILE}.release}"
+    if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
+        base_pre_rel="${EMU_JOB_RELEASE_FILE:-${EMU_JOB_GATE_FILE}.release}"
+        release_file="${base_pre_rel}.${ORIG_PPID:-0}.${IPP_JOB_NUM:-$$}"
+    else
+        release_file="${EMU_JOB_RELEASE_FILE:-${EMU_JOB_GATE_FILE}.release}"
+    fi
     max_wait_tenths=${EMU_GATE_TIMEOUT_TENTHS:-50}
     elapsed=0
     while [[ ! -f "$release_file" ]] && [[ $elapsed -lt $max_wait_tenths ]]; do
-        emit_fault_reasons
+        if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
+            if ! verify_parent_engine_alive; then
+                echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) terminated during pre-execution gate." >&2
+                exit 1
+            fi
+        fi
+        emit_fault_reasons || { BLOCKING_INTERRUPTION_OBSERVED=true; [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]] && exit 1; }
         sleep 0.1
         elapsed=$((elapsed + 1))
     done
+    if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
+        if [[ ! -f "$release_file" ]]; then
+            echo "[PRINT-PROCESSOR] ERROR: Synthetic pre-execution gate timed out waiting for '${release_file}'." >&2
+            exit 1
+        fi
+        rm -f "$release_file"
+    fi
 fi
 
 has_blocking_fault_intent() {
@@ -165,6 +195,25 @@ has_blocking_fault_intent() {
         return 0
     fi
     return 1
+}
+
+has_snmp_blocking_fault() {
+    local json_out
+    if ! json_out=$("$EMU_SNMP_RESPONDER_BIN" get -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w -json 2>/dev/null); then
+        return 0
+    fi
+    python3 - "$json_out" << 'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("offline"):
+    sys.exit(0)
+if d.get("hr_printer_status") not in (3, 4):
+    sys.exit(0)
+b0, b1 = d.get("error_byte0", 0), d.get("error_byte1", 0)
+if (b0 & ~0xA0) != 0 or (b1 & ~0x12) != 0:
+    sys.exit(0)
+sys.exit(1)
+PY
 }
 
 if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
@@ -209,31 +258,52 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
 
     commit_lock_dir=$(dirname "$FAULT_STATE")
     mkdir -p "$commit_lock_dir" 2>/dev/null || true
-    commit_lock_file="${FAULT_STATE}.commit.lock"
+    commit_lock_file="${EMU_COMMIT_LOCK_FILE:-${FAULT_STATE}.commit.lock}"
 
     imp=1
     while [[ $imp -le $page_count ]]; do
         if [[ "$INTERRUPTED" == "true" || "$BLOCKING_INTERRUPTION_OBSERVED" == "true" ]]; then
+            "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
             exit 143
         fi
         if ! verify_parent_engine_alive; then
             echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) terminated before impression ${imp}/${page_count}." >&2
+            "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
             exit 1
         fi
-        emit_fault_reasons || exit 1
+        emit_fault_reasons || {
+            BLOCKING_INTERRUPTION_OBSERVED=true
+            "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
+            exit 1
+        }
 
-        # Synchronize final fault authorization and atomic output transaction without holding lock during sleeps/barriers
+        # Synchronize final fault authorization, parent ownership check, and atomic output transaction
         commit_rc=0
-        {
-            flock -x 9
+        commit_out=""
+        commit_out=$({
+            if ! flock -x 9; then
+                exit 11
+            fi
+            if ! verify_parent_engine_alive; then
+                exit 12
+            fi
             if has_blocking_fault_intent; then
                 exit 10
             fi
-            "$EMU_SNMP_RESPONDER_BIN" commit-impression -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null
-        } 9>"$commit_lock_file" || commit_rc=$?
+            "$EMU_SNMP_RESPONDER_BIN" commit-impression -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w
+        } 9>"$commit_lock_file") || commit_rc=$?
 
-        if [[ $commit_rc -eq 10 ]]; then
+        if [[ $commit_rc -eq 11 ]]; then
             BLOCKING_INTERRUPTION_OBSERVED=true
+            echo "[PRINT-PROCESSOR] ERROR: Failed to acquire commit lock '${commit_lock_file}' before impression ${imp}/${page_count}." >&2
+            exit 1
+        elif [[ $commit_rc -eq 12 ]]; then
+            BLOCKING_INTERRUPTION_OBSERVED=true
+            echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) lost ownership under commit lock before impression ${imp}/${page_count}." >&2
+            exit 1
+        elif [[ $commit_rc -eq 10 ]]; then
+            BLOCKING_INTERRUPTION_OBSERVED=true
+            "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
             echo "[PRINT-PROCESSOR] Execution halted before impression ${imp}/${page_count} due to active blocking fault." >&2
             exit 1
         elif [[ $commit_rc -eq 4 ]]; then
@@ -248,6 +318,7 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
             exit 1
         elif [[ $commit_rc -ne 0 ]]; then
             BLOCKING_INTERRUPTION_OBSERVED=true
+            "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
             echo "[PRINT-PROCESSOR] Atomic impression commit failed before impression ${imp}/${page_count} (rc=${commit_rc})." >&2
             exit 1
         fi
@@ -256,13 +327,19 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
         write_active_marker "processing"
         echo "ATTR: job-impressions-completed=${imp}" >&2
 
-        if [[ -n "${EMU_PAUSE_AFTER_IMPRESSION:-}" && "$imp" -eq "$EMU_PAUSE_AFTER_IMPRESSION" ]] || [[ -n "${EMU_STEP_GATE_FILE:-}" && -f "$EMU_STEP_GATE_FILE" ]]; then
-            base_rel="${EMU_STEP_RELEASE_FILE:-${EMU_STEP_GATE_FILE:-${EMU_JOB_ACTIVE_FILE:-/tmp/emu_step}}.release}"
-            if [[ "${EMU_JOB_SPECIFIC_BARRIER:-false}" == "true" && -n "${IPP_JOB_NUM:-}" && "$IPP_JOB_NUM" != "unknown" ]]; then
-                step_rel="${base_rel}.${IPP_JOB_NUM}"
-            else
-                step_rel="$base_rel"
+        paper_after=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["paper_level"])' "$commit_out" 2>/dev/null || echo "-1")
+        if [[ "$paper_after" == "0" ]]; then
+            echo 'STATE: +media-empty-error' >&2
+            if [[ -n "${EMU_HOST:-}" && -n "${EMU_PORT:-}" ]]; then
+                if ! python3 "$FAULT_CONTROL" media "$EMU_HOST" "$EMU_PORT" empty >/dev/null; then
+                    echo "[PRINT-PROCESSOR] ERROR: Failed to publish IPP media-empty telemetry upon final-sheet depletion." >&2
+                    exit 1
+                fi
             fi
+        fi
+
+        if [[ -n "${EMU_PAUSE_AFTER_IMPRESSION:-}" && "$imp" -eq "$EMU_PAUSE_AFTER_IMPRESSION" ]] || [[ -n "${EMU_STEP_GATE_FILE:-}" && -f "$EMU_STEP_GATE_FILE" ]]; then
+            step_rel=$(current_step_release_file)
             max_step_ticks=$(( ${EMU_GATE_TIMEOUT_TENTHS:-50} * 2 ))
             step_tick=0
             while [[ ! -f "$step_rel" ]] && [[ $step_tick -lt $max_step_ticks ]]; do
@@ -270,19 +347,21 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
                     echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) terminated during step barrier." >&2
                     exit 1
                 fi
-                emit_fault_reasons || { BLOCKING_INTERRUPTION_OBSERVED=true; exit 1; }
-                if has_blocking_fault_intent; then
+                emit_fault_reasons || { BLOCKING_INTERRUPTION_OBSERVED=true; }
+                if has_blocking_fault_intent || has_snmp_blocking_fault; then
                     BLOCKING_INTERRUPTION_OBSERVED=true
                 fi
                 sleep 0.05
                 step_tick=$((step_tick + 1))
             done
             if [[ ! -f "$step_rel" ]]; then
+                "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
                 echo "[PRINT-PROCESSOR] ERROR: Deterministic step barrier timed out waiting for '${step_rel}'." >&2
                 exit 1
             fi
             rm -f "$step_rel"
             if [[ "$BLOCKING_INTERRUPTION_OBSERVED" == "true" ]]; then
+                "$EMU_SNMP_RESPONDER_BIN" finish-execution -interrupted -state "$EMU_SNMP_STATE_FILE" -profile hp-1020w >/dev/null 2>&1 || true
                 echo "[PRINT-PROCESSOR] Refusing to resume after sticky blocking interruption during barrier." >&2
                 exit 1
             fi
