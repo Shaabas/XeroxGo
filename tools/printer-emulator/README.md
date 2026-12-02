@@ -475,3 +475,49 @@ cd tools/printer-emulator
 # Run XeroxGo Go reconciliation integration test suite (live SNMP + real IPP parsing)
 go test -v -race ./kiosk-daemon/internal/printer -run TestFaultReconciliation
 ```
+
+---
+
+## 11. HP LaserJet Tank 1020w Native IPP Profile & Unified Profile Selection
+
+The emulator supports unified hardware profile selection across both IPP (`ippeveprinter`) and SNMP (`snmp_responder`), while preserving the default `generic` emulator behavior.
+
+### Profile Selection & Precedence
+
+Supported profiles: `generic` (default) and `hp-1020w`.
+
+Precedence (highest to lowest):
+1. `--profile <name>` CLI option (sets base profile for both IPP and SNMP unless overridden per subsystem)
+2. `EMU_PROFILE=<name>` environment variable (base profile for both IPP and SNMP)
+3. Subsystem-specific overrides: `IPP_PROFILE=<name>` and `SNMP_PROFILE=<name>`
+4. Default: `generic`
+
+Examples:
+```bash
+cd tools/printer-emulator
+
+# Start both IPP and SNMP with the captured HP LaserJet Tank 1020w profile
+./emulator.sh --profile hp-1020w start
+./emulator.sh --profile hp-1020w start-snmp
+
+# Or via unified environment variable
+EMU_PROFILE=hp-1020w ./emulator.sh start
+EMU_PROFILE=hp-1020w ./emulator.sh setup-cups
+
+# Mixed subsystem profiles
+IPP_PROFILE=hp-1020w SNMP_PROFILE=generic ./emulator.sh start
+```
+
+### Guardrails & Limitations (`hp-1020w`)
+
+- **Profile Mismatch Protection:** Starting an already-running IPP or SNMP daemon with a conflicting profile fails with a non-zero exit code. Stop the daemon before switching profiles.
+- **No Generic `-f`/`-s`/`-2` Overrides:** When `IPP_PROFILE=hp-1020w`, `ippeveprinter` is launched with `-a profiles/hp-1020w.ipp.conf -r off` (suppressing Avahi DNS-SD advertisements while remaining reachable on loopback IPP). Generic `EMU_FORMATS`, `EMU_SPEED`, and `EMU_DUPLEX` flags are ignored because `ippeveprinter -a` rejects `-f`, `-s`, and `-2`.
+- **Document Formats & `application/PCLm` Limitation:** `ippeveprinter -a` automatically injects `application/octet-stream,image/pwg-raster,image/urf` and rejects `application/pdf` and `application/postscript` (`client-error-document-format-not-supported`). Real CUPS queues created via `setup-cups` (`-m everywhere -o printer-error-policy=abort-job`) automatically convert PDF jobs to `image/urf` or `image/pwg-raster` before sending to the HP emulator. `application/PCLm` cannot be advertised via `ippeveprinter -a` (documented E0 limitation).
+- **Dynamic IPP Faults Rejected:** `fault set` rejects dynamic IPP fault mutations (`--target both`, `--target ipp`, or `--ipp`) when `IPP_PROFILE=hp-1020w` before mutating state files, SNMP state, or CUPS queues. Use `--target snmp` for SNMP-only fault injection under `hp-1020w`.
+
+### HP Native IPP Integration Test
+
+```bash
+cd tools/printer-emulator
+./hp_ipp_smoke_test.sh
+```
