@@ -564,44 +564,63 @@ for _ in $(seq 1 80); do
 done
 c_kill=$(query_counter)
 p_kill=$(query_paper)
-# Restart native printer WITHOUT canceling CUPS job first -> verify no replay
+# Native engine termination without premature cancel: capture CUPS false-completion + missing native history + partial output
 "$EMULATOR" start --profile hp-1020w >/dev/null
 sleep 1.0
 kill_cups_attrs=$(ipptool -tv "ipp://localhost:631/jobs/${kill_jnum}" "${TEST_TMP}/cups_get_job.test" 2>&1 || true)
 kill_cups_st=$(echo "$kill_cups_attrs" | awk '/job-state \(enum\) =/ {print $NF; exit}')
+kill_cups_reasons=$(echo "$kill_cups_attrs" | grep "job-state-reasons" | head -n 1 || true)
 kill_nat_count=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" "${TEST_TMP}/native_get_jobs.test" 2>&1 | grep -c 'job-id (integer) =' || true)
 c_kill_after=$(query_counter)
 p_kill_after=$(query_paper)
-cancel "$kill_jid" >/dev/null 2>&1 || true
+{
+    echo "cups_state=${kill_cups_st}"
+    echo "cups_reasons=${kill_cups_reasons}"
+    echo "native_jobs_after_restart=${kill_nat_count}"
+    echo "counter=${c_kill}->${c_kill_after}"
+    echo "paper=${p_kill}->${p_kill_after}"
+} > "${EVIDENCE_DIR}/native_restart_evidence.txt"
 if ! kill -0 "$proc_pid_k" 2>/dev/null && [[ "$c_kill" == "7" && "$p_kill" == "17" && "$c_kill_after" == "7" && "$p_kill_after" == "17" && "$kill_nat_count" -eq 0 ]]; then
-    pass "Native engine termination + restart without cancel preserved counter=7, paper=17, native_jobs=0, no replay (observed cups_state=${kill_cups_st:-unknown})"
+    pass "Native engine termination + restart preserved partial counter=7, paper=17, native_jobs=0, no replay (observed cups_state=${kill_cups_st:-unknown})"
 else
     fail "Native engine termination mismatch (proc_alive=$(kill -0 "$proc_pid_k" 2>/dev/null && echo yes || echo no), c=${c_kill}->${c_kill_after}, p=${p_kill}->${p_kill_after}, nat=${kill_nat_count}, st=${kill_cups_st})"
 fi
 
-# Partial raster Print-Job transfer interruption -> zero processor invocations, zero counter/paper delta
+# Partial raster Print-Job transfer interruption (valid IPP encoding, truncated raster body) -> 0 processor invocations
 "$EMULATOR" --profile hp-1020w fault clear >/dev/null
-proc_lines_before=$(wc -l < "$EMU_PROCESSOR_LOG_FILE" 2>/dev/null || echo 0)
+proc_inv_before=$(grep -c '^\[PRINT-PROCESSOR\]' "$EMU_LOG_FILE" 2>/dev/null || echo 0)
 python3 - "$EMU_HOST" "$EMU_PORT" "${TEST_TMP}/docs/3page.pwg" << 'PY'
-import socket, sys
+import socket, struct, sys
 with open(sys.argv[3], "rb") as f:
     pwg = f.read()
-# Valid IPP Print-Job header + partial PWG payload (truncated mid-transfer)
-ipp_hdr = b"\x02\x00\x00\x02\x00\x00\x00\x01\x01\x47\x00\x12attributes-charset\x00\x05utf-8\x48\x00\x1battributes-natural-language\x00\x02en\x45\x00\x0bprinter-uri\x00\x1fipp://localhost/ipp/print\x49\x00\x0fdocument-format\x00\x10image/pwg-raster\x03"
+def attr(tag, name, val):
+    nb, vb = name.encode(), val.encode()
+    return bytes([tag]) + struct.pack(">H", len(nb)) + nb + struct.pack(">H", len(vb)) + vb
+uri = f"ipp://{sys.argv[1]}:{sys.argv[2]}/ipp/print"
+ipp_hdr = (
+    b"\x02\x00\x00\x02\x00\x00\x00\x01\x01"
+    + attr(0x47, "attributes-charset", "utf-8")
+    + attr(0x48, "attributes-natural-language", "en")
+    + attr(0x45, "printer-uri", uri)
+    + attr(0x42, "requesting-user-name", "tester")
+    + attr(0x42, "job-name", "E2B_PartialTransfer")
+    + attr(0x49, "document-format", "image/pwg-raster")
+    + b"\x03"
+)
 partial = ipp_hdr + pwg[:1024]
 total_len = len(ipp_hdr) + len(pwg)
 s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2)
-s.sendall(f"POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ipp\r\nContent-Length: {total_len}\r\n\r\n".encode() + partial)
+s.sendall(f"POST /ipp/print HTTP/1.1\r\nHost: {sys.argv[1]}:{sys.argv[2]}\r\nContent-Type: application/ipp\r\nContent-Length: {total_len}\r\n\r\n".encode() + partial)
 s.close()
 PY
 sleep 0.3
-proc_lines_after=$(wc -l < "$EMU_PROCESSOR_LOG_FILE" 2>/dev/null || echo 0)
+proc_inv_after=$(grep -c '^\[PRINT-PROCESSOR\]' "$EMU_LOG_FILE" 2>/dev/null || echo 0)
 c_conn=$(query_counter)
 p_conn=$(query_paper)
-if [[ "$proc_lines_after" == "$proc_lines_before" && "$c_conn" == "7" && "$p_conn" == "17" ]]; then
+if [[ "$proc_inv_after" == "$proc_inv_before" && "$c_conn" == "7" && "$p_conn" == "17" ]]; then
     pass "Partial raster transfer disconnect invoked 0 processors and committed 0 impressions (counter=7, paper=17)"
 else
-    fail "Partial transfer disconnect mismatch (lines=${proc_lines_before}->${proc_lines_after}, c=${c_conn}, p=${p_conn})"
+    fail "Partial transfer disconnect mismatch (inv=${proc_inv_before}->${proc_inv_after}, c=${c_conn}, p=${p_conn})"
 fi
 
 # Missing & corrupt canonical SNMP state fail closed without recreating runtime state
@@ -621,22 +640,54 @@ else
     fail "Missing/corrupt SNMP state mismatch (miss=${miss_st}, corr=${corr_st})"
 fi
 
-# Commit lock failure regression (unwritable commit lock directory) + synthetic SIGINT pre-first-impression
-ro_lock_dir="${TEST_TMP}/ro_lock_dir"
-mkdir -p "$ro_lock_dir"
-chmod 0555 "$ro_lock_dir"
+# Actual flock failure regression (hold commit.lock while EMU_COMMIT_LOCK_TIMEOUT_SEC=1)
 "$EMULATOR" stop >/dev/null
-EMU_COMMIT_LOCK_FILE="${ro_lock_dir}/commit.lock" "$EMULATOR" start --profile hp-1020w >/dev/null
+EMU_COMMIT_LOCK_TIMEOUT_SEC=1 "$EMULATOR" start --profile hp-1020w >/dev/null
 "$EMULATOR" --profile hp-1020w fault clear >/dev/null
-lockf_res=$(submit_cups_job "E2B_LockFail" "$SAMPLE_PDF" 1)
+{
+    flock -x 8
+    sleep 2.5
+} 8>"${EMU_FAULT_STATE_FILE}.commit.lock" &
+flock_holder=$!
+sleep 0.1
+lockf_res=$(submit_cups_job "E2B_FlockFail" "$SAMPLE_PDF" 1)
+wait "$flock_holder" 2>/dev/null || true
 lockf_st="${lockf_res#*|}"
-chmod 0755 "$ro_lock_dir"
 c_lockf=$(query_counter)
 p_lockf=$(query_paper)
 if [[ "$lockf_st" != "completed" && "$c_lockf" == "7" && "$p_lockf" == "17" ]]; then
-    pass "Commit lock acquisition failure prevented impression commit (counter=7, paper=17)"
+    pass "Actual flock contention timeout prevented impression commit (counter=7, paper=17)"
 else
-    fail "Commit lock failure mismatch (res=${lockf_res}, c=${c_lockf}, p=${p_lockf})"
+    fail "Actual flock failure mismatch (res=${lockf_res}, c=${c_lockf}, p=${p_lockf})"
+fi
+
+# Parent death while waiting for commit lock
+"$EMULATOR" stop >/dev/null
+EMU_COMMIT_LOCK_TIMEOUT_SEC=5 "$EMULATOR" start --profile hp-1020w >/dev/null
+"$EMULATOR" --profile hp-1020w fault clear >/dev/null
+rm -f "$EMU_JOB_ACTIVE_FILE"
+ipp_pid_lock_kill=$(cat "$EMU_PID_FILE")
+python3 - "${EMU_FAULT_STATE_FILE}.commit.lock" "$ipp_pid_lock_kill" << 'PY' &
+import fcntl, os, signal, sys, time
+with open(sys.argv[1], "w") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    time.sleep(1.2)
+    os.kill(int(sys.argv[2]), signal.SIGKILL)
+    time.sleep(0.3)
+    fcntl.flock(f, fcntl.LOCK_UN)
+PY
+lock_kill_holder=$!
+sleep 0.1
+lp -d "$EMU_CUPS_QUEUE" -t "E2B_KillUnderLock" -n 1 -o media=A4 -o sides=one-sided -o print-color-mode=monochrome "$SAMPLE_PDF" >/dev/null 2>&1
+wait "$lock_kill_holder" 2>/dev/null || true
+sleep 0.4
+c_lk=$(query_counter)
+p_lk=$(query_paper)
+cancel -a "$EMU_CUPS_QUEUE" >/dev/null 2>&1 || true
+if [[ "$c_lk" == "7" && "$p_lk" == "17" ]]; then
+    pass "Parent death while waiting for commit lock aborted before commit (counter=7, paper=17)"
+else
+    fail "Parent death under commit lock mismatch (c=${c_lk}, p=${p_lk})"
 fi
 
 # Synthetic SIGINT pre-first-impression via pre-execution gate
@@ -674,12 +725,12 @@ else
     fail "Synthetic SIGINT pre-first-impression mismatch (st=${si_st}, c=${c_si}, p=${p_si})"
 fi
 
-# 13. Deterministic concurrency regression: fault authorization vs impression commit (no commits after blocking fault)
+# 13. Deterministic concurrency + SNMP-only blocking fault (status=printing + noToner cleared before barrier release) + commit-to-progress interruption
 "$EMULATOR" stop >/dev/null
 rm -f "$EMU_STEP_RELEASE_FILE"* "$EMU_JOB_ACTIVE_FILE"
 EMU_PAUSE_AFTER_IMPRESSION=1 "$EMULATOR" start --profile hp-1020w >/dev/null
 "$EMULATOR" --profile hp-1020w fault clear >/dev/null
-conc_lp=$(lp -d "$EMU_CUPS_QUEUE" -t "E2B_Concurrent" -n 1 -o media=A4 -o sides=one-sided -o print-color-mode=monochrome "${TEST_TMP}/docs/5page.pdf" 2>&1)
+conc_lp=$(lp -d "$EMU_CUPS_QUEUE" -t "E2B_SnmpSticky" -n 1 -o media=A4 -o sides=one-sided -o print-color-mode=monochrome "${TEST_TMP}/docs/5page.pdf" 2>&1)
 conc_jid=$(echo "$conc_lp" | sed -n 's/^request id is \([^ ]*\).*/\1/p')
 conc_jnum="${conc_jid##*-}"
 for _ in $(seq 1 100); do
@@ -688,7 +739,10 @@ for _ in $(seq 1 100); do
     fi
     sleep 0.05
 done
-"$EMULATOR" --profile hp-1020w fault set paper-jam >/dev/null
+# Inject SNMP-only blocking noToner with status=printing, wait for barrier poll to observe it, then clear BEFORE releasing barrier
+"$EMULATOR" snmp-set --profile hp-1020w -status printing -set-error no_toner >/dev/null
+sleep 0.25
+"$EMULATOR" snmp-set --profile hp-1020w -status printing -clear-all-errors >/dev/null
 release_current_step_barrier
 conc_st=""
 for _ in $(seq 1 100); do
@@ -699,11 +753,43 @@ for _ in $(seq 1 100); do
 done
 c_conc=$(query_counter)
 p_conc=$(query_paper)
-conc_nat_imp=$(get_native_job_field "E2B_Concurrent" "job-impressions-completed")
+conc_nat_imp=$(get_native_job_field "E2B_SnmpSticky" "job-impressions-completed")
 if [[ "$conc_st" == "canceled" && "$conc_nat_imp" == "1" && "$c_conc" == "8" && "$p_conc" == "16" ]]; then
-    pass "Deterministic fault/output ordering prevented any commit after blocking jam (imp=1, counter=8, paper=16)"
+    pass "SNMP-only noToner+printing sticky fault blocked impression 2 even after clearance (imp=1, counter=8, paper=16)"
 else
-    fail "Deterministic fault/output ordering mismatch (st=${conc_st}, imp=${conc_nat_imp}, c=${c_conc}, p=${p_conc})"
+    fail "SNMP-only sticky fault mismatch (st=${conc_st}, imp=${conc_nat_imp}, c=${c_conc}, p=${p_conc})"
+fi
+
+# Commit-to-progress interruption: terminate AFTER durable counter/paper commit (8->9, 16->15) and BEFORE progress publication
+"$EMULATOR" stop >/dev/null
+rm -f "$EMU_JOB_ACTIVE_FILE"
+EMU_PAUSE_AFTER_COMMIT_AT=1 "$EMULATOR" start --profile hp-1020w >/dev/null
+"$EMULATOR" --profile hp-1020w fault clear >/dev/null
+c2p_lp=$(lp -d "$EMU_CUPS_QUEUE" -t "E2B_CommitToProg" -n 1 -o media=A4 -o sides=one-sided -o print-color-mode=monochrome "${TEST_TMP}/docs/3page.pdf" 2>&1)
+c2p_jid=$(echo "$c2p_lp" | sed -n 's/^request id is \([^ ]*\).*/\1/p')
+c2p_jnum="${c2p_jid##*-}"
+for _ in $(seq 1 100); do
+    if [[ "$(query_counter)" == "9" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+proc_pid_c2p=$(sed -n 's/^PID=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
+kill -TERM "$proc_pid_c2p" 2>/dev/null || true
+c2p_st=""
+for _ in $(seq 1 100); do
+    attrs=$(ipptool -tv "ipp://localhost:631/jobs/${c2p_jnum}" "${TEST_TMP}/cups_get_job.test" 2>&1 || true)
+    c2p_st=$(echo "$attrs" | awk '/job-state \(enum\) =/ {print $NF; exit}')
+    case "$c2p_st" in completed|canceled|aborted) break ;; esac
+    sleep 0.1
+done
+c_c2p=$(query_counter)
+p_c2p=$(query_paper)
+c2p_imp_marker=$(sed -n 's/^IMPRESSIONS_COMPLETED=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
+if [[ "$c2p_st" == "canceled" && "$c_c2p" == "9" && "$p_c2p" == "15" && "$c2p_imp_marker" == "0" ]] && grep -q '^STATE=interrupted$' "$EMU_JOB_ACTIVE_FILE"; then
+    pass "Commit-to-progress interruption preserved committed counter=9, paper=15 with IMPRESSIONS_COMPLETED=0 and STATE=interrupted"
+else
+    fail "Commit-to-progress interruption mismatch (st=${c2p_st}, c=${c_c2p}, p=${p_c2p}, marker_imp=${c2p_imp_marker})"
 fi
 
 echo "SKIPPED: Live CUPS scheduler restart during processing (unprivileged host without root/isolated cupsd capability)"

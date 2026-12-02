@@ -1136,6 +1136,8 @@ func main() {
 		cmdCommitImpression(os.Args[2:])
 	case "finish-execution":
 		cmdFinishExecution(os.Args[2:])
+	case "check-execution-ready":
+		cmdCheckExecutionReady(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command %q\n", os.Args[1])
 		os.Exit(1)
@@ -1777,6 +1779,24 @@ func cmdFinishExecution(args []string) {
 	}
 	if err := store.FinishHPExecution(*profile, *interrupted); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: Failed to finish synthetic execution state: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdCheckExecutionReady(args []string) {
+	fs := flag.NewFlagSet("check-execution-ready", flag.ExitOnError)
+	stateFile := fs.String("state", "snmp_state.json", "Path to JSON state file")
+	profile := fs.String("profile", ProfileHP1020W, "Expected printer profile")
+	_ = fs.Parse(args)
+
+	store, err := OpenExistingStateStore(*stateFile, *profile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to open existing SNMP state: %v\n", err)
+		os.Exit(1)
+	}
+	st := store.GetState()
+	if _, _, err := validateHPExecutionPreconditions(&st); err != nil {
+		fmt.Fprintf(os.Stderr, "BLOCKED: %v\n", err)
 		os.Exit(1)
 	}
 }
