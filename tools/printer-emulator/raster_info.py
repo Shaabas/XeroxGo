@@ -82,17 +82,23 @@ def parse_pwg(data: bytes) -> dict:
             raise ValueError(f"truncated PWG page header at offset {pos}")
         hdr = data[pos : pos + 1796]
         pos += 1796
-        duplex = struct.unpack(">I", hdr[268:272])[0]
-        num_copies = struct.unpack(">I", hdr[300:304])[0]
+        duplex = struct.unpack(">I", hdr[272:276])[0]
+        num_copies = struct.unpack(">I", hdr[340:344])[0]
         w = struct.unpack(">I", hdr[372:376])[0]
         h = struct.unpack(">I", hdr[376:380])[0]
-        bpp = struct.unpack(">I", hdr[384:388])[0]
-        bpl = struct.unpack(">I", hdr[388:392])[0]
-        if num_copies > 1:
+        bpc = struct.unpack(">I", hdr[384:388])[0]
+        bpp = struct.unpack(">I", hdr[388:392])[0]
+        bpl = struct.unpack(">I", hdr[392:396])[0]
+        if num_copies not in (0, 1):
             raise ValueError(f"unexpanded PWG NumCopies={num_copies} is unsupported")
-        if w == 0 or h == 0 or bpp == 0 or bpl == 0:
-            raise ValueError(f"invalid PWG page geometry w={w} h={h} bpp={bpp} bpl={bpl}")
-        px_bytes = max(1, (bpp + 7) // 8)
+        if w == 0 or h == 0 or bpc == 0 or bpp == 0 or bpl == 0:
+            raise ValueError(f"invalid PWG page geometry w={w} h={h} bpc={bpc} bpp={bpp} bpl={bpl}")
+        if bpp < 8 and (bpp not in (1, 2, 4)) or (bpp >= 8 and bpp % 8 != 0):
+            raise ValueError(f"invalid PWG BitsPerPixel={bpp}")
+        min_bpl = (w * bpp + 7) // 8
+        if bpl < min_bpl:
+            raise ValueError(f"invalid PWG BytesPerLine={bpl} < min {min_bpl}")
+        px_bytes = 1 if bpp < 8 else (bpp // 8)
         y = 0
         while y < h:
             if pos >= len(data):

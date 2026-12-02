@@ -1152,6 +1152,8 @@ func main() {
 		cmdReset(os.Args[2:])
 	case "commit-impression":
 		cmdCommitImpression(os.Args[2:])
+	case "finish-execution":
+		cmdFinishExecution(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command %q\n", os.Args[1])
 		os.Exit(1)
@@ -1605,31 +1607,43 @@ type ImpressionCommitResult struct {
 
 var errPaperEmpty = fmt.Errorf("paper tray inventory is empty (0 sheets)")
 
+const (
+	nonBlockingB0 = FlagLowPaper | FlagLowToner
+	nonBlockingB1 = FlagOutputNearFull | FlagOverduePreventMaint
+)
+
+func validateHPExecutionPreconditions(st *RuntimeState) (byte, byte, error) {
+	if st.Profile != ProfileHP1020W {
+		return 0, 0, fmt.Errorf("synthetic impression commit requires profile %q, got %q", ProfileHP1020W, st.Profile)
+	}
+	if st.Offline {
+		return 0, 0, fmt.Errorf("execution blocked: SNMP state is offline")
+	}
+	stEntry := st.findEntry(oidHrPrinterStatus)
+	if stEntry == nil || stEntry.Omitted || stEntry.Type != TypeInteger {
+		return 0, 0, fmt.Errorf("execution blocked: hrPrinterStatus (%s) missing or invalid", oidHrPrinterStatus)
+	}
+	stVal, err := toInt32(stEntry.Value)
+	if err != nil || (stVal != 1 && stVal != 3 && stVal != 4) {
+		return 0, 0, fmt.Errorf("execution blocked: hrPrinterStatus=%d is not ready/printing", stVal)
+	}
+	b0, b1, errPresent := st.errorBytes()
+	if !errPresent {
+		return 0, 0, fmt.Errorf("execution blocked: hrPrinterDetectedErrorState (%s) missing or invalid", oidHrPrinterDetectedErrorState)
+	}
+	if (b0 &^ nonBlockingB0) != 0 || (b1 &^ nonBlockingB1) != 0 {
+		return 0, 0, fmt.Errorf("execution blocked: active SNMP error bits [0x%02x, 0x%02x]", b0, b1)
+	}
+	return b0, b1, nil
+}
+
 func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommitResult, error) {
 	var res ImpressionCommitResult
+	var depleted bool
 	err := s.UpdateExistingStateForProfile(expectedProfile, func(st *RuntimeState) error {
-		if st.Profile != ProfileHP1020W {
-			return fmt.Errorf("synthetic impression commit requires profile %q, got %q", ProfileHP1020W, st.Profile)
-		}
-		if st.Offline {
-			return fmt.Errorf("execution blocked: SNMP state is offline")
-		}
-		stEntry := st.findEntry(oidHrPrinterStatus)
-		if stEntry == nil || stEntry.Omitted || stEntry.Type != TypeInteger {
-			return fmt.Errorf("execution blocked: hrPrinterStatus (%s) missing or invalid", oidHrPrinterStatus)
-		}
-		stVal, err := toInt32(stEntry.Value)
-		if err != nil || (stVal != 1 && stVal != 3 && stVal != 4) {
-			return fmt.Errorf("execution blocked: hrPrinterStatus=%d is not ready/printing", stVal)
-		}
-		b0, b1, errPresent := st.errorBytes()
-		if !errPresent {
-			return fmt.Errorf("execution blocked: hrPrinterDetectedErrorState (%s) missing or invalid", oidHrPrinterDetectedErrorState)
-		}
-		const blockingB0 = FlagNoPaper | FlagJammed | FlagDoorOpen | FlagOffline | FlagServiceRequested
-		const blockingB1 = FlagInputTrayMissing | FlagInputTrayEmpty
-		if (b0&blockingB0) != 0 || (b1&blockingB1) != 0 {
-			return fmt.Errorf("execution blocked: active SNMP error bits [0x%02x, 0x%02x]", b0, b1)
+		b0, b1, err := validateHPExecutionPreconditions(st)
+		if err != nil {
+			return err
 		}
 
 		unitEntry := st.findEntry(oidPrtMarkerCounterUnit)
@@ -1654,6 +1668,10 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 		if dimEntry == nil || dimEntry.Omitted || dimEntry.Type != TypeInteger {
 			return fmt.Errorf("canonical tray unit (%s) missing or invalid", oidPrtInputDimUnit)
 		}
+		dimVal, err := toInt32(dimEntry.Value)
+		if err != nil || dimVal != 8 {
+			return fmt.Errorf("unsupported tray unit %d (expected 8=sheets)", dimVal)
+		}
 		maxEntry := st.findEntry(oidPrtInputMaxCapacity)
 		if maxEntry == nil || maxEntry.Omitted || maxEntry.Type != TypeInteger {
 			return fmt.Errorf("canonical tray capacity (%s) missing or invalid", oidPrtInputMaxCapacity)
@@ -1672,7 +1690,12 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 			return fmt.Errorf("invalid canonical paper inventory: %v", curPaperEntry.Value)
 		}
 		if curPaper == 0 {
-			return errPaperEmpty
+			// Atomically record paper depletion (status=other, noPaper=0x40) without overwriting concurrent faults
+			depleted = true
+			if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 1}); err != nil {
+				return err
+			}
+			return st.writeErrorBytes(b0|FlagNoPaper, b1, b1 != 0)
 		}
 		if curPaper < 0 || curPaper > maxCap {
 			return fmt.Errorf("canonical paper inventory %d is uninitialized or out of bounds (1..%d)", curPaper, maxCap)
@@ -1681,6 +1704,9 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 		nextCounter := curCounter + 1 // Intentional uint32 Counter32 rollover
 		nextPaper := curPaper - 1
 
+		if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 4}); err != nil {
+			return err
+		}
 		if err := st.upsertEntry(OIDEntry{OID: oidPrtMarkerLifeCount, Type: TypeCounter32, Value: nextCounter}); err != nil {
 			return err
 		}
@@ -1695,7 +1721,46 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 		}
 		return nil
 	})
-	return res, err
+	if err != nil {
+		return res, err
+	}
+	if depleted {
+		return res, errPaperEmpty
+	}
+	return res, nil
+}
+
+func (s *StateStore) FinishHPExecution(expectedProfile string) error {
+	return s.UpdateExistingStateForProfile(expectedProfile, func(st *RuntimeState) error {
+		if _, _, err := validateHPExecutionPreconditions(st); err != nil {
+			// Preserve independently injected fault / offline state without overwriting
+			return nil
+		}
+		stEntry := st.findEntry(oidHrPrinterStatus)
+		if stEntry != nil && !stEntry.Omitted {
+			if stVal, err := toInt32(stEntry.Value); err == nil && stVal == 4 {
+				return st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 3})
+			}
+		}
+		return nil
+	})
+}
+
+func cmdFinishExecution(args []string) {
+	fs := flag.NewFlagSet("finish-execution", flag.ExitOnError)
+	stateFile := fs.String("state", "snmp_state.json", "Path to JSON state file")
+	profile := fs.String("profile", ProfileHP1020W, "Expected printer profile")
+	_ = fs.Parse(args)
+
+	store, err := OpenExistingStateStore(*stateFile, *profile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to open existing SNMP state: %v\n", err)
+		os.Exit(1)
+	}
+	if err := store.FinishHPExecution(*profile); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: Failed to finish synthetic execution state: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func cmdCommitImpression(args []string) {

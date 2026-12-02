@@ -936,7 +936,7 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 		t.Fatalf("impression 2 mismatch (final sheet allowed): res=%+v err=%v", r2, err)
 	}
 
-	// 3. Third impression at 0 sheets must return errPaperEmpty and leave counter at 68546
+	// 3. Third impression at 0 sheets must return errPaperEmpty, atomically set noPaper+status=1, and leave counter at 68546
 	if _, err := store.CommitHPImpression(ProfileHP1020W); err != errPaperEmpty {
 		t.Fatalf("expected errPaperEmpty at 0 sheets, got %v", err)
 	}
@@ -948,20 +948,48 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 	if v, _ := toUint32(reloadedState.findEntry(oidPrtMarkerLifeCount).Value); v != 68546 {
 		t.Fatalf("counter changed on failed impression: got %d, want 68546", v)
 	}
+	if b0, _, ok := reloadedState.errorBytes(); !ok || (b0&FlagNoPaper) == 0 {
+		t.Fatalf("expected noPaper error bit after depletion, got b0=0x%02x ok=%v", b0, ok)
+	}
 
-	// 4. Blocking fault (jammed) prevents commit
+	// 4. Blocking faults (jammed, noToner, outputFull, markerSupplyMissing, unrecognized bit) prevent commit
+	for _, tc := range []struct {
+		name string
+		b0   byte
+		b1   byte
+	}{
+		{"jammed", FlagJammed, 0},
+		{"noToner", FlagNoToner, 0},
+		{"outputFull", 0, FlagOutputFull},
+		{"markerSupplyMissing", 0, FlagMarkerSupplyMissing},
+		{"unrecognizedBit", 0, 0x01},
+	} {
+		if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+			_ = st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 3})
+			_ = st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: 10})
+			return st.writeErrorBytes(tc.b0, tc.b1, tc.b1 != 0)
+		}); err != nil {
+			t.Fatalf("set %s failed: %v", tc.name, err)
+		}
+		if _, err := store.CommitHPImpression(ProfileHP1020W); err == nil {
+			t.Fatalf("expected CommitHPImpression to fail when %s is active", tc.name)
+		}
+	}
+
+	// 5. Wrong tray unit (!= 8) is rejected
 	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
-		_ = st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: 10})
-		return st.writeErrorBytes(FlagJammed, 0, false)
+		_ = st.writeErrorBytes(0, 0, false)
+		return st.upsertEntry(OIDEntry{OID: oidPrtInputDimUnit, Type: TypeInteger, Value: 3})
 	}); err != nil {
-		t.Fatalf("set jam failed: %v", err)
+		t.Fatalf("set tray unit failed: %v", err)
 	}
 	if _, err := store.CommitHPImpression(ProfileHP1020W); err == nil {
-		t.Fatalf("expected CommitHPImpression to fail when jammed")
+		t.Fatalf("expected CommitHPImpression to fail for tray unit != 8")
 	}
 
-	// 5. Counter32 rollover (4294967295 -> 0)
+	// 6. Counter32 rollover (4294967295 -> 0), printing->idle FinishHPExecution
 	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		_ = st.upsertEntry(OIDEntry{OID: oidPrtInputDimUnit, Type: TypeInteger, Value: 8})
 		_ = st.writeErrorBytes(0, 0, false)
 		return st.upsertEntry(OIDEntry{OID: oidPrtMarkerLifeCount, Type: TypeCounter32, Value: ^uint32(0)})
 	}); err != nil {
@@ -971,8 +999,19 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 	if err != nil || rRoll.Counter != 0 || rRoll.PaperLevel != 9 {
 		t.Fatalf("Counter32 rollover mismatch: res=%+v err=%v", rRoll, err)
 	}
+	st1 := store.GetState()
+	if stVal, _ := toInt32(st1.findEntry(oidHrPrinterStatus).Value); stVal != 4 {
+		t.Fatalf("expected hrPrinterStatus=4 (printing) after commit, got %d", stVal)
+	}
+	if err := store.FinishHPExecution(ProfileHP1020W); err != nil {
+		t.Fatalf("FinishHPExecution failed: %v", err)
+	}
+	st2 := store.GetState()
+	if stVal, _ := toInt32(st2.findEntry(oidHrPrinterStatus).Value); stVal != 3 {
+		t.Fatalf("expected hrPrinterStatus=3 (idle) after FinishHPExecution, got %d", stVal)
+	}
 
-	// 6. Generic profile rejected
+	// 7. Generic profile rejected
 	genFile := filepath.Join(tempDir, "gen.json")
 	genStore, err := NewStateStore(genFile, ProfileGeneric)
 	if err != nil {

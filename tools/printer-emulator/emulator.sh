@@ -682,6 +682,7 @@ cmd_start() {
     export EMU_IPP_PROFILE="$EFFECTIVE_IPP_PROFILE"
     export EMU_HOST
     export EMU_PORT
+    export EMU_PID_FILE
     export EMU_FAULT_STATE_FILE
     export EMU_SNMP_STATE_FILE="$SNMP_STATE_FILE"
     export EMU_SNMP_RESPONDER_BIN="${SCRIPT_DIR}/snmp_responder"
@@ -690,6 +691,7 @@ cmd_start() {
     export EMU_JOB_RELEASE_FILE="${EMU_JOB_RELEASE_FILE:-}"
     export EMU_STEP_GATE_FILE="${EMU_STEP_GATE_FILE:-}"
     export EMU_STEP_RELEASE_FILE="${EMU_STEP_RELEASE_FILE:-}"
+    export EMU_JOB_SPECIFIC_BARRIER="${EMU_JOB_SPECIFIC_BARRIER:-false}"
     export EMU_PAUSE_AFTER_IMPRESSION="${EMU_PAUSE_AFTER_IMPRESSION:-}"
     export EMU_IMPRESSION_INTERVAL_MS="${EMU_IMPRESSION_INTERVAL_MS:-0}"
     export EMU_GATE_TIMEOUT_TENTHS="${EMU_GATE_TIMEOUT_TENTHS:-50}"
@@ -1930,10 +1932,19 @@ _cmd_fault_set_locked() {
         local pid
         pid=$(get_pid)
 
+        local _commit_lock_fd
+        exec {_commit_lock_fd}>"${EMU_FAULT_STATE_FILE}.commit.lock"
+        if ! flock -x "$_commit_lock_fd"; then
+            eval "exec ${_commit_lock_fd}>&-"
+            echo "ERROR: Failed to acquire execution commit lock." >&2
+            return 1
+        fi
         if ! write_fault_control_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline"; then
+            eval "exec ${_commit_lock_fd}>&-"
             echo "ERROR: Failed to persist fault control state '${EMU_FAULT_STATE_FILE}'." >&2
             return 1
         fi
+        eval "exec ${_commit_lock_fd}>&-"
 
         if [[ "$ipp_offline" == "true" ]]; then
             if ! is_process_paused "$pid"; then
@@ -2005,10 +2016,19 @@ _cmd_fault_set_locked() {
             fi
         fi
     else
+        local _commit_lock_fd
+        exec {_commit_lock_fd}>"${EMU_FAULT_STATE_FILE}.commit.lock"
+        if ! flock -x "$_commit_lock_fd"; then
+            eval "exec ${_commit_lock_fd}>&-"
+            echo "ERROR: Failed to acquire execution commit lock." >&2
+            return 1
+        fi
         if ! write_fault_control_state "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$prev_ipp_reasons" "$prev_ipp_off"; then
+            eval "exec ${_commit_lock_fd}>&-"
             echo "ERROR: Failed to persist fault control state '${EMU_FAULT_STATE_FILE}'." >&2
             return 1
         fi
+        eval "exec ${_commit_lock_fd}>&-"
     fi
 
     # Apply SNMP subsystem mutations and verify complete postconditions
