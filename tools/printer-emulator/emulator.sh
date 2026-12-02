@@ -1180,7 +1180,9 @@ cmd_status_snmp() {
         local bin="${SCRIPT_DIR}/snmp_responder"
         if [[ -x "$bin" ]]; then
             echo ""
-            cmd_snmp_get
+            if ! cmd_snmp_get; then
+                return 1
+            fi
         fi
         return 0
     else
@@ -1827,6 +1829,7 @@ cmd_fault_status() {
     local snmp_comm="UNKNOWN"
     local snmp_flags=""
     local snmp_status_val=0
+    local snmp_error_present=false
 
     if [[ "$snmp_running" == "false" ]]; then
         echo "  SNMP Emulator: STOPPED"
@@ -1841,10 +1844,12 @@ cmd_fault_status() {
             snmp_comm=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('OFFLINE' if data.get('offline') else 'ONLINE') if 'profile' in data else sys.exit(1)" 2>/dev/null || echo "ERROR")
             snmp_flags=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(','.join(data.get('error_flags') or []))" 2>/dev/null || echo "")
             snmp_status_val=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('hr_printer_status', 0))" 2>/dev/null || echo "0")
+            snmp_error_present=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('true' if data.get('error_state_present') is True else 'false')" 2>/dev/null || echo "false")
         else
             snmp_comm="ERROR"
             snmp_flags=""
             snmp_status_val="0"
+            snmp_error_present=false
         fi
     fi
     echo ""
@@ -1858,6 +1863,8 @@ cmd_fault_status() {
         echo "  Status: [CONTRADICTION] IPP is OFFLINE (frozen), but SNMP reports ONLINE."
     elif [[ "$ipp_paused" == "false" && "$live_ipp_state" != "OFFLINE" ]] && [[ "$snmp_comm" == "OFFLINE" ]]; then
         echo "  Status: [CONTRADICTION] SNMP is OFFLINE (packet drop), but IPP reports ONLINE."
+    elif [[ "$snmp_error_present" != "true" ]]; then
+        echo "  Status: [UNKNOWN] SNMP is ONLINE, but error-state telemetry is missing or unusable (fail-closed)."
     else
         local ipp_jam=false ipp_cover=false ipp_empty=false ipp_paused_r=false
         if echo "$live_ipp_reasons" | grep -q "media-jam"; then ipp_jam=true; fi
