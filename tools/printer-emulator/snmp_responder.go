@@ -219,17 +219,15 @@ func (s RuntimeState) errorBytes() (byte, byte, bool) {
 		return 0, 0, false
 	}
 	e := s.findEntry(oidHrPrinterErrorPrefix + idx)
-	if e == nil || e.Omitted {
+	if e == nil || e.Omitted || e.Type != TypeOctetString {
 		return 0, 0, false
 	}
 	b, err := e.OctetBytes()
-	if err != nil {
+	if err != nil || len(b) == 0 {
 		return 0, 0, false
 	}
 	var b0, b1 byte
-	if len(b) > 0 {
-		b0 = b[0]
-	}
+	b0 = b[0]
 	if len(b) > 1 {
 		b1 = b[1]
 	}
@@ -298,7 +296,6 @@ type StateStore struct {
 	mu       sync.RWMutex
 	path     string
 	state    RuntimeState
-	lastMod  time.Time
 	lastHash [32]byte
 	loadErr  error
 }
@@ -309,6 +306,27 @@ func NewStateStore(path, expectedProfile string) (*StateStore, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+// OpenExistingStateStore opens and validates an existing runtime state file
+// strictly read-only. It never creates, initializes, or modifies disk state.
+func OpenExistingStateStore(path, expectedProfile string) (*StateStore, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw)
+	var st RuntimeState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("malformed state JSON in %q: %w", path, err)
+	}
+	if err := st.NormalizeAndValidate(); err != nil {
+		return nil, fmt.Errorf("invalid state in %q: %w", path, err)
+	}
+	if expectedProfile != "" && st.Profile != expectedProfile {
+		return nil, fmt.Errorf("profile mismatch: state file %q uses %q, requested %q", path, st.Profile, expectedProfile)
+	}
+	return &StateStore{path: path, state: st, lastHash: sum}, nil
 }
 
 func (s *StateStore) withFileLock(fn func() error) error {
@@ -328,27 +346,23 @@ func (s *StateStore) withFileLock(fn func() error) error {
 	return fn()
 }
 
-func (s *StateStore) loadFromDiskLocked(expectedProfile string) (RuntimeState, time.Time, [32]byte, error) {
-	info, err := os.Stat(s.path)
-	if err != nil {
-		return RuntimeState{}, time.Time{}, [32]byte{}, err
-	}
+func (s *StateStore) loadFromDiskLocked(expectedProfile string) (RuntimeState, [32]byte, error) {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
-		return RuntimeState{}, time.Time{}, [32]byte{}, err
+		return RuntimeState{}, [32]byte{}, err
 	}
 	sum := sha256.Sum256(raw)
 	var st RuntimeState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return RuntimeState{}, time.Time{}, [32]byte{}, fmt.Errorf("malformed state JSON in %q: %w", s.path, err)
+		return RuntimeState{}, [32]byte{}, fmt.Errorf("malformed state JSON in %q: %w", s.path, err)
 	}
 	if err := st.NormalizeAndValidate(); err != nil {
-		return RuntimeState{}, time.Time{}, [32]byte{}, fmt.Errorf("invalid state in %q: %w", s.path, err)
+		return RuntimeState{}, [32]byte{}, fmt.Errorf("invalid state in %q: %w", s.path, err)
 	}
 	if expectedProfile != "" && st.Profile != expectedProfile {
-		return RuntimeState{}, time.Time{}, [32]byte{}, fmt.Errorf("profile mismatch: state file %q uses %q, requested %q (use reset -profile %s to switch)", s.path, st.Profile, expectedProfile, expectedProfile)
+		return RuntimeState{}, [32]byte{}, fmt.Errorf("profile mismatch: state file %q uses %q, requested %q (use reset -profile %s to switch)", s.path, st.Profile, expectedProfile, expectedProfile)
 	}
-	return st, info.ModTime(), sum, nil
+	return st, sum, nil
 }
 
 func (s *StateStore) loadOrInit(expectedProfile string) error {
@@ -356,10 +370,9 @@ func (s *StateStore) loadOrInit(expectedProfile string) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		st, mod, sum, err := s.loadFromDiskLocked(expectedProfile)
+		st, sum, err := s.loadFromDiskLocked(expectedProfile)
 		if err == nil {
 			s.state = st
-			s.lastMod = mod
 			s.lastHash = sum
 			s.loadErr = nil
 			return nil
@@ -395,20 +408,23 @@ func (s *StateStore) ReloadIfChanged() {
 		return
 	}
 
-	_ = s.withFileLock(func() error {
+	if lockErr := s.withFileLock(func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		st, mod, diskSum, err := s.loadFromDiskLocked("")
+		st, diskSum, err := s.loadFromDiskLocked("")
 		if err != nil {
 			s.loadErr = err
 			return err
 		}
 		s.state = st
-		s.lastMod = mod
 		s.lastHash = diskSum
 		s.loadErr = nil
 		return nil
-	})
+	}); lockErr != nil {
+		s.mu.Lock()
+		s.loadErr = lockErr
+		s.mu.Unlock()
+	}
 }
 
 func (s *StateStore) GetState() RuntimeState {
@@ -435,9 +451,8 @@ func (s *StateStore) UpdateStateForProfile(expectedProfile string, fn func(*Runt
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		if st, mod, sum, err := s.loadFromDiskLocked(expectedProfile); err == nil {
+		if st, sum, err := s.loadFromDiskLocked(expectedProfile); err == nil {
 			s.state = st
-			s.lastMod = mod
 			s.lastHash = sum
 			s.loadErr = nil
 		} else if !os.IsNotExist(err) {
@@ -477,7 +492,7 @@ func (s *StateStore) Reset(requestedProfile string) (RuntimeState, error) {
 
 		targetProfile := requestedProfile
 		if targetProfile == "" {
-			if st, _, _, err := s.loadFromDiskLocked(""); err == nil {
+			if st, _, err := s.loadFromDiskLocked(""); err == nil {
 				targetProfile = st.Profile
 			} else if os.IsNotExist(err) {
 				targetProfile = ProfileGeneric
@@ -533,9 +548,6 @@ func (s *StateStore) saveLocked() error {
 		return err
 	}
 	s.lastHash = sha256.Sum256(data)
-	if info, err := os.Stat(s.path); err == nil {
-		s.lastMod = info.ModTime()
-	}
 	return nil
 }
 
@@ -621,26 +633,71 @@ func findNextPDU(mib []gosnmp.SnmpPDU, normOID string) *gosnmp.SnmpPDU {
 	return nil
 }
 
-// isKnownObjectInState reports whether normOID is a known object in the loaded
-// profile/state (e.g. an omitted entry or an uninstantiated row under a known
-// table column prefix). Capture-only profiles cannot enumerate MIB columns that
-// were absent from the physical device walk; those return NoSuchObject.
+var knownStandardTables = []struct {
+	entryPrefix string
+	indexArcs   int
+}{
+	{"1.3.6.1.2.1.1.9.1.", 1},  // sysORTable
+	{"1.3.6.1.2.1.25.3.2.1.", 1}, // hrDeviceTable
+	{"1.3.6.1.2.1.25.3.5.1.", 1}, // hrPrinterTable
+	{"1.3.6.1.2.1.43.5.1.1.", 1}, // prtGeneralTable
+	{"1.3.6.1.2.1.43.5.2.1.", 2}, // prtStorageRefTable
+	{"1.3.6.1.2.1.43.5.3.1.", 2}, // prtDeviceRefTable
+	{"1.3.6.1.2.1.43.6.1.1.", 2}, // prtCoverTable
+	{"1.3.6.1.2.1.43.7.1.1.", 2}, // prtLocalizationTable
+	{"1.3.6.1.2.1.43.8.2.1.", 2}, // prtInputTable
+	{"1.3.6.1.2.1.43.9.2.1.", 2}, // prtOutputTable
+	{"1.3.6.1.2.1.43.10.2.1.", 2}, // prtMarkerTable
+	{"1.3.6.1.2.1.43.11.1.1.", 2}, // prtMarkerSuppliesTable
+	{"1.3.6.1.2.1.43.12.1.1.", 2}, // prtMarkerColorantTable
+	{"1.3.6.1.2.1.43.13.4.1.", 2}, // prtMediaPathTable
+	{"1.3.6.1.2.1.43.15.1.1.", 2}, // prtInterpreterTable
+	{"1.3.6.1.2.1.43.18.1.1.", 2}, // prtAlertTable
+}
+
+// isKnownObjectInState reports whether normOID identifies a known object in the
+// loaded profile/state (returning NoSuchInstance instead of NoSuchObject):
+//   - An exact match (e.g. an explicitly omitted captured OID),
+//   - A scalar instance mismatch for a captured ".0" scalar (e.g. ".1" instead of ".0"), or
+//   - An instance under an exact standard table column prefix present in the profile.
+// Capture-only profiles cannot enumerate MIB columns absent from the physical
+// walk, nor unknown enterprise OIDs; those return NoSuchObject.
 func isKnownObjectInState(state RuntimeState, normOID string) bool {
 	for _, e := range state.Entries {
 		if e.OID == normOID {
 			return true
 		}
-		// Match table column prefix (all arcs except the instance suffix), e.g.:
-		// 1.3.6.1.2.1.43.11.1.1.5.1.1 -> prefix 1.3.6.1.2.1.43.11.1.1.5.
-		if strings.HasPrefix(e.OID, "1.3.6.1.2.1.43.") || strings.HasPrefix(e.OID, "1.3.6.1.2.1.25.") || strings.HasPrefix(e.OID, "1.3.6.1.2.1.1.9.") {
-			if lastDot := strings.LastIndexByte(e.OID, '.'); lastDot > 0 {
-				if prevDot := strings.LastIndexByte(e.OID[:lastDot], '.'); prevDot > 0 {
-					// 2-arc index (e.g. 1.1) or 1-arc index (e.g. 1)
-					col1 := e.OID[:lastDot+1]
-					col2 := e.OID[:prevDot+1]
-					if strings.HasPrefix(normOID, col1) || strings.HasPrefix(normOID, col2) {
-						return true
-					}
+		// Standard table column prefix with exact index arc count
+		matchedTable := false
+		for _, tbl := range knownStandardTables {
+			if !strings.HasPrefix(e.OID, tbl.entryPrefix) {
+				continue
+			}
+			matchedTable = true
+			rem := strings.TrimPrefix(e.OID, tbl.entryPrefix)
+			colDot := strings.IndexByte(rem, '.')
+			if colDot <= 0 {
+				break
+			}
+			colPrefix := tbl.entryPrefix + rem[:colDot+1]
+			if strings.HasPrefix(normOID, colPrefix) {
+				reqIdx := strings.TrimPrefix(normOID, colPrefix)
+				if _, err := validateIndexArcs(reqIdx, tbl.indexArcs); err == nil {
+					return true
+				}
+			}
+			break
+		}
+		if matchedTable {
+			continue
+		}
+		// Scalar ".0" object: e.g. 1.3.6.1.2.1.1.1.0 -> base "1.3.6.1.2.1.1.1."
+		if strings.HasSuffix(e.OID, ".0") {
+			base := strings.TrimSuffix(e.OID, "0")
+			if strings.HasPrefix(normOID, base) {
+				reqIdx := strings.TrimPrefix(normOID, base)
+				if _, err := validateIndexArcs(reqIdx, 1); err == nil {
+					return true
 				}
 			}
 		}
@@ -1117,7 +1174,7 @@ func cmdGet(args []string) {
 	jsonOutput := fs.Bool("json", false, "Output derived JSON summary")
 	_ = fs.Parse(args)
 
-	store, err := NewStateStore(*stateFile, *profile)
+	store, err := OpenExistingStateStore(*stateFile, *profile)
 	if err != nil {
 		log.Fatalf("Failed to read state: %v", err)
 	}
@@ -1135,7 +1192,7 @@ func cmdSet(args []string) {
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
 	stateFile := fs.String("state", "snmp_state.json", "Path to JSON state file")
 	profile := fs.String("profile", "", "Expected printer profile")
-	status := fs.String("status", "", "Printer status (idle, printing, warmup, error, offline, unknown or 1-7)")
+	status := fs.String("status", "", "hrPrinterStatus (other, unknown, idle, printing, warmup, or 1-5)")
 	setError := fs.String("set-error", "", "Comma-separated error flag(s) to activate")
 	clearError := fs.String("clear-error", "", "Comma-separated error flag(s) to clear")
 	clearAllErrors := fs.Bool("clear-all-errors", false, "Clear all active error flags")

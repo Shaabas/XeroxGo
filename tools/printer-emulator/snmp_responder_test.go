@@ -712,3 +712,193 @@ func TestStateStore_IdenticalMtimeAndFailClosed(t *testing.T) {
 		t.Errorf("expected recovery after valid state restored, got %+v (err=%v)", resp, err)
 	}
 }
+
+func TestReadOnlyGet_MissingAndCorruptFailClosed(t *testing.T) {
+	tempDir := t.TempDir()
+	bin := filepath.Join(tempDir, "snmp_responder_ro")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build snmp_responder failed: %v\n%s", err, out)
+	}
+
+	stateFile := filepath.Join(tempDir, "ro_state.json")
+	store, err := NewStateStore(stateFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("NewStateStore: %v", err)
+	}
+	srv, err := NewServer("127.0.0.1", 0, "public", store, filepath.Join(tempDir, "ro.pid"))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	v2 := &gosnmp.GoSNMP{
+		Target: "127.0.0.1", Port: uint16(srv.Port()), Community: "public",
+		Version: gosnmp.Version2c, Timeout: 250 * time.Millisecond, Retries: 0,
+	}
+	if err := v2.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Conn.Close()
+
+	// 1. Remove runtime state file
+	if err := os.Remove(stateFile); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Confirm SNMP fails closed
+	if _, err := v2.Get([]string{oidSysDescr}); err == nil {
+		t.Fatalf("expected SNMP fail-closed timeout after state removal")
+	}
+	// 3. Invoke read-only `get` -> must fail AND leave file absent
+	if out, err := exec.Command(bin, "get", "-state", stateFile, "-json").CombinedOutput(); err == nil {
+		t.Fatalf("expected `get` on missing state to fail, got:\n%s", out)
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Fatalf("read-only `get` recreated missing state file (err=%v)", err)
+	}
+
+	// 4. Write corrupt JSON -> `get` must fail without modifying file
+	corrupt := []byte("{corrupt-json")
+	if err := os.WriteFile(stateFile, corrupt, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, "get", "-state", stateFile, "-json").CombinedOutput(); err == nil {
+		t.Fatalf("expected `get` on corrupt state to fail, got:\n%s", out)
+	}
+	afterCorrupt, _ := os.ReadFile(stateFile)
+	if !bytes.Equal(afterCorrupt, corrupt) {
+		t.Fatalf("read-only `get` modified corrupt state file")
+	}
+
+	// 5. Explicit reset restores valid state and responder recovers
+	if out, err := exec.Command(bin, "reset", "-state", stateFile, "-profile", "generic").CombinedOutput(); err != nil {
+		t.Fatalf("explicit reset failed: %v\n%s", err, out)
+	}
+	resp, err := v2.Get([]string{oidPrtMarkerLifeCount})
+	if err != nil || resp.Variables[0].Value.(uint) != 1000 {
+		t.Errorf("expected recovery after reset, got %+v (err=%v)", resp, err)
+	}
+}
+
+func TestMissingObjectClassification_NoSuchObjectVsNoSuchInstance(t *testing.T) {
+	tempDir := t.TempDir()
+	store, err := NewStateStore(filepath.Join(tempDir, "hp_cls.json"), ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore: %v", err)
+	}
+	if err := store.UpdateState(func(s *RuntimeState) error {
+		s.findEntry(oidPrtMarkerLifeCount).Omitted = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer("127.0.0.1", 0, "public", store, filepath.Join(tempDir, "cls.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	v2 := &gosnmp.GoSNMP{
+		Target: "127.0.0.1", Port: uint16(srv.Port()), Community: "public",
+		Version: gosnmp.Version2c, Timeout: 2 * time.Second, Retries: 0,
+	}
+	if err := v2.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Conn.Close()
+
+	resp, err := v2.Get([]string{
+		"1.3.6.1.2.1.43.11.1.1.5.1.2",     // absent instance of existing supply column -> NoSuchInstance
+		"1.3.6.1.2.1.43.11.1.1.99.1.1",    // unknown table column -> NoSuchObject
+		"1.3.6.1.2.1.1.1.1",               // missing instance of known scalar (.0) -> NoSuchInstance
+		oidPrtMarkerLifeCount,             // explicitly omitted captured OID -> NoSuchInstance
+		"1.3.6.1.4.1.11.2.3.9.1.1.99.0",   // unknown enterprise OID -> NoSuchObject
+	})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := []gosnmp.Asn1BER{
+		gosnmp.NoSuchInstance,
+		gosnmp.NoSuchObject,
+		gosnmp.NoSuchInstance,
+		gosnmp.NoSuchInstance,
+		gosnmp.NoSuchObject,
+	}
+	for i, w := range want {
+		if resp.Variables[i].Type != w {
+			t.Errorf("var[%d] (%s): got %v, want %v", i, resp.Variables[i].Name, resp.Variables[i].Type, w)
+		}
+	}
+}
+
+func TestErrorBytes_InvalidTypeOrEmptyNotHealthy(t *testing.T) {
+	stEmpty, err := LoadProfile(ProfileGeneric)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stEmpty.upsertEntry(OIDEntry{OID: oidHrPrinterDetectedErrorState, Type: TypeOctetString, Value: ""}); err != nil {
+		t.Fatal(err)
+	}
+	sumEmpty := BuildDerivedSummary(stEmpty)
+	if sumEmpty.ErrorStatePresent {
+		t.Errorf("empty error payload must not report ErrorStatePresent=true")
+	}
+
+	stWrongType, err := LoadProfile(ProfileGeneric)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stWrongType.upsertEntry(OIDEntry{OID: oidHrPrinterDetectedErrorState, Type: TypeInteger, Value: 0}); err != nil {
+		t.Fatal(err)
+	}
+	sumWrong := BuildDerivedSummary(stWrongType)
+	if sumWrong.ErrorStatePresent {
+		t.Errorf("wrong ASN.1 type for error payload must not report ErrorStatePresent=true")
+	}
+}
+
+func TestResetAndProfileMutationSerialization(t *testing.T) {
+	tempDir := t.TempDir()
+	bin := filepath.Join(tempDir, "snmp_responder_ser")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build snmp_responder failed: %v\n%s", err, out)
+	}
+	stateFile := filepath.Join(tempDir, "ser.json")
+	if out, err := exec.Command(bin, "reset", "-state", stateFile, "-profile", "generic").CombinedOutput(); err != nil {
+		t.Fatalf("initial reset failed: %v\n%s", err, out)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = exec.Command(bin, "set", "-state", stateFile, "-counter-inc", "1").Run()
+		}()
+		go func() {
+			defer wg.Done()
+			if out, err := exec.Command(bin, "reset", "-state", stateFile).CombinedOutput(); err != nil {
+				t.Errorf("concurrent reset failed: %v\n%s", err, out)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Final state on disk must be valid and belong to generic profile
+	store, err := OpenExistingStateStore(stateFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("state corrupted after concurrent set/reset: %v", err)
+	}
+	if store.GetState().Profile != ProfileGeneric {
+		t.Errorf("expected generic profile, got %q", store.GetState().Profile)
+	}
+}

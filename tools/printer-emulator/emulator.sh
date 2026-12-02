@@ -1178,9 +1178,9 @@ cmd_status_snmp() {
         echo "  Log File:   ${SNMP_LOG_FILE}"
         ensure_snmp_responder_binary
         local bin="${SCRIPT_DIR}/snmp_responder"
-        if [[ -x "$bin" && -f "$SNMP_STATE_FILE" ]]; then
+        if [[ -x "$bin" ]]; then
             echo ""
-            "$bin" get -state "$SNMP_STATE_FILE"
+            cmd_snmp_get
         fi
         return 0
     else
@@ -1558,15 +1558,15 @@ cmd_fault_set() {
             ;;
         printing)
             snmp_offline=false
-            snmp_args=(-status printing -clear-all-errors -offline false)
+            snmp_args=(-status printing -clear-all-errors -cover-status 4 -offline false)
             ;;
         paper-empty)
             snmp_offline=false
-            snmp_args=(-status other -clear-all-errors -set-error no_paper -offline false)
+            snmp_args=(-status other -clear-all-errors -set-error no_paper -cover-status 4 -offline false)
             ;;
         paper-jam)
             snmp_offline=false
-            snmp_args=(-status other -clear-all-errors -set-error paper_jam -offline false)
+            snmp_args=(-status other -clear-all-errors -set-error paper_jam -cover-status 4 -offline false)
             ;;
         cover-open)
             snmp_offline=false
@@ -1727,7 +1727,7 @@ cmd_fault_set() {
 
         if [[ "$scenario" == "recovery" || "$scenario" == "healthy" ]]; then
             local snmp_chk_ok
-            snmp_chk_ok=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null | python3 -c "import json, sys; data=json.load(sys.stdin); print('0' if (data.get('error_state_present') is True and (data.get('error_byte_0', 0) | data.get('error_byte_1', 0)) == 0) else '1')" 2>/dev/null || echo "1")
+            snmp_chk_ok=$(cmd_snmp_get -json 2>/dev/null | python3 -c "import json, sys; data=json.load(sys.stdin); print('0' if (data.get('error_state_present') is True and (data.get('error_byte_0', 0) | data.get('error_byte_1', 0)) == 0) else '1')" 2>/dev/null || echo "1")
             if [[ "$snmp_chk_ok" != "0" ]]; then
                 echo "ERROR: SNMP recovery verification failed. Active or missing error-bitmask telemetry in SNMP state." >&2
                 return 1
@@ -1834,16 +1834,25 @@ cmd_fault_status() {
         echo "  SNMP Emulator: RUNNING (PID: ${snmp_pid})"
         echo "  Endpoint:      ${SNMP_HOST}:${SNMP_PORT} (UDP, community: ${SNMP_COMMUNITY})"
         ensure_snmp_responder_binary
-        "${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" | sed 's/^/  /'
-        snmp_state_json=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null || echo "{}")
-        snmp_comm=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('OFFLINE' if data.get('offline') else 'ONLINE')" 2>/dev/null || echo "UNKNOWN")
-        snmp_flags=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(','.join(data.get('error_flags') or []))" 2>/dev/null || echo "")
-        snmp_status_val=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('hr_printer_status', 0))" 2>/dev/null || echo "0")
+        if ! cmd_snmp_get 2>&1 | sed 's/^/  /'; then
+            snmp_comm="ERROR"
+        fi
+        if snmp_state_json=$(cmd_snmp_get -json 2>/dev/null); then
+            snmp_comm=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('OFFLINE' if data.get('offline') else 'ONLINE') if 'profile' in data else sys.exit(1)" 2>/dev/null || echo "ERROR")
+            snmp_flags=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(','.join(data.get('error_flags') or []))" 2>/dev/null || echo "")
+            snmp_status_val=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('hr_printer_status', 0))" 2>/dev/null || echo "0")
+        else
+            snmp_comm="ERROR"
+            snmp_flags=""
+            snmp_status_val="0"
+        fi
     fi
     echo ""
 
     echo "--- Coordinated Telemetry Analysis ---"
-    if [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "OFFLINE" ]]; then
+    if [[ "$snmp_comm" == "ERROR" || "$snmp_comm" == "UNKNOWN" ]]; then
+        echo "  Status: [ERROR] SNMP state inspection failed or unavailable (fail-closed; comm=${snmp_comm})."
+    elif [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "OFFLINE" ]]; then
         echo "  Status: [AGREEMENT] Both IPP and SNMP are OFFLINE (IPP TCP unresponsive, SNMP UDP dropped)."
     elif [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "ONLINE" ]]; then
         echo "  Status: [CONTRADICTION] IPP is OFFLINE (frozen), but SNMP reports ONLINE."
