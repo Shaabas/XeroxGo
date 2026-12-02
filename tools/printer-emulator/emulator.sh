@@ -1466,21 +1466,33 @@ cmd_snmp_reset() {
 # Coordinated Fault Controller Functions (E2A: Probe-Free, Capability-Bounded)
 # -----------------------------------------------------------------------------
 
+# Live IPP query for printer-state, printer-state-reasons, and printer-is-accepting-jobs
+# Exit codes: 0=parsed, 1=communication loss/timeout/unreachable, 2=required tool missing, 3=command/config/parse error
 query_ipp_live_state() {
     local host="${1:-$EMU_HOST}"
     local port="${2:-$EMU_PORT}"
-    if ! command -v ipptool >/dev/null 2>&1; then
-        return 1
+    local test_file="${EMU_IPP_ATTRS_TEST_FILE:-get-printer-attributes.test}"
+    if ! command -v ipptool >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+        return 2
     fi
-    local attrs_out
-    if ! attrs_out=$(timeout 2 ipptool -T 2 -tv "ipp://${host}:${port}/ipp/print" get-printer-attributes.test 2>/dev/null); then
-        return 1
+    local attrs_out rc=0
+    attrs_out=$(timeout 2 ipptool -T 2 -tv "ipp://${host}:${port}/ipp/print" "$test_file" 2>&1) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        if [[ $rc -eq 124 ]] || [[ "$attrs_out" =~ Unable[[:space:]]+to[[:space:]]+connect ]] || [[ "$attrs_out" =~ Connection[[:space:]]+(refused|timed[[:space:]]+out) ]] || [[ "$attrs_out" =~ timed[[:space:]]+out ]] || [[ "$attrs_out" =~ Host[[:space:]]+is[[:space:]]+down ]] || [[ "$attrs_out" =~ No[[:space:]]+route[[:space:]]+to[[:space:]]+host ]]; then
+            return 1
+        fi
+        echo "ERROR: ipptool inspection failed (rc=${rc}): ${attrs_out}" >&2
+        return 3
     fi
     local cur_state cur_reasons cur_accepting
     cur_state=$(echo "$attrs_out" | awk '/printer-state \(enum\)/ {print $NF; exit}')
     cur_reasons=$(echo "$attrs_out" | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' | head -n 1 || true)
     cur_accepting=$(echo "$attrs_out" | awk '/printer-is-accepting-jobs \(boolean\)/ {print $NF; exit}')
-    echo "${cur_state:-missing}|${cur_reasons:-missing}|${cur_accepting:-missing}"
+    if [[ -z "$cur_state" || -z "$cur_reasons" ]]; then
+        echo "ERROR: ipptool response missing required printer-state or printer-state-reasons." >&2
+        return 3
+    fi
+    echo "${cur_state}|${cur_reasons}|${cur_accepting:-missing}"
     return 0
 }
 
@@ -1497,7 +1509,9 @@ wait_for_ipp_reasons() {
     local port="${3:-$EMU_PORT}"
     local info="" cur_state="" cur_reasons=""
     for _ in {1..25}; do
-        if info=$(query_ipp_live_state "$host" "$port"); then
+        local rc=0
+        info=$(query_ipp_live_state "$host" "$port") || rc=$?
+        if [[ $rc -eq 0 ]]; then
             IFS='|' read -r cur_state cur_reasons _ <<< "$info"
             case "$expected_mode" in
                 healthy)
@@ -1522,6 +1536,8 @@ wait_for_ipp_reasons() {
                     fi
                     ;;
             esac
+        elif [[ $rc -eq 2 || $rc -eq 3 ]]; then
+            return "$rc"
         fi
         sleep 0.1
     done
@@ -1566,7 +1582,7 @@ write_fault_control_state() {
 }
 
 # Live UDP SNMP query for hrPrinterStatus.1 and hrPrinterDetectedErrorState.1
-# Exit codes: 0=parsed, 1=UDP timeout/unreachable, 2=snmpget missing, 3=parse error
+# Exit codes: 0=parsed, 1=observed UDP timeout, 2=snmpget missing, 3=command/config/parse error
 query_snmp_live_state() {
     if ! command -v snmpget >/dev/null 2>&1; then
         return 2
@@ -1575,7 +1591,11 @@ query_snmp_live_state() {
     raw=$(snmpget -v2c -c "$SNMP_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" \
         1.3.6.1.2.1.25.3.5.1.1.1 1.3.6.1.2.1.25.3.5.1.2.1 2>&1) || rc=$?
     if [[ $rc -ne 0 ]]; then
-        return 1
+        if [[ "$raw" =~ Timeout:[[:space:]]*No[[:space:]]+Response ]] || [[ "$raw" =~ No[[:space:]]+Response[[:space:]]+from ]]; then
+            return 1
+        fi
+        echo "ERROR: snmpget inspection failed (rc=${rc}): ${raw}" >&2
+        return 3
     fi
     python3 - "$raw" << 'PY'
 import re, sys
@@ -1817,6 +1837,24 @@ _cmd_fault_set_locked() {
         fi
     fi
 
+    # Verify required tools before any mutation
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "ERROR: Required tool 'python3' not found in PATH." >&2
+        return 2
+    fi
+    if [[ "$target" == "both" || "$target" == "snmp" ]]; then
+        if ! command -v snmpget >/dev/null 2>&1; then
+            echo "ERROR: Required tool 'snmpget' not found in PATH for SNMP verification." >&2
+            return 2
+        fi
+    fi
+    if [[ "$target" == "both" || "$target" == "ipp" || -n "$opt_ipp" ]]; then
+        if ! command -v ipptool >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+            echo "ERROR: Required tools 'ipptool' and 'timeout' must be in PATH for IPP verification." >&2
+            return 2
+        fi
+    fi
+
     # Enforce native IPP & SNMP preconditions BEFORE any state/SNMP/CUPS mutation
     if [[ "$target" == "both" || "$target" == "snmp" ]]; then
         if ! is_snmp_running; then
@@ -1870,8 +1908,13 @@ _cmd_fault_set_locked() {
                 fi
                 echo "$pid" > "$EMU_IPP_PAUSED_FILE"
             fi
-            if query_ipp_live_state "$EMU_HOST" "$EMU_PORT" >/dev/null 2>&1; then
+            local ipp_off_rc=0
+            query_ipp_live_state "$EMU_HOST" "$EMU_PORT" >/dev/null 2>&1 || ipp_off_rc=$?
+            if [[ $ipp_off_rc -eq 0 ]]; then
                 echo "ERROR: IPP endpoint still responded after SIGSTOP on PID ${pid}." >&2
+                return 1
+            elif [[ $ipp_off_rc -ne 1 ]]; then
+                echo "ERROR: IPP offline postcondition failed (expected communication timeout/loss rc=1, got rc=${ipp_off_rc})." >&2
                 return 1
             fi
         else
@@ -2081,17 +2124,24 @@ cmd_fault_status() {
     else
         echo "  IPP Emulator:  RUNNING (PID: ${ipp_pid})"
         echo "  Endpoint:      ipp://${EMU_HOST}:${EMU_PORT}/ipp/print"
-        local ipp_info
-        if ipp_info=$(query_ipp_live_state "$EMU_HOST" "$EMU_PORT"); then
+        local ipp_info ipp_rc=0
+        ipp_info=$(query_ipp_live_state "$EMU_HOST" "$EMU_PORT" 2>/dev/null) || ipp_rc=$?
+        if [[ $ipp_rc -eq 0 ]]; then
             ipp_comm="ONLINE"
             IFS='|' read -r live_ipp_state live_ipp_reasons live_ipp_accepting <<< "$ipp_info"
             echo "  Communication: ONLINE"
             echo "  printer-state:               ${live_ipp_state}"
             echo "  printer-state-reasons:       ${live_ipp_reasons}"
             echo "  printer-is-accepting-jobs:   ${live_ipp_accepting}"
-        else
+        elif [[ $ipp_rc -eq 1 ]]; then
             ipp_comm="UNREACHABLE"
-            echo "  Communication: UNREACHABLE (live IPP query failed)"
+            echo "  Communication: UNREACHABLE (live IPP timeout/connection failure)"
+        elif [[ $ipp_rc -eq 2 ]]; then
+            ipp_comm="ERROR"
+            echo "  Communication: ERROR (ipptool or timeout unavailable)"
+        else
+            ipp_comm="ERROR"
+            echo "  Communication: ERROR (IPP command, configuration, or parse error)"
         fi
     fi
 
@@ -2150,7 +2200,7 @@ cmd_fault_status() {
     echo ""
 
     echo "--- Coordinated Telemetry Analysis ---"
-    if [[ "$ipp_comm" == "STOPPED" || "$ipp_comm" == "UNREACHABLE" || "$live_ipp_state" == "UNKNOWN" || "$live_ipp_state" == "missing" || "$live_ipp_reasons" == "missing" ]]; then
+    if [[ "$ipp_comm" == "STOPPED" || "$ipp_comm" == "UNREACHABLE" || "$ipp_comm" == "ERROR" || "$live_ipp_state" == "UNKNOWN" || "$live_ipp_state" == "missing" || "$live_ipp_reasons" == "missing" ]]; then
         echo "  Status: [ERROR] Native IPP telemetry unavailable or incomplete (comm=${ipp_comm}, state=${live_ipp_state}, reasons=${live_ipp_reasons})."
     elif [[ "$snmp_comm" == "STOPPED" || "$snmp_comm" == "ERROR" || "$snmp_comm" == "UNKNOWN" ]]; then
         echo "  Status: [ERROR] Live SNMP telemetry unavailable or failed (fail-closed; comm=${snmp_comm})."
