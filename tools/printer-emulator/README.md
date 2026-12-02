@@ -518,6 +518,7 @@ IPP_PROFILE=hp-1020w SNMP_PROFILE=generic ./emulator.sh start
   - `application/PCLm` cannot be advertised via `ippeveprinter -a` (documented E0 limitation).
   - Direct `application/pdf` `Print-Job` requests are rejected by `ippeveprinter` with `client-error-attributes-or-values-not-supported` (`"Unsupported document-format mimeMediaType value."`). Real CUPS queues created via `setup-cups` (`-m everywhere -o printer-error-policy=abort-job`) convert PDF jobs to `image/urf` or `image/pwg-raster` before dispatch.
   - Dynamic HP IPP fault injection (`fault set` targeting `both` or `ipp`) is not supported in E1B and is rejected before mutating state, SNMP, or CUPS queues (does not reproduce full HP hardware fault lifecycle; use `--target snmp` for SNMP-only testing).
+  - Captured static empty-tray attributes (`printer-input-tray` `level=0;status=11` for `manual` and `tray-1`) coexist with engine-permitted synthetic job execution under `ippeveprinter -a`; dynamic paper availability and recovery remain E2 scope.
   - `ippeveprinter` launches with `-a profiles/hp-1020w.ipp.conf -r off` on loopback only (verified via `ss -tlnp` across IPv4/IPv6 listeners; generic `EMU_FORMATS`, `EMU_SPEED`, `EMU_DUPLEX` flags are omitted).
 
 ### HP Native IPP Integration Test

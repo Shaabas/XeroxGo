@@ -83,7 +83,7 @@ echo "  IPP:          ipp://${EMU_HOST}:${EMU_PORT}/ipp/print (Queue: ${EMU_CUPS
 echo "  SNMP:         ${SNMP_HOST}:${SNMP_PORT}"
 
 # Prerequisite tools (required, no skipping)
-for req_cmd in ippeveprinter ipptool lpstat lp lpadmin ss avahi-browse python3; do
+for req_cmd in ippeveprinter ipptool lpstat lp lpadmin ss avahi-browse avahi-publish-service python3; do
     if ! command -v "$req_cmd" >/dev/null 2>&1; then
         echo "ERROR: Required tool '$req_cmd' not found in PATH." >&2
         exit 1
@@ -250,11 +250,10 @@ else
     pass "DNS-SD (-r off) suppressed Avahi advertisement for ${EMU_NAME}"
 fi
 
-# Positive Avahi discovery control (generic ippeveprinter without -r off or -n localhost)
-mkdir -p "$CTRL_SPOOL_DIR"
+# Positive Avahi discovery control (harmless mDNS service advertisement, no printing endpoint)
 CTRL_PORT=$((EMU_PORT + 10))
 CTRL_NAME="XeroxGoAvahiCtrl_${$}"
-"$IPPEVE_PATH" -p "$CTRL_PORT" -d "$CTRL_SPOOL_DIR" "$CTRL_NAME" >"$CTRL_LOG_FILE" 2>&1 &
+avahi-publish-service "$CTRL_NAME" _xeroxgo-test._tcp "$CTRL_PORT" "test=e1b" >"$CTRL_LOG_FILE" 2>&1 &
 ctrl_pid=$!
 echo "$ctrl_pid" > "$CTRL_PID_FILE"
 ctrl_seen=false
@@ -271,7 +270,7 @@ kill "$ctrl_pid" 2>/dev/null || true
 wait "$ctrl_pid" 2>/dev/null || true
 rm -f "$CTRL_PID_FILE"
 if [[ "$ctrl_seen" == "true" ]]; then
-    pass "Avahi positive control discovered ${CTRL_NAME} (proves live DNS-SD verification)"
+    pass "Avahi positive control discovered harmless service ${CTRL_NAME} (proves live DNS-SD verification)"
 else
     fail "Avahi positive control did not discover ${CTRL_NAME}"
 fi
@@ -431,27 +430,45 @@ JOB_OPTS=(-d "$EMU_CUPS_QUEUE" -t "$UNIQUE_TITLE" -n 1 -o media=A4 -o sides=one-
 lp_out=$(lp "${JOB_OPTS[@]}" "$SAMPLE_PDF" 2>&1)
 echo "lp_output=${lp_out}" >> "${EVIDENCE_DIR}/submitted_job_options.txt"
 CUPS_JOB_ID=$(echo "$lp_out" | sed -n 's/^request id is \([^ ]*\).*/\1/p')
-if [[ -z "$CUPS_JOB_ID" ]]; then
+CUPS_JOB_NUM="${CUPS_JOB_ID##*-}"
+if [[ -z "$CUPS_JOB_ID" || ! "$CUPS_JOB_NUM" =~ ^[0-9]+$ ]]; then
     fail "Could not parse CUPS job ID from: $lp_out"
 else
     pass "Submitted CUPS A4 job (${CUPS_JOB_ID}, title=${UNIQUE_TITLE})"
 fi
 
-# Bounded condition-based polling for CUPS terminal completed state
-cups_completed=false
+# Bounded condition-based polling of exact CUPS job via IPP Get-Job-Attributes
+cat > "${TEST_TMP}/cups_get_job.test" << 'EOF'
+{
+    NAME "CUPS Get-Job-Attributes"
+    OPERATION Get-Job-Attributes
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri job-uri $uri
+    ATTR name requesting-user-name $user
+    STATUS successful-ok
+}
+EOF
+
+cups_job_state=""
+cups_job_attrs=""
 for _ in $(seq 1 150); do
-    if lpstat -W completed -o "$EMU_CUPS_QUEUE" 2>/dev/null | grep -qF "$CUPS_JOB_ID"; then
-        cups_completed=true
-        break
-    fi
+    cups_job_attrs=$(ipptool -tv "ipp://localhost:631/jobs/${CUPS_JOB_NUM}" "${TEST_TMP}/cups_get_job.test" 2>&1 || true)
+    cups_job_state=$(echo "$cups_job_attrs" | awk '/job-state \(enum\) =/ {print $NF; exit}')
+    case "$cups_job_state" in
+        completed|canceled|aborted)
+            break
+            ;;
+    esac
     sleep 0.1
 done
-lpstat -W completed -o "$EMU_CUPS_QUEUE" > "${EVIDENCE_DIR}/cups_completed_jobs.txt" 2>&1 || true
+echo "$cups_job_attrs" > "${EVIDENCE_DIR}/cups_terminal_job_attrs.txt"
 
-if [[ "$cups_completed" == "true" ]]; then
-    pass "CUPS job ${CUPS_JOB_ID} reached terminal completed state"
+if [[ "$cups_job_state" == "completed" ]]; then
+    pass "CUPS job ${CUPS_JOB_ID} reached IPP Get-Job-Attributes terminal state=completed (9)"
 else
-    fail "CUPS job ${CUPS_JOB_ID} did not reach completed state within timeout"
+    fail "CUPS job ${CUPS_JOB_ID} terminal state was '${cups_job_state:-unknown}' (expected completed)"
 fi
 
 # Query native IPP Get-Jobs (which-jobs all) BEFORE cleanup

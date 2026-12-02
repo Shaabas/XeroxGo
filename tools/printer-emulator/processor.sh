@@ -116,9 +116,7 @@ if [[ "$EMU_IPP_PROFILE" != "hp-1020w" ]] && [[ "$JOB_NAME" != "XeroxGoFaultSync
         max_wait_tenths=${EMU_GATE_TIMEOUT_TENTHS:-50}
         elapsed=0
         while [[ ! -f "$release_file" ]] && [[ $elapsed -lt $max_wait_tenths ]]; do
-            if [[ "$EMU_IPP_PROFILE" != "hp-1020w" ]]; then
-    emit_fault_reasons
-fi
+            emit_fault_reasons
             sleep 0.1
             elapsed=$((elapsed + 1))
         done
