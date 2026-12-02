@@ -419,14 +419,24 @@ The fault controller (`tools/printer-emulator/fault.sh` or `./emulator.sh fault`
 | `offline` | Transport unresponsive (SIGSTOP) | UDP packets dropped silently | Complete communication loss |
 | `recovery` | Restored to `idle`, `reasons=none` | `hrPrinterStatus=idle(3)`, `00 00` | Clean recovery from any prior fault |
 
-### Truthful Emulation & Subsystem Characteristics
+### Truthful Emulation & Native IPP Capability Matrix (E2A)
 
-- **Stopped State:** Standalone `ippeveprinter` only supports internal states 3 (`idle`) and 4 (`processing`) in its binary. State 5 (`stopped`) is truthfully represented in standalone IPP via the `paused` reason (`paused-report`), and when a temporary CUPS queue is registered, `cupsdisable <queue>` disables the queue.
-- **Queue Ownership Enforcement:** Before issuing `cupsdisable` or `cupsenable`, the harness verifies queue ownership by validating `cups_queue.meta` existence, checking that the requested queue matches the metadata queue name, and verifying that `lpstat -v` device URI points to the verified emulator IPP URI. Unverified or foreign queues are strictly protected and never modified.
-- **Media Empty Wait Loop & Restart Recovery:** `ippeveprinter` suspends command processing when `media-empty` is set. When transitioning away from `paper-empty` (including transitions through `offline`), the controller performs an instantaneous in-memory restart (< 0.1s) of `ippeveprinter` to reset the bitmask cleanly. All start/stop failures during restart are strictly propagated.
-- **Attribute Verification & Failure Detection:** Probe submission alone is never treated as synchronization success. `sync_ipp_state` and recovery operations actively poll `get-printer-attributes.test` to verify that `printer-state-reasons` match the injected scenario before declaring success. Recovery operations strictly fail if the endpoint remains unavailable or retains fault reasons.
-- **Controlled Communication Loss:** The `offline` scenario pauses `ippeveprinter` via `SIGSTOP` (leaving TCP sockets unresponsive) and configures `snmp_responder` to silently drop incoming UDP packets. Recovery restores both immediately without modifying host interfaces, routes, or iptables.
-- **Deterministic Odometer:** Page counts are deterministic and explicitly controllable via `--counter <N>`. Processing test jobs or synchronization probes does not auto-increment the counter.
+Fault orchestration is **probe-free**: no artificial print jobs are submitted on startup, fault injection, or recovery. Both `generic` and `hp-1020w` profiles share one unified capability-bounded controller:
+
+| Scenario | Idle IPP (No Active Job) | Active Genuine Job (`processor.sh`) | SNMP |
+|---|---|---|---|
+| `healthy` / `recovery` / `clear` | **Supported**: `/media` tray replenishment (no restart, PID & job history preserved), `SIGCONT`, `cupsenable` | **Supported**: clears `STATE:` reasons + `/media` | **Supported**: `idle(3)`, `00 00` |
+| `paper-empty` | **Supported**: `/media` `level=0` (`media-empty-report`, zero jobs) | **Supported**: `/media` `level=0` + `STATE: +media-empty-error` | **Supported**: `other(1)`, `no_paper` (`0x40`) |
+| `offline` | **Supported**: `SIGSTOP` (TCP unresponsive) | **Supported**: `SIGSTOP` | **Supported**: UDP packet drop |
+| `stopped` | **CUPS-only** if owned queue exists (`cupsdisable`); rejected if no owned CUPS queue | **Supported**: `STATE: +paused-error` + `cupsdisable` | **Supported**: `other(1)` |
+| `paper-jam` | **Unsupported** (rejected before mutation; use `--target snmp`) | **Supported**: `STATE: +media-jam-error` | **Supported**: `other(1)`, `paper_jam` (`0x04`) |
+| `cover-open` | **Unsupported** (rejected before mutation; use `--target snmp`) | **Supported**: `STATE: +cover-open-error` | **Supported**: `other(1)`, `cover_open` (`0x08`) |
+| `printing` | **Unsupported** (rejected before mutation; use `--target snmp`) | **Supported**: native `processing(4)` | **Supported**: `printing(4)` |
+
+- **Queue Ownership Enforcement:** Before issuing `cupsdisable` or `cupsenable`, the harness verifies queue ownership by validating `cups_queue.meta`, queue name, and `lpstat -v` device URI. Unverified or foreign queues are never modified.
+- **Active-Job Test Gate Prerequisites:** Active-job fault injection (`paper-jam`, `cover-open`, `stopped`, `printing`) requires a genuine active job in `processor.sh` parented by the owned `ippeveprinter` PID, announced via `EMU_JOB_ACTIVE_FILE` (and held for deterministic test synchronization via `EMU_JOB_GATE_FILE`, `EMU_JOB_RELEASE_FILE`, and `EMU_GATE_TIMEOUT_TENTHS`).
+- **Restart-Free Media Recovery:** Depleting and replenishing paper trays uses `ippeveprinter`'s native `/media` endpoint without restarting the process, preserving PID, native `Get-Jobs` history, and received spool artifacts.
+- **Deterministic Odometer:** Page counts are deterministic and explicitly controllable via `--counter <N>`. Fault commands never auto-increment the counter or submit artificial jobs.
 
 ### Fault Controller CLI Usage
 
@@ -517,7 +527,7 @@ IPP_PROFILE=hp-1020w SNMP_PROFILE=generic ./emulator.sh start
 - **Unsupported Hardware Behavior / Limitations:**
   - `application/PCLm` cannot be advertised via `ippeveprinter -a` (documented E0 limitation).
   - Direct `application/pdf` `Print-Job` requests are rejected by `ippeveprinter` with `client-error-attributes-or-values-not-supported` (`"Unsupported document-format mimeMediaType value."`). Real CUPS queues created via `setup-cups` (`-m everywhere -o printer-error-policy=abort-job`) convert PDF jobs to `image/urf` or `image/pwg-raster` before dispatch.
-  - Dynamic HP IPP fault injection (`fault set` targeting `both` or `ipp`) is not supported in E1B and is rejected before mutating state, SNMP, or CUPS queues (does not reproduce full HP hardware fault lifecycle; use `--target snmp` for SNMP-only testing).
+  - Both `generic` and `hp-1020w` use the same probe-free, capability-bounded E2A fault controller (`paper-empty` via `/media`, `offline` via `SIGSTOP`, active-job `STATE:` via `processor.sh`, and `--target snmp` for SNMP-only faults; idle `paper-jam`/`cover-open`/`printing` are rejected before mutation).
   - Captured static empty-tray attributes (`printer-input-tray` `level=0;status=11` for `manual` and `tray-1`) coexist with engine-permitted synthetic job execution under `ippeveprinter -a`; dynamic paper availability and recovery remain E2 scope.
   - `ippeveprinter` launches with `-a profiles/hp-1020w.ipp.conf -r off` on loopback only (verified via `ss -tlnp` across IPv4/IPv6 listeners; generic `EMU_FORMATS`, `EMU_SPEED`, `EMU_DUPLEX` flags are omitted).
 

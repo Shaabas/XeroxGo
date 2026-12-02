@@ -333,7 +333,8 @@ else
 fi
 
 # SNMP-only fault mutation succeeds and does not alter HP IPP
-rm -f "$EMU_FAULT_STATE_FILE"
+rm -f "$EMU_FAULT_STATE_FILE" "$GATE_FILE"
+unset EMU_JOB_GATE_FILE
 if "$EMULATOR" fault set --target snmp paper-jam >/dev/null 2>&1; then
     pass "fault set --target snmp paper-jam succeeded (omitted --profile respected running HP)"
 else
@@ -341,7 +342,7 @@ else
 fi
 "$EMULATOR" fault set --target snmp healthy >/dev/null 2>&1
 
-# 6. Native Get-Printer-Attributes assertions
+# 6. Native Get-Printer-Attributes assertions (captured initial attributes before /media mutation)
 attrs_out=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>&1)
 echo "$attrs_out" > "${EVIDENCE_DIR}/hp_native_attrs.txt"
 
@@ -371,6 +372,32 @@ assert_attr_regex "printer-supply-description = HP W1580A" 'printer-supply-descr
 assert_attr_regex "input-tray capacities = 150" 'printer-input-tray \(1setOf octetString\) = .*maxcapacity=150;.*name=manual.*maxcapacity=150;.*name=tray-1'
 assert_attr_regex "output-tray capacity = 125" 'printer-output-tray \(octetString\) = .*maxcapacity=125;'
 assert_attr_regex "exact document-format-supported" 'document-format-supported \(1setOf mimeMediaType\) = application/octet-stream,image/pwg-raster,image/urf$'
+
+# HP native media-empty & restart-free recovery via /media (unified E2A fault controller)
+if "$EMULATOR" fault set paper-empty >/dev/null 2>&1; then
+    hp_empty_attrs=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>&1)
+    echo "$hp_empty_attrs" > "${EVIDENCE_DIR}/hp_media_empty_attrs.txt"
+    if echo "$hp_empty_attrs" | grep -q "media-empty"; then
+        pass "HP native paper-empty observed via /media without artificial print jobs"
+    else
+        fail "HP native paper-empty did not report media-empty in IPP attributes"
+    fi
+else
+    fail "HP fault set paper-empty failed"
+fi
+
+if "$EMULATOR" fault set recovery >/dev/null 2>&1; then
+    hp_rec_attrs=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>&1)
+    echo "$hp_rec_attrs" > "${EVIDENCE_DIR}/hp_media_recovered_attrs.txt"
+    hp_pid_after_rec=$(cat "$EMU_PID_FILE")
+    if [[ "$hp_pid_after_rec" == "$hp_pid" ]] && echo "$hp_rec_attrs" | grep -qE 'printer-state-reasons \(keyword\) = none'; then
+        pass "HP native recovery cleared media-empty without restarting PID ${hp_pid}"
+    else
+        fail "HP native recovery failed or restarted PID (${hp_pid} -> ${hp_pid_after_rec})"
+    fi
+else
+    fail "HP fault set recovery failed"
+fi
 
 # 7. Direct PDF rejection (exact observed IPP status)
 cat > "${TEST_TMP}/direct_pdf.test" << 'EOF'
@@ -535,6 +562,34 @@ if [[ "$artifact_count" -eq 1 && -n "$artifact_path" ]]; then
     fi
 else
     fail "Expected 1 raster artifact in spool, found ${artifact_count}"
+fi
+
+# 9b. Strengthened recovery evidence after genuine HP CUPS job (PID, job ID, artifact, CUPS, odometer)
+odom_before=$(snmpget -v2c -c "$SNMP_COMMUNITY" -Oqv "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.43.10.2.1.4.1.1 2>/dev/null || echo "")
+"$EMULATOR" fault set paper-empty >/dev/null
+"$EMULATOR" fault set recovery >/dev/null
+"$EMULATOR" fault set offline >/dev/null
+"$EMULATOR" fault set recovery >/dev/null
+
+hp_pid_after_rec2=$(cat "$EMU_PID_FILE")
+ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" "${TEST_TMP}/get_jobs_all.test" >"${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" 2>&1
+post_rec_job_count=$(grep -c 'job-id (integer) =' "${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" || true)
+post_rec_job_id=$(awk '/job-id \(integer\) =/ {print $NF; exit}' "${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" || true)
+post_rec_artifact_count=$(find "$EMU_SPOOL_DIR" -maxdepth 1 -type f ! -name '.xeroxgo_emulator_*' ! -name '*.job.log' ! -name '*.prn' | wc -l)
+cups_pending_after=$(lpstat -o "$EMU_CUPS_QUEUE" 2>/dev/null || true)
+odom_after=$(snmpget -v2c -c "$SNMP_COMMUNITY" -Oqv "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.43.10.2.1.4.1.1 2>/dev/null || echo "")
+
+if [[ "$hp_pid_after_rec2" == "$hp_pid" ]] \
+    && [[ "$post_rec_job_count" -eq 1 ]] \
+    && [[ "$post_rec_job_id" == "$native_job_id" ]] \
+    && grep -qE 'job-state \(enum\) = completed$' "${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" \
+    && [[ "$post_rec_artifact_count" -eq 1 ]] \
+    && [[ -f "$artifact_path" ]] \
+    && [[ -z "$cups_pending_after" ]] \
+    && [[ -n "$odom_before" && "$odom_after" == "$odom_before" ]]; then
+    pass "HP recovery preserved PID (${hp_pid}), native job (${native_job_id}), artifact, CUPS queue, and odometer (${odom_after})"
+else
+    fail "HP post-job recovery invariant check failed (pid=${hp_pid}->${hp_pid_after_rec2}, jobs=${post_rec_job_count}, odom=${odom_before}->${odom_after})"
 fi
 
 # 10. Verified teardown of processes, listeners, and owned CUPS queue
