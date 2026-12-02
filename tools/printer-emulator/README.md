@@ -434,6 +434,7 @@ Fault orchestration is **probe-free**: no artificial print jobs are submitted on
 | `printing` | **Unsupported** (rejected before mutation; use `--target snmp`) | **Supported**: native `processing(4)` | **Supported**: `printing(4)` |
 
 - **Queue Ownership Enforcement:** Before issuing `cupsdisable` or `cupsenable`, the harness verifies queue ownership by validating `cups_queue.meta`, queue name, and `lpstat -v` device URI. Unverified or foreign queues are never modified.
+- **Active-Job Test Gate Prerequisites:** Active-job fault injection (`paper-jam`, `cover-open`, `stopped`, `printing`) requires a genuine active job in `processor.sh` parented by the owned `ippeveprinter` PID, announced via `EMU_JOB_ACTIVE_FILE` (and held for deterministic test synchronization via `EMU_JOB_GATE_FILE`, `EMU_JOB_RELEASE_FILE`, and `EMU_GATE_TIMEOUT_TENTHS`).
 - **Restart-Free Media Recovery:** Depleting and replenishing paper trays uses `ippeveprinter`'s native `/media` endpoint without restarting the process, preserving PID, native `Get-Jobs` history, and received spool artifacts.
 - **Deterministic Odometer:** Page counts are deterministic and explicitly controllable via `--counter <N>`. Fault commands never auto-increment the counter or submit artificial jobs.
 

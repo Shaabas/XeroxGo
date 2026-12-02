@@ -897,6 +897,123 @@ printf '%s' "$saved_snmp_state" > "$TEST_SNMP_STATE"
 
 # -------------------------------------------------------------
 echo ""
+echo "--- Test 17c: E2A Concurrency, Interruption, Target Validation & Status Truthfulness ---"
+# 1. Target/override exclusion validation
+rc_excl1=0
+"$FAULT_CLI" set --target snmp --ipp paper-empty healthy >/dev/null 2>&1 || rc_excl1=$?
+rc_excl2=0
+"$FAULT_CLI" set --target ipp --snmp paper-jam healthy >/dev/null 2>&1 || rc_excl2=$?
+rc_excl3=0
+"$FAULT_CLI" set --target ipp --counter 999 healthy >/dev/null 2>&1 || rc_excl3=$?
+assert_test "Test 17c: Rejects --target snmp with --ipp override" '[[ $rc_excl1 -ne 0 ]]'
+assert_test "Test 17c: Rejects --target ipp with --snmp override" '[[ $rc_excl2 -ne 0 ]]'
+assert_test "Test 17c: Rejects --target ipp with --counter override" '[[ $rc_excl3 -ne 0 ]]'
+
+# 2. Reject fake unrelated processor.sh marker (wrong PPID)
+sleep 5 &
+fake_proc_pid=$!
+cat > "$EMU_JOB_ACTIVE_FILE" << EOF
+JOB_NAME=FakeJob
+IPP_JOB_ID=99
+USER_NAME=tester
+PID=${fake_proc_pid}
+STATE=processing
+TIMESTAMP=1
+EOF
+rc_fake_proc=0
+"$FAULT_CLI" set paper-jam >/dev/null 2>&1 || rc_fake_proc=$?
+kill "$fake_proc_pid" 2>/dev/null || true
+wait "$fake_proc_pid" 2>/dev/null || true
+rm -f "$EMU_JOB_ACTIVE_FILE"
+assert_test "Test 17c: Rejects fake unrelated active-job marker (non-owned PPID)" '[[ $rc_fake_proc -ne 0 ]]'
+
+# 3. Concurrent independent IPP and SNMP mutations (no lost intent updates)
+"$FAULT_CLI" clear >/dev/null
+"$FAULT_CLI" set --target ipp paper-empty >/dev/null &
+p_ipp=$!
+"$FAULT_CLI" set --target snmp paper-jam >/dev/null &
+p_snmp=$!
+wait "$p_ipp" "$p_snmp"
+conc_state=$(python3 "${SCRIPT_DIR}/fault_control.py" read "$TEST_FAULT_STATE")
+assert_test "Test 17c: Concurrent IPP/SNMP mutations preserve both intents" '[[ "$conc_state" == *"|paper-empty|paper-jam|"* ]]'
+"$FAULT_CLI" clear >/dev/null
+
+# 4. Real processor.sh SIGTERM interruption while gated + corrupt control-state rejection
+proc_gate="${TEST_DIR}/proc_sig_gate.flag"
+proc_active="${TEST_DIR}/proc_sig_active.state"
+proc_log="${TEST_DIR}/proc_sig.log"
+rm -f "$proc_log" "$proc_active" "${proc_gate}.release"
+touch "$proc_gate"
+IPP_JOB_NAME="SigTermTestJob" IPP_JOB_ID="77" IPP_JOB_ORIGINATING_USER_NAME="tester" \
+    EMU_FAULT_STATE_FILE="$TEST_FAULT_STATE" EMU_JOB_ACTIVE_FILE="$proc_active" \
+    EMU_JOB_GATE_FILE="$proc_gate" EMU_GATE_TIMEOUT_TENTHS=100 EMU_PROCESSOR_LOG_FILE="$proc_log" \
+    "${SCRIPT_DIR}/processor.sh" </dev/null >/dev/null 2>&1 &
+proc_pid=$!
+for _ in $(seq 1 40); do
+    if [[ -f "$proc_active" ]] && grep -q '^STATE=processing$' "$proc_active" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+kill -TERM "$proc_pid" 2>/dev/null || true
+proc_rc=0
+wait "$proc_pid" 2>/dev/null || proc_rc=$?
+rm -f "$proc_gate"
+assert_test "Test 17c: Interrupted processor.sh exits nonzero" '[[ $proc_rc -ne 0 ]]'
+assert_test "Test 17c: Interrupted marker records STATE=interrupted" 'grep -q "^STATE=interrupted$" "$proc_active"'
+assert_test "Test 17c: Interrupted processor.sh writes no completion record" '[[ ! -f "$proc_log" ]] || ! grep -q "Job completed successfully" "$proc_log"'
+
+corrupt_proc_state="${TEST_DIR}/corrupt_proc.json"
+printf '{broken' > "$corrupt_proc_state"
+corrupt_proc_rc=0
+IPP_JOB_NAME="CorruptStateJob" EMU_FAULT_STATE_FILE="$corrupt_proc_state" \
+    "${SCRIPT_DIR}/processor.sh" </dev/null >/dev/null 2>&1 || corrupt_proc_rc=$?
+assert_test "Test 17c: processor.sh fails closed on corrupt fault control state" '[[ $corrupt_proc_rc -ne 0 ]]'
+
+# 5. Truthful fault status regressions: non-idle SNMP, missing hrPrinterStatus, fault+printing, stopped IPP/SNMP
+"$FAULT_CLI" set --target snmp printing >/dev/null
+"$EMULATOR" snmp-set -set-error jammed >/dev/null
+status_print_jam=$("$FAULT_CLI" status)
+assert_test "Test 17c: PRINTING does not mask blocking hardware fault" 'echo "$status_print_jam" | grep -q "CONTRADICTION.*paper-jam"'
+
+"$EMULATOR" snmp-set -status warmup -clear-all-errors >/dev/null
+status_nonidle=$("$FAULT_CLI" status)
+assert_test "Test 17c: Non-idle SNMP status does not report HEALTHY" '! echo "$status_nonidle" | grep -q "HEALTHY" && echo "$status_nonidle" | grep -q "NON-IDLE"'
+
+"$EMULATOR" snmp-set -omit-oid 1.3.6.1.2.1.25.3.5.1.1.1 >/dev/null
+status_no_st=$("$FAULT_CLI" status)
+assert_test "Test 17c: Missing SNMP hrPrinterStatus reports UNKNOWN and not HEALTHY" '! echo "$status_no_st" | grep -q "HEALTHY" && echo "$status_no_st" | grep -q "UNKNOWN"'
+"$EMULATOR" snmp-set -unomit-oid 1.3.6.1.2.1.25.3.5.1.1.1 >/dev/null
+"$FAULT_CLI" clear >/dev/null
+
+# Stopped IPP -> ERROR; Stopped SNMP -> ERROR
+"$EMULATOR" stop >/dev/null
+status_ipp_stopped=$("$FAULT_CLI" status)
+assert_test "Test 17c: Stopped IPP reports ERROR and not HEALTHY" '! echo "$status_ipp_stopped" | grep -q "HEALTHY" && echo "$status_ipp_stopped" | grep -q "ERROR"'
+"$EMULATOR" start >/dev/null
+"$EMULATOR" stop-snmp >/dev/null
+status_snmp_stopped=$("$FAULT_CLI" status)
+assert_test "Test 17c: Stopped SNMP reports ERROR and not HEALTHY" '! echo "$status_snmp_stopped" | grep -q "HEALTHY" && echo "$status_snmp_stopped" | grep -q "ERROR"'
+"$EMULATOR" start-snmp >/dev/null
+
+# 6. Active-job paper-jam completion + recovery preserves same PID without restart
+pid_before_rec=$(cat "$TEST_IPP_PID")
+if start_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE" "$EMU_JOB_ACTIVE_FILE"; then
+    "$FAULT_CLI" set paper-jam >/dev/null
+    release_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE"
+    rec_rc=0
+    "$FAULT_CLI" set recovery >/dev/null 2>&1 || rec_rc=$?
+    pid_after_rec=$(cat "$TEST_IPP_PID")
+    reasons_after_rec=$(query_ipp_reasons)
+    echo "  Post-job recovery check: pid=${pid_before_rec}->${pid_after_rec}, rc=${rec_rc}, reasons=${reasons_after_rec}"
+    assert_test "Test 17c: Post-job recovery never restarts PID and reports truthful result" '[[ "$pid_after_rec" == "$pid_before_rec" ]] && { { [[ $rec_rc -eq 0 ]] && [[ "$reasons_after_rec" == "none" ]]; } || { [[ $rec_rc -ne 0 ]] && [[ "$reasons_after_rec" != "none" ]]; }; }'
+else
+    assert_test "Test 17c: Post-job recovery setup" 'false'
+fi
+"$FAULT_CLI" clear >/dev/null
+
+# -------------------------------------------------------------
+echo ""
 echo "--- Test 18: Safe cleanup of all emulator resources ---"
 "$EMULATOR" cleanup
 

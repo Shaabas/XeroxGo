@@ -564,6 +564,34 @@ else
     fail "Expected 1 raster artifact in spool, found ${artifact_count}"
 fi
 
+# 9b. Strengthened recovery evidence after genuine HP CUPS job (PID, job ID, artifact, CUPS, odometer)
+odom_before=$(snmpget -v2c -c "$SNMP_COMMUNITY" -Oqv "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.43.10.2.1.4.1.1 2>/dev/null || echo "")
+"$EMULATOR" fault set paper-empty >/dev/null
+"$EMULATOR" fault set recovery >/dev/null
+"$EMULATOR" fault set offline >/dev/null
+"$EMULATOR" fault set recovery >/dev/null
+
+hp_pid_after_rec2=$(cat "$EMU_PID_FILE")
+ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" "${TEST_TMP}/get_jobs_all.test" >"${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" 2>&1
+post_rec_job_count=$(grep -c 'job-id (integer) =' "${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" || true)
+post_rec_job_id=$(awk '/job-id \(integer\) =/ {print $NF; exit}' "${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" || true)
+post_rec_artifact_count=$(find "$EMU_SPOOL_DIR" -maxdepth 1 -type f ! -name '.xeroxgo_emulator_*' ! -name '*.job.log' ! -name '*.prn' | wc -l)
+cups_pending_after=$(lpstat -o "$EMU_CUPS_QUEUE" 2>/dev/null || true)
+odom_after=$(snmpget -v2c -c "$SNMP_COMMUNITY" -Oqv "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.43.10.2.1.4.1.1 2>/dev/null || echo "")
+
+if [[ "$hp_pid_after_rec2" == "$hp_pid" ]] \
+    && [[ "$post_rec_job_count" -eq 1 ]] \
+    && [[ "$post_rec_job_id" == "$native_job_id" ]] \
+    && grep -qE 'job-state \(enum\) = completed$' "${EVIDENCE_DIR}/native_get_jobs_after_recovery.txt" \
+    && [[ "$post_rec_artifact_count" -eq 1 ]] \
+    && [[ -f "$artifact_path" ]] \
+    && [[ -z "$cups_pending_after" ]] \
+    && [[ -n "$odom_before" && "$odom_after" == "$odom_before" ]]; then
+    pass "HP recovery preserved PID (${hp_pid}), native job (${native_job_id}), artifact, CUPS queue, and odometer (${odom_after})"
+else
+    fail "HP post-job recovery invariant check failed (pid=${hp_pid}->${hp_pid_after_rec2}, jobs=${post_rec_job_count}, odom=${odom_before}->${odom_after})"
+fi
+
 # 10. Verified teardown of processes, listeners, and owned CUPS queue
 "$EMULATOR" cleanup >/dev/null 2>&1
 "$EMULATOR" cleanup-snmp >/dev/null 2>&1

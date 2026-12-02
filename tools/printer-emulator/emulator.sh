@@ -1480,7 +1480,7 @@ query_ipp_live_state() {
     cur_state=$(echo "$attrs_out" | awk '/printer-state \(enum\)/ {print $NF; exit}')
     cur_reasons=$(echo "$attrs_out" | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' | head -n 1 || true)
     cur_accepting=$(echo "$attrs_out" | awk '/printer-is-accepting-jobs \(boolean\)/ {print $NF; exit}')
-    echo "${cur_state:-unknown}|${cur_reasons:-none}|${cur_accepting:-unknown}"
+    echo "${cur_state:-missing}|${cur_reasons:-missing}|${cur_accepting:-missing}"
     return 0
 }
 
@@ -1488,46 +1488,11 @@ set_ipp_media_level() {
     local mode="$1" # empty | full
     local host="${2:-$EMU_HOST}"
     local port="${3:-$EMU_PORT}"
-    python3 - "$host" "$port" "$mode" << 'PY'
-import re, sys, urllib.parse, urllib.request
-
-host, port, mode = sys.argv[1], sys.argv[2], sys.argv[3]
-base = f"http://{host}:{port}/media"
-html = urllib.request.urlopen(base, timeout=3).read().decode("utf-8", "replace")
-params = {}
-for m in re.finditer(r'<select\s+name="([^"]+)">(.*?)</select>', html, re.S):
-    name, body = m.group(1), m.group(2)
-    if name.startswith("level"):
-        if mode == "empty":
-            params[name] = "0"
-        else:
-            pos_val = None
-            for opt in re.finditer(r'<option(?:\s+value="([^"]*)")?[^>]*>(.*?)</option>', body, re.S):
-                val = opt.group(1) if opt.group(1) is not None else re.sub(r'<[^>]+>', '', opt.group(2)).strip()
-                try:
-                    if int(val) > 0:
-                        pos_val = val
-                        break
-                except ValueError:
-                    pass
-            params[name] = pos_val or "125"
-    else:
-        sel = re.search(r'<option[^>]*selected[^>]*>(.*?)</option>', body, re.S)
-        val = re.sub(r'<[^>]+>', '', sel.group(1)).strip() if sel else ""
-        if val == "None":
-            val = ""
-        params[name] = val
-
-if not params:
-    sys.stderr.write("ERROR: /media form did not expose tray controls.\n")
-    sys.exit(1)
-
-urllib.request.urlopen(base + "?" + urllib.parse.urlencode(params), timeout=3).read()
-PY
+    python3 "${SCRIPT_DIR}/fault_control.py" media "$host" "$port" "$mode"
 }
 
 wait_for_ipp_reasons() {
-    local expected_mode="$1" # healthy | paper-empty | active-reason:<kw>
+    local expected_mode="$1" # healthy | paper-empty | printing | active-reason:<kw>
     local host="${2:-$EMU_HOST}"
     local port="${3:-$EMU_PORT}"
     local info="" cur_state="" cur_reasons=""
@@ -1537,6 +1502,11 @@ wait_for_ipp_reasons() {
             case "$expected_mode" in
                 healthy)
                     if [[ "$cur_reasons" == "none" ]] && [[ "$cur_state" == "idle" || "$cur_state" == "3" || "$cur_state" == "processing" || "$cur_state" == "4" ]]; then
+                        return 0
+                    fi
+                    ;;
+                printing)
+                    if [[ "$cur_state" == "processing" || "$cur_state" == "4" ]]; then
                         return 0
                     fi
                     ;;
@@ -1560,15 +1530,25 @@ wait_for_ipp_reasons() {
 }
 
 is_active_processor_job() {
+    if ! is_running; then
+        return 1
+    fi
+    local ipp_pid
+    ipp_pid=$(get_pid)
+    if [[ -z "$ipp_pid" ]]; then
+        return 1
+    fi
     if [[ -n "${EMU_JOB_ACTIVE_FILE:-}" ]] && [[ -f "$EMU_JOB_ACTIVE_FILE" ]]; then
-        local marker_state marker_pid
+        local marker_state marker_pid marker_job
         marker_state=$(sed -n 's/^STATE=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
         marker_pid=$(sed -n 's/^PID=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
-        if [[ "$marker_state" == "processing" ]] && [[ -n "$marker_pid" ]] && kill -0 "$marker_pid" 2>/dev/null; then
-            local pid_cmdline pid_comm
+        marker_job=$(sed -n 's/^JOB_NAME=//p' "$EMU_JOB_ACTIVE_FILE" | head -n 1)
+        if [[ "$marker_state" == "processing" ]] && [[ -n "$marker_pid" ]] && [[ -n "$marker_job" && "$marker_job" != "unknown" ]] && kill -0 "$marker_pid" 2>/dev/null; then
+            local marker_ppid pid_cmdline pid_comm
+            marker_ppid=$(ps -o ppid= -p "$marker_pid" 2>/dev/null | tr -d ' ' || true)
             pid_cmdline=$(tr '\0' ' ' < "/proc/${marker_pid}/cmdline" 2>/dev/null || true)
             pid_comm=$(cat "/proc/${marker_pid}/comm" 2>/dev/null || ps -p "$marker_pid" -o comm= 2>/dev/null || true)
-            if [[ "$pid_cmdline" =~ processor\.sh ]] || [[ "$pid_comm" =~ processor ]]; then
+            if [[ "$marker_ppid" == "$ipp_pid" ]] && { [[ "$pid_cmdline" =~ processor\.sh ]] || [[ "$pid_comm" =~ processor ]]; }; then
                 return 0
             fi
         fi
@@ -1577,80 +1557,61 @@ is_active_processor_job() {
 }
 
 read_fault_control_state() {
-    python3 - "$EMU_FAULT_STATE_FILE" << 'PY'
-import json, os, sys
-
-path = sys.argv[1]
-if not os.path.isfile(path):
-    sys.exit(2)
-
-valid_scenarios = {"healthy", "printing", "paper-empty", "paper-jam", "cover-open", "stopped", "offline", "recovery", "clear"}
-valid_targets = {"both", "ipp", "snmp"}
-
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        sys.exit(1)
-    scen = data["scenario"]
-    tgt = data["target"]
-    ipp_scen = data["ipp_scenario"]
-    snmp_scen = data["snmp_scenario"]
-    reasons = data["ipp_reasons"]
-    ipp_off = data["ipp_offline"]
-    updated = data["updated_at"]
-    if scen not in valid_scenarios or tgt not in valid_targets:
-        sys.exit(1)
-    if ipp_scen not in valid_scenarios or snmp_scen not in valid_scenarios:
-        sys.exit(1)
-    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
-        sys.exit(1)
-    if not isinstance(ipp_off, bool) or not isinstance(updated, str) or not updated:
-        sys.exit(1)
-    print(f"{scen}|{tgt}|{ipp_scen}|{snmp_scen}|{json.dumps(reasons)}|{str(ipp_off).lower()}|{updated}")
-except Exception:
-    sys.exit(1)
-PY
+    python3 "${SCRIPT_DIR}/fault_control.py" read "$EMU_FAULT_STATE_FILE"
 }
 
 write_fault_control_state() {
     local scenario="$1" target="$2" ipp_scen="$3" snmp_scen="$4" ipp_reasons="$5" ipp_offline="$6"
-    python3 - "$EMU_FAULT_STATE_FILE" "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline" << 'PY'
-import fcntl, json, os, sys, tempfile
-from datetime import datetime, timezone
-
-path, scen, tgt, ipp_scen, snmp_scen, reasons_raw, ipp_off_raw = sys.argv[1:8]
-reasons = json.loads(reasons_raw)
-if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
-    raise ValueError("invalid ipp_reasons")
-ipp_off = ipp_off_raw.lower() == "true"
-
-parent = os.path.dirname(os.path.abspath(path))
-os.makedirs(parent, exist_ok=True)
-lock_path = path + ".lock"
-payload = {
-    "scenario": scen,
-    "target": tgt,
-    "ipp_scenario": ipp_scen,
-    "snmp_scenario": snmp_scen,
-    "ipp_reasons": reasons,
-    "ipp_offline": ipp_off,
-    "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    python3 "${SCRIPT_DIR}/fault_control.py" write "$EMU_FAULT_STATE_FILE" "$scenario" "$target" "$ipp_scen" "$snmp_scen" "$ipp_reasons" "$ipp_offline"
 }
 
-with open(lock_path, "w", encoding="utf-8") as lf:
-    fcntl.flock(lf, fcntl.LOCK_EX)
-    fd, tmp = tempfile.mkstemp(prefix=".fault_state_", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tf:
-            json.dump(payload, tf, indent=2)
-            tf.write("\n")
-            tf.flush()
-            os.fsync(tf.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+# Live UDP SNMP query for hrPrinterStatus.1 and hrPrinterDetectedErrorState.1
+query_snmp_live_state() {
+    if ! command -v snmpget >/dev/null 2>&1; then
+        return 2
+    fi
+    local raw
+    if ! raw=$(snmpget -v2c -c "$SNMP_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" \
+        1.3.6.1.2.1.25.3.5.1.1.1 1.3.6.1.2.1.25.3.5.1.2.1 2>&1); then
+        return 1
+    fi
+    python3 - "$raw" << 'PY'
+import re, sys
+raw = sys.argv[1]
+st_val = "missing"
+m_st = re.search(r'hrPrinterStatus\.1\s*=\s*INTEGER:\s*(?:[a-zA-Z]+\()?(\d+)', raw)
+if m_st and "No Such" not in raw.splitlines()[0]:
+    st_val = m_st.group(1)
+
+err_present = "false"
+b0, b1 = 0, 0
+flags = []
+for line in raw.splitlines():
+    if "hrPrinterDetectedErrorState.1" in line:
+        if "No Such" in line or "Wrong Type" in line or "NULL" in line:
+            err_present = "false"
+        elif "Hex-STRING:" in line:
+            hx = line.split("Hex-STRING:", 1)[1].strip().split()
+            if len(hx) >= 1:
+                b0 = int(hx[0], 16)
+                b1 = int(hx[1], 16) if len(hx) >= 2 else 0
+                err_present = "true"
+        elif 'STRING: ""' in line or line.rstrip().endswith('STRING:'):
+            err_present = "false"
+        elif "STRING:" in line:
+            s = line.split("STRING:", 1)[1].strip().strip('"')
+            if len(s) >= 1:
+                b0 = ord(s[0])
+                b1 = ord(s[1]) if len(s) >= 2 else 0
+                err_present = "true"
+
+bit_names0 = [(0x80,"lowPaper"),(0x40,"noPaper"),(0x20,"lowToner"),(0x10,"noToner"),(0x08,"doorOpen"),(0x04,"jammed"),(0x02,"offline"),(0x01,"serviceRequested")]
+bit_names1 = [(0x80,"inputTrayMissing"),(0x40,"outputTrayMissing"),(0x20,"markerSupplyMissing"),(0x10,"outputNearFull"),(0x08,"outputFull"),(0x04,"inputTrayEmpty"),(0x02,"overduePreventMaint")]
+for mask, name in bit_names0:
+    if b0 & mask: flags.append(name)
+for mask, name in bit_names1:
+    if b1 & mask: flags.append(name)
+print(f"{st_val}|{err_present}|{b0}|{b1}|{','.join(flags)}")
 PY
 }
 
@@ -1707,6 +1668,35 @@ cmd_fault_set() {
             return 1
             ;;
     esac
+
+    # Reject target/override combinations that request mutation of an excluded subsystem
+    if [[ "$target" == "snmp" && -n "$opt_ipp" ]]; then
+        echo "ERROR: '--ipp' cannot be used with '--target snmp' (SNMP-only target excludes IPP mutations)." >&2
+        return 1
+    fi
+    if [[ "$target" == "ipp" ]] && [[ -n "$opt_snmp" || -n "$opt_counter" || -n "$opt_toner" || -n "$opt_drum" ]]; then
+        echo "ERROR: SNMP overrides (--snmp, --counter, --toner, --drum) cannot be used with '--target ipp'." >&2
+        return 1
+    fi
+
+    # Serialize complete read-modify-write + subsystem mutation + postcondition verification
+    local fault_lock_dir
+    fault_lock_dir=$(dirname "$EMU_FAULT_STATE_FILE")
+    mkdir -p "$fault_lock_dir"
+    local _fault_lock_fd
+    exec {_fault_lock_fd}>"${EMU_FAULT_STATE_FILE}.lock"
+    if ! flock -x "$_fault_lock_fd"; then
+        eval "exec ${_fault_lock_fd}>&-"
+        echo "ERROR: Failed to acquire fault controller lock." >&2
+        return 1
+    fi
+    local rc=0
+    _cmd_fault_set_locked || rc=$?
+    eval "exec ${_fault_lock_fd}>&-"
+    return $rc
+}
+
+_cmd_fault_set_locked() {
 
     # Authoritative running profile checks before any mutations
     if is_running; then
@@ -1832,12 +1822,23 @@ cmd_fault_set() {
 
         if [[ "$ipp_offline" == "true" ]]; then
             if ! is_process_paused "$pid"; then
-                kill -STOP "$pid" 2>/dev/null || true
+                if ! kill -STOP "$pid"; then
+                    echo "ERROR: Failed to pause IPP process PID ${pid} via SIGSTOP." >&2
+                    return 1
+                fi
                 echo "$pid" > "$EMU_IPP_PAUSED_FILE"
+            fi
+            # Verify actual communication loss
+            if query_ipp_live_state "$EMU_HOST" "$EMU_PORT" >/dev/null 2>&1; then
+                echo "ERROR: IPP endpoint still responded after SIGSTOP on PID ${pid}." >&2
+                return 1
             fi
         else
             if is_process_paused "$pid" || [[ -f "$EMU_IPP_PAUSED_FILE" ]]; then
-                kill -CONT "$pid" 2>/dev/null || true
+                if ! kill -CONT "$pid"; then
+                    echo "ERROR: Failed to resume IPP process PID ${pid} via SIGCONT." >&2
+                    return 1
+                fi
                 rm -f "$EMU_IPP_PAUSED_FILE"
             fi
 
@@ -1854,13 +1855,24 @@ cmd_fault_set() {
                     }
                 fi
                 if [[ "$has_owned_cups" == "true" ]]; then
-                    cupsenable "$EMU_CUPS_QUEUE" 2>/dev/null || true
-                fi
-                if [[ "$active_in_processor" != "true" ]]; then
-                    if ! wait_for_ipp_reasons "healthy" "$EMU_HOST" "$EMU_PORT"; then
-                        echo "ERROR: Native IPP recovery incomplete without engine restart (unrecoverable active-job reason remains in ippeveprinter)." >&2
-                        return 1
+                    # Distinguish printer recovery from explicit job recovery: never auto-enable if pending jobs exist
+                    if [[ -z "$(lpstat -o "$EMU_CUPS_QUEUE" 2>/dev/null || true)" ]]; then
+                        if ! cupsenable "$EMU_CUPS_QUEUE"; then
+                            echo "ERROR: Failed to re-enable owned CUPS queue '${EMU_CUPS_QUEUE}'." >&2
+                            return 1
+                        fi
+                    else
+                        echo "Notice: Owned CUPS queue '${EMU_CUPS_QUEUE}' has pending/held jobs; leaving queue state unchanged for explicit job recovery." >&2
                     fi
+                fi
+                if ! wait_for_ipp_reasons "healthy" "$EMU_HOST" "$EMU_PORT"; then
+                    echo "ERROR: Native IPP recovery incomplete without engine restart (unrecoverable active-job reason remains in ippeveprinter)." >&2
+                    return 1
+                fi
+            elif [[ "$ipp_scen" == "printing" ]]; then
+                if ! wait_for_ipp_reasons "printing" "$EMU_HOST" "$EMU_PORT"; then
+                    echo "ERROR: Native IPP did not observe processing(4) state." >&2
+                    return 1
                 fi
             elif [[ "$active_in_processor" == "true" ]]; then
                 case "$ipp_scen" in
@@ -1871,7 +1883,14 @@ cmd_fault_set() {
             fi
 
             if [[ "$ipp_scen" == "stopped" ]] && [[ "$has_owned_cups" == "true" ]]; then
-                cupsdisable "$EMU_CUPS_QUEUE" 2>/dev/null || true
+                if ! cupsdisable "$EMU_CUPS_QUEUE"; then
+                    echo "ERROR: Failed to disable owned CUPS queue '${EMU_CUPS_QUEUE}'." >&2
+                    return 1
+                fi
+                if ! lpstat -p "$EMU_CUPS_QUEUE" 2>/dev/null | grep -qi "disabled"; then
+                    echo "ERROR: CUPS queue '${EMU_CUPS_QUEUE}' did not transition to disabled state." >&2
+                    return 1
+                fi
             fi
         fi
     else
@@ -1889,12 +1908,26 @@ cmd_fault_set() {
             return 1
         fi
 
-        if [[ "$scenario" == "recovery" || "$scenario" == "healthy" ]]; then
-            local snmp_chk_ok
-            snmp_chk_ok=$(cmd_snmp_get -json 2>/dev/null | python3 -c "import json, sys; data=json.load(sys.stdin); print('0' if (data.get('error_state_present') is True and (data.get('error_byte_0', 0) | data.get('error_byte_1', 0)) == 0) else '1')" 2>/dev/null || echo "1")
-            if [[ "$snmp_chk_ok" != "0" ]]; then
-                echo "ERROR: SNMP recovery verification failed. Active or missing error-bitmask telemetry in SNMP state." >&2
-                return 1
+        if is_snmp_running; then
+            if [[ "$snmp_scen" == "offline" ]]; then
+                if query_snmp_live_state >/dev/null 2>&1; then
+                    echo "ERROR: SNMP responder still answered UDP query during offline fault." >&2
+                    return 1
+                fi
+            else
+                local live_snmp
+                if ! live_snmp=$(query_snmp_live_state); then
+                    echo "ERROR: SNMP responder failed live UDP postcondition query." >&2
+                    return 1
+                fi
+                if [[ "$scenario" == "recovery" || "$scenario" == "healthy" ]]; then
+                    local st_v err_p b0 b1
+                    IFS='|' read -r st_v err_p b0 b1 _ <<< "$live_snmp"
+                    if [[ "$err_p" != "true" || $((b0 | b1)) -ne 0 || "$st_v" != "3" ]]; then
+                        echo "ERROR: SNMP recovery postcondition failed (status=${st_v}, error_present=${err_p}, bytes=${b0}:${b1})." >&2
+                        return 1
+                    fi
+                fi
             fi
         fi
     fi
@@ -1961,6 +1994,7 @@ cmd_fault_status() {
     local live_ipp_state="UNKNOWN"
     local live_ipp_reasons="unknown"
     local live_ipp_accepting="unknown"
+    local ipp_comm="STOPPED"
 
     if [[ "$ipp_running" == "false" ]]; then
         echo "  IPP Emulator:  STOPPED"
@@ -1968,21 +2002,23 @@ cmd_fault_status() {
         echo "  IPP Emulator:  RUNNING (PID: ${ipp_pid}, PAUSED/OFFLINE via SIGSTOP)"
         echo "  Endpoint:      ipp://${EMU_HOST}:${EMU_PORT}/ipp/print"
         echo "  Communication: OFFLINE (TCP socket unresponsive)"
+        ipp_comm="OFFLINE"
         live_ipp_state="OFFLINE"
         live_ipp_reasons="none"
     else
         echo "  IPP Emulator:  RUNNING (PID: ${ipp_pid})"
         echo "  Endpoint:      ipp://${EMU_HOST}:${EMU_PORT}/ipp/print"
-        echo "  Communication: ONLINE"
-        if command -v ipptool >/dev/null 2>&1; then
-            local ipp_attrs
-            ipp_attrs=$(ipptool -tv "ipp://${EMU_HOST}:${EMU_PORT}/ipp/print" get-printer-attributes.test 2>/dev/null || true)
-            live_ipp_state=$(echo "$ipp_attrs" | awk '/printer-state \(enum\)/ {print $NF}')
-            live_ipp_reasons=$(echo "$ipp_attrs" | grep "printer-state-reasons" | sed -E 's/.*=[[:space:]]*//' | tr -d ' ' || true)
-            live_ipp_accepting=$(echo "$ipp_attrs" | awk '/printer-is-accepting-jobs \(boolean\)/ {print $NF}')
-            echo "  printer-state:               ${live_ipp_state:-unknown}"
-            echo "  printer-state-reasons:       ${live_ipp_reasons:-none}"
-            echo "  printer-is-accepting-jobs:   ${live_ipp_accepting:-unknown}"
+        local ipp_info
+        if ipp_info=$(query_ipp_live_state "$EMU_HOST" "$EMU_PORT"); then
+            ipp_comm="ONLINE"
+            IFS='|' read -r live_ipp_state live_ipp_reasons live_ipp_accepting <<< "$ipp_info"
+            echo "  Communication: ONLINE"
+            echo "  printer-state:               ${live_ipp_state}"
+            echo "  printer-state-reasons:       ${live_ipp_reasons}"
+            echo "  printer-is-accepting-jobs:   ${live_ipp_accepting}"
+        else
+            ipp_comm="UNREACHABLE"
+            echo "  Communication: UNREACHABLE (live IPP query failed)"
         fi
     fi
 
@@ -2000,10 +2036,9 @@ cmd_fault_status() {
         snmp_pid=$(get_snmp_pid)
     fi
 
-    local snmp_state_json="{}"
-    local snmp_comm="UNKNOWN"
+    local snmp_comm="STOPPED"
     local snmp_flags=""
-    local snmp_status_val=0
+    local snmp_status_val="missing"
     local snmp_error_present=false
 
     if [[ "$snmp_running" == "false" ]]; then
@@ -2012,36 +2047,48 @@ cmd_fault_status() {
         echo "  SNMP Emulator: RUNNING (PID: ${snmp_pid})"
         echo "  Endpoint:      ${SNMP_HOST}:${SNMP_PORT} (UDP, community: ${SNMP_COMMUNITY})"
         ensure_snmp_responder_binary
-        if ! cmd_snmp_get 2>&1 | sed 's/^/  /'; then
-            snmp_comm="ERROR"
-        fi
-        if snmp_state_json=$(cmd_snmp_get -json 2>/dev/null); then
-            snmp_comm=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('OFFLINE' if data.get('offline') else 'ONLINE') if 'profile' in data else sys.exit(1)" 2>/dev/null || echo "ERROR")
-            snmp_flags=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(','.join(data.get('error_flags') or []))" 2>/dev/null || echo "")
-            snmp_status_val=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('hr_printer_status', 0))" 2>/dev/null || echo "0")
-            snmp_error_present=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('true' if data.get('error_state_present') is True else 'false')" 2>/dev/null || echo "false")
+        cmd_snmp_get 2>&1 | sed 's/^/  /' || true
+        local live_snmp snmp_rc=0
+        live_snmp=$(query_snmp_live_state) || snmp_rc=$?
+        if [[ $snmp_rc -eq 0 ]]; then
+            snmp_comm="ONLINE"
+            local b0 b1
+            IFS='|' read -r snmp_status_val err_p b0 b1 snmp_flags <<< "$live_snmp"
+            snmp_error_present="$err_p"
+            echo "  Live UDP SNMP: ONLINE (hrPrinterStatus=${snmp_status_val}, error_present=${snmp_error_present}, flags=${snmp_flags:-none})"
+        elif [[ $snmp_rc -eq 1 ]]; then
+            # Distinguish intentional offline packet-drop from dead/unreachable socket
+            local state_off="false"
+            state_off=$(cmd_snmp_get -json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); print('true' if d.get('offline') else 'false')" 2>/dev/null || echo "false")
+            if [[ "$state_off" == "true" ]]; then
+                snmp_comm="OFFLINE"
+                echo "  Live UDP SNMP: OFFLINE (UDP packets dropped)"
+            else
+                snmp_comm="ERROR"
+                echo "  Live UDP SNMP: UNREACHABLE (UDP query failed)"
+            fi
         else
             snmp_comm="ERROR"
-            snmp_flags=""
-            snmp_status_val="0"
-            snmp_error_present=false
+            echo "  Live UDP SNMP: ERROR (snmpget unavailable)"
         fi
     fi
     echo ""
 
     echo "--- Coordinated Telemetry Analysis ---"
-    if [[ "$snmp_comm" == "ERROR" || "$snmp_comm" == "UNKNOWN" ]]; then
-        echo "  Status: [ERROR] SNMP state inspection failed or unavailable (fail-closed; comm=${snmp_comm})."
+    if [[ "$ipp_comm" == "STOPPED" || "$ipp_comm" == "UNREACHABLE" || "$live_ipp_state" == "UNKNOWN" || "$live_ipp_state" == "missing" || "$live_ipp_reasons" == "missing" ]]; then
+        echo "  Status: [ERROR] Native IPP telemetry unavailable or incomplete (comm=${ipp_comm}, state=${live_ipp_state}, reasons=${live_ipp_reasons})."
+    elif [[ "$snmp_comm" == "STOPPED" || "$snmp_comm" == "ERROR" || "$snmp_comm" == "UNKNOWN" ]]; then
+        echo "  Status: [ERROR] Live SNMP telemetry unavailable or failed (fail-closed; comm=${snmp_comm})."
     elif [[ "$control_state_status" == "CORRUPT" ]]; then
         echo "  Status: [ERROR] Fault control state is corrupt (fail-closed; refusing to confirm healthy)."
-    elif [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "OFFLINE" ]]; then
+    elif [[ "$ipp_comm" == "OFFLINE" && "$snmp_comm" == "OFFLINE" ]]; then
         echo "  Status: [AGREEMENT] Both IPP and SNMP are OFFLINE (IPP TCP unresponsive, SNMP UDP dropped)."
-    elif [[ "$ipp_paused" == "true" || "$live_ipp_state" == "OFFLINE" ]] && [[ "$snmp_comm" == "ONLINE" ]]; then
+    elif [[ "$ipp_comm" == "OFFLINE" && "$snmp_comm" == "ONLINE" ]]; then
         echo "  Status: [CONTRADICTION] IPP is OFFLINE (frozen), but SNMP reports ONLINE."
-    elif [[ "$ipp_paused" == "false" && "$live_ipp_state" != "OFFLINE" ]] && [[ "$snmp_comm" == "OFFLINE" ]]; then
+    elif [[ "$ipp_comm" == "ONLINE" && "$snmp_comm" == "OFFLINE" ]]; then
         echo "  Status: [CONTRADICTION] SNMP is OFFLINE (packet drop), but IPP reports ONLINE."
-    elif [[ "$snmp_error_present" != "true" ]]; then
-        echo "  Status: [UNKNOWN] SNMP is ONLINE, but error-state telemetry is missing or unusable (fail-closed)."
+    elif [[ "$snmp_status_val" == "missing" || "$snmp_error_present" != "true" ]]; then
+        echo "  Status: [UNKNOWN] SNMP is ONLINE, but hrPrinterStatus (${snmp_status_val}) or error-state telemetry (${snmp_error_present}) is missing or unusable (fail-closed)."
     else
         local ipp_jam=false ipp_cover=false ipp_empty=false ipp_paused_r=false
         if echo "$live_ipp_reasons" | grep -q "media-jam"; then ipp_jam=true; fi
@@ -2054,11 +2101,8 @@ cmd_fault_status() {
         if echo "$snmp_flags" | grep -qiE "door|cover"; then snmp_cover=true; fi
         if echo "$snmp_flags" | grep -qiE "nopaper|no_paper|empty"; then snmp_empty=true; fi
 
-        if [[ "$live_ipp_state" == "processing" || "$live_ipp_state" == "4" ]] && [[ "$snmp_status_val" == "4" ]]; then
-            echo "  Status: [AGREEMENT] Both IPP and SNMP report PRINTING."
-        elif [[ "$snmp_status_val" == "4" && "$live_ipp_state" != "processing" && "$live_ipp_state" != "4" ]]; then
-            echo "  Status: [CONTRADICTION] SNMP reports PRINTING (4), but IPP state is '${live_ipp_state:-unknown}'."
-        elif [[ "$ipp_jam" == "true" && "$snmp_jam" == "true" ]]; then
+        # Check blocking hardware faults BEFORE printing status so PRINTING never masks faults
+        if [[ "$ipp_jam" == "true" && "$snmp_jam" == "true" ]]; then
             echo "  Status: [AGREEMENT] Both IPP and SNMP report PAPER-JAM."
         elif [[ "$ipp_cover" == "true" && "$snmp_cover" == "true" ]]; then
             echo "  Status: [AGREEMENT] Both IPP and SNMP report COVER-OPEN."
@@ -2067,19 +2111,27 @@ cmd_fault_status() {
         elif [[ "$ipp_jam" == "true" && "$snmp_jam" == "false" ]]; then
             echo "  Status: [CONTRADICTION] IPP reports paper-jam (${live_ipp_reasons}), but SNMP reports no paper-jam."
         elif [[ "$ipp_jam" == "false" && "$snmp_jam" == "true" ]]; then
-            echo "  Status: [CONTRADICTION] SNMP reports paper-jam, but IPP reports healthy (${live_ipp_reasons})."
+            echo "  Status: [CONTRADICTION] SNMP reports paper-jam, but IPP reports ${live_ipp_reasons}."
         elif [[ "$ipp_cover" == "true" && "$snmp_cover" == "false" ]]; then
             echo "  Status: [CONTRADICTION] IPP reports cover-open (${live_ipp_reasons}), but SNMP reports no cover-open."
         elif [[ "$ipp_cover" == "false" && "$snmp_cover" == "true" ]]; then
-            echo "  Status: [CONTRADICTION] SNMP reports cover-open, but IPP reports healthy (${live_ipp_reasons})."
+            echo "  Status: [CONTRADICTION] SNMP reports cover-open, but IPP reports ${live_ipp_reasons}."
         elif [[ "$ipp_empty" == "true" && "$snmp_empty" == "false" ]]; then
             echo "  Status: [CONTRADICTION] IPP reports paper-empty (${live_ipp_reasons}), but SNMP reports no empty."
         elif [[ "$ipp_empty" == "false" && "$snmp_empty" == "true" ]]; then
-            echo "  Status: [CONTRADICTION] SNMP reports paper-empty, but IPP reports healthy (${live_ipp_reasons})."
+            echo "  Status: [CONTRADICTION] SNMP reports paper-empty, but IPP reports ${live_ipp_reasons}."
         elif [[ "$ipp_paused_r" == "true" ]]; then
             echo "  Status: [IPP-STOPPED] IPP reports paused reason (state: ${live_ipp_state})."
+        elif [[ "$live_ipp_state" == "processing" || "$live_ipp_state" == "4" ]] && [[ "$snmp_status_val" == "4" ]]; then
+            echo "  Status: [AGREEMENT] Both IPP and SNMP report PRINTING."
+        elif [[ "$snmp_status_val" == "4" && "$live_ipp_state" != "processing" && "$live_ipp_state" != "4" ]]; then
+            echo "  Status: [CONTRADICTION] SNMP reports PRINTING (4), but IPP state is '${live_ipp_state}'."
+        elif [[ "$snmp_status_val" != "3" ]]; then
+            echo "  Status: [NON-IDLE] SNMP hrPrinterStatus=${snmp_status_val} (non-idle) while IPP state='${live_ipp_state}'."
+        elif [[ "$live_ipp_state" != "idle" && "$live_ipp_state" != "3" ]] || [[ "$live_ipp_reasons" != "none" ]]; then
+            echo "  Status: [NON-IDLE] IPP state='${live_ipp_state}' reasons='${live_ipp_reasons}'."
         elif [[ "$control_state_status" == "MISSING" ]]; then
-            echo "  Status: [UNINITIALIZED-CONTROL] Live IPP and SNMP report clear telemetry, but fault control state is missing (unconfirmed)."
+            echo "  Status: [UNINITIALIZED-CONTROL] Live IPP and SNMP report clear idle telemetry, but fault control state is missing (unconfirmed)."
         else
             echo "  Status: [AGREEMENT] Both IPP and SNMP report HEALTHY / IDLE."
         fi
