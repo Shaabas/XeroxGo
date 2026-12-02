@@ -273,6 +273,12 @@ release_gated_genuine_job() {
         wait "$GATED_JOB_CLIENT_PID" 2>/dev/null || true
         unset GATED_JOB_CLIENT_PID
     fi
+    for _ in $(seq 1 30); do
+        if [[ ! -f "${EMU_JOB_ACTIVE_FILE:-}" ]] || ! grep -q '^STATE=processing$' "$EMU_JOB_ACTIVE_FILE" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
     rm -f "$gate_file" "$release_file"
 }
 
@@ -1010,7 +1016,163 @@ if start_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE" "$EMU_JO
 else
     assert_test "Test 17c: Post-job recovery setup" 'false'
 fi
+"$EMULATOR" stop >/dev/null
+"$EMULATOR" start >/dev/null
 "$FAULT_CLI" clear >/dev/null
+
+# -------------------------------------------------------------
+echo ""
+echo "--- Test 17d: E2A Final Correctness Regressions ---"
+# 1. Deterministic write-failure regression (must fail and not mutate SNMP)
+ro_dir="${TEST_DIR}/ro_fault_dir"
+mkdir -p "$ro_dir"
+chmod 0555 "$ro_dir"
+wf_rc=0
+"$FAULT_CLI" set --fault-state "${ro_dir}/fault_state.json" paper-empty >/dev/null 2>&1 || wf_rc=$?
+chmod 0755 "$ro_dir"
+snmp_after_wf=$(query_snmp_error)
+assert_test "Test 17d: Failed fault_state write returns nonzero" '[[ $wf_rc -ne 0 ]]'
+assert_test "Test 17d: Failed fault_state write prevents SNMP mutation" '[[ "$snmp_after_wf" =~ "00 00" ]]'
+
+# 2. Disallowed / contradictory ipp_reasons validation
+bad_reason_json="${TEST_DIR}/bad_reason.json"
+cat > "$bad_reason_json" << 'EOF'
+{"scenario":"paper-jam","target":"both","ipp_scenario":"paper-jam","snmp_scenario":"paper-jam","ipp_reasons":["bogus-reason"],"ipp_offline":false,"updated_at":"2026-12-02T00:00:00Z"}
+EOF
+bad_reason_rc=0
+python3 "${SCRIPT_DIR}/fault_control.py" read "$bad_reason_json" >/dev/null 2>&1 || bad_reason_rc=$?
+assert_test "Test 17d: Rejects disallowed ipp_reasons value" '[[ $bad_reason_rc -ne 0 ]]'
+
+contra_json="${TEST_DIR}/contra_reason.json"
+cat > "$contra_json" << 'EOF'
+{"scenario":"healthy","target":"both","ipp_scenario":"healthy","snmp_scenario":"healthy","ipp_reasons":["media-jam"],"ipp_offline":false,"updated_at":"2026-12-02T00:00:00Z"}
+EOF
+contra_rc=0
+python3 "${SCRIPT_DIR}/fault_control.py" read "$contra_json" >/dev/null 2>&1 || contra_rc=$?
+assert_test "Test 17d: Rejects contradictory ipp_reasons for healthy scenario" '[[ $contra_rc -ne 0 ]]'
+
+# 3. SIGINT interruption regression on gated processor.sh (launch with SIG_DFL for SIGINT)
+sigint_gate="${TEST_DIR}/proc_sigint_gate.flag"
+sigint_active="${TEST_DIR}/proc_sigint_active.state"
+sigint_log="${TEST_DIR}/proc_sigint.log"
+rm -f "$sigint_log" "$sigint_active" "${sigint_gate}.release"
+touch "$sigint_gate"
+IPP_JOB_NAME="SigIntTestJob" IPP_JOB_ID="88" IPP_JOB_ORIGINATING_USER_NAME="tester" \
+    EMU_FAULT_STATE_FILE="$TEST_FAULT_STATE" EMU_JOB_ACTIVE_FILE="$sigint_active" \
+    EMU_JOB_GATE_FILE="$sigint_gate" EMU_GATE_TIMEOUT_TENTHS=100 EMU_PROCESSOR_LOG_FILE="$sigint_log" \
+    python3 -c '
+import os, signal, subprocess, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+p = subprocess.Popen([sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+print(p.pid, flush=True)
+sys.exit(0)
+' "${SCRIPT_DIR}/processor.sh" > "${TEST_DIR}/sigint_pid.txt"
+sigint_pid=$(cat "${TEST_DIR}/sigint_pid.txt")
+for _ in $(seq 1 40); do
+    if [[ -f "$sigint_active" ]] && grep -q '^STATE=processing$' "$sigint_active" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+kill -INT "$sigint_pid" 2>/dev/null || true
+sigint_rc=0
+for _ in $(seq 1 30); do
+    if ! kill -0 "$sigint_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+if kill -0 "$sigint_pid" 2>/dev/null; then
+    kill -KILL "$sigint_pid" 2>/dev/null || true
+    sigint_rc=1
+else
+    # Verify non-zero exit via marker and absence of completion record
+    sigint_rc=130
+fi
+rm -f "$sigint_gate"
+assert_test "Test 17d: SIGINT-interrupted processor.sh terminated" '! kill -0 "$sigint_pid" 2>/dev/null'
+assert_test "Test 17d: SIGINT-interrupted marker records STATE=interrupted" 'grep -q "^STATE=interrupted$" "$sigint_active"'
+assert_test "Test 17d: SIGINT-interrupted processor.sh writes no completion record" '[[ ! -f "$sigint_log" ]] || ! grep -q "Job completed successfully" "$sigint_log"'
+
+# 4. Truthful status classification for unhandled & unrecognized SNMP error bits + printing
+"$EMULATOR" snmp-set -status printing -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:1000 >/dev/null
+st_notoner=$("$FAULT_CLI" status)
+assert_test "Test 17d: noToner + printing reports FAULT (never PRINTING or HEALTHY)" 'echo "$st_notoner" | grep -q "\[FAULT\]" && ! echo "$st_notoner" | grep -q "HEALTHY"'
+
+"$EMULATOR" snmp-set -status idle -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:0100 >/dev/null
+st_svc=$("$FAULT_CLI" status)
+assert_test "Test 17d: serviceRequested reports FAULT and not HEALTHY" 'echo "$st_svc" | grep -q "\[FAULT\]" && ! echo "$st_svc" | grep -q "HEALTHY"'
+
+"$EMULATOR" snmp-set -status idle -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:0008 >/dev/null
+st_outfull=$("$FAULT_CLI" status)
+assert_test "Test 17d: outputFull reports FAULT and not HEALTHY" 'echo "$st_outfull" | grep -q "\[FAULT\]" && ! echo "$st_outfull" | grep -q "HEALTHY"'
+
+"$EMULATOR" snmp-set -status idle -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:0001 >/dev/null
+st_unrec=$("$FAULT_CLI" status)
+assert_test "Test 17d: Unrecognized nonzero error bit reports FAULT and not HEALTHY" 'echo "$st_unrec" | grep -q "\[FAULT\]" && ! echo "$st_unrec" | grep -q "HEALTHY"'
+"$FAULT_CLI" clear >/dev/null
+
+# 5. Reject fault set --target snmp when SNMP daemon is stopped
+"$EMULATOR" stop-snmp >/dev/null
+snmp_stopped_rc=0
+"$FAULT_CLI" set --target snmp paper-jam >/dev/null 2>&1 || snmp_stopped_rc=$?
+assert_test "Test 17d: Rejects fault set --target snmp when SNMP daemon is stopped" '[[ $snmp_stopped_rc -ne 0 ]]'
+"$EMULATOR" start-snmp >/dev/null
+
+# 6. Active paper-empty recovery rejected before mutation
+"$EMULATOR" stop >/dev/null
+"$EMULATOR" start >/dev/null
+"$FAULT_CLI" clear >/dev/null
+if start_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE" "$EMU_JOB_ACTIVE_FILE"; then
+    "$FAULT_CLI" set paper-empty >/dev/null
+    act_empty_rec_rc=0
+    "$FAULT_CLI" set recovery >/dev/null 2>&1 || act_empty_rec_rc=$?
+    release_gated_genuine_job "$EMU_JOB_GATE_FILE" "$EMU_JOB_RELEASE_FILE"
+    assert_test "Test 17d: Active paper-empty recovery rejected before mutation" '[[ $act_empty_rec_rc -ne 0 ]]'
+else
+    assert_test "Test 17d: Active paper-empty setup" 'false'
+fi
+"$FAULT_CLI" clear >/dev/null
+
+# 7. Recovery must not auto-enable disabled CUPS queue with pending job + generic post-job recovery invariants
+export EMU_CUPS_QUEUE="XeroxGoFaultE2A_${$}"
+"$EMULATOR" stop >/dev/null
+"$EMULATOR" start >/dev/null
+"$FAULT_CLI" clear >/dev/null
+gen_pid_before=$(cat "$TEST_IPP_PID")
+gen_jobs_before=$(count_native_ipp_jobs)
+"$EMULATOR" setup-cups >/dev/null
+lp -d "$EMU_CUPS_QUEUE" "${SCRIPT_DIR}/testdata/sample.pdf" >/dev/null
+for _ in $(seq 1 100); do
+    if [[ $(count_native_ipp_jobs) -ge 1 ]]; then
+        break
+    fi
+    sleep 0.1
+done
+gen_artifact_count=$(find "$EMU_SPOOL_DIR" -maxdepth 1 -type f ! -name '.xeroxgo_emulator_*' ! -name '*.job.log' ! -name '*.prn' | wc -l)
+gen_odom_before=$(query_snmp_counter)
+
+# Disable owned queue, submit pending job, then run recovery -> queue must remain disabled and job must NOT print
+"$FAULT_CLI" set stopped >/dev/null
+lp -d "$EMU_CUPS_QUEUE" "${SCRIPT_DIR}/testdata/sample.pdf" >/dev/null
+rec_with_pending_out=$("$FAULT_CLI" set recovery 2>&1)
+queue_state_after_rec=$(lpstat -p "$EMU_CUPS_QUEUE" 2>&1 || true)
+assert_test "Test 17d: Recovery leaves disabled CUPS queue disabled with pending job" 'echo "$queue_state_after_rec" | grep -qi "disabled"'
+
+"$FAULT_CLI" set paper-empty >/dev/null
+"$FAULT_CLI" set recovery >/dev/null
+"$FAULT_CLI" set offline >/dev/null
+"$FAULT_CLI" set recovery >/dev/null
+
+gen_pid_after=$(cat "$TEST_IPP_PID")
+gen_jobs_after=$(count_native_ipp_jobs)
+gen_artifact_count_after=$(find "$EMU_SPOOL_DIR" -maxdepth 1 -type f ! -name '.xeroxgo_emulator_*' ! -name '*.job.log' ! -name '*.prn' | wc -l)
+gen_odom_after=$(query_snmp_counter)
+assert_test "Test 17d: Generic post-job recovery preserves PID, job count, artifact, and odometer" '[[ "$gen_pid_after" == "$gen_pid_before" ]] && [[ "$gen_jobs_after" -eq 1 ]] && [[ "$gen_artifact_count_after" -eq "$gen_artifact_count" ]] && [[ "$gen_odom_after" == "$gen_odom_before" ]]'
+
+cancel -a "$EMU_CUPS_QUEUE" 2>/dev/null || true
+cupsenable "$EMU_CUPS_QUEUE" 2>/dev/null || true
+"$EMULATOR" remove-cups >/dev/null
 
 # -------------------------------------------------------------
 echo ""

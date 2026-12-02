@@ -14,13 +14,23 @@ VALID_SCENARIOS = {
     "cover-open", "stopped", "offline", "recovery", "clear",
 }
 VALID_TARGETS = {"both", "ipp", "snmp"}
+VALID_IPP_REASONS = {
+    "media-jam", "cover-open", "media-empty",
+    "input-tray-missing", "toner-empty", "paused",
+}
+EXPECTED_SCENARIO_REASONS = {
+    "healthy": set(),
+    "recovery": set(),
+    "clear": set(),
+    "printing": set(),
+    "paper-empty": {"media-empty"},
+    "paper-jam": {"media-jam"},
+    "cover-open": {"cover-open"},
+    "stopped": {"paused"},
+}
 
 
-def load_and_validate(path: str) -> dict:
-    if not os.path.isfile(path):
-        raise FileNotFoundError(path)
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+def validate_payload(data: dict) -> dict:
     if not isinstance(data, dict):
         raise ValueError("fault control state must be a JSON object")
     required = ("scenario", "target", "ipp_scenario", "snmp_scenario", "ipp_reasons", "ipp_offline", "updated_at")
@@ -32,13 +42,27 @@ def load_and_validate(path: str) -> dict:
     if data["ipp_scenario"] not in VALID_SCENARIOS or data["snmp_scenario"] not in VALID_SCENARIOS:
         raise ValueError("invalid subsystem scenario")
     reasons = data["ipp_reasons"]
-    if not isinstance(reasons, list) or not all(isinstance(x, str) and x for x in reasons):
-        raise ValueError("invalid ipp_reasons")
+    if not isinstance(reasons, list) or not all(isinstance(x, str) and x in VALID_IPP_REASONS for x in reasons):
+        raise ValueError("invalid or disallowed ipp_reasons")
+    if len(set(reasons)) != len(reasons):
+        raise ValueError("duplicate ipp_reasons")
     if not isinstance(data["ipp_offline"], bool):
         raise ValueError("invalid ipp_offline")
     if not isinstance(data["updated_at"], str) or not data["updated_at"]:
         raise ValueError("invalid updated_at")
+    ipp_scen = data["ipp_scenario"]
+    if not data["ipp_offline"] and ipp_scen in EXPECTED_SCENARIO_REASONS:
+        if set(reasons) != EXPECTED_SCENARIO_REASONS[ipp_scen]:
+            raise ValueError(f"contradictory ipp_reasons {reasons} for ipp_scenario '{ipp_scen}'")
     return data
+
+
+def load_and_validate(path: str) -> dict:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return validate_payload(data)
 
 
 def cmd_read(path: str) -> int:
@@ -74,7 +98,7 @@ def cmd_write(args: list[str]) -> int:
     reasons = json.loads(reasons_raw)
     if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
         raise ValueError("invalid ipp_reasons")
-    payload = {
+    payload = validate_payload({
         "scenario": scen,
         "target": tgt,
         "ipp_scenario": ipp_scen,
@@ -82,7 +106,7 @@ def cmd_write(args: list[str]) -> int:
         "ipp_reasons": reasons,
         "ipp_offline": ipp_off_raw.lower() == "true",
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    })
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".fault_state_", dir=parent)
