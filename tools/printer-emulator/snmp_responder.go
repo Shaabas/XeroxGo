@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -64,6 +66,9 @@ const (
 )
 
 func normalizeOID(oid string) string {
+	if norm, _, err := parseAndNormalizeOID(oid); err == nil {
+		return norm
+	}
 	return strings.TrimPrefix(strings.TrimSpace(oid), ".")
 }
 
@@ -75,29 +80,9 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func parseOIDParts(oid string) ([]uint32, error) {
-	norm := normalizeOID(oid)
-	if norm == "" {
-		return nil, fmt.Errorf("empty OID")
-	}
-	segs := strings.Split(norm, ".")
-	parts := make([]uint32, len(segs))
-	for i, s := range segs {
-		if s == "" {
-			return nil, fmt.Errorf("empty arc in OID %q", oid)
-		}
-		v, err := strconv.ParseUint(s, 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("invalid arc %q in OID %q: %w", s, oid, err)
-		}
-		parts[i] = uint32(v)
-	}
-	return parts, nil
-}
-
 func compareOIDs(oidA, oidB string) int {
-	a, errA := parseOIDParts(oidA)
-	b, errB := parseOIDParts(oidB)
+	_, a, errA := parseAndNormalizeOID(oidA)
+	_, b, errB := parseAndNormalizeOID(oidB)
 	if errA != nil || errB != nil {
 		return strings.Compare(normalizeOID(oidA), normalizeOID(oidB))
 	}
@@ -142,6 +127,8 @@ func (s *RuntimeState) upsertEntry(entry OIDEntry) error {
 	}
 	for i := range s.Entries {
 		if s.Entries[i].OID == entry.OID {
+			// Preserve omission state when updating an existing entry value.
+			entry.Omitted = s.Entries[i].Omitted
 			s.Entries[i] = entry
 			return nil
 		}
@@ -177,20 +164,48 @@ func (s RuntimeState) supplyIndexByType(wanted ...int) string {
 	return ""
 }
 
-func (s *RuntimeState) reindexColumnPrefix(colPrefixes []string, oldIdx, newIdx string) error {
-	if oldIdx == "" || newIdx == "" || oldIdx == newIdx {
-		return nil
+func validateIndexArcs(idx string, expectedArcs int) (string, error) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(idx), ".")
+	if trimmed == "" {
+		return "", fmt.Errorf("empty index")
 	}
-	if _, err := parseOIDParts(newIdx); err != nil {
-		return fmt.Errorf("invalid index %q: %w", newIdx, err)
+	segs := strings.Split(trimmed, ".")
+	if len(segs) != expectedArcs {
+		return "", fmt.Errorf("index %q must have %d arc(s), got %d", idx, expectedArcs, len(segs))
+	}
+	normSegs := make([]string, len(segs))
+	for i, s := range segs {
+		if s == "" {
+			return "", fmt.Errorf("empty arc in index %q", idx)
+		}
+		for j := 0; j < len(s); j++ {
+			if s[j] < '0' || s[j] > '9' {
+				return "", fmt.Errorf("invalid character in index %q", idx)
+			}
+		}
+		v, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return "", fmt.Errorf("invalid arc in index %q: %w", idx, err)
+		}
+		normSegs[i] = strconv.FormatUint(v, 10)
+	}
+	return strings.Join(normSegs, "."), nil
+}
+
+func (s *RuntimeState) reindexColumnPrefix(colPrefixes []string, oldIdx, newIdx string, expectedArcs int) error {
+	normNew, err := validateIndexArcs(newIdx, expectedArcs)
+	if err != nil {
+		return err
+	}
+	if oldIdx == "" || oldIdx == normNew {
+		return nil
 	}
 	for i := range s.Entries {
 		for _, p := range colPrefixes {
 			if strings.HasPrefix(s.Entries[i].OID, p) && strings.HasSuffix(s.Entries[i].OID, "."+oldIdx) {
-				// Ensure exact match of <colPrefix>.<col>.<oldIdx>
 				rem := strings.TrimPrefix(s.Entries[i].OID, p)
 				if dot := strings.IndexByte(rem, '.'); dot > 0 && rem[dot+1:] == oldIdx {
-					s.Entries[i].OID = p + rem[:dot+1] + newIdx
+					s.Entries[i].OID = p + rem[:dot+1] + normNew
 				}
 			}
 		}
@@ -198,18 +213,18 @@ func (s *RuntimeState) reindexColumnPrefix(colPrefixes []string, oldIdx, newIdx 
 	return nil
 }
 
-func (s RuntimeState) errorBytes() (byte, byte) {
+func (s RuntimeState) errorBytes() (byte, byte, bool) {
 	idx := s.firstIndexWithPrefix(oidHrPrinterErrorPrefix)
 	if idx == "" {
-		return 0, 0
+		return 0, 0, false
 	}
 	e := s.findEntry(oidHrPrinterErrorPrefix + idx)
 	if e == nil || e.Omitted {
-		return 0, 0
+		return 0, 0, false
 	}
 	b, err := e.OctetBytes()
 	if err != nil {
-		return 0, 0
+		return 0, 0, false
 	}
 	var b0, b1 byte
 	if len(b) > 0 {
@@ -218,7 +233,7 @@ func (s RuntimeState) errorBytes() (byte, byte) {
 	if len(b) > 1 {
 		b1 = b[1]
 	}
-	return b0, b1
+	return b0, b1, true
 }
 
 func (s *RuntimeState) writeErrorBytes(b0, b1 byte, forceTwoBytes bool) error {
@@ -280,10 +295,12 @@ func decodeErrorFlags(b0, b1 byte) []string {
 // -----------------------------------------------------------------------------
 
 type StateStore struct {
-	mu      sync.RWMutex
-	path    string
-	state   RuntimeState
-	lastMod time.Time
+	mu       sync.RWMutex
+	path     string
+	state    RuntimeState
+	lastMod  time.Time
+	lastHash [32]byte
+	loadErr  error
 }
 
 func NewStateStore(path, expectedProfile string) (*StateStore, error) {
@@ -311,26 +328,27 @@ func (s *StateStore) withFileLock(fn func() error) error {
 	return fn()
 }
 
-func (s *StateStore) loadFromDiskLocked(expectedProfile string) (RuntimeState, time.Time, error) {
+func (s *StateStore) loadFromDiskLocked(expectedProfile string) (RuntimeState, time.Time, [32]byte, error) {
 	info, err := os.Stat(s.path)
 	if err != nil {
-		return RuntimeState{}, time.Time{}, err
+		return RuntimeState{}, time.Time{}, [32]byte{}, err
 	}
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
-		return RuntimeState{}, time.Time{}, err
+		return RuntimeState{}, time.Time{}, [32]byte{}, err
 	}
+	sum := sha256.Sum256(raw)
 	var st RuntimeState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return RuntimeState{}, time.Time{}, fmt.Errorf("malformed state JSON in %q: %w", s.path, err)
+		return RuntimeState{}, time.Time{}, [32]byte{}, fmt.Errorf("malformed state JSON in %q: %w", s.path, err)
 	}
 	if err := st.NormalizeAndValidate(); err != nil {
-		return RuntimeState{}, time.Time{}, fmt.Errorf("invalid state in %q: %w", s.path, err)
+		return RuntimeState{}, time.Time{}, [32]byte{}, fmt.Errorf("invalid state in %q: %w", s.path, err)
 	}
 	if expectedProfile != "" && st.Profile != expectedProfile {
-		return RuntimeState{}, time.Time{}, fmt.Errorf("profile mismatch: state file %q uses %q, requested %q (use reset -profile %s to switch)", s.path, st.Profile, expectedProfile, expectedProfile)
+		return RuntimeState{}, time.Time{}, [32]byte{}, fmt.Errorf("profile mismatch: state file %q uses %q, requested %q (use reset -profile %s to switch)", s.path, st.Profile, expectedProfile, expectedProfile)
 	}
-	return st, info.ModTime(), nil
+	return st, info.ModTime(), sum, nil
 }
 
 func (s *StateStore) loadOrInit(expectedProfile string) error {
@@ -338,13 +356,16 @@ func (s *StateStore) loadOrInit(expectedProfile string) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		st, mod, err := s.loadFromDiskLocked(expectedProfile)
+		st, mod, sum, err := s.loadFromDiskLocked(expectedProfile)
 		if err == nil {
 			s.state = st
 			s.lastMod = mod
+			s.lastHash = sum
+			s.loadErr = nil
 			return nil
 		}
 		if !os.IsNotExist(err) {
+			s.loadErr = err
 			return err
 		}
 
@@ -353,17 +374,22 @@ func (s *StateStore) loadOrInit(expectedProfile string) error {
 			return err
 		}
 		s.state = initState
+		s.loadErr = nil
 		return s.saveLocked()
 	})
 }
 
 func (s *StateStore) ReloadIfChanged() {
-	info, err := os.Stat(s.path)
+	raw, err := os.ReadFile(s.path)
 	if err != nil {
+		s.mu.Lock()
+		s.loadErr = err
+		s.mu.Unlock()
 		return
 	}
+	sum := sha256.Sum256(raw)
 	s.mu.RLock()
-	unchanged := !info.ModTime().After(s.lastMod)
+	unchanged := sum == s.lastHash && s.loadErr == nil
 	s.mu.RUnlock()
 	if unchanged {
 		return
@@ -372,12 +398,15 @@ func (s *StateStore) ReloadIfChanged() {
 	_ = s.withFileLock(func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		st, mod, err := s.loadFromDiskLocked("")
+		st, mod, diskSum, err := s.loadFromDiskLocked("")
 		if err != nil {
+			s.loadErr = err
 			return err
 		}
 		s.state = st
 		s.lastMod = mod
+		s.lastHash = diskSum
+		s.loadErr = nil
 		return nil
 	})
 }
@@ -388,16 +417,39 @@ func (s *StateStore) GetState() RuntimeState {
 	return s.state.Clone()
 }
 
+func (s *StateStore) GetStateChecked() (RuntimeState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.loadErr != nil {
+		return RuntimeState{}, s.loadErr
+	}
+	return s.state.Clone(), nil
+}
+
 func (s *StateStore) UpdateState(fn func(*RuntimeState) error) error {
+	return s.UpdateStateForProfile("", fn)
+}
+
+func (s *StateStore) UpdateStateForProfile(expectedProfile string, fn func(*RuntimeState) error) error {
 	return s.withFileLock(func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		if st, mod, err := s.loadFromDiskLocked(""); err == nil {
+		if st, mod, sum, err := s.loadFromDiskLocked(expectedProfile); err == nil {
 			s.state = st
 			s.lastMod = mod
+			s.lastHash = sum
+			s.loadErr = nil
 		} else if !os.IsNotExist(err) {
+			s.loadErr = err
 			return err
+		} else {
+			initState, initErr := LoadProfile(expectedProfile)
+			if initErr != nil {
+				return initErr
+			}
+			s.state = initState
+			s.loadErr = nil
 		}
 
 		next := s.state.Clone()
@@ -415,6 +467,37 @@ func (s *StateStore) UpdateState(fn func(*RuntimeState) error) error {
 		}
 		return nil
 	})
+}
+
+func (s *StateStore) Reset(requestedProfile string) (RuntimeState, error) {
+	var result RuntimeState
+	err := s.withFileLock(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		targetProfile := requestedProfile
+		if targetProfile == "" {
+			if st, _, _, err := s.loadFromDiskLocked(""); err == nil {
+				targetProfile = st.Profile
+			} else if os.IsNotExist(err) {
+				targetProfile = ProfileGeneric
+			} else {
+				return err
+			}
+		}
+		fresh, err := LoadProfile(targetProfile)
+		if err != nil {
+			return err
+		}
+		s.state = fresh
+		s.loadErr = nil
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
+		result = s.state.Clone()
+		return nil
+	})
+	return result, err
 }
 
 func (s *StateStore) saveLocked() error {
@@ -449,6 +532,7 @@ func (s *StateStore) saveLocked() error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	s.lastHash = sha256.Sum256(data)
 	if info, err := os.Stat(s.path); err == nil {
 		s.lastMod = info.ModTime()
 	}
@@ -537,6 +621,33 @@ func findNextPDU(mib []gosnmp.SnmpPDU, normOID string) *gosnmp.SnmpPDU {
 	return nil
 }
 
+// isKnownObjectInState reports whether normOID is a known object in the loaded
+// profile/state (e.g. an omitted entry or an uninstantiated row under a known
+// table column prefix). Capture-only profiles cannot enumerate MIB columns that
+// were absent from the physical device walk; those return NoSuchObject.
+func isKnownObjectInState(state RuntimeState, normOID string) bool {
+	for _, e := range state.Entries {
+		if e.OID == normOID {
+			return true
+		}
+		// Match table column prefix (all arcs except the instance suffix), e.g.:
+		// 1.3.6.1.2.1.43.11.1.1.5.1.1 -> prefix 1.3.6.1.2.1.43.11.1.1.5.
+		if strings.HasPrefix(e.OID, "1.3.6.1.2.1.43.") || strings.HasPrefix(e.OID, "1.3.6.1.2.1.25.") || strings.HasPrefix(e.OID, "1.3.6.1.2.1.1.9.") {
+			if lastDot := strings.LastIndexByte(e.OID, '.'); lastDot > 0 {
+				if prevDot := strings.LastIndexByte(e.OID[:lastDot], '.'); prevDot > 0 {
+					// 2-arc index (e.g. 1.1) or 1-arc index (e.g. 1)
+					col1 := e.OID[:lastDot+1]
+					col2 := e.OID[:prevDot+1]
+					if strings.HasPrefix(normOID, col1) || strings.HasPrefix(normOID, col2) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (srv *Server) listenLoop() {
 	defer srv.stopped.Done()
 	buf := make([]byte, 8192)
@@ -564,7 +675,11 @@ func (srv *Server) listenLoop() {
 		}
 
 		srv.store.ReloadIfChanged()
-		state := srv.store.GetState()
+		state, stateErr := srv.store.GetStateChecked()
+		if stateErr != nil {
+			log.Printf("SNMP fail-closed: invalid or missing runtime state: %v", stateErr)
+			continue
+		}
 		if state.Offline {
 			continue
 		}
@@ -598,7 +713,8 @@ func (srv *Server) listenLoop() {
 		switch packet.PDUType {
 		case gosnmp.GetRequest:
 			for i, pdu := range packet.Variables {
-				if found := findExactPDU(activeMIB, normalizeOID(pdu.Name)); found != nil {
+				normReq := normalizeOID(pdu.Name)
+				if found := findExactPDU(activeMIB, normReq); found != nil {
 					resp.Variables = append(resp.Variables, gosnmp.SnmpPDU{
 						Name: pdu.Name, Type: found.Type, Value: found.Value,
 					})
@@ -608,8 +724,10 @@ func (srv *Server) listenLoop() {
 						resp.ErrorIndex = uint8(i + 1)
 					}
 					resp.Variables = append(resp.Variables, gosnmp.SnmpPDU{Name: pdu.Name, Type: gosnmp.Null})
-				} else {
+				} else if isKnownObjectInState(state, normReq) {
 					resp.Variables = append(resp.Variables, gosnmp.SnmpPDU{Name: pdu.Name, Type: gosnmp.NoSuchInstance})
+				} else {
+					resp.Variables = append(resp.Variables, gosnmp.SnmpPDU{Name: pdu.Name, Type: gosnmp.NoSuchObject})
 				}
 			}
 
@@ -630,6 +748,16 @@ func (srv *Server) listenLoop() {
 
 		case gosnmp.GetBulkRequest:
 			handleGetBulk(packet, activeMIB, resp)
+		}
+
+		// Per RFC 1157, when an SNMPv1 GetResponse carries a non-zero error-status,
+		// preserve the original request variable bindings.
+		if packet.Version == gosnmp.Version1 && resp.Error != gosnmp.NoError {
+			origVars := make([]gosnmp.SnmpPDU, len(packet.Variables))
+			for i, v := range packet.Variables {
+				origVars[i] = gosnmp.SnmpPDU{Name: v.Name, Type: gosnmp.Null, Value: nil}
+			}
+			resp.Variables = origVars
 		}
 
 		outBytes, err := resp.MarshalMsg()
@@ -686,7 +814,7 @@ func handleGetBulk(packet *gosnmp.SnmpPacket, activeMIB []gosnmp.SnmpPDU, resp *
 				lastOIDs[i] = normalizeOID(succ.Name)
 			} else {
 				resp.Variables = append(resp.Variables, gosnmp.SnmpPDU{
-					Name: packet.Variables[nr+i].Name, Type: gosnmp.EndOfMibView,
+					Name: "." + lastOIDs[i], Type: gosnmp.EndOfMibView,
 				})
 			}
 		}
@@ -750,20 +878,29 @@ func parseStatusString(s string) (int, error) {
 		return 1, nil
 	case "unknown":
 		return 2, nil
-	case "idle", "ready":
+	case "idle":
 		return 3, nil
-	case "printing", "busy":
+	case "printing":
 		return 4, nil
 	case "warmup":
 		return 5, nil
-	case "error", "down", "stopped":
-		return 1, nil
 	default:
-		v, err := strconv.Atoi(s)
-		if err != nil || v < 1 || v > 7 {
-			return 0, fmt.Errorf("invalid printer status %q", s)
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || v < 1 || v > 5 {
+			return 0, fmt.Errorf("invalid hrPrinterStatus %q (must be 1..5 or other|unknown|idle|printing|warmup)", s)
 		}
 		return v, nil
+	}
+}
+
+func parseStrictBool(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1":
+		return true, nil
+	case "false", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean %q (expected true/false/1/0)", s)
 	}
 }
 
@@ -815,24 +952,27 @@ func parseTypedOIDSpec(spec string) (OIDEntry, error) {
 // DerivedSummary is emitted by `snmp_responder get -json` so shell callers do not
 // duplicate error-bit decoding or read raw internal state schema fields.
 type DerivedSummary struct {
-	Profile         string     `json:"profile"`
-	Offline         bool       `json:"offline"`
-	HrPrinterStatus int        `json:"hr_printer_status"`
-	ErrorByte0      byte       `json:"error_byte_0"`
-	ErrorByte1      byte       `json:"error_byte_1"`
-	ErrorFlags      []string   `json:"error_flags"`
-	ActiveErrorBits string     `json:"active_error_bits"`
-	Entries         []OIDEntry `json:"entries"`
+	Profile           string     `json:"profile"`
+	Offline           bool       `json:"offline"`
+	HrPrinterStatus   int        `json:"hr_printer_status"`
+	ErrorStatePresent bool       `json:"error_state_present"`
+	ErrorByte0        byte       `json:"error_byte_0"`
+	ErrorByte1        byte       `json:"error_byte_1"`
+	ErrorFlags        []string   `json:"error_flags"`
+	ActiveErrorBits   string     `json:"active_error_bits"`
+	Entries           []OIDEntry `json:"entries"`
 }
 
 func BuildDerivedSummary(s RuntimeState) DerivedSummary {
-	b0, b1 := s.errorBytes()
+	b0, b1, errPresent := s.errorBytes()
 	flags := decodeErrorFlags(b0, b1)
 	if flags == nil {
 		flags = []string{}
 	}
 	activeStr := "none"
-	if len(flags) > 0 {
+	if !errPresent {
+		activeStr = "missing"
+	} else if len(flags) > 0 {
 		activeStr = strings.Join(flags, ",")
 	}
 	stVal := 0
@@ -844,14 +984,15 @@ func BuildDerivedSummary(s RuntimeState) DerivedSummary {
 		}
 	}
 	return DerivedSummary{
-		Profile:         s.Profile,
-		Offline:         s.Offline,
-		HrPrinterStatus: stVal,
-		ErrorByte0:      b0,
-		ErrorByte1:      b1,
-		ErrorFlags:      flags,
-		ActiveErrorBits: activeStr,
-		Entries:         s.Entries,
+		Profile:           s.Profile,
+		Offline:           s.Offline,
+		HrPrinterStatus:   stVal,
+		ErrorStatePresent: errPresent,
+		ErrorByte0:        b0,
+		ErrorByte1:        b1,
+		ErrorFlags:        flags,
+		ActiveErrorBits:   activeStr,
+		Entries:           s.Entries,
 	}
 }
 
@@ -1027,13 +1168,17 @@ func cmdSet(args []string) {
 	offline := fs.String("offline", "", "Simulate communication loss (true/false)")
 	setOID := fs.String("set-oid", "", "Generic typed OID mutation: <oid>=<type>:<value>")
 	_ = fs.Parse(args)
+	provided := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		provided[f.Name] = true
+	})
 
 	store, err := NewStateStore(*stateFile, *profile)
 	if err != nil {
 		log.Fatalf("Failed to load state: %v", err)
 	}
 
-	err = store.UpdateState(func(s *RuntimeState) error {
+	err = store.UpdateStateForProfile(*profile, func(s *RuntimeState) error {
 		if *status != "" {
 			st, err := parseStatusString(*status)
 			if err != nil {
@@ -1049,7 +1194,7 @@ func cmdSet(args []string) {
 		}
 
 		if *clearAllErrors || *setError != "" || *clearError != "" || *errorByte0 != "" || *errorByte1 != "" {
-			b0, b1 := s.errorBytes()
+			b0, b1, _ := s.errorBytes()
 			forceTwo := false
 			if *clearAllErrors {
 				b0, b1 = 0, 0
@@ -1101,7 +1246,10 @@ func cmdSet(args []string) {
 			}
 		}
 
-		if *counter >= 0 {
+		if provided["counter"] {
+			if *counter < 0 || *counter > math.MaxUint32 {
+				return fmt.Errorf("invalid -counter %d (must be 0..%d)", *counter, uint64(math.MaxUint32))
+			}
 			mIdx := s.firstIndexWithPrefix(oidPrtMarkerLifePrefix)
 			if mIdx == "" {
 				mIdx = "1.1"
@@ -1110,7 +1258,10 @@ func cmdSet(args []string) {
 				return err
 			}
 		}
-		if *counterInc > 0 {
+		if provided["counter-inc"] {
+			if *counterInc <= 0 || *counterInc > math.MaxUint32 {
+				return fmt.Errorf("invalid -counter-inc %d (must be 1..%d)", *counterInc, uint64(math.MaxUint32))
+			}
 			mIdx := s.firstIndexWithPrefix(oidPrtMarkerLifePrefix)
 			if mIdx == "" {
 				mIdx = "1.1"
@@ -1121,7 +1272,9 @@ func cmdSet(args []string) {
 					cur = v
 				}
 			}
-			if err := s.upsertEntry(OIDEntry{OID: oidPrtMarkerLifePrefix + mIdx, Type: TypeCounter32, Value: cur + uint32(*counterInc)}); err != nil {
+			// Intentional Counter32 modulo-2^32 rollover per RFC 2578 section 7.1.6.
+			nextVal := cur + uint32(*counterInc)
+			if err := s.upsertEntry(OIDEntry{OID: oidPrtMarkerLifePrefix + mIdx, Type: TypeCounter32, Value: nextVal}); err != nil {
 				return err
 			}
 		}
@@ -1144,9 +1297,9 @@ func cmdSet(args []string) {
 		}
 
 		if *drumLevel != -999 || *drumMax != -999 {
-			dIdx := s.supplyIndexByType(9, 15)
+			dIdx := s.supplyIndexByType(9)
 			if dIdx == "" {
-				return fmt.Errorf("no OPC/drum supply (type 9/15) present in profile")
+				return fmt.Errorf("no OPC/drum supply (type 9) present in profile")
 			}
 			if *drumLevel != -999 {
 				if err := s.upsertEntry(OIDEntry{OID: oidPrtSupplyLevelPrefix + dIdx, Type: TypeInteger, Value: *drumLevel}); err != nil {
@@ -1200,13 +1353,13 @@ func cmdSet(args []string) {
 
 		if *printerIndex != "" {
 			oldIdx := s.firstIndexWithPrefix(oidHrPrinterStatusPrefix)
-			if err := s.reindexColumnPrefix([]string{oidSubtreeHRPrinter + ".", oidSubtreePrtGeneral + "."}, oldIdx, *printerIndex); err != nil {
+			if err := s.reindexColumnPrefix([]string{oidSubtreeHRPrinter + ".", oidSubtreePrtGeneral + "."}, oldIdx, *printerIndex, 1); err != nil {
 				return err
 			}
 		}
 		if *markerIndex != "" {
 			oldIdx := s.firstIndexWithPrefix(oidPrtMarkerLifePrefix)
-			if err := s.reindexColumnPrefix([]string{oidSubtreePrtMarker + "."}, oldIdx, *markerIndex); err != nil {
+			if err := s.reindexColumnPrefix([]string{oidSubtreePrtMarker + "."}, oldIdx, *markerIndex, 2); err != nil {
 				return err
 			}
 		}
@@ -1220,7 +1373,10 @@ func cmdSet(args []string) {
 			}
 		}
 		if *markerOmitLife != "" {
-			omit := strings.EqualFold(*markerOmitLife, "true") || *markerOmitLife == "1"
+			omit, err := parseStrictBool(*markerOmitLife)
+			if err != nil {
+				return fmt.Errorf("invalid -marker-omit-life: %w", err)
+			}
 			mIdx := s.firstIndexWithPrefix(oidPrtMarkerLifePrefix)
 			if mIdx != "" {
 				if e := s.findEntry(oidPrtMarkerLifePrefix + mIdx); e != nil {
@@ -1244,19 +1400,19 @@ func cmdSet(args []string) {
 		}
 		if *supplyIndex != "" {
 			oldIdx := s.supplyIndexByType(3)
-			if err := s.reindexColumnPrefix([]string{oidSubtreePrtSupplies + "."}, oldIdx, *supplyIndex); err != nil {
+			if err := s.reindexColumnPrefix([]string{oidSubtreePrtSupplies + "."}, oldIdx, *supplyIndex, 2); err != nil {
 				return err
 			}
 		}
 		if *drumIndex != "" {
-			oldIdx := s.supplyIndexByType(9, 15)
-			if err := s.reindexColumnPrefix([]string{oidSubtreePrtSupplies + "."}, oldIdx, *drumIndex); err != nil {
+			oldIdx := s.supplyIndexByType(9)
+			if err := s.reindexColumnPrefix([]string{oidSubtreePrtSupplies + "."}, oldIdx, *drumIndex, 2); err != nil {
 				return err
 			}
 		}
 		if *coverIndex != "" {
 			oldIdx := s.firstIndexWithPrefix(oidPrtCoverStatusPrefix)
-			if err := s.reindexColumnPrefix([]string{oidSubtreePrtCover + "."}, oldIdx, *coverIndex); err != nil {
+			if err := s.reindexColumnPrefix([]string{oidSubtreePrtCover + "."}, oldIdx, *coverIndex, 2); err != nil {
 				return err
 			}
 		}
@@ -1269,7 +1425,10 @@ func cmdSet(args []string) {
 				return err
 			}
 		}
-		if *uptime >= 0 {
+		if provided["uptime"] {
+			if *uptime < 0 || *uptime > math.MaxUint32 {
+				return fmt.Errorf("invalid -uptime %d (must be 0..%d)", *uptime, uint64(math.MaxUint32))
+			}
 			if err := s.upsertEntry(OIDEntry{OID: oidSysUpTime, Type: TypeTimeTicks, Value: uint32(*uptime)}); err != nil {
 				return err
 			}
@@ -1279,7 +1438,11 @@ func cmdSet(args []string) {
 			}
 		}
 		if *offline != "" {
-			s.Offline = strings.EqualFold(*offline, "true") || *offline == "1"
+			b, err := parseStrictBool(*offline)
+			if err != nil {
+				return fmt.Errorf("invalid -offline: %w", err)
+			}
+			s.Offline = b
 		}
 		if *setOID != "" {
 			entry, err := parseTypedOIDSpec(*setOID)
@@ -1313,31 +1476,11 @@ func cmdReset(args []string) {
 	profile := fs.String("profile", "", "Profile to reset to (defaults to existing state's profile or generic)")
 	_ = fs.Parse(args)
 
-	targetProfile := *profile
-	if targetProfile == "" {
-		if existing, err := NewStateStore(*stateFile, ""); err == nil {
-			targetProfile = existing.GetState().Profile
-		} else if os.IsNotExist(err) {
-			targetProfile = ProfileGeneric
-		} else {
-			log.Fatalf("Failed to read state store: %v", err)
-		}
-	}
-
-	fresh, err := LoadProfile(targetProfile)
-	if err != nil {
-		log.Fatalf("Failed to load profile %q: %v", targetProfile, err)
-	}
 	store := &StateStore{path: *stateFile}
-	err = store.withFileLock(func() error {
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		store.state = fresh
-		return store.saveLocked()
-	})
+	fresh, err := store.Reset(*profile)
 	if err != nil {
 		log.Fatalf("Failed to reset state: %v", err)
 	}
 	fmt.Printf("State reset to immutable profile %q.\n", fresh.Profile)
-	printState(store.GetState(), os.Stdout)
+	printState(fresh, os.Stdout)
 }

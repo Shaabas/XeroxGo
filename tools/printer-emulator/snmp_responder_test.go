@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -104,8 +105,16 @@ func TestCanonicalState_TypesValidationAndRejection(t *testing.T) {
 		entry OIDEntry
 	}{
 		{"malformed OID", OIDEntry{OID: "1.3.abc", Type: TypeInteger, Value: 1}},
+		{"plus sign in arc", OIDEntry{OID: "1.3.+6.1", Type: TypeInteger, Value: 1}},
+		{"single arc OID", OIDEntry{OID: "1", Type: TypeInteger, Value: 1}},
+		{"first arc > 2", OIDEntry{OID: "3.1.2", Type: TypeInteger, Value: 1}},
+		{"second arc > 39 under arc 1", OIDEntry{OID: "1.40.1", Type: TypeInteger, Value: 1}},
 		{"unsupported type", OIDEntry{OID: "1.3.6.1.1", Type: "Gauge99", Value: 1}},
 		{"negative Counter32", OIDEntry{OID: "1.3.6.1.1", Type: TypeCounter32, Value: -1}},
+		{"nil Integer", OIDEntry{OID: "1.3.6.1.1", Type: TypeInteger, Value: nil}},
+		{"Integer with hex", OIDEntry{OID: "1.3.6.1.1", Type: TypeInteger, Value: 1, Hex: "01"}},
+		{"OctetString value+hex", OIDEntry{OID: "1.3.6.1.1", Type: TypeOctetString, Value: "", Hex: "40"}},
+		{"bad ObjectIdentifier arc", OIDEntry{OID: "1.3.6.1.1", Type: TypeObjectIdentifier, Value: "1.40.1"}},
 		{"bad IpAddress", OIDEntry{OID: "1.3.6.1.1", Type: TypeIpAddress, Value: "not-an-ip"}},
 		{"bad hex", OIDEntry{OID: "1.3.6.1.1", Type: TypeOctetString, Hex: "zz"}},
 	}
@@ -118,16 +127,41 @@ func TestCanonicalState_TypesValidationAndRejection(t *testing.T) {
 		})
 	}
 
-	// Reject duplicate OIDs
+	// Leading-zero normalization for OID name and ObjectIdentifier value
+	normSt := RuntimeState{
+		Profile: ProfileGeneric,
+		Entries: []OIDEntry{
+			{OID: ".01.03.006.01.02.01.01.02.00", Type: TypeObjectIdentifier, Value: ".01.03.06.01.04.01.11.02.03.09.01"},
+		},
+	}
+	if err := normSt.NormalizeAndValidate(); err != nil {
+		t.Fatalf("leading-zero normalization failed: %v", err)
+	}
+	if normSt.Entries[0].OID != "1.3.6.1.2.1.1.2.0" {
+		t.Errorf("expected normalized OID 1.3.6.1.2.1.1.2.0, got %s", normSt.Entries[0].OID)
+	}
+	if normSt.Entries[0].Value != "1.3.6.1.4.1.11.2.3.9.1" {
+		t.Errorf("expected normalized ObjectIdentifier value, got %v", normSt.Entries[0].Value)
+	}
+
+	// Reject numeric-equivalent duplicate OIDs (leading zeros)
 	dup := RuntimeState{
 		Profile: ProfileGeneric,
 		Entries: []OIDEntry{
 			{OID: "1.3.6.1.2.1.1.1.0", Type: TypeOctetString, Value: "a"},
-			{OID: ".1.3.6.1.2.1.1.1.0", Type: TypeOctetString, Value: "b"},
+			{OID: "01.03.06.1.2.1.1.1.0", Type: TypeOctetString, Value: "b"},
 		},
 	}
 	if err := dup.NormalizeAndValidate(); err == nil {
-		t.Errorf("expected duplicate OID error")
+		t.Errorf("expected numeric-equivalent duplicate OID error")
+	}
+
+	// Reject invalid index component counts for named reindex
+	if err := normSt.reindexColumnPrefix([]string{oidSubtreeHRPrinter + "."}, "1", "2.1", 1); err == nil {
+		t.Errorf("expected error for 2-arc printer-index")
+	}
+	if err := normSt.reindexColumnPrefix([]string{oidSubtreePrtMarker + "."}, "1.1", "2", 2); err == nil {
+		t.Errorf("expected error for 1-arc marker-index")
 	}
 }
 
@@ -374,44 +408,82 @@ func TestServer_HP1020W_LiveUDPFidelityAndSNMPv1(t *testing.T) {
 		t.Errorf("marker mismatch: unit=%v life=%v poweron=%v", resp.Variables[11].Value, resp.Variables[12].Value, resp.Variables[13].Value)
 	}
 
-	// Sparse supplies (1.1 toner, 1.5 OPC, 1.2 absent), alert 1.10, and contradictory HP Ready
+	// Sparse supplies (1.1 toner, 1.5 OPC, 1.2 absent), all alert 1.10 columns, input unit/status, and enterprise identity/firmware
 	resp2, err := v2.Get([]string{
+		"1.3.6.1.2.1.43.8.2.1.8.1.1",
+		"1.3.6.1.2.1.43.8.2.1.11.1.1",
+		"1.3.6.1.2.1.43.11.1.1.4.1.1",
 		"1.3.6.1.2.1.43.11.1.1.5.1.1",
 		"1.3.6.1.2.1.43.11.1.1.6.1.1",
+		"1.3.6.1.2.1.43.11.1.1.7.1.1",
+		"1.3.6.1.2.1.43.11.1.1.8.1.1",
 		"1.3.6.1.2.1.43.11.1.1.9.1.1",
 		"1.3.6.1.2.1.43.11.1.1.5.1.2",
+		"1.3.6.1.2.1.43.11.1.1.4.1.5",
 		"1.3.6.1.2.1.43.11.1.1.5.1.5",
 		"1.3.6.1.2.1.43.11.1.1.6.1.5",
+		"1.3.6.1.2.1.43.11.1.1.7.1.5",
+		"1.3.6.1.2.1.43.11.1.1.8.1.5",
 		"1.3.6.1.2.1.43.11.1.1.9.1.5",
+		"1.3.6.1.2.1.43.18.1.1.2.1.10",
+		"1.3.6.1.2.1.43.18.1.1.3.1.10",
+		"1.3.6.1.2.1.43.18.1.1.4.1.10",
+		"1.3.6.1.2.1.43.18.1.1.5.1.10",
+		"1.3.6.1.2.1.43.18.1.1.6.1.10",
 		"1.3.6.1.2.1.43.18.1.1.7.1.10",
 		"1.3.6.1.2.1.43.18.1.1.8.1.10",
 		"1.3.6.1.2.1.43.18.1.1.9.1.10",
 		"1.3.6.1.4.1.11.2.3.9.1.1.3.0",
+		"1.3.6.1.4.1.11.2.3.9.4.2.1.1.3.5.0",
 		"1.3.6.1.4.1.11.2.3.9.4.2.1.1.20.7.2.0",
+		"1.3.6.1.4.1.11.2.3.9.4.2.1.4.1.2.5.0",
+		"1.3.6.1.4.1.11.2.4.3.1.2.0",
+		"1.3.6.1.4.1.11.2.4.3.1.10.0",
+		"1.3.6.1.4.1.99999.1.0",
 	})
 	if err != nil {
 		t.Fatalf("Get HP supplies/alerts/enterprise: %v", err)
 	}
-	if resp2.Variables[0].Value.(int) != 3 || string(resp2.Variables[1].Value.([]byte)) != " HP W1580A" || resp2.Variables[2].Value.(int) != 93 {
-		t.Errorf("toner 1.1 mismatch: %+v", resp2.Variables[:3])
+	if resp2.Variables[0].Value.(int) != 8 || resp2.Variables[1].Value.(int) != 9 {
+		t.Errorf("input unit/status want 8/9, got %v/%v", resp2.Variables[0].Value, resp2.Variables[1].Value)
 	}
-	if resp2.Variables[3].Type != gosnmp.NoSuchInstance {
-		t.Errorf("supply 1.2 must be absent (NoSuchInstance), got %v", resp2.Variables[3].Type)
+	if resp2.Variables[2].Value.(int) != 3 || resp2.Variables[3].Value.(int) != 3 ||
+		string(resp2.Variables[4].Value.([]byte)) != " HP W1580A" ||
+		resp2.Variables[5].Value.(int) != 19 || resp2.Variables[6].Value.(int) != 100 || resp2.Variables[7].Value.(int) != 93 {
+		t.Errorf("toner 1.1 mismatch: %+v", resp2.Variables[2:8])
 	}
-	if resp2.Variables[4].Value.(int) != 9 || string(resp2.Variables[5].Value.([]byte)) != " HP " || resp2.Variables[6].Value.(int) != 0 {
-		t.Errorf("OPC 1.5 mismatch: %+v", resp2.Variables[4:7])
+	if resp2.Variables[8].Type != gosnmp.NoSuchInstance {
+		t.Errorf("supply 1.2 must be absent (NoSuchInstance), got %v", resp2.Variables[8].Type)
 	}
-	if resp2.Variables[7].Value.(int) != 801 || string(resp2.Variables[8].Value.([]byte)) != "TRAY EMPTY" || resp2.Variables[9].Value.(int) != 0 {
-		t.Errorf("alert 1.10 mismatch: %+v", resp2.Variables[7:10])
+	if resp2.Variables[9].Value.(int) != 3 || resp2.Variables[10].Value.(int) != 9 ||
+		string(resp2.Variables[11].Value.([]byte)) != " HP " ||
+		resp2.Variables[12].Value.(int) != 19 || resp2.Variables[13].Value.(int) != 100 || resp2.Variables[14].Value.(int) != 0 {
+		t.Errorf("OPC 1.5 mismatch: %+v", resp2.Variables[9:15])
 	}
-	if string(resp2.Variables[10].Value.([]byte)) != "Ready" {
-		t.Errorf("expected contradictory HP Ready, got %s", resp2.Variables[10].Value)
+	if resp2.Variables[15].Value.(int) != 3 || resp2.Variables[16].Value.(int) != 3 ||
+		resp2.Variables[17].Value.(int) != 8 || resp2.Variables[18].Value.(int) != 3 ||
+		resp2.Variables[19].Value.(int) != 41900 || resp2.Variables[20].Value.(int) != 801 ||
+		string(resp2.Variables[21].Value.([]byte)) != "TRAY EMPTY" ||
+		resp2.Variables[22].Type != gosnmp.Integer || resp2.Variables[22].Value.(int) != 0 {
+		t.Errorf("alert 1.10 mismatch: %+v", resp2.Variables[15:23])
 	}
-	if !bytes.Equal(resp2.Variables[11].Value.([]byte), []byte{0x01, 0x15, '1', '1', '5', '0', '0'}) {
-		t.Errorf("expected DC controller FW bytes, got %x", resp2.Variables[11].Value)
+	if string(resp2.Variables[23].Value.([]byte)) != "Ready" || string(resp2.Variables[27].Value.([]byte)) != "Ready" {
+		t.Errorf("expected contradictory HP Ready, got %s / %s", resp2.Variables[23].Value, resp2.Variables[27].Value)
+	}
+	if !bytes.Equal(resp2.Variables[24].Value.([]byte), []byte{0x01, 0x15, '2', '0', '2', '1', '1', '1', '1', '6'}) {
+		t.Errorf("expected formatter FW bytes, got %x", resp2.Variables[24].Value)
+	}
+	if !bytes.Equal(resp2.Variables[25].Value.([]byte), []byte{0x01, 0x15, '1', '1', '5', '0', '0'}) {
+		t.Errorf("expected DC controller FW bytes, got %x", resp2.Variables[25].Value)
+	}
+	if resp2.Variables[26].Value.(int) != 68544 || string(resp2.Variables[28].Value.([]byte)) != "381V6A" {
+		t.Errorf("expected enterprise counter/product 68544/381V6A, got %v / %s", resp2.Variables[26].Value, resp2.Variables[28].Value)
+	}
+	if resp2.Variables[29].Type != gosnmp.NoSuchObject {
+		t.Errorf("expected NoSuchObject for unknown OID 1.3.6.1.4.1.99999.1.0, got %v", resp2.Variables[29].Type)
 	}
 
-	// SNMPv1 error semantics: missing OID -> NoSuchName + ErrorIndex=2
+	// SNMPv1 error semantics: missing OID in GET and GETNEXT -> NoSuchName, ErrorIndex=2, original varbinds preserved
 	v1 := &gosnmp.GoSNMP{
 		Target: "127.0.0.1", Port: uint16(srv.Port()), Community: "public",
 		Version: gosnmp.Version1, Timeout: 2 * time.Second, Retries: 0,
@@ -424,8 +496,33 @@ func TestServer_HP1020W_LiveUDPFidelityAndSNMPv1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SNMPv1 Get: %v", err)
 	}
-	if v1Resp.Version != gosnmp.Version1 || v1Resp.Error != gosnmp.NoSuchName || v1Resp.ErrorIndex != 2 {
-		t.Errorf("expected SNMPv1 NoSuchName ErrorIndex=2, got version=%v err=%v idx=%d", v1Resp.Version, v1Resp.Error, v1Resp.ErrorIndex)
+	if v1Resp.Version != gosnmp.Version1 || v1Resp.Error != gosnmp.NoSuchName || v1Resp.ErrorIndex != 2 ||
+		len(v1Resp.Variables) != 2 || normalizeOID(v1Resp.Variables[0].Name) != "1.3.6.1.2.1.1.2.0" {
+		t.Errorf("expected SNMPv1 Get NoSuchName ErrorIndex=2 with original varbinds, got %+v", v1Resp)
+	}
+	v1Next, err := v1.GetNext([]string{"1.3.6.1.2.1.1.2.0", "1.3.6.1.4.1.99999.0"})
+	if err != nil {
+		t.Fatalf("SNMPv1 GetNext: %v", err)
+	}
+	if v1Next.Version != gosnmp.Version1 || v1Next.Error != gosnmp.NoSuchName || v1Next.ErrorIndex != 2 ||
+		len(v1Next.Variables) != 2 || normalizeOID(v1Next.Variables[1].Name) != "1.3.6.1.4.1.99999.0" {
+		t.Errorf("expected SNMPv1 GetNext NoSuchName ErrorIndex=2 with original varbinds, got %+v", v1Next)
+	}
+
+	// GETBULK EndOfMibView retains last lexicographic successor OID name
+	lastOID := normalizeOID(store.GetState().Entries[len(store.GetState().Entries)-1].OID)
+	bulkResp, err := v2.GetBulk([]string{oidSysDescr, "1.3.6.1.4.1.11.2.4.3.1.9"}, 1, 3)
+	if err != nil {
+		t.Fatalf("GetBulk mixed end-of-MIB: %v", err)
+	}
+	if len(bulkResp.Variables) != 3 {
+		t.Fatalf("expected 3 variables (1 non-repeater + 1 successor + 1 EndOfMibView), got %d", len(bulkResp.Variables))
+	}
+	if normalizeOID(bulkResp.Variables[1].Name) != lastOID {
+		t.Errorf("expected repeater[0] successor %q, got %+v", lastOID, bulkResp.Variables[1])
+	}
+	if bulkResp.Variables[2].Type != gosnmp.EndOfMibView || normalizeOID(bulkResp.Variables[2].Name) != lastOID {
+		t.Errorf("expected EndOfMibView retaining last successor %q, got %+v", lastOID, bulkResp.Variables[2])
 	}
 
 	// Wrong community -> timeout (no response)
@@ -451,5 +548,167 @@ func TestServer_HP1020W_LiveUDPFidelityAndSNMPv1(t *testing.T) {
 	defer v2Short.Conn.Close()
 	if _, err := v2Short.Get([]string{oidSysDescr}); err == nil {
 		t.Errorf("expected timeout when offline=true")
+	}
+}
+
+func TestCLI_ValidationRolloverOmissionAndSubprocessConcurrency(t *testing.T) {
+	tempDir := t.TempDir()
+	bin := filepath.Join(tempDir, "snmp_responder_testbin")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build snmp_responder failed: %v\n%s", err, out)
+	}
+
+	stateFile := filepath.Join(tempDir, "cli_state.json")
+	if out, err := exec.Command(bin, "reset", "-state", stateFile, "-profile", "generic").CombinedOutput(); err != nil {
+		t.Fatalf("reset failed: %v\n%s", err, out)
+	}
+
+	// Invalid CLI inputs must fail and leave previous state intact
+	badArgs := [][]string{
+		{"set", "-state", stateFile, "-counter", "-5"},
+		{"set", "-state", stateFile, "-counter", "4294967296"},
+		{"set", "-state", stateFile, "-counter-inc", "0"},
+		{"set", "-state", stateFile, "-counter-inc", "-1"},
+		{"set", "-state", stateFile, "-uptime", "-1"},
+		{"set", "-state", stateFile, "-uptime", "4294967296"},
+		{"set", "-state", stateFile, "-offline", "maybe"},
+		{"set", "-state", stateFile, "-marker-omit-life", "bogus"},
+		{"set", "-state", stateFile, "-status", "6"},
+		{"set", "-state", stateFile, "-status", "stopped"},
+		{"set", "-state", stateFile, "-profile", "hp-1020w", "-counter", "10"},
+	}
+	for _, args := range badArgs {
+		if out, err := exec.Command(bin, args...).CombinedOutput(); err == nil {
+			t.Errorf("expected error for args %v, got success:\n%s", args, out)
+		}
+	}
+
+	// Verify counter remained 1000 after all failed mutations
+	stCheck, err := NewStateStore(stateFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("NewStateStore: %v", err)
+	}
+	sCheck := stCheck.GetState()
+	if sCheck.findEntry(oidPrtMarkerLifeCount).Value.(uint32) != 1000 {
+		t.Fatalf("failed mutations altered counter!")
+	}
+
+	// Intentional Counter32 rollover: 4294967295 + 2 -> 1
+	if out, err := exec.Command(bin, "set", "-state", stateFile, "-counter", "4294967295").CombinedOutput(); err != nil {
+		t.Fatalf("set max uint32 failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(bin, "set", "-state", stateFile, "-counter-inc", "2").CombinedOutput(); err != nil {
+		t.Fatalf("counter-inc rollover failed: %v\n%s", err, out)
+	}
+	stRoll, _ := NewStateStore(stateFile, ProfileGeneric)
+	sRoll := stRoll.GetState()
+	if got := sRoll.findEntry(oidPrtMarkerLifeCount).Value.(uint32); got != 1 {
+		t.Errorf("expected Counter32 rollover to 1, got %d", got)
+	}
+
+	// Omission state must be preserved when updating entry value
+	if out, err := exec.Command(bin, "set", "-state", stateFile, "-omit-oid", oidPrtMarkerLifeCount).CombinedOutput(); err != nil {
+		t.Fatalf("omit-oid failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(bin, "set", "-state", stateFile, "-counter", "2000").CombinedOutput(); err != nil {
+		t.Fatalf("set counter while omitted failed: %v\n%s", err, out)
+	}
+	stOmit, _ := NewStateStore(stateFile, ProfileGeneric)
+	sOmit := stOmit.GetState()
+	eOmit := sOmit.findEntry(oidPrtMarkerLifeCount)
+	if !eOmit.Omitted || eOmit.Value.(uint32) != 2000 {
+		t.Errorf("expected Omitted=true and Value=2000, got %+v", eOmit)
+	}
+
+	// Concurrent CLI subprocesses against one shared state file
+	if out, err := exec.Command(bin, "reset", "-state", stateFile, "-profile", "generic").CombinedOutput(); err != nil {
+		t.Fatalf("reset before concurrency test failed: %v\n%s", err, out)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if out, err := exec.Command(bin, "set", "-state", stateFile, "-counter-inc", "1").CombinedOutput(); err != nil {
+				t.Errorf("concurrent CLI set failed: %v\n%s", err, out)
+			}
+		}()
+	}
+	wg.Wait()
+
+	stConc, _ := NewStateStore(stateFile, ProfileGeneric)
+	sConc := stConc.GetState()
+	if got := sConc.findEntry(oidPrtMarkerLifeCount).Value.(uint32); got != 1010 {
+		t.Errorf("expected counter 1010 after 10 concurrent CLI increments, got %d", got)
+	}
+}
+
+func TestStateStore_IdenticalMtimeAndFailClosed(t *testing.T) {
+	tempDir := t.TempDir()
+	stateFile := filepath.Join(tempDir, "reload.json")
+	store, err := NewStateStore(stateFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("NewStateStore: %v", err)
+	}
+	srv, err := NewServer("127.0.0.1", 0, "public", store, filepath.Join(tempDir, "reload.pid"))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	infoBefore, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Modify counter via separate store, then force identical mtime
+	otherStore, err := NewStateStore(stateFile, ProfileGeneric)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := otherStore.UpdateState(func(s *RuntimeState) error {
+		s.findEntry(oidPrtMarkerLifeCount).Value = uint32(4321)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(stateFile, infoBefore.ModTime(), infoBefore.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	store.ReloadIfChanged()
+	st, err := store.GetStateChecked()
+	if err != nil {
+		t.Fatalf("GetStateChecked: %v", err)
+	}
+	if st.findEntry(oidPrtMarkerLifeCount).Value.(uint32) != 4321 {
+		t.Errorf("expected ReloadIfChanged to detect content change despite identical mtime, got %v", st.findEntry(oidPrtMarkerLifeCount).Value)
+	}
+
+	// Corrupt state file -> server must fail closed (no stale healthy response)
+	if err := os.WriteFile(stateFile, []byte("{corrupt"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	v2 := &gosnmp.GoSNMP{
+		Target: "127.0.0.1", Port: uint16(srv.Port()), Community: "public",
+		Version: gosnmp.Version2c, Timeout: 250 * time.Millisecond, Retries: 0,
+	}
+	_ = v2.Connect()
+	defer v2.Conn.Close()
+	if _, err := v2.Get([]string{oidSysDescr}); err == nil {
+		t.Errorf("expected fail-closed timeout when state file is corrupt")
+	}
+
+	// Restore valid state -> server recovers
+	if _, err := otherStore.Reset(ProfileGeneric); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := v2.Get([]string{oidPrtMarkerLifeCount})
+	if err != nil || resp.Variables[0].Value.(uint) != 1000 {
+		t.Errorf("expected recovery after valid state restored, got %+v (err=%v)", resp, err)
 	}
 }

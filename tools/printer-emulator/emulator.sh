@@ -1202,17 +1202,29 @@ cmd_cleanup_snmp() {
 
 cmd_snmp_set() {
     ensure_snmp_responder_binary
-    "${SCRIPT_DIR}/snmp_responder" set -state "$SNMP_STATE_FILE" "$@"
+    local args=(-state "$SNMP_STATE_FILE")
+    if [[ -n "$SNMP_PROFILE" ]]; then
+        args+=(-profile "$SNMP_PROFILE")
+    fi
+    "${SCRIPT_DIR}/snmp_responder" set "${args[@]}" "$@"
 }
 
 cmd_snmp_get() {
     ensure_snmp_responder_binary
-    "${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" "$@"
+    local args=(-state "$SNMP_STATE_FILE")
+    if [[ -n "$SNMP_PROFILE" ]]; then
+        args+=(-profile "$SNMP_PROFILE")
+    fi
+    "${SCRIPT_DIR}/snmp_responder" get "${args[@]}" "$@"
 }
 
 cmd_snmp_reset() {
     ensure_snmp_responder_binary
-    "${SCRIPT_DIR}/snmp_responder" reset -state "$SNMP_STATE_FILE" "$@"
+    local args=(-state "$SNMP_STATE_FILE")
+    if [[ -n "$SNMP_PROFILE" ]]; then
+        args+=(-profile "$SNMP_PROFILE")
+    fi
+    "${SCRIPT_DIR}/snmp_responder" reset "${args[@]}" "$@"
 }
 
 # -----------------------------------------------------------------------------
@@ -1542,7 +1554,7 @@ cmd_fault_set() {
         healthy|recovery|clear)
             snmp_scen="healthy"
             snmp_offline=false
-            snmp_args=(-status idle -clear-all-errors -offline false)
+            snmp_args=(-status idle -clear-all-errors -cover-status 4 -offline false)
             ;;
         printing)
             snmp_offline=false
@@ -1558,7 +1570,7 @@ cmd_fault_set() {
             ;;
         cover-open)
             snmp_offline=false
-            snmp_args=(-status other -clear-all-errors -set-error cover_open -offline false)
+            snmp_args=(-status other -clear-all-errors -set-error cover_open -cover-status 3 -offline false)
             ;;
         stopped)
             snmp_offline=false
@@ -1714,10 +1726,10 @@ cmd_fault_set() {
         fi
 
         if [[ "$scenario" == "recovery" || "$scenario" == "healthy" ]]; then
-            local snmp_chk_err
-            snmp_chk_err=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('error_byte_0', 0) | data.get('error_byte_1', 0))" 2>/dev/null || echo "1")
-            if [[ "$snmp_chk_err" != "0" ]]; then
-                echo "ERROR: SNMP recovery verification failed. Active errors remain in SNMP state." >&2
+            local snmp_chk_ok
+            snmp_chk_ok=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null | python3 -c "import json, sys; data=json.load(sys.stdin); print('0' if (data.get('error_state_present') is True and (data.get('error_byte_0', 0) | data.get('error_byte_1', 0)) == 0) else '1')" 2>/dev/null || echo "1")
+            if [[ "$snmp_chk_ok" != "0" ]]; then
+                echo "ERROR: SNMP recovery verification failed. Active or missing error-bitmask telemetry in SNMP state." >&2
                 return 1
             fi
         fi

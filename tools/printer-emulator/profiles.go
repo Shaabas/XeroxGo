@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/gosnmp/gosnmp"
@@ -130,20 +131,58 @@ func (s *RuntimeState) NormalizeAndValidate() error {
 	return nil
 }
 
+// parseAndNormalizeOID validates an OID against ASN.1 first/second arc rules,
+// minimum arc count (>= 2), and uint32 arc bounds, normalizing leading zeros.
+func parseAndNormalizeOID(oid string) (string, []uint32, error) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(oid), ".")
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("empty OID")
+	}
+	segs := strings.Split(trimmed, ".")
+	if len(segs) < 2 {
+		return "", nil, fmt.Errorf("OID %q must have at least 2 arcs", oid)
+	}
+	parts := make([]uint32, len(segs))
+	normSegs := make([]string, len(segs))
+	for i, s := range segs {
+		if s == "" {
+			return "", nil, fmt.Errorf("empty arc in OID %q", oid)
+		}
+		for j := 0; j < len(s); j++ {
+			if s[j] < '0' || s[j] > '9' {
+				return "", nil, fmt.Errorf("invalid character in arc %q of OID %q", s, oid)
+			}
+		}
+		v, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return "", nil, fmt.Errorf("invalid arc %q in OID %q: %w", s, oid, err)
+		}
+		parts[i] = uint32(v)
+		normSegs[i] = strconv.FormatUint(v, 10)
+	}
+	if parts[0] > 2 {
+		return "", nil, fmt.Errorf("OID %q first arc %d exceeds ASN.1 max 2", oid, parts[0])
+	}
+	if (parts[0] == 0 || parts[0] == 1) && parts[1] > 39 {
+		return "", nil, fmt.Errorf("OID %q second arc %d exceeds ASN.1 max 39 for first arc %d", oid, parts[1], parts[0])
+	}
+	return strings.Join(normSegs, "."), parts, nil
+}
+
 func validateAndNormalizeEntry(e *OIDEntry) (string, error) {
-	norm := normalizeOID(e.OID)
-	parts, err := parseOIDParts(norm)
+	norm, _, err := parseAndNormalizeOID(e.OID)
 	if err != nil {
-		return "", fmt.Errorf("invalid OID %q: %w", e.OID, err)
+		return "", err
 	}
-	if len(parts) < 2 {
-		return "", fmt.Errorf("OID %q must have at least 2 arcs", e.OID)
-	}
+	e.OID = norm
 
 	switch e.Type {
 	case TypeInteger:
 		if e.Hex != "" {
 			return "", fmt.Errorf("Integer cannot specify hex")
+		}
+		if e.Value == nil {
+			return "", fmt.Errorf("Integer requires a value")
 		}
 		v, err := toInt32(e.Value)
 		if err != nil {
@@ -155,6 +194,9 @@ func validateAndNormalizeEntry(e *OIDEntry) (string, error) {
 		if e.Hex != "" {
 			return "", fmt.Errorf("%s cannot specify hex", e.Type)
 		}
+		if e.Value == nil {
+			return "", fmt.Errorf("%s requires a value", e.Type)
+		}
 		v, err := toUint32(e.Value)
 		if err != nil {
 			return "", fmt.Errorf("invalid %s value: %w", e.Type, err)
@@ -163,7 +205,7 @@ func validateAndNormalizeEntry(e *OIDEntry) (string, error) {
 
 	case TypeOctetString:
 		if e.Hex != "" {
-			if s, ok := e.Value.(string); ok && s != "" {
+			if e.Value != nil {
 				return "", fmt.Errorf("OctetString cannot specify both value and hex")
 			}
 			cleanHex := strings.ReplaceAll(strings.TrimSpace(e.Hex), " ", "")
@@ -191,8 +233,8 @@ func validateAndNormalizeEntry(e *OIDEntry) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("ObjectIdentifier value must be string, got %T", e.Value)
 		}
-		target := normalizeOID(s)
-		if _, err := parseOIDParts(target); err != nil {
+		target, _, err := parseAndNormalizeOID(s)
+		if err != nil {
 			return "", fmt.Errorf("invalid ObjectIdentifier value %q: %w", s, err)
 		}
 		e.Value = target

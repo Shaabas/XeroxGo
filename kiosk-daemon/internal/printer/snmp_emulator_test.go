@@ -1909,6 +1909,9 @@ func TestSNMPEmulator_HP1020W_ProductionClient(t *testing.T) {
 	if dyn.Health.PaperTrayStatus == "OK" || dyn.Health.PaperTrayStatus != "EMPTY" {
 		t.Errorf("captured paper-empty state must not become OK/ready (expected PaperTrayStatus=EMPTY): %+v", dyn.Health)
 	}
+	if dyn.Health.TonerLevelPercent != 93 || dyn.Health.DrumLifePercent != 0 {
+		t.Errorf("expected interpreted TonerLevelPercent=93 and DrumLifePercent=0, got Toner=%d Drum=%d", dyn.Health.TonerLevelPercent, dyn.Health.DrumLifePercent)
+	}
 
 	telem := PollHardwareTelemetry(ctx, cfg)
 	if !telem.HasLife || telem.LifeCount != 68544 || telem.CounterUnit != 7 {
