@@ -874,16 +874,25 @@ func buildOrFindSNMPResponder(t *testing.T) string {
 	}
 
 	binPath := filepath.Join(emuDir, "snmp_responder")
-	srcPath := filepath.Join(emuDir, "snmp_responder.go")
-
 	binInfo, binErr := os.Stat(binPath)
-	srcInfo, srcErr := os.Stat(srcPath)
-	if srcErr != nil {
-		t.Fatalf("failed to stat snmp_responder.go: %v", srcErr)
+	needBuild := binErr != nil
+	if !needBuild {
+		for _, pattern := range []string{"*.go", "profiles/*.json"} {
+			matches, _ := filepath.Glob(filepath.Join(emuDir, pattern))
+			for _, m := range matches {
+				if fi, err := os.Stat(m); err == nil && fi.ModTime().After(binInfo.ModTime()) {
+					needBuild = true
+					break
+				}
+			}
+			if needBuild {
+				break
+			}
+		}
 	}
 
-	if binErr != nil || srcInfo.ModTime().After(binInfo.ModTime()) {
-		cmd := exec.Command("go", "build", "-o", "snmp_responder", "snmp_responder.go")
+	if needBuild {
+		cmd := exec.Command("go", "build", "-o", "snmp_responder", ".")
 		cmd.Dir = emuDir
 		cmd.Env = append(os.Environ(), "GOWORK=off")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -1209,10 +1218,10 @@ func TestSNMPEmulator_DynamicWalk_Discovery(t *testing.T) {
 	if len(res.Supplies) != 2 {
 		t.Fatalf("expected 2 supplies, got %d", len(res.Supplies))
 	}
-	if res.Supplies[0].Type != 3 || res.Supplies[0].Level != 85 {
+	if res.Supplies[0].Type != 3 || res.Supplies[0].Unit != 19 || res.Supplies[0].Level != 85 {
 		t.Errorf("unexpected toner supply: %+v", res.Supplies[0])
 	}
-	if res.Supplies[1].Type != 15 || res.Supplies[1].Level != 95 {
+	if res.Supplies[1].Type != 9 || res.Supplies[1].Unit != 19 || res.Supplies[1].Level != 95 {
 		t.Errorf("unexpected drum supply: %+v", res.Supplies[1])
 	}
 	if res.SysDescr == "" {
@@ -1544,7 +1553,7 @@ func TestSNMPEmulator_RestartAndHardwareFaults(t *testing.T) {
 	}
 
 	// 2. Simulate hardware fault: paper jam + door open
-	setCmd2 := exec.Command(binPath, "set", "-state", stateFile, "-set-error", "jammed,door_open")
+	setCmd2 := exec.Command(binPath, "set", "-state", stateFile, "-set-error", "jammed,door_open", "-cover-status", "3")
 	if out, err := setCmd2.CombinedOutput(); err != nil {
 		t.Fatalf("failed to set faults: %v (output: %s)", err, string(out))
 	}
@@ -1566,7 +1575,7 @@ func TestSNMPEmulator_RestartAndHardwareFaults(t *testing.T) {
 	}
 
 	// 3. Clear faults
-	setCmd3 := exec.Command(binPath, "set", "-state", stateFile, "-clear-all-errors")
+	setCmd3 := exec.Command(binPath, "set", "-state", stateFile, "-clear-all-errors", "-cover-status", "4")
 	if out, err := setCmd3.CombinedOutput(); err != nil {
 		t.Fatalf("failed to clear errors: %v (output: %s)", err, string(out))
 	}
@@ -1775,5 +1784,134 @@ func TestSNMPEmulator_ZeroUptimeAndRestart(t *testing.T) {
 	}
 	if resp3.Variables[0].Value.(uint32) != 12345 {
 		t.Errorf("expected sysUpTime=12345, got %v", resp3.Variables[0].Value)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Test 17: HP LaserJet Tank 1020w Profile with Unchanged Production SNMP Client
+// -----------------------------------------------------------------------------
+func TestSNMPEmulator_HP1020W_ProductionClient(t *testing.T) {
+	binPath := buildOrFindSNMPResponder(t)
+
+	tempDir := t.TempDir()
+	stateFile := filepath.Join(tempDir, "hp_state.json")
+	pidFile := filepath.Join(tempDir, "hp.pid")
+	portFile := filepath.Join(tempDir, "hp.port")
+
+	cmd := exec.Command(binPath, "serve",
+		"-host", "127.0.0.1",
+		"-port", "0",
+		"-community", "public",
+		"-profile", "hp-1020w",
+		"-state", stateFile,
+		"-pid", pidFile,
+		"-port-file", portFile,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start hp-1020w snmp_responder: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+			}
+		}
+	}()
+
+	var boundPort int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(portFile); err == nil && len(data) > 0 {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && p > 0 {
+				boundPort = p
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if boundPort <= 0 {
+		t.Fatalf("hp-1020w snmp_responder did not write bound port")
+	}
+
+	cfg := SNMPConfig{
+		Target:    "127.0.0.1",
+		Port:      boundPort,
+		Community: "public",
+		Timeout:   2 * time.Second,
+		Retries:   1,
+	}
+	ctx := context.Background()
+
+	// Wait for responder readiness
+	ready := false
+	for time.Now().Before(deadline) {
+		if life := PollMarkerLifeCount(ctx, cfg); life >= 0 {
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("hp-1020w snmp_responder not ready")
+	}
+
+	session := &gosnmp.GoSNMP{
+		Target:    "127.0.0.1",
+		Port:      uint16(boundPort),
+		Community: "public",
+		Version:   gosnmp.Version2c,
+		Timeout:   2 * time.Second,
+		Retries:   0,
+	}
+	if err := session.Connect(); err != nil {
+		t.Fatalf("session.Connect: %v", err)
+	}
+	defer session.Conn.Close()
+
+	// 1. Dynamic discovery of sparse HP supply indexes, impression counter, and alert
+	res, err := DiscoverSNMPDynamic(ctx, session, "127.0.0.1", boundPort)
+	if err != nil {
+		t.Fatalf("DiscoverSNMPDynamic(hp-1020w): %v", err)
+	}
+	if len(res.Markers) != 1 || res.Markers[0].CounterUnit != 7 || res.Markers[0].LifeCount != 68544 {
+		t.Errorf("unexpected HP marker: %+v", res.Markers)
+	}
+	if len(res.Supplies) != 2 {
+		t.Fatalf("expected 2 sparse supplies (1.1 and 1.5), got %d: %+v", len(res.Supplies), res.Supplies)
+	}
+	if res.Supplies[0].Index != "1.1" || res.Supplies[0].Type != 3 || res.Supplies[0].Unit != 19 || res.Supplies[0].Level != 93 {
+		t.Errorf("unexpected HP toner supply 1.1: %+v", res.Supplies[0])
+	}
+	if res.Supplies[1].Index != "1.5" || res.Supplies[1].Type != 9 || res.Supplies[1].Unit != 19 || res.Supplies[1].Level != 0 {
+		t.Errorf("unexpected HP OPC supply 1.5: %+v", res.Supplies[1])
+	}
+	if len(res.Alerts) != 1 || res.Alerts[0].Index != "1.10" || res.Alerts[0].Code != 801 || res.Alerts[0].Description != "TRAY EMPTY" {
+		t.Errorf("unexpected HP alert: %+v", res.Alerts)
+	}
+
+	// 2. Verify unknown tray quantity (-2) remains unknown
+	trayResp, err := session.Get([]string{"1.3.6.1.2.1.43.8.2.1.10.1.1"})
+	if err != nil || len(trayResp.Variables) != 1 || trayResp.Variables[0].Value.(int) != -2 {
+		t.Errorf("expected prtInputCurrentLevel.1.1=-2 (unknown), got %+v (err=%v)", trayResp.Variables, err)
+	}
+
+	// 3. Verify vendor Ready does not erase blocking standard SNMP paper-empty fault
+	vendorResp, err := session.Get([]string{"1.3.6.1.4.1.11.2.3.9.1.1.3.0"})
+	if err != nil || string(vendorResp.Variables[0].Value.([]byte)) != "Ready" {
+		t.Errorf("expected vendor Ready string, got %+v (err=%v)", vendorResp.Variables, err)
+	}
+	dyn := PollSNMPDynamic(ctx, cfg, 250)
+	if dyn.Health.PaperTrayStatus == "OK" || dyn.Health.PaperTrayStatus != "EMPTY" {
+		t.Errorf("captured paper-empty state must not become OK/ready (expected PaperTrayStatus=EMPTY): %+v", dyn.Health)
+	}
+
+	telem := PollHardwareTelemetry(ctx, cfg)
+	if !telem.HasLife || telem.LifeCount != 68544 || telem.CounterUnit != 7 {
+		t.Errorf("unexpected HP PollHardwareTelemetry: %+v", telem)
 	}
 }

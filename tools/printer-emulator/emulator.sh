@@ -34,6 +34,7 @@ SNMP_COMMUNITY="${SNMP_COMMUNITY:-public}"
 SNMP_PID_FILE="${SNMP_PID_FILE:-${SCRIPT_DIR}/snmp_responder.pid}"
 SNMP_LOG_FILE="${SNMP_LOG_FILE:-${SCRIPT_DIR}/snmp_responder.log}"
 SNMP_STATE_FILE="${SNMP_STATE_FILE:-${SCRIPT_DIR}/snmp_state.json}"
+SNMP_PROFILE="${SNMP_PROFILE:-}"
 SNMP_LOCK_DIR="${SCRIPT_DIR}/.snmp_startup.lock"
 
 # Coordinated Fault Controller configuration with environment variable overrides
@@ -961,10 +962,21 @@ is_udp_port_in_use() {
 
 ensure_snmp_responder_binary() {
     local bin="${SCRIPT_DIR}/snmp_responder"
-    local src="${SCRIPT_DIR}/snmp_responder.go"
-    if [[ ! -x "$bin" || "$src" -nt "$bin" ]]; then
+    local need_build=false
+    if [[ ! -x "$bin" ]]; then
+        need_build=true
+    else
+        local f
+        for f in "${SCRIPT_DIR}"/*.go "${SCRIPT_DIR}"/profiles/*.json; do
+            if [[ -f "$f" && "$f" -nt "$bin" ]]; then
+                need_build=true
+                break
+            fi
+        done
+    fi
+    if [[ "$need_build" == "true" ]]; then
         echo "Building snmp_responder..."
-        (cd "$SCRIPT_DIR" && GOWORK=off go build -o snmp_responder snmp_responder.go)
+        (cd "$SCRIPT_DIR" && GOWORK=off go build -o snmp_responder .)
     fi
 }
 
@@ -1051,12 +1063,18 @@ cmd_start_snmp() {
     fi
 
     # Launch daemon in background
-    nohup "$bin" serve \
-        -host "$SNMP_HOST" \
-        -port "$SNMP_PORT" \
-        -community "$SNMP_COMMUNITY" \
-        -state "$SNMP_STATE_FILE" \
-        -pid "$SNMP_PID_FILE" \
+    local serve_args=(
+        "serve"
+        "-host" "$SNMP_HOST"
+        "-port" "$SNMP_PORT"
+        "-community" "$SNMP_COMMUNITY"
+        "-state" "$SNMP_STATE_FILE"
+        "-pid" "$SNMP_PID_FILE"
+    )
+    if [[ -n "$SNMP_PROFILE" ]]; then
+        serve_args+=("-profile" "$SNMP_PROFILE")
+    fi
+    nohup "$bin" "${serve_args[@]}" \
         </dev/null >> "$SNMP_LOG_FILE" 2>&1 &
     local snmp_pid=$!
 
@@ -1697,7 +1715,7 @@ cmd_fault_set() {
 
         if [[ "$scenario" == "recovery" || "$scenario" == "healthy" ]]; then
             local snmp_chk_err
-            snmp_chk_err=$(python3 -c "import json, sys; data=json.load(open(sys.argv[1])); print(data.get('error_byte_0', 0) | data.get('error_byte_1', 0))" "$SNMP_STATE_FILE" 2>/dev/null || echo "1")
+            snmp_chk_err=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('error_byte_0', 0) | data.get('error_byte_1', 0))" 2>/dev/null || echo "1")
             if [[ "$snmp_chk_err" != "0" ]]; then
                 echo "ERROR: SNMP recovery verification failed. Active errors remain in SNMP state." >&2
                 return 1
@@ -1806,34 +1824,9 @@ cmd_fault_status() {
         ensure_snmp_responder_binary
         "${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" | sed 's/^/  /'
         snmp_state_json=$("${SCRIPT_DIR}/snmp_responder" get -state "$SNMP_STATE_FILE" -json 2>/dev/null || echo "{}")
-        snmp_comm=$(python3 -c "import json, sys; data=json.load(open(sys.argv[1])); print('OFFLINE' if data.get('offline') else 'ONLINE')" "$SNMP_STATE_FILE" 2>/dev/null || echo "UNKNOWN")
-        snmp_flags=$(python3 -c "
-import json, sys
-try:
-    data = json.load(open(sys.argv[1]))
-    b0 = data.get('error_byte_0', 0)
-    b1 = data.get('error_byte_1', 0)
-    flags = []
-    if b0 & 0x80: flags.append('lowPaper')
-    if b0 & 0x40: flags.append('noPaper')
-    if b0 & 0x20: flags.append('lowToner')
-    if b0 & 0x10: flags.append('noToner')
-    if b0 & 0x08: flags.append('doorOpen')
-    if b0 & 0x04: flags.append('jammed')
-    if b0 & 0x02: flags.append('offline')
-    if b0 & 0x01: flags.append('serviceRequested')
-    if b1 & 0x80: flags.append('inputTrayMissing')
-    if b1 & 0x40: flags.append('outputTrayMissing')
-    if b1 & 0x20: flags.append('markerSupplyMissing')
-    if b1 & 0x10: flags.append('outputNearFull')
-    if b1 & 0x08: flags.append('outputFull')
-    if b1 & 0x04: flags.append('inputTrayEmpty')
-    if b1 & 0x02: flags.append('overduePreventMaint')
-    print(','.join(flags))
-except Exception:
-    print('')
-" "$SNMP_STATE_FILE" 2>/dev/null || echo "")
-        snmp_status_val=$(python3 -c "import json, sys; data=json.load(open(sys.argv[1])); print(data.get('hr_printer_status', 0))" "$SNMP_STATE_FILE" 2>/dev/null || echo "0")
+        snmp_comm=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print('OFFLINE' if data.get('offline') else 'ONLINE')" 2>/dev/null || echo "UNKNOWN")
+        snmp_flags=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(','.join(data.get('error_flags') or []))" 2>/dev/null || echo "")
+        snmp_status_val=$(printf '%s' "$snmp_state_json" | python3 -c "import json, sys; data=json.load(sys.stdin); print(data.get('hr_printer_status', 0))" 2>/dev/null || echo "0")
     fi
     echo ""
 
