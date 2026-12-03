@@ -260,6 +260,7 @@ To complement IPP Everywhere emulation with accurate physical hardware telemetry
 - **Immutable Profiles (`generic`, `hp-1020w`):**
   - `generic` (default): synthetic idle printer (marker `1.1`, unit `8` sheets, life `1000`, toner `1.1` = `85/100` unit `19`, OPC `1.2` = `95/100` type `9` unit `19`).
   - `hp-1020w`: sanitized capture of the HP LaserJet Tank 1020w (25 Nov 2026 Diagnostics PDF Appendices A/B/C), including sparse supplies (`1.1` toner = `93`, `1.5` OPC = `0`, `1.2` absent), `1` impression counter (`7`, `68544`, power-on `0`), single-byte `0x40` error state, `-2` unknown tray levels, alert `1.10` (`801`, `TRAY EMPTY`, `Integer 0`), and coexisting HP enterprise `Ready` strings.
+  - **HP Paper-Alert Lifecycle:** On `hp-1020w`, `prtAlertTable` row `1.10` (`801`, `TRAY EMPTY`) is established atomically when `noPaper`/`inputTrayEmpty` is active or paper inventory reaches `0`, and removed only when paper inventory is positive (`> 0`) and paper-empty error flags are cleared (`reset` restores the original captured profile).
 - **Profile Selection, Persistence & Reset Semantics:**
   - Pass `-profile generic` or `-profile hp-1020w` (or `SNMP_PROFILE=hp-1020w` in `emulator.sh`).
   - Existing state files reject mismatched `-profile` flags without silently overwriting; `reset` restores the state file's selected profile (or `-profile <name>` if explicitly specified).

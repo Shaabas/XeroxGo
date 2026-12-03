@@ -94,6 +94,14 @@ cleanup_test_env() {
             fi
         fi
     fi
+    if [[ -n "${HP_PID_FILE:-}" && -f "${HP_PID_FILE:-}" ]]; then
+        "$EMULATOR_SCRIPT" \
+            --snmp-port "$TEST_SNMP_PORT" \
+            --snmp-pid "$HP_PID_FILE" \
+            --snmp-state "${HP_STATE_FILE:-}" \
+            --snmp-log "${HP_LOG_FILE:-}" \
+            cleanup-snmp >/dev/null 2>&1 || true
+    fi
     rm -rf "$TEST_DIR" 2>/dev/null || true
 }
 trap cleanup_test_env EXIT
@@ -502,6 +510,44 @@ if [[ -f "$TEST_STATE_FILE" ]] || [[ -f "$TEST_PID_FILE" ]]; then
 else
     echo "  Verified cleanup removed emulator state and terminated process"
     pass "Test 16: Safe cleanup of verified emulator instance"
+fi
+
+# -----------------------------------------------------------------------------
+# Test 17: HP 1020w paper-alert lifecycle (prtAlertTable 1.10)
+# -----------------------------------------------------------------------------
+TOTAL_TESTS=$((TOTAL_TESTS + 1))
+echo "--- Test 17: HP 1020w paper-alert lifecycle ---"
+HP_DIR="$(dirname "$TEST_STATE_FILE")"
+HP_STATE_FILE="${HP_DIR}/hp_snmp_state.json"
+HP_PID_FILE="${HP_DIR}/hp_snmp.pid"
+HP_LOG_FILE="${HP_DIR}/hp_snmp.log"
+rm -f "$HP_STATE_FILE" "$HP_PID_FILE" "$HP_LOG_FILE"
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" start-snmp >/dev/null
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -paper-level 150 -status idle -clear-all-errors >/dev/null
+
+set +e
+hp_cleared_walk=$(snmpwalk -On -v2c -c public -r 1 -t 2 "127.0.0.1:${TEST_SNMP_PORT}" 1.3.6.1.2.1.43.18.1.1 2>&1)
+walk_rc=$?
+hp_cleared_get=$(snmpget -On -v2c -c public -r 1 -t 2 "127.0.0.1:${TEST_SNMP_PORT}" 1.3.6.1.2.1.43.18.1.1.7.1.10 1.3.6.1.2.1.43.18.1.1.8.1.10 2>&1)
+get_cleared_rc=$?
+set -e
+
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -status other -set-error no_paper >/dev/null
+
+set +e
+hp_active_get=$(snmpget -On -Oqv -v2c -c public -r 1 -t 2 "127.0.0.1:${TEST_SNMP_PORT}" 1.3.6.1.2.1.43.18.1.1.7.1.10 1.3.6.1.2.1.43.18.1.1.8.1.10 2>&1)
+get_active_rc=$?
+set -e
+
+"$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" cleanup-snmp >/dev/null
+if [[ $walk_rc -eq 0 && $get_cleared_rc -eq 0 && $get_active_rc -eq 0 ]] && \
+   ! echo "$hp_cleared_walk" | grep -q "43\.18\.1\.1\.8\.1\.10" && \
+   echo "$hp_cleared_get" | grep -qE "No Such (Object|Instance)" && \
+   echo "$hp_active_get" | grep -q "801" && \
+   echo "$hp_active_get" | grep -q "TRAY EMPTY"; then
+    pass "Test 17: HP 1020w paper-alert lifecycle"
+else
+    fail "Test 17: HP 1020w paper-alert lifecycle" "walk_rc=${walk_rc} get_cleared_rc=${get_cleared_rc} get_active_rc=${get_active_rc} cleared_get='${hp_cleared_get}' active='${hp_active_get}'"
 fi
 
 # -----------------------------------------------------------------------------
