@@ -2,8 +2,8 @@
 # xeroxgo-printer - Safe printer switching utility for XeroxGo Raspberry Pi kiosk
 #
 # Switches the existing kiosk-demo installation between the physical HP printer
-# and the isolated HP emulator while enforcing durable SQLite, CUPS, and
-# inventory calibration safety invariants.
+# and the isolated HP emulator while enforcing durable SQLite, CUPS, target
+# reachability, systemd/process argument, and calibration safety invariants.
 #
 # Usage:
 #   sudo xeroxgo-printer emulator
@@ -22,6 +22,8 @@ XEROXGO_TRAY_CAPACITY="${XEROXGO_TRAY_CAPACITY:-150}"
 XEROXGO_EMU_DIR="${XEROXGO_EMU_DIR:-/home/xg1/xeroxgo-emu}"
 XEROXGO_EMU_ENV_FILE="${XEROXGO_EMU_ENV_FILE:-${XEROXGO_EMU_DIR}/emu.env}"
 XEROXGO_LOCK_FILE="${XEROXGO_LOCK_FILE:-/var/lock/xeroxgo-printer.lock}"
+XEROXGO_INTERLOCK_FILE="${XEROXGO_INTERLOCK_FILE:-/etc/xeroxgo-printer.switching}"
+XEROXGO_PROC_ROOT="${XEROXGO_PROC_ROOT:-/proc}"
 
 # Configurable physical HP printer target
 XEROXGO_PHYSICAL_CUPS_QUEUE="${XEROXGO_PHYSICAL_CUPS_QUEUE:-HPTankTest}"
@@ -53,9 +55,23 @@ die() {
 
 require_tools() {
     local tool
-    for tool in flock lpstat sqlite3 systemctl python3 snmpget; do
+    for tool in flock lpstat sqlite3 systemctl python3 snmpget ipptool; do
         command -v "$tool" >/dev/null 2>&1 || die "Required command '${tool}' not found in PATH."
     done
+}
+
+run_as_service_user() {
+    if [[ "$(id -u)" -eq 0 ]] && id "$XEROXGO_SERVICE_USER" >/dev/null 2>&1; then
+        if command -v runuser >/dev/null 2>&1; then
+            runuser -u "$XEROXGO_SERVICE_USER" -- "$@"
+        else
+            local cmd_str
+            printf -v cmd_str '%q ' "$@"
+            su -s /bin/sh "$XEROXGO_SERVICE_USER" -c "$cmd_str"
+        fi
+    else
+        "$@"
+    fi
 }
 
 read_env_value() {
@@ -187,17 +203,37 @@ check_sqlite_safe() {
 
 check_cups_idle() {
     local cur_queue="${1:-}"
-    local q active
+    local sched_out
+    if ! sched_out=$(lpstat -r 2>&1); then
+        die "CUPS scheduler check failed: ${sched_out}"
+    fi
+    if ! echo "$sched_out" | grep -qi "scheduler is running"; then
+        die "CUPS scheduler is not running: ${sched_out}"
+    fi
+
+    local q p_out p_rc active
     local -A checked=()
     for q in "$XEROXGO_PHYSICAL_CUPS_QUEUE" "$XEROXGO_EMULATOR_CUPS_QUEUE" "$cur_queue"; do
         [[ -n "$q" ]] || continue
         [[ -z "${checked[$q]:-}" ]] || continue
         checked["$q"]=1
-        if lpstat -p "$q" >/dev/null 2>&1; then
-            active=$(lpstat -o "$q" 2>/dev/null || true)
-            if [[ -n "$active" ]]; then
-                die "Refusing switch: active CUPS job(s) present on queue '${q}'."
+
+        set +e
+        p_out=$(lpstat -p "$q" 2>&1)
+        p_rc=$?
+        set -e
+        if [[ $p_rc -ne 0 ]]; then
+            if echo "$p_out" | grep -qiE "Unknown destination|does not exist"; then
+                continue
             fi
+            die "Failed to query CUPS queue '${q}': ${p_out}"
+        fi
+
+        if ! active=$(lpstat -o "$q" 2>&1); then
+            die "Failed to query active CUPS jobs on queue '${q}': ${active}"
+        fi
+        if [[ -n "$active" ]]; then
+            die "Refusing switch: active CUPS job(s) present on queue '${q}'."
         fi
     done
 }
@@ -205,12 +241,51 @@ check_cups_idle() {
 verify_cups_queue_endpoint() {
     local queue="$1"
     local expected_uri="$2"
-    lpstat -p "$queue" >/dev/null 2>&1 || die "CUPS queue '${queue}' does not exist."
-    local actual_uri
-    actual_uri=$(lpstat -v "$queue" 2>/dev/null | sed -n "s/^device for ${queue}:[[:space:]]*//p" | tr -d '\r')
+    local p_out v_out actual_uri
+    p_out=$(lpstat -p "$queue" 2>&1) || die "CUPS queue '${queue}' unavailable: ${p_out}"
+    v_out=$(lpstat -v "$queue" 2>&1) || die "Failed to query device URI for '${queue}': ${v_out}"
+    actual_uri=$(echo "$v_out" | sed -n "s/^device for ${queue}:[[:space:]]*//p" | tr -d '\r')
     [[ -n "$actual_uri" ]] || die "Could not determine device URI for CUPS queue '${queue}'."
     if [[ "$actual_uri" != "$expected_uri" ]]; then
         die "CUPS queue '${queue}' URI mismatch: expected '${expected_uri}', got '${actual_uri}'."
+    fi
+}
+
+verify_physical_target() {
+    verify_cups_queue_endpoint "$XEROXGO_PHYSICAL_CUPS_QUEUE" "$XEROXGO_PHYSICAL_NATIVE_IPP_URI"
+
+    local ipp_test ipp_out
+    ipp_test=$(mktemp /tmp/xeroxgo-ipp-probe.XXXXXX)
+    cat > "$ipp_test" <<'IPP_EOF'
+{
+    NAME "Physical Get-Printer-Attributes"
+    OPERATION Get-Printer-Attributes
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR naturalLanguage attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR name requesting-user-name $user
+    ATTR keyword requested-attributes printer-state,printer-is-accepting-jobs,printer-uri-supported
+    STATUS successful-ok
+}
+IPP_EOF
+    set +e
+    ipp_out=$(ipptool -T 3 -tv "$XEROXGO_PHYSICAL_NATIVE_IPP_URI" "$ipp_test" 2>&1)
+    local ipp_rc=$?
+    set -e
+    rm -f "$ipp_test"
+    if [[ $ipp_rc -ne 0 ]] || ! echo "$ipp_out" | grep -q "status-code = successful-ok"; then
+        die "Physical native IPP endpoint '${XEROXGO_PHYSICAL_NATIVE_IPP_URI}' unreachable or unhealthy: ${ipp_out}"
+    fi
+
+    local snmp_out
+    if ! snmp_out=$(snmpget -On -Oe -Ox -v2c -c public -r 1 -t 2 \
+        "${XEROXGO_PHYSICAL_SNMP_TARGET}:${XEROXGO_PHYSICAL_SNMP_PORT}" \
+        1.3.6.1.2.1.25.3.5.1.1.1 1.3.6.1.2.1.1.1.0 2>&1); then
+        die "Physical SNMP endpoint '${XEROXGO_PHYSICAL_SNMP_TARGET}:${XEROXGO_PHYSICAL_SNMP_PORT}' unreachable: ${snmp_out}"
+    fi
+    if ! echo "$snmp_out" | grep -q "\.1\.3\.6\.1\.2\.1\.25\.3\.5\.1\.1\.1 = INTEGER:"; then
+        die "Physical SNMP endpoint '${XEROXGO_PHYSICAL_SNMP_TARGET}:${XEROXGO_PHYSICAL_SNMP_PORT}' returned invalid hrPrinterStatus: ${snmp_out}"
     fi
 }
 
@@ -229,17 +304,30 @@ query_emulator_inventory() {
     [[ "$emu_queue" == "$XEROXGO_EMULATOR_CUPS_QUEUE" ]] || die "Emulator queue mismatch in emu.env: expected '${XEROXGO_EMULATOR_CUPS_QUEUE}', got '${emu_queue}'."
 
     local status_out
-    if ! status_out=$(
-        # shellcheck disable=SC1090
-        source "$XEROXGO_EMU_ENV_FILE"
-        cd "$XEROXGO_EMU_DIR"
-        "$emu_sh" fault status 2>&1
-    ); then
+    if ! status_out=$(run_as_service_user bash -c "set -euo pipefail; source \"\$1\"; cd \"\$2\"; \"\$3\" fault status" -- "$XEROXGO_EMU_ENV_FILE" "$XEROXGO_EMU_DIR" "$emu_sh" 2>&1); then
         die "Emulator health check failed: ${status_out}"
     fi
-    if echo "$status_out" | grep -qE '\[(ERROR|CONTRADICTION)\]|OFFLINE|UNREACHABLE'; then
+
+    if echo "$status_out" | grep -qE '\[(ERROR|CONTRADICTION|UNKNOWN|FAULT)\]|OFFLINE|UNREACHABLE'; then
         die "Emulator telemetry is not healthy for switching."
     fi
+
+    local required_patterns=(
+        "Status:[[:space:]]*\[AGREEMENT\] Both IPP and SNMP report HEALTHY / IDLE\."
+        "IPP Profile:[[:space:]]*${XEROXGO_EMULATOR_PROFILE}$"
+        "SNMP Profile:[[:space:]]*${XEROXGO_EMULATOR_PROFILE}$"
+        "Endpoint:[[:space:]]*${XEROXGO_EMULATOR_NATIVE_IPP_URI}$"
+        "Endpoint:[[:space:]]*${XEROXGO_EMULATOR_SNMP_TARGET}:${XEROXGO_EMULATOR_SNMP_PORT} \(UDP"
+        "printer-state:[[:space:]]*idle$"
+        "Status:[[:space:]]*IDLE \(3\)$"
+        "Live UDP SNMP: ONLINE \(hrPrinterStatus=3,"
+    )
+    local pat
+    for pat in "${required_patterns[@]}"; do
+        if ! echo "$status_out" | grep -qE "$pat"; then
+            die "Emulator fault status missing canonical healthy/identity line matching '${pat}'."
+        fi
+    done
 
     local paper
     paper=$(snmpget -On -Oqv -v2c -c public -r 1 -t 2 \
@@ -251,20 +339,65 @@ query_emulator_inventory() {
     echo "$paper"
 }
 
+verify_loaded_service_unit() {
+    local unit_txt
+    unit_txt=$(systemctl cat "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to inspect loaded systemd unit '${XEROXGO_SERVICE_NAME}': ${unit_txt}"
+    local req
+    for req in "--cups-printer=" "--native-ipp-uri=" "--snmp-target=" "--snmp-port=" "ConditionPathExists=!${XEROXGO_INTERLOCK_FILE}"; do
+        if ! echo "$unit_txt" | grep -Fq -- "$req"; then
+            die "Loaded systemd unit '${XEROXGO_SERVICE_NAME}' is missing required directive '${req}'."
+        fi
+    done
+}
+
+verify_running_daemon_args() {
+    local target_queue="$1"
+    local target_ipp="$2"
+    local target_snmp_host="$3"
+    local target_snmp_port="$4"
+
+    systemctl is-active --quiet "$XEROXGO_SERVICE_NAME" || { echo "ERROR: ${XEROXGO_SERVICE_NAME} is not active." >&2; return 1; }
+    local main_pid
+    main_pid=$(systemctl show -p MainPID --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ ! "$main_pid" =~ ^[0-9]+$ ]] || [[ "$main_pid" -le 0 ]]; then
+        echo "ERROR: Invalid MainPID '${main_pid}' for ${XEROXGO_SERVICE_NAME}." >&2
+        return 1
+    fi
+    local cmdline_file="${XEROXGO_PROC_ROOT}/${main_pid}/cmdline"
+    if [[ ! -r "$cmdline_file" ]]; then
+        echo "ERROR: Cannot inspect running process arguments at ${cmdline_file}." >&2
+        return 1
+    fi
+
+    if ! python3 - "$cmdline_file" "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port" <<'PY'
+import sys
+cmdline_path, tq, tipp, tsh, tsp = sys.argv[1:6]
+with open(cmdline_path, "rb") as fh:
+    args = [a.decode("utf-8", errors="replace") for a in fh.read().split(b"\x00") if a]
+expected = [
+    f"--cups-printer={tq}",
+    f"--native-ipp-uri={tipp}",
+    f"--snmp-target={tsh}",
+    f"--snmp-port={tsp}",
+]
+missing = [e for e in expected if e not in args]
+if missing:
+    raise SystemExit(f"Daemon args mismatch; missing {missing} in {args}")
+PY
+    then
+        echo "ERROR: Running ${XEROXGO_SERVICE_NAME} PID ${main_pid} arguments do not match selected printer configuration." >&2
+        return 1
+    fi
+    return 0
+}
+
 run_calibration() {
     local sheets="$1"
     [[ -x "$XEROXGO_KIOSK_BIN" ]] || die "Kiosk binary not executable: ${XEROXGO_KIOSK_BIN}"
-    if [[ "$(id -u)" -eq 0 ]] && id "$XEROXGO_SERVICE_USER" >/dev/null 2>&1; then
-        if command -v runuser >/dev/null 2>&1; then
-            runuser -u "$XEROXGO_SERVICE_USER" -- \
-                "$XEROXGO_KIOSK_BIN" --state-db="$XEROXGO_STATE_DB" --tray-capacity="$XEROXGO_TRAY_CAPACITY" --refill="$sheets"
-        else
-            su -s /bin/sh "$XEROXGO_SERVICE_USER" -c \
-                "\"$XEROXGO_KIOSK_BIN\" --state-db=\"$XEROXGO_STATE_DB\" --tray-capacity=\"$XEROXGO_TRAY_CAPACITY\" --refill=\"$sheets\""
-        fi
-    else
-        "$XEROXGO_KIOSK_BIN" --state-db="$XEROXGO_STATE_DB" --tray-capacity="$XEROXGO_TRAY_CAPACITY" --refill="$sheets"
-    fi
+    run_as_service_user "$XEROXGO_KIOSK_BIN" \
+        --state-db="$XEROXGO_STATE_DB" \
+        --tray-capacity="$XEROXGO_TRAY_CAPACITY" \
+        --refill="$sheets"
 }
 
 read_printer_state() {
@@ -272,9 +405,15 @@ read_printer_state() {
         "SELECT estimated_sheets || '|' || is_calibrated FROM printer_state WHERE id = 1;" 2>/dev/null || echo "|"
 }
 
+set_interlock() {
+    local mode="$1"
+    printf 'mode=%s\ntimestamp=%s\n' "$mode" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$XEROXGO_INTERLOCK_FILE"
+    chmod 644 "$XEROXGO_INTERLOCK_FILE"
+}
+
 cmd_status() {
     require_tools
-    local cur_queue cur_ipp cur_snmp_host cur_snmp_port svc_state pstate est_sheets is_cal
+    local cur_queue cur_ipp cur_snmp_host cur_snmp_port svc_state pstate est_sheets is_cal interlock_state
     cur_queue=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_ENV_FILE")
     cur_ipp=$(read_env_value "XEROXGO_NATIVE_IPP_URI" "$XEROXGO_ENV_FILE")
     cur_snmp_host=$(read_env_value "XEROXGO_SNMP_TARGET" "$XEROXGO_ENV_FILE")
@@ -291,6 +430,8 @@ cmd_status() {
     pstate=$(read_printer_state)
     est_sheets="${pstate%%|*}"
     is_cal="${pstate##*|}"
+    interlock_state="clear"
+    [[ -e "$XEROXGO_INTERLOCK_FILE" ]] && interlock_state="ACTIVE (${XEROXGO_INTERLOCK_FILE})"
 
     local nonterminal="N/A" pending_sync="N/A"
     if [[ -r "$XEROXGO_STATE_DB" ]]; then
@@ -300,6 +441,7 @@ cmd_status() {
 
     echo "Mode:             ${mode}"
     echo "Service:          ${XEROXGO_SERVICE_NAME} (${svc_state})"
+    echo "Switch Interlock: ${interlock_state}"
     echo "CUPS Queue:       ${cur_queue:-unset}"
     echo "Native IPP URI:   ${cur_ipp:-auto}"
     echo "SNMP Endpoint:    ${cur_snmp_host:-unset}:${cur_snmp_port:-unset}"
@@ -348,23 +490,28 @@ switch_printer() {
     cur_snmp_port=$(read_env_value "XEROXGO_SNMP_PORT" "$XEROXGO_ENV_FILE")
 
     # Programmatic preflight checks
+    verify_loaded_service_unit
     check_sqlite_safe
     check_cups_idle "$cur_queue"
-    verify_cups_queue_endpoint "$target_queue" "$target_ipp"
 
     if [[ "$target_mode" == "emulator" ]]; then
+        verify_cups_queue_endpoint "$target_queue" "$target_ipp"
         target_sheets=$(query_emulator_inventory)
+    else
+        verify_physical_target
     fi
 
-    # Repeated selection of current printer: safe no-op if already calibrated & running
+    # Repeated selection of current printer: safe no-op only if interlock is clear,
+    # calibrated inventory matches, and running daemon MainPID/args match target.
     local pstate est_sheets is_cal
     pstate=$(read_printer_state)
     est_sheets="${pstate%%|*}"
     is_cal="${pstate##*|}"
-    if [[ "$cur_queue" == "$target_queue" && "$cur_ipp" == "$target_ipp" && "$cur_snmp_host" == "$target_snmp_host" && "$cur_snmp_port" == "$target_snmp_port" ]] && \
-       systemctl is-active --quiet "$XEROXGO_SERVICE_NAME" && \
-       [[ "$is_cal" == "1" && "$est_sheets" == "$target_sheets" ]]; then
-        echo "Already configured for ${target_mode} (${target_queue}, sheets=${target_sheets}); no restart or recalibration needed."
+    if [[ ! -e "$XEROXGO_INTERLOCK_FILE" ]] && \
+       [[ "$cur_queue" == "$target_queue" && "$cur_ipp" == "$target_ipp" && "$cur_snmp_host" == "$target_snmp_host" && "$cur_snmp_port" == "$target_snmp_port" ]] && \
+       [[ "$is_cal" == "1" && "$est_sheets" == "$target_sheets" ]] && \
+       verify_running_daemon_args "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port" >/dev/null 2>&1; then
+        echo "Already configured and running for ${target_mode} (${target_queue}, sheets=${target_sheets}); no restart or recalibration needed."
         return 0
     fi
 
@@ -380,38 +527,34 @@ switch_printer() {
     check_sqlite_safe
     check_cups_idle "$cur_queue"
 
-    # Atomic environment update (leave stopped on failure)
+    # Engage persistent switching interlock before mutating env or calibration
+    set_interlock "$target_mode"
+
+    # Atomic environment update (leave stopped & interlocked on failure)
     atomic_update_env "$XEROXGO_ENV_FILE" "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port"
 
-    # Calibrate via canonical daemon --refill (leave stopped on failure)
+    # Calibrate via canonical daemon --refill (leave stopped & interlocked on failure)
     if ! run_calibration "$target_sheets"; then
-        die "Calibration failed for ${target_mode} (${target_sheets} sheets); ${XEROXGO_SERVICE_NAME} left stopped."
+        die "Calibration failed for ${target_mode} (${target_sheets} sheets); ${XEROXGO_SERVICE_NAME} left stopped with interlock active. Rerun 'sudo xeroxgo-printer ${target_mode}' to recover."
     fi
 
     pstate=$(read_printer_state)
     est_sheets="${pstate%%|*}"
     is_cal="${pstate##*|}"
     if [[ "$is_cal" != "1" || "$est_sheets" != "$target_sheets" ]]; then
-        die "Post-calibration SQLite verification failed (estimated_sheets=${est_sheets}, is_calibrated=${is_cal}); ${XEROXGO_SERVICE_NAME} left stopped."
+        die "Post-calibration SQLite verification failed (estimated_sheets=${est_sheets}, is_calibrated=${is_cal}); ${XEROXGO_SERVICE_NAME} left stopped with interlock active."
     fi
 
-    # Start existing service and verify
+    # Clear persistent interlock only after verified env + calibration
+    rm -f "$XEROXGO_INTERLOCK_FILE"
+
+    # Start existing service and verify effective MainPID & running process arguments
     if ! systemctl start "$XEROXGO_SERVICE_NAME"; then
         die "Failed to start ${XEROXGO_SERVICE_NAME}."
     fi
-    if ! systemctl is-active --quiet "$XEROXGO_SERVICE_NAME"; then
+    if ! verify_running_daemon_args "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port"; then
         systemctl stop "$XEROXGO_SERVICE_NAME" >/dev/null 2>&1 || true
-        die "${XEROXGO_SERVICE_NAME} failed to remain active after start; left stopped."
-    fi
-
-    local verify_q verify_ipp verify_shost verify_sport
-    verify_q=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_ENV_FILE")
-    verify_ipp=$(read_env_value "XEROXGO_NATIVE_IPP_URI" "$XEROXGO_ENV_FILE")
-    verify_shost=$(read_env_value "XEROXGO_SNMP_TARGET" "$XEROXGO_ENV_FILE")
-    verify_sport=$(read_env_value "XEROXGO_SNMP_PORT" "$XEROXGO_ENV_FILE")
-    if [[ "$verify_q" != "$target_queue" || "$verify_ipp" != "$target_ipp" || "$verify_shost" != "$target_snmp_host" || "$verify_sport" != "$target_snmp_port" ]]; then
-        systemctl stop "$XEROXGO_SERVICE_NAME" >/dev/null 2>&1 || true
-        die "Post-start endpoint verification mismatch; ${XEROXGO_SERVICE_NAME} stopped."
+        die "Post-start verification failed; ${XEROXGO_SERVICE_NAME} stopped."
     fi
 
     echo "Switched ${XEROXGO_SERVICE_NAME} to ${target_mode}: queue=${target_queue}, ipp=${target_ipp}, snmp=${target_snmp_host}:${target_snmp_port}, calibrated_sheets=${target_sheets}"

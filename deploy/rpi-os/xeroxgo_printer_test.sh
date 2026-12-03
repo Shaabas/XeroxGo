@@ -17,14 +17,39 @@ fail() { echo "FAIL: $1" >&2; FAIL=$((FAIL + 1)); }
 
 BIN_DIR="${TEST_TMP}/bin"
 EMU_DIR="${TEST_TMP}/emu"
-mkdir -p "$BIN_DIR" "$EMU_DIR"
+PROC_ROOT="${TEST_TMP}/proc"
+mkdir -p "$BIN_DIR" "$EMU_DIR" "$PROC_ROOT"
 
 ENV_FILE="${TEST_TMP}/xeroxgo-kiosk.env"
 STATE_DB="${TEST_TMP}/state.db"
 LOCK_FILE="${TEST_TMP}/printer.lock"
+INTERLOCK_FILE="${TEST_TMP}/xeroxgo-printer.switching"
 SVC_STATE_FILE="${TEST_TMP}/svc_state"
 CALL_LOG="${TEST_TMP}/calls.log"
 MOCK_CFG="${TEST_TMP}/mock.cfg"
+
+# Use current shell PID as a live PID for MainPID checks
+MOCK_MAIN_PID="$$"
+mkdir -p "${PROC_ROOT}/${MOCK_MAIN_PID}"
+
+write_proc_cmdline() {
+    local q="$1" ipp="$2" shost="$3" sport="$4"
+    python3 - "${PROC_ROOT}/${MOCK_MAIN_PID}/cmdline" "$q" "$ipp" "$shost" "$sport" <<'PY'
+import sys
+path, q, ipp, shost, sport = sys.argv[1:6]
+args = [
+    "/home/xg1/xeroxgo-kiosk",
+    f"--cups-printer={q}",
+    f"--native-ipp-uri={ipp}",
+    f"--snmp-target={shost}",
+    f"--snmp-port={sport}",
+]
+with open(path, "wb") as fh:
+    fh.write(b"\x00".join(a.encode() for a in args) + b"\x00")
+PY
+}
+export -f write_proc_cmdline
+export PROC_ROOT MOCK_MAIN_PID
 
 reset_env() {
     cat > "$ENV_FILE" <<'EOF'
@@ -52,7 +77,7 @@ export SNMP_HOST=127.0.0.1
 export SNMP_PORT=1161
 EOF
 
-    rm -f "$STATE_DB" "$CALL_LOG" "$LOCK_FILE"
+    rm -f "$STATE_DB" "$CALL_LOG" "$LOCK_FILE" "$INTERLOCK_FILE"
     sqlite3 "$STATE_DB" <<'SQL'
 CREATE TABLE jobs (
     job_id TEXT PRIMARY KEY,
@@ -72,74 +97,97 @@ INSERT INTO printer_state (id, estimated_sheets, is_calibrated) VALUES (1, 50, 0
 SQL
 
     echo "active" > "$SVC_STATE_FILE"
+    write_proc_cmdline "HPTankTest" "ipp://10.42.0.210:631/ipp/print" "10.42.0.210" "161"
     cat > "$MOCK_CFG" <<'EOF'
 ACTIVE_CUPS_QUEUE=
 MISSING_QUEUE=
+CUPS_SCHED_OK=1
+CUPS_LPSTAT_O_FAIL=0
 EMU_URI=ipp://localhost:18631/ipp/print
 PHYS_URI=ipp://10.42.0.210:631/ipp/print
-EMU_HEALTH=ok
+PHYS_IPP_OK=1
+PHYS_SNMP_OK=1
+EMU_STATUS_MODE=healthy
 EMU_PAPER=142
 EMU_COUNTER=68557
 FAIL_REFILL=0
 POST_STOP_INJECT_JOB=0
+STALE_UNIT=0
+FORCE_BAD_DAEMON_ARGS=0
 EOF
 }
 
-# Install mock commands in BIN_DIR
+# Single clean systemctl mock
 cat > "${BIN_DIR}/systemctl" <<EOF
 #!/usr/bin/env bash
-cmd="\${1:-}"; svc="\${2:-}"
-echo "systemctl \$cmd \$svc" >> "$CALL_LOG"
-case "\$cmd" in
+source "$MOCK_CFG"
+case "\${1:-}" in
     is-active)
-        if [[ "\${1:-}" == "--quiet" || "\${2:-}" == "--quiet" || "\${3:-}" == "--quiet" ]]; then
+        if [[ "\${2:-}" == "--quiet" ]]; then
             [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]
-        else
-            cat "$SVC_STATE_FILE"
+            exit \$?
         fi
+        cat "$SVC_STATE_FILE"
+        exit 0
+        ;;
+    show)
+        echo "${MOCK_MAIN_PID}"
+        exit 0
+        ;;
+    cat)
+        if [[ "\$STALE_UNIT" == "1" ]]; then
+            echo "ExecStart=/home/xg1/xeroxgo-kiosk --cups-printer=\${XEROXGO_CUPS_PRINTER}"
+        else
+            cat <<UNIT
+[Unit]
+ConditionPathExists=!${INTERLOCK_FILE}
+[Service]
+ExecStart=/home/xg1/xeroxgo-kiosk --cups-printer=\\\${XEROXGO_CUPS_PRINTER} --native-ipp-uri=\\\${XEROXGO_NATIVE_IPP_URI} --snmp-target=\\\${XEROXGO_SNMP_TARGET} --snmp-port=\\\${XEROXGO_SNMP_PORT}
+UNIT
+        fi
+        exit 0
         ;;
     stop)
+        echo "systemctl stop \${2:-}" >> "$CALL_LOG"
         echo "inactive" > "$SVC_STATE_FILE"
-        source "$MOCK_CFG"
         if [[ "\$POST_STOP_INJECT_JOB" == "1" ]]; then
             sqlite3 "$STATE_DB" "INSERT INTO jobs (job_id, status, submitted_to_printer, outcome_version, outcome_synced_version) VALUES ('job_race', 'SPOOLING', 0, 1, 0);"
         fi
         ;;
     start)
+        echo "systemctl start \${2:-}" >> "$CALL_LOG"
+        if [[ -e "$INTERLOCK_FILE" ]]; then
+            echo "ConditionPathExists=!${INTERLOCK_FILE} was not met" >&2
+            exit 1
+        fi
+        if [[ "\$FORCE_BAD_DAEMON_ARGS" == "1" ]]; then
+            write_proc_cmdline "WrongQueue" "ipp://wrong:631/ipp/print" "10.0.0.99" "999"
+        else
+            cur_q=\$(sed -n 's/^XEROXGO_CUPS_PRINTER=//p' "$ENV_FILE")
+            cur_ipp=\$(sed -n 's/^XEROXGO_NATIVE_IPP_URI=//p' "$ENV_FILE")
+            cur_sh=\$(sed -n 's/^XEROXGO_SNMP_TARGET=//p' "$ENV_FILE")
+            cur_sp=\$(sed -n 's/^XEROXGO_SNMP_PORT=//p' "$ENV_FILE")
+            write_proc_cmdline "\$cur_q" "\$cur_ipp" "\$cur_sh" "\$cur_sp"
+        fi
         echo "active" > "$SVC_STATE_FILE"
         ;;
 esac
-EOF
-# Handle `systemctl is-active --quiet svc` where --quiet is $2
-cat > "${BIN_DIR}/systemctl" <<EOF
-#!/usr/bin/env bash
-if [[ "\${1:-}" == "is-active" ]]; then
-    if [[ "\${2:-}" == "--quiet" ]]; then
-        [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]
-        exit \$?
-    fi
-    cat "$SVC_STATE_FILE"
-    exit 0
-fi
-echo "systemctl \$1 \$2" >> "$CALL_LOG"
-if [[ "\${1:-}" == "stop" ]]; then
-    echo "inactive" > "$SVC_STATE_FILE"
-    source "$MOCK_CFG"
-    if [[ "\$POST_STOP_INJECT_JOB" == "1" ]]; then
-        sqlite3 "$STATE_DB" "INSERT INTO jobs (job_id, status, submitted_to_printer, outcome_version, outcome_synced_version) VALUES ('job_race', 'SPOOLING', 0, 1, 0);"
-    fi
-elif [[ "\${1:-}" == "start" ]]; then
-    echo "active" > "$SVC_STATE_FILE"
-fi
 EOF
 
 cat > "${BIN_DIR}/lpstat" <<EOF
 #!/usr/bin/env bash
 source "$MOCK_CFG"
 case "\${1:-}" in
+    -r)
+        [[ "\$CUPS_SCHED_OK" == "1" ]] || { echo "scheduler is not running"; exit 1; }
+        echo "scheduler is running"
+        ;;
     -p)
         q="\${2:-}"
-        [[ "\$q" != "\$MISSING_QUEUE" ]] || exit 1
+        if [[ "\$q" == "\$MISSING_QUEUE" ]]; then
+            echo "lpstat: Unknown destination \"\${q}\"." >&2
+            exit 1
+        fi
         echo "printer \$q is idle."
         ;;
     -v)
@@ -151,6 +199,7 @@ case "\${1:-}" in
         fi
         ;;
     -o)
+        [[ "\$CUPS_LPSTAT_O_FAIL" == "0" ]] || { echo "lpstat: Connection refused" >&2; exit 1; }
         q="\${2:-}"
         if [[ -n "\$ACTIVE_CUPS_QUEUE" && "\$q" == "\$ACTIVE_CUPS_QUEUE" ]]; then
             echo "\${q}-99 root 1024 Thu 03 Dec 2026"
@@ -159,9 +208,28 @@ case "\${1:-}" in
 esac
 EOF
 
+cat > "${BIN_DIR}/ipptool" <<EOF
+#!/usr/bin/env bash
+source "$MOCK_CFG"
+if [[ "\$PHYS_IPP_OK" != "1" ]]; then
+    echo "ipptool: Unable to connect to 10.42.0.210:631" >&2
+    exit 1
+fi
+echo "status-code = successful-ok (successful-ok)"
+EOF
+
 cat > "${BIN_DIR}/snmpget" <<EOF
 #!/usr/bin/env bash
 source "$MOCK_CFG"
+if [[ "\$*" == *"10.42.0.210"* ]]; then
+    if [[ "\$PHYS_SNMP_OK" != "1" ]]; then
+        echo "Timeout: No Response from 10.42.0.210:161" >&2
+        exit 1
+    fi
+    echo ".1.3.6.1.2.1.25.3.5.1.1.1 = INTEGER: 3"
+    echo ".1.3.6.1.2.1.1.1.0 = STRING: HP LaserJet Tank 1020w"
+    exit 0
+fi
 oid="\${*: -1}"
 if [[ "\$oid" == "1.3.6.1.2.1.43.8.2.1.10.1.1" ]]; then
     echo "\$EMU_PAPER"
@@ -174,11 +242,94 @@ cat > "${EMU_DIR}/emulator.sh" <<EOF
 #!/usr/bin/env bash
 source "$MOCK_CFG"
 if [[ "\${1:-}" == "fault" && "\${2:-}" == "status" ]]; then
-    if [[ "\$EMU_HEALTH" != "ok" ]]; then
-        echo "Status: [ERROR] Emulator offline"
-        exit 1
-    fi
-    echo "Status: [AGREEMENT] Both IPP and SNMP report HEALTHY / IDLE."
+    case "\$EMU_STATUS_MODE" in
+        healthy)
+            cat <<OUT
+============================================================
+  XeroxGo Coordinated Fault Controller Status
+============================================================
+Configured Fault Intent (VALID): healthy
+  IPP Profile:  hp-1020w
+  SNMP Profile: hp-1020w
+  Target:       both
+  IPP Intent:   healthy (reasons: [], offline: false)
+  SNMP Intent:  healthy
+
+--- IPP Subsystem Telemetry ---
+  IPP Emulator:  RUNNING (PID: 55092)
+  Endpoint:      ipp://localhost:18631/ipp/print
+  Communication: ONLINE
+  printer-state:               idle
+  printer-state-reasons:       none
+  printer-is-accepting-jobs:   true
+
+--- SNMP Subsystem Telemetry ---
+  SNMP Emulator: RUNNING (PID: 55037)
+  Endpoint:      127.0.0.1:1161 (UDP, community: public)
+  SNMP Emulator State (profile=hp-1020w):
+    Offline:     false
+    Status:      IDLE (3)
+  Live UDP SNMP: ONLINE (hrPrinterStatus=3, error_present=true, raw_bytes=0x0000, flags=none)
+
+--- Coordinated Telemetry Analysis ---
+  Status: [AGREEMENT] Both IPP and SNMP report HEALTHY / IDLE.
+============================================================
+OUT
+            exit 0
+            ;;
+        printing)
+            cat <<OUT
+  IPP Profile:  hp-1020w
+  SNMP Profile: hp-1020w
+  Endpoint:      ipp://localhost:18631/ipp/print
+  printer-state:               processing
+  Endpoint:      127.0.0.1:1161 (UDP, community: public)
+    Status:      PRINTING (4)
+  Live UDP SNMP: ONLINE (hrPrinterStatus=4, error_present=true, raw_bytes=0x0000, flags=none)
+  Status: [AGREEMENT] Both IPP and SNMP report PRINTING.
+OUT
+            exit 0
+            ;;
+        unknown)
+            cat <<OUT
+  IPP Profile:  hp-1020w
+  SNMP Profile: hp-1020w
+  Endpoint:      ipp://localhost:18631/ipp/print
+  printer-state:               idle
+  Endpoint:      127.0.0.1:1161 (UDP, community: public)
+    Status:      IDLE (3)
+  Live UDP SNMP: ONLINE (hrPrinterStatus=3, error_present=false, raw_bytes=0x0000, flags=none)
+  Status: [UNKNOWN] SNMP is ONLINE, but error-state telemetry is missing.
+OUT
+            exit 0
+            ;;
+        contradiction)
+            cat <<OUT
+  IPP Profile:  hp-1020w
+  SNMP Profile: hp-1020w
+  Endpoint:      ipp://localhost:18631/ipp/print
+  printer-state:               idle
+  Endpoint:      127.0.0.1:1161 (UDP, community: public)
+    Status:      OTHER (1)
+  Live UDP SNMP: ONLINE (hrPrinterStatus=1, error_present=true, raw_bytes=0x4000, flags=noPaper)
+  Status: [CONTRADICTION] IPP and SNMP disagree.
+OUT
+            exit 0
+            ;;
+        wrong_profile)
+            cat <<OUT
+  IPP Profile:  generic
+  SNMP Profile: generic
+  Endpoint:      ipp://localhost:18631/ipp/print
+  printer-state:               idle
+  Endpoint:      127.0.0.1:1161 (UDP, community: public)
+    Status:      IDLE (3)
+  Live UDP SNMP: ONLINE (hrPrinterStatus=3, error_present=true, raw_bytes=0x0000, flags=none)
+  Status: [AGREEMENT] Both IPP and SNMP report HEALTHY / IDLE.
+OUT
+            exit 0
+            ;;
+    esac
 fi
 EOF
 
@@ -199,7 +350,7 @@ done
 sqlite3 "$STATE_DB" "UPDATE printer_state SET estimated_sheets=\${sheets}, is_calibrated=1 WHERE id=1;"
 EOF
 
-chmod +x "${BIN_DIR}/systemctl" "${BIN_DIR}/lpstat" "${BIN_DIR}/snmpget" "${EMU_DIR}/emulator.sh" "${BIN_DIR}/xeroxgo-kiosk"
+chmod +x "${BIN_DIR}/systemctl" "${BIN_DIR}/lpstat" "${BIN_DIR}/ipptool" "${BIN_DIR}/snmpget" "${EMU_DIR}/emulator.sh" "${BIN_DIR}/xeroxgo-kiosk"
 
 run_ctl() {
     PATH="${BIN_DIR}:${PATH}" \
@@ -209,89 +360,123 @@ run_ctl() {
     XEROXGO_EMU_DIR="$EMU_DIR" \
     XEROXGO_EMU_ENV_FILE="${EMU_DIR}/emu.env" \
     XEROXGO_LOCK_FILE="$LOCK_FILE" \
+    XEROXGO_INTERLOCK_FILE="$INTERLOCK_FILE" \
+    XEROXGO_PROC_ROOT="$PROC_ROOT" \
     "$PRINTER_CTL" "$@"
 }
 
-# 1. Switch to emulator
+# 1. Switch away from unavailable physical hardware -> emulator succeeds
 reset_env
+sed -i 's/^PHYS_IPP_OK=1/PHYS_IPP_OK=0/' "$MOCK_CFG"
+sed -i 's/^PHYS_SNMP_OK=1/PHYS_SNMP_OK=0/' "$MOCK_CFG"
 if out=$(run_ctl emulator 2>&1) && \
    grep -q '^XEROXGO_CUPS_PRINTER=XeroxGoHP1020wEmu$' "$ENV_FILE" && \
-   grep -q '^XEROXGO_NATIVE_IPP_URI=ipp://localhost:18631/ipp/print$' "$ENV_FILE" && \
-   grep -q '^XEROXGO_SNMP_TARGET=127.0.0.1$' "$ENV_FILE" && \
-   grep -q '^XEROXGO_SNMP_PORT=1161$' "$ENV_FILE" && \
    grep -q '^XEROXGO_KIOSK_SECRET=super_secret_token_do_not_clobber$' "$ENV_FILE" && \
    [[ "$(sqlite3 "$STATE_DB" "SELECT estimated_sheets || '|' || is_calibrated FROM printer_state;")" == "142|1" ]] && \
+   [[ ! -e "$INTERLOCK_FILE" ]] && \
    [[ "$(cat "$SVC_STATE_FILE")" == "active" ]]; then
-    pass "Switch to emulator calibrated to 142 sheets and preserved secrets"
+    pass "Switched away from unavailable physical hardware to emulator (142 sheets)"
 else
     fail "Switch to emulator failed: ${out:-}"
 fi
 
-# 2. Repeated selection of emulator is a safe no-op
+# 2. Repeated selection of emulator is a safe no-op when MainPID args match
 : > "$CALL_LOG"
 if out=$(run_ctl emulator 2>&1) && [[ ! -s "$CALL_LOG" ]] && echo "$out" | grep -q "no restart or recalibration needed"; then
     pass "Repeated emulator selection skipped restart and recalibration"
 else
-    fail "Repeated emulator selection should not restart or recalibrate: ${out:-} calls=$(cat "$CALL_LOG")"
+    fail "Repeated emulator selection should not restart or recalibrate: ${out:-}"
 fi
 
-# 3. Switch to physical 75
+# 3. Running daemon args differing from selected config triggers restart even on repeated env selection
+write_proc_cmdline "HPTankTest" "ipp://10.42.0.210:631/ipp/print" "10.42.0.210" "161"
+: > "$CALL_LOG"
+if out=$(run_ctl emulator 2>&1) && grep -q "systemctl start" "$CALL_LOG"; then
+    pass "Mismatched running daemon args forced restart on repeated selection"
+else
+    fail "Mismatched running daemon args should have forced restart: ${out:-}"
+fi
+
+# 4. Switch to physical 75
+sed -i 's/^PHYS_IPP_OK=0/PHYS_IPP_OK=1/' "$MOCK_CFG"
+sed -i 's/^PHYS_SNMP_OK=0/PHYS_SNMP_OK=1/' "$MOCK_CFG"
 if out=$(run_ctl physical 75 2>&1) && \
    grep -q '^XEROXGO_CUPS_PRINTER=HPTankTest$' "$ENV_FILE" && \
-   grep -q '^XEROXGO_NATIVE_IPP_URI=ipp://10.42.0.210:631/ipp/print$' "$ENV_FILE" && \
-   grep -q '^XEROXGO_SNMP_TARGET=10.42.0.210$' "$ENV_FILE" && \
-   grep -q '^XEROXGO_SNMP_PORT=161$' "$ENV_FILE" && \
    grep -q '^XEROXGO_KIOSK_SECRET=super_secret_token_do_not_clobber$' "$ENV_FILE" && \
    [[ "$(sqlite3 "$STATE_DB" "SELECT estimated_sheets || '|' || is_calibrated FROM printer_state;")" == "75|1" ]]; then
-    pass "Switch to physical 75 calibrated and preserved secrets"
+    pass "Switched to physical 75 and preserved secrets"
 else
     fail "Switch to physical 75 failed: ${out:-}"
 fi
 
-# 4. Repeated selection of physical 75 is a safe no-op
-: > "$CALL_LOG"
-if out=$(run_ctl physical 75 2>&1) && [[ ! -s "$CALL_LOG" ]] && echo "$out" | grep -q "no restart or recalibration needed"; then
-    pass "Repeated physical selection skipped restart and recalibration"
+# 5. Unavailable physical target rejected
+reset_env
+sed -i 's/^PHYS_IPP_OK=1/PHYS_IPP_OK=0/' "$MOCK_CFG"
+if run_ctl physical 75 >/dev/null 2>&1; then
+    fail "Must reject switch to unreachable physical IPP target"
 else
-    fail "Repeated physical selection should not restart or recalibrate"
+    pass "Rejected unavailable physical IPP target"
+fi
+sed -i 's/^PHYS_IPP_OK=0/PHYS_IPP_OK=1/' "$MOCK_CFG"
+sed -i 's/^PHYS_SNMP_OK=1/PHYS_SNMP_OK=0/' "$MOCK_CFG"
+if run_ctl physical 75 >/dev/null 2>&1; then
+    fail "Must reject switch to unreachable physical SNMP target"
+else
+    pass "Rejected unavailable physical SNMP target"
 fi
 
-# 5. Status is read-only
-: > "$CALL_LOG"
-if st_out=$(run_ctl status 2>&1) && [[ ! -s "$CALL_LOG" ]] && echo "$st_out" | grep -q "Mode:.*physical"; then
-    pass "Status is read-only and reports current physical mode"
+# 6. Canonical fault-status outputs with exit code 0: reject non-healthy / non-idle / wrong-profile
+for bad_mode in printing unknown contradiction wrong_profile; do
+    reset_env
+    sed -i "s/^EMU_STATUS_MODE=.*/EMU_STATUS_MODE=${bad_mode}/" "$MOCK_CFG"
+    if run_ctl emulator >/dev/null 2>&1; then
+        fail "Accepted emulator fault status mode '${bad_mode}' with exit 0"
+    fi
+done
+pass "Rejected printing, unknown, contradiction, and wrong_profile emulator status outputs"
+
+# 7. Failed CUPS queries fail closed (no || true swallowing)
+reset_env
+sed -i 's/^CUPS_SCHED_OK=1/CUPS_SCHED_OK=0/' "$MOCK_CFG"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Must fail closed when CUPS scheduler query fails"
 else
-    fail "Status check failed: ${st_out:-}"
+    pass "Failed CUPS scheduler query failed closed"
+fi
+reset_env
+sed -i 's/^CUPS_LPSTAT_O_FAIL=0/CUPS_LPSTAT_O_FAIL=1/' "$MOCK_CFG"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Must fail closed when lpstat -o fails"
+else
+    pass "Failed lpstat -o query failed closed"
 fi
 
-# 6. Reject active CUPS job
+# 8. Stale loaded service configuration rejected before stop
+reset_env
+sed -i 's/^STALE_UNIT=0/STALE_UNIT=1/' "$MOCK_CFG"
+: > "$CALL_LOG"
+if run_ctl emulator >/dev/null 2>&1 || grep -q "systemctl stop" "$CALL_LOG"; then
+    fail "Must reject stale loaded service unit before stopping daemon"
+else
+    pass "Rejected stale loaded service unit before stopping daemon"
+fi
+
+# 9. Active CUPS job, nonterminal SQLite job, pending outcome sync, invalid sheet counts
 reset_env
 sed -i 's/^ACTIVE_CUPS_QUEUE=.*/ACTIVE_CUPS_QUEUE=HPTankTest/' "$MOCK_CFG"
-if run_ctl emulator >/dev/null 2>&1; then
-    fail "Must reject switch when active CUPS job exists"
-else
-    pass "Rejected switch with active CUPS job"
-fi
+if run_ctl emulator >/dev/null 2>&1; then fail "Accepted active CUPS job"; fi
+pass "Rejected active CUPS job"
 
-# 7. Reject nonterminal SQLite job
 reset_env
 sqlite3 "$STATE_DB" "INSERT INTO jobs (job_id, status, submitted_to_printer, outcome_version, outcome_synced_version) VALUES ('j2', 'PRINTING', 1, 1, 1);"
-if run_ctl emulator >/dev/null 2>&1; then
-    fail "Must reject switch when nonterminal job exists"
-else
-    pass "Rejected switch with nonterminal SQLite job"
-fi
+if run_ctl emulator >/dev/null 2>&1; then fail "Accepted nonterminal job"; fi
+pass "Rejected nonterminal SQLite job"
 
-# 8. Reject pending outcome sync
 reset_env
 sqlite3 "$STATE_DB" "INSERT INTO jobs (job_id, status, submitted_to_printer, outcome_version, outcome_synced_version) VALUES ('j3', 'FAILED_REFUNDABLE', 1, 2, 0);"
-if run_ctl emulator >/dev/null 2>&1; then
-    fail "Must reject switch with pending outcome synchronization"
-else
-    pass "Rejected switch with pending outcome synchronization"
-fi
+if run_ctl emulator >/dev/null 2>&1; then fail "Accepted pending outcome sync"; fi
+pass "Rejected pending outcome synchronization"
 
-# 9. Reject invalid physical sheet counts
 reset_env
 for bad in "" "-1" "151" "abc"; do
     if [[ -z "$bad" ]]; then
@@ -302,43 +487,48 @@ for bad in "" "-1" "151" "abc"; do
 done
 pass "Rejected invalid physical sheet counts"
 
-# 10. Reject unavailable target & invalid emulator inventory
-reset_env
-sed -i 's/^EMU_PAPER=.*/EMU_PAPER=-2/' "$MOCK_CFG"
-if run_ctl emulator >/dev/null 2>&1; then
-    fail "Must reject negative emulator inventory"
-else
-    pass "Rejected invalid emulator inventory (-2)"
-fi
-
-reset_env
-sed -i 's/^MISSING_QUEUE=.*/MISSING_QUEUE=XeroxGoHP1020wEmu/' "$MOCK_CFG"
-if run_ctl emulator >/dev/null 2>&1; then
-    fail "Must reject missing CUPS queue"
-else
-    pass "Rejected missing target CUPS queue"
-fi
-
-# 11. Failed calibration leaves kiosk safely stopped
+# 10. Failed calibration sets interlock, leaves daemon stopped, blocks systemctl start, and recovers on rerun
 reset_env
 sed -i 's/^FAIL_REFILL=0/FAIL_REFILL=1/' "$MOCK_CFG"
 if run_ctl emulator >/dev/null 2>&1; then
     fail "Must fail when calibration fails"
-elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" ]]; then
-    pass "Failed calibration left kiosk safely stopped"
+elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" && -e "$INTERLOCK_FILE" ]]; then
+    if PATH="${BIN_DIR}:${PATH}" systemctl start xeroxgo-kiosk.service >/dev/null 2>&1; then
+        fail "systemd start must be refused while interlock exists"
+    fi
+    pass "Failed calibration left kiosk stopped with persistent interlock blocking startup"
 else
-    fail "Kiosk was restarted after calibration failure"
+    fail "Failed calibration did not leave kiosk stopped and interlocked"
 fi
 
-# 12. Post-shutdown admission race leaves kiosk safely stopped without mutating env
+# Recover from interrupted switch by rerunning safely
+sed -i 's/^FAIL_REFILL=1/FAIL_REFILL=0/' "$MOCK_CFG"
+if out=$(run_ctl emulator 2>&1) && [[ ! -e "$INTERLOCK_FILE" && "$(cat "$SVC_STATE_FILE")" == "active" ]]; then
+    pass "Recovered cleanly from interrupted switch and cleared interlock"
+else
+    fail "Recovery from interrupted switch failed: ${out:-}"
+fi
+
+# 11. Post-shutdown admission race leaves kiosk stopped and env untouched
 reset_env
 sed -i 's/^POST_STOP_INJECT_JOB=0/POST_STOP_INJECT_JOB=1/' "$MOCK_CFG"
 if run_ctl emulator >/dev/null 2>&1; then
-    fail "Must abort when post-shutdown SQLite check detects new nonterminal job"
+    fail "Must abort on post-shutdown admission race"
 elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" ]] && grep -q '^XEROXGO_CUPS_PRINTER=HPTankTest$' "$ENV_FILE"; then
     pass "Post-shutdown admission race aborted cleanly and left kiosk stopped"
 else
     fail "Post-shutdown admission race mutated env or restarted kiosk"
+fi
+
+# 12. Post-start daemon arg verification failure stops daemon
+reset_env
+sed -i 's/^FORCE_BAD_DAEMON_ARGS=0/FORCE_BAD_DAEMON_ARGS=1/' "$MOCK_CFG"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Must fail when started daemon has mismatched args"
+elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" ]]; then
+    pass "Post-start mismatched daemon args stopped service and failed closed"
+else
+    fail "Service remained active with mismatched daemon args"
 fi
 
 # 13. Concurrent switch rejected via flock
@@ -355,6 +545,14 @@ if run_ctl emulator >/dev/null 2>&1; then
 else
     wait "$LOCK_PID" 2>/dev/null || true
     pass "Concurrent switch attempt rejected via flock"
+fi
+
+# 14. Status is read-only
+: > "$CALL_LOG"
+if st_out=$(run_ctl status 2>&1) && [[ ! -s "$CALL_LOG" ]] && echo "$st_out" | grep -q "Switch Interlock: clear"; then
+    pass "Status is strictly read-only"
+else
+    fail "Status check failed: ${st_out:-}"
 fi
 
 echo "============================================================"

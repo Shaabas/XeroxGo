@@ -9,6 +9,7 @@ Documentation=https://github.com/Shaabas/XeroxGo
 After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
 Conflicts=getty@tty1.service
+ConditionPathExists=!/etc/xeroxgo-printer.switching
 
 [Service]
 Type=simple
