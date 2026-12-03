@@ -1220,4 +1220,76 @@ func TestHPPaperAlertLifecycle(t *testing.T) {
 	}
 	cmdSet([]string{"-state", genFile, "-status", "other", "-set-error", "no_paper"})
 	assertHPPaperAlertPresent(t, readReloadedState(t, genStore), false)
+
+	// 10. Unknown (-2) and omitted inventory must NOT clear an existing alert
+	unkFile := filepath.Join(tempDir, "hp_unknown_inv.json")
+	unkStore, err := NewStateStore(unkFile, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore unknown inv failed: %v", err)
+	}
+	// Initial hp-1020w has paper=-2 (unknown) and 0x40; clearing error flags with unknown inventory must preserve alert 1.10
+	cmdSet([]string{"-state", unkFile, "-status", "idle", "-clear-all-errors"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, unkStore), true)
+
+	// Omitted inventory with active alert and cleared error flags must preserve alert 1.10
+	cmdSet([]string{"-state", unkFile, "-paper-level", "150", "-set-error", "no_paper"})
+	cmdSet([]string{"-state", unkFile, "-omit-oid", oidPrtInputCurrentLevel})
+	cmdSet([]string{"-state", unkFile, "-clear-all-errors"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, unkStore), true)
+
+	// 11. Unavailable/omitted error flags must NOT clear an existing alert even with positive inventory
+	unavailFlagsFile := filepath.Join(tempDir, "hp_unavail_flags.json")
+	unavailFlagsStore, err := NewStateStore(unavailFlagsFile, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore unavail flags failed: %v", err)
+	}
+	cmdSet([]string{"-state", unavailFlagsFile, "-omit-oid", "1.3.6.1.2.1.25.3.5.1.2.1"})
+	cmdSet([]string{"-state", unavailFlagsFile, "-paper-level", "150"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, unavailFlagsStore), true)
+
+	// 12. Zero-inventory CommitHPImpression starting with an absent alert must establish 1.10 without incrementing odometer
+	zeroAbsentFile := filepath.Join(tempDir, "hp_zero_absent.json")
+	zeroAbsentStore, err := NewStateStore(zeroAbsentFile, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore zero absent failed: %v", err)
+	}
+	// Clear normally with 150 sheets, then set paper=0 and strip 1.10 manually to simulate absent alert
+	cmdSet([]string{"-state", zeroAbsentFile, "-paper-level", "150", "-status", "idle", "-clear-all-errors"})
+	if err := zeroAbsentStore.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		if err := st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: 0}); err != nil {
+			return err
+		}
+		return st.writeErrorBytes(0, 0, false)
+	}); err != nil {
+		t.Fatalf("seed zero-absent state failed: %v", err)
+	}
+	assertHPPaperAlertPresent(t, readReloadedState(t, zeroAbsentStore), false)
+	lifeBefore := uint32(0)
+	stBeforeZero := readReloadedState(t, zeroAbsentStore)
+	if e := stBeforeZero.findEntry(oidPrtMarkerLifeCount); e != nil {
+		lifeBefore, _ = toUint32(e.Value)
+	}
+	if _, err := zeroAbsentStore.CommitHPImpression(ProfileHP1020W); !errors.Is(err, errPaperEmpty) {
+		t.Fatalf("expected errPaperEmpty on zero-inventory impression, got %v", err)
+	}
+	stAfterZero := readReloadedState(t, zeroAbsentStore)
+	assertHPPaperAlertPresent(t, stAfterZero, true)
+	if e := stAfterZero.findEntry(oidPrtMarkerLifeCount); e == nil {
+		t.Fatalf("missing odometer after zero-inventory impression")
+	} else if lifeAfter, _ := toUint32(e.Value); lifeAfter != lifeBefore {
+		t.Fatalf("odometer must not increment on zero-inventory impression: before=%d after=%d", lifeBefore, lifeAfter)
+	}
+
+	// 13. inputTrayEmpty (Byte 1) flag independently establishes and clears 1.10
+	trayEmptyFile := filepath.Join(tempDir, "hp_tray_empty_flag.json")
+	trayEmptyStore, err := NewStateStore(trayEmptyFile, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore tray empty failed: %v", err)
+	}
+	cmdSet([]string{"-state", trayEmptyFile, "-paper-level", "150", "-status", "idle", "-clear-all-errors"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, trayEmptyStore), false)
+	cmdSet([]string{"-state", trayEmptyFile, "-set-error", "input_tray_empty"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, trayEmptyStore), true)
+	cmdSet([]string{"-state", trayEmptyFile, "-clear-error", "input_tray_empty"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, trayEmptyStore), false)
 }

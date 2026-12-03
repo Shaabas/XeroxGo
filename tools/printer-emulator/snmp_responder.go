@@ -153,21 +153,29 @@ var hpPaperEmptyAlertEntries = []OIDEntry{
 }
 
 // syncHPPaperEmptyAlert keeps the canonical HP 1.10 prtAlertTable row ("TRAY EMPTY", code 801)
-// synchronized with the active paper-empty condition (noPaper/inputTrayEmpty flag or 0 paper).
+// synchronized with the active paper-empty condition. It establishes the row when valid
+// evidence confirms paper depletion, removes it only when valid positive inventory and
+// valid error flags confirm recovery, and preserves the existing alert state otherwise.
 func (s *RuntimeState) syncHPPaperEmptyAlert() error {
 	if s.Profile != ProfileHP1020W {
 		return nil
 	}
-	b0, b1, _ := s.errorBytes()
-	paperEmptyActive := (b0&FlagNoPaper) != 0 || (b1&FlagInputTrayEmpty) != 0
-	if !paperEmptyActive {
-		if curEntry := s.findEntry(oidPrtInputCurrentLevel); curEntry != nil && !curEntry.Omitted && curEntry.Type == TypeInteger {
-			if val, err := toInt32(curEntry.Value); err == nil && val == 0 {
-				paperEmptyActive = true
+	b0, b1, flagsValid := s.errorBytes()
+	paperEmptyFlagActive := flagsValid && ((b0&FlagNoPaper) != 0 || (b1&FlagInputTrayEmpty) != 0)
+
+	paperZero := false
+	paperPositiveValid := false
+	if curEntry := s.findEntry(oidPrtInputCurrentLevel); curEntry != nil && !curEntry.Omitted && curEntry.Type == TypeInteger {
+		if val, err := toInt32(curEntry.Value); err == nil {
+			if val == 0 {
+				paperZero = true
+			} else if val > 0 {
+				paperPositiveValid = true
 			}
 		}
 	}
-	if paperEmptyActive {
+
+	if paperEmptyFlagActive || paperZero {
 		for _, entry := range hpPaperEmptyAlertEntries {
 			if err := s.upsertEntry(entry); err != nil {
 				return err
@@ -175,6 +183,11 @@ func (s *RuntimeState) syncHPPaperEmptyAlert() error {
 		}
 		return nil
 	}
+
+	if !(flagsValid && paperPositiveValid) {
+		return nil
+	}
+
 	filtered := s.Entries[:0]
 	for _, entry := range s.Entries {
 		isHPPaperAlertOID := false
@@ -1691,7 +1704,10 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 					if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 1}); err != nil {
 						return err
 					}
-					return st.writeErrorBytes(b0Cur|FlagNoPaper, b1Cur, b1Cur != 0)
+					if err := st.writeErrorBytes(b0Cur|FlagNoPaper, b1Cur, b1Cur != 0); err != nil {
+						return err
+					}
+					return st.syncHPPaperEmptyAlert()
 				}
 			}
 		}
