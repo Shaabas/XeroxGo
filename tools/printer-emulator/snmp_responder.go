@@ -45,6 +45,7 @@ const (
 	oidPrtSupplyMaxPrefix          = "1.3.6.1.2.1.43.11.1.1.8."
 	oidPrtSupplyLevelPrefix        = "1.3.6.1.2.1.43.11.1.1.9."
 	oidSubtreePrtAlert             = "1.3.6.1.2.1.43.18.1.1"
+	oidHrDeviceStatusPrefix        = "1.3.6.1.2.1.25.3.2.1.5."
 	oidHrPrinterStatus             = "1.3.6.1.2.1.25.3.5.1.1.1"
 	oidHrPrinterDetectedErrorState = "1.3.6.1.2.1.25.3.5.1.2.1"
 	oidPrtMarkerLifeCount          = "1.3.6.1.2.1.43.10.2.1.4.1.1"
@@ -1302,7 +1303,8 @@ func cmdSet(args []string) {
 	clearSupplies := fs.Bool("clear-supplies", false, "Omit all supply OIDs")
 	restoreSupplies := fs.Bool("restore-supplies", false, "Restore all supply OIDs")
 	coverIndex := fs.String("cover-index", "", "Re-index prtCover entries (e.g. 2.1)")
-	coverStatus := fs.Int("cover-status", -1, "Set cover status (3=coverOpen, 4=coverClosed)")
+	coverStatus := fs.Int("cover-status", -1, "Set cover status (3=coverOpen, 4=coverClosed, 5=interlockOpen)")
+	deviceStatus := fs.Int("device-status", -1, "Set hrDeviceStatus (1=unknown, 2=running, 3=warning, 4=testing, 5=down)")
 	uptime := fs.Int64("uptime", -1, "Set sysUpTime in 10ms ticks")
 	restart := fs.Bool("restart", false, "Simulate printer restart (resets sysUpTime to 0)")
 	offline := fs.String("offline", "", "Simulate communication loss (true/false)")
@@ -1610,6 +1612,54 @@ func cmdSet(args []string) {
 				return fmt.Errorf("invalid -offline: %w", err)
 			}
 			s.Offline = b
+		}
+		if provided["device-status"] {
+			if *deviceStatus < 1 || *deviceStatus > 5 {
+				return fmt.Errorf("invalid -device-status %d (must be 1..5)", *deviceStatus)
+			}
+			if s.Profile == ProfileHP1020W && *deviceStatus == 2 {
+				if s.Offline {
+					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while SNMP responder is offline")
+				}
+				curPaperEntry := s.findEntry(oidPrtInputCurrentLevel)
+				if curPaperEntry == nil || curPaperEntry.Omitted || curPaperEntry.Type != TypeInteger {
+					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w without valid positive paper inventory")
+				}
+				curPaper, err := toInt32(curPaperEntry.Value)
+				if err != nil || curPaper <= 0 {
+					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w with non-positive paper inventory (%v)", curPaperEntry.Value)
+				}
+				b0Cur, b1Cur, flagsValid := s.errorBytes()
+				if !flagsValid || (b0Cur&^nonBlockingB0) != 0 || (b1Cur&^nonBlockingB1) != 0 {
+					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while blocking SNMP error flags are active")
+				}
+				pIdx := s.firstIndexWithPrefix(oidHrPrinterStatusPrefix)
+				if pIdx == "" {
+					pIdx = "1"
+				}
+				prtEntry := s.findEntry(oidHrPrinterStatusPrefix + pIdx)
+				if prtEntry == nil || prtEntry.Omitted || prtEntry.Type != TypeInteger {
+					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w with missing or omitted hrPrinterStatus")
+				}
+				prtVal, err := toInt32(prtEntry.Value)
+				if err != nil || (prtVal != 3 && prtVal != 4 && prtVal != 5) {
+					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while hrPrinterStatus=%v", prtEntry.Value)
+				}
+				for _, entry := range s.Entries {
+					if strings.HasPrefix(entry.OID, oidPrtCoverStatusPrefix) && !entry.Omitted && entry.Type == TypeInteger {
+						if covVal, err := toInt32(entry.Value); err == nil && (covVal == 3 || covVal == 5) {
+							return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while cover or interlock is open (prtCoverStatus=%d)", covVal)
+						}
+					}
+				}
+			}
+			dIdx := s.firstIndexWithPrefix(oidHrDeviceStatusPrefix)
+			if dIdx == "" {
+				dIdx = "1"
+			}
+			if err := s.upsertEntry(OIDEntry{OID: oidHrDeviceStatusPrefix + dIdx, Type: TypeInteger, Value: *deviceStatus}); err != nil {
+				return err
+			}
 		}
 		if *setOID != "" {
 			entry, err := parseTypedOIDSpec(*setOID)

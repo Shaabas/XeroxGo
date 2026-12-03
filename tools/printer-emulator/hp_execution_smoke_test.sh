@@ -168,7 +168,11 @@ fi
 
 # 2. Start HP SNMP & HP IPP in synthetic mode; verify uninitialized paper (-2) fails closed
 "$EMULATOR" start-snmp --profile hp-1020w >/dev/null
-"$EMULATOR" --profile hp-1020w fault clear --target snmp >/dev/null 2>&1 || true
+if "$EMULATOR" --profile hp-1020w fault clear --target snmp >/dev/null 2>&1; then
+    fail "fault clear --target snmp must reject uninitialized paper (-2)"
+else
+    pass "fault clear --target snmp rejected uninitialized paper (-2)"
+fi
 "$EMULATOR" snmp-set --profile hp-1020w -status idle -clear-all-errors >/dev/null
 
 if "$EMULATOR" snmp-set --profile hp-1020w -paper-level 151 >/dev/null 2>&1; then
@@ -185,15 +189,26 @@ fi
 export EMU_EXECUTION_MODE=synthetic
 "$EMULATOR" start --profile hp-1020w >/dev/null
 "$EMULATOR" setup-cups --profile hp-1020w >/dev/null
-"$EMULATOR" --profile hp-1020w fault clear >/dev/null
+"$EMULATOR" --profile hp-1020w fault clear --target ipp >/dev/null
 
-# Submit 1-page job while tray level is still -2 -> must fail closed, counter stays 68544
+# Verify SNMP is idle (3) with clear error bits (00) and uninitialized paper (-2) before submission
+uninit_prt_st=$(snmpget -On -Oe -Oqv -v2c -c "$SNMP_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.25.3.5.1.1.1 2>/dev/null | tr -d '[:space:]')
+uninit_err_hex=$(snmpget -On -Ox -Oqv -v2c -c "$SNMP_COMMUNITY" -r 1 -t 1 "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.25.3.5.1.2.1 2>/dev/null | tr -d '[:space:]"')
+uninit_paper_pre=$(query_paper | tr -d '[:space:]')
+if [[ "$uninit_prt_st" == "3" && ( "$uninit_err_hex" == "00" || "$uninit_err_hex" == "0000" ) && "$uninit_paper_pre" == "-2" ]]; then
+    pass "Pre-submission SNMP verified clean except uninitialized paper (status=3, err=${uninit_err_hex}, paper=${uninit_paper_pre})"
+else
+    fail "Pre-submission SNMP not in expected clean+uninitialized-paper state (status=${uninit_prt_st}, err=${uninit_err_hex}, paper=${uninit_paper_pre})"
+fi
+
+# Submit 1-page job while tray level is still -2 -> must fail closed due to unknown inventory, counter stays 68544
 uninit_res=$(submit_cups_job "E2B_UninitPaper" "$SAMPLE_PDF" 1)
 uninit_st="${uninit_res#*|}"
 c_uninit=$(query_counter)
 p_uninit=$(query_paper)
-if [[ "$uninit_st" != "completed" && "$c_uninit" == "68544" && "$p_uninit" == "-2" ]]; then
-    pass "Uninitialized tray (-2) failed closed without counter advance (state=${uninit_st}, counter=${c_uninit}, paper=${p_uninit})"
+if [[ "$uninit_st" != "completed" && "$c_uninit" == "68544" && "$p_uninit" == "-2" ]] && \
+   grep -Fq "canonical paper inventory -2 is uninitialized or out of bounds" "$EMU_LOG_FILE" 2>/dev/null; then
+    pass "Uninitialized tray (-2) failed closed on unknown inventory without counter advance (state=${uninit_st}, counter=${c_uninit}, paper=${p_uninit})"
 else
     fail "Uninitialized tray (-2) unexpected result (res=${uninit_res}, counter=${c_uninit}, paper=${p_uninit})"
 fi

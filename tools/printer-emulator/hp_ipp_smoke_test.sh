@@ -340,6 +340,7 @@ if "$EMULATOR" fault set --target snmp paper-jam >/dev/null 2>&1; then
 else
     fail "fault set --target snmp paper-jam failed"
 fi
+"$EMULATOR" snmp-set -paper-level 150 >/dev/null
 "$EMULATOR" fault set --target snmp healthy >/dev/null 2>&1
 
 # 6. Native Get-Printer-Attributes assertions (captured initial attributes before /media mutation)

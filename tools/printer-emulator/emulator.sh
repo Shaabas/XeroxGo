@@ -1849,9 +1849,29 @@ _cmd_fault_set_locked() {
             ;;
     esac
 
+    local resolved_snmp_profile cur_hp_paper=""
+    resolved_snmp_profile=$(get_canonical_snmp_profile 2>/dev/null || echo "$EFFECTIVE_SNMP_PROFILE")
+    if [[ "$resolved_snmp_profile" == "hp-1020w" ]] && [[ -f "$SNMP_STATE_FILE" ]]; then
+        cur_hp_paper=$(cmd_snmp_get -json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("profile") == "hp-1020w":
+    for e in d.get("entries", []):
+        if e.get("oid") == "1.3.6.1.2.1.43.8.2.1.10.1.1" and not e.get("omitted"):
+            print(e.get("value"))
+            break
+' 2>/dev/null || true)
+    fi
+
     local snmp_args=()
     case "$snmp_scen" in
-        healthy|recovery|clear) snmp_scen="healthy"; snmp_args=(-status idle -clear-all-errors -cover-status 4 -offline false) ;;
+        healthy|recovery|clear)
+            snmp_scen="healthy"
+            snmp_args=(-status idle -clear-all-errors -cover-status 4 -offline false)
+            if [[ "$resolved_snmp_profile" == "hp-1020w" ]]; then
+                snmp_args+=(-device-status 2)
+            fi
+            ;;
         printing)               snmp_args=(-status printing -clear-all-errors -cover-status 4 -offline false) ;;
         paper-empty)            snmp_args=(-status other -clear-all-errors -set-error no_paper -cover-status 4 -offline false) ;;
         paper-jam)              snmp_args=(-status other -clear-all-errors -set-error paper_jam -cover-status 4 -offline false) ;;
@@ -1894,20 +1914,10 @@ _cmd_fault_set_locked() {
         fi
     fi
 
-    # Reject clearing to healthy when canonical HP paper inventory is explicitly 0 (requires explicit paper loading)
-    if [[ "$snmp_scen" == "healthy" ]] && [[ "$target" == "both" || "$target" == "snmp" ]] && [[ -f "$SNMP_STATE_FILE" ]]; then
-        local cur_hp_paper=""
-        cur_hp_paper=$(cmd_snmp_get -json 2>/dev/null | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-if d.get("profile") == "hp-1020w":
-    for e in d.get("entries", []):
-        if e.get("oid") == "1.3.6.1.2.1.43.8.2.1.10.1.1" and not e.get("omitted"):
-            print(e.get("value"))
-            break
-' 2>/dev/null || true)
-        if [[ "$cur_hp_paper" == "0" ]]; then
-            echo "ERROR: Cannot clear fault to healthy while canonical HP paper inventory is 0 (load paper explicitly with 'snmp-set -paper-level <1..150>')." >&2
+    # Reject clearing to healthy when canonical HP paper inventory is not valid and positive
+    if [[ "$snmp_scen" == "healthy" ]] && [[ "$target" == "both" || "$target" == "snmp" ]] && [[ "$resolved_snmp_profile" == "hp-1020w" ]]; then
+        if [[ ! "$cur_hp_paper" =~ ^[0-9]+$ ]] || [[ "$cur_hp_paper" -le 0 ]]; then
+            echo "ERROR: Cannot recover hp-1020w to healthy without valid positive paper inventory (got '${cur_hp_paper:-missing}'; load paper explicitly with 'snmp-set -paper-level <1..150>')." >&2
             return 1
         fi
     fi
@@ -2087,6 +2097,14 @@ if d.get("profile") == "hp-1020w":
                     if [[ "$st_v" != "3" || $((b0 | b1)) -ne 0 ]]; then
                         echo "ERROR: SNMP healthy postcondition failed (status=${st_v}, bytes=${b0}:${b1})." >&2
                         return 1
+                    fi
+                    if [[ "$resolved_snmp_profile" == "hp-1020w" ]]; then
+                        local dev_st
+                        dev_st=$(snmpget -On -Oe -Oqv -v2c -c "$SNMP_COMMUNITY" -r 1 -t 2 "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.25.3.2.1.5.1 2>/dev/null | tr -d '[:space:]' || true)
+                        if [[ "$dev_st" != "2" ]]; then
+                            echo "ERROR: HP SNMP healthy postcondition failed (hrDeviceStatus=${dev_st}, expected 2)." >&2
+                            return 1
+                        fi
                     fi
                     ;;
                 printing)

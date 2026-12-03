@@ -1293,3 +1293,178 @@ func TestHPPaperAlertLifecycle(t *testing.T) {
 	cmdSet([]string{"-state", trayEmptyFile, "-clear-error", "input_tray_empty"})
 	assertHPPaperAlertPresent(t, readReloadedState(t, trayEmptyStore), false)
 }
+
+func TestHPDeviceStatusRecovery(t *testing.T) {
+	tempDir := t.TempDir()
+	hpState := filepath.Join(tempDir, "hp_dev_status.json")
+	store, err := NewStateStore(hpState, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore failed: %v", err)
+	}
+
+	readDevStatus := func() int {
+		st := readReloadedState(t, store)
+		e := st.findEntry("1.3.6.1.2.1.25.3.2.1.5.1")
+		if e == nil {
+			t.Fatalf("missing hrDeviceStatus.1")
+		}
+		v, err := toInt32(e.Value)
+		if err != nil {
+			t.Fatalf("invalid hrDeviceStatus.1: %v", err)
+		}
+		return v
+	}
+
+	// 1. Original captured HP profile has hrDeviceStatus=5 (down)
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("expected initial hrDeviceStatus=5, got %d", got)
+	}
+
+	// 2. Explicit recovery requires valid positive paper inventory and cleared blocking SNMP faults
+	if err := store.UpdateStateForProfile(ProfileHP1020W, func(s *RuntimeState) error {
+		cur := s.findEntry(oidPrtInputCurrentLevel)
+		if cur == nil {
+			return fmt.Errorf("missing paper level")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("check failed: %v", err)
+	}
+
+	// Attempt via subprocess snmp_responder set -device-status 2 while paper=-2 and 0x40 are active -> must fail
+	binOut := filepath.Join(tempDir, "snmp_responder_test_bin")
+	buildCmd := exec.Command("go", "build", "-o", binOut, ".")
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v (%s)", err, string(out))
+	}
+
+	runSet := func(wantErr bool, args ...string) {
+		t.Helper()
+		fullArgs := append([]string{"set", "-state", hpState}, args...)
+		c := exec.Command(binOut, fullArgs...)
+		out, err := c.CombinedOutput()
+		if wantErr && err == nil {
+			t.Fatalf("expected error for set %v, succeeded: %s", args, string(out))
+		}
+		if !wantErr && err != nil {
+			t.Fatalf("unexpected error for set %v: %v (%s)", args, err, string(out))
+		}
+	}
+
+	// Fails while paper=-2 and noPaper=0x40
+	runSet(true, "-device-status", "2")
+	// Fails with paper=150 but noPaper=0x40 still active
+	runSet(true, "-paper-level", "150", "-device-status", "2")
+	// Fails with paper=0 and cleared errors
+	runSet(true, "-paper-level", "0", "-clear-all-errors", "-device-status", "2")
+
+	// Succeeds atomically with positive paper (150) and cleared errors
+	runSet(false, "-paper-level", "150", "-status", "idle", "-clear-all-errors", "-cover-status", "4", "-offline", "false", "-device-status", "2")
+	if got := readDevStatus(); got != 2 {
+		t.Fatalf("expected hrDeviceStatus=2 after explicit recovery, got %d", got)
+	}
+
+	// 3. Offline -> explicit combined recovery, and attempted recovery while offline leaves persisted state unchanged
+	runSet(false, "-offline", "true")
+	runSet(true, "-status", "printing", "-device-status", "2") // must reject without committing -status printing
+	stAfterFailOffline := readReloadedState(t, store)
+	if !stAfterFailOffline.Offline {
+		t.Fatalf("expected Offline=true preserved after failed recovery")
+	}
+	if v, _ := toInt32(stAfterFailOffline.findEntry(oidHrPrinterStatus).Value); v != 3 {
+		t.Fatalf("expected hrPrinterStatus=3 preserved after failed atomic recovery, got %d", v)
+	}
+	// Combined -offline false -device-status 2 succeeds atomically
+	runSet(false, "-offline", "false", "-device-status", "2")
+	stAfterCombined := readReloadedState(t, store)
+	if stAfterCombined.Offline {
+		t.Fatalf("expected Offline=false after combined recovery")
+	}
+	if got := readDevStatus(); got != 2 {
+		t.Fatalf("expected hrDeviceStatus=2 after combined recovery, got %d", got)
+	}
+
+	// Failed recovery with paper=0 must not partially commit -status idle or -clear-all-errors
+	runSet(false, "-paper-level", "0", "-status", "other", "-set-error", "no_paper")
+	runSet(true, "-status", "idle", "-clear-all-errors", "-device-status", "2")
+	stAfterFailZero := readReloadedState(t, store)
+	if v, _ := toInt32(stAfterFailZero.findEntry(oidHrPrinterStatus).Value); v != 1 {
+		t.Fatalf("expected hrPrinterStatus=1 preserved after failed zero-paper recovery, got %d", v)
+	}
+	if b0, _, _ := stAfterFailZero.errorBytes(); b0&FlagNoPaper == 0 {
+		t.Fatalf("expected noPaper flag preserved after failed zero-paper recovery, got 0x%02x", b0)
+	}
+	runSet(false, "-paper-level", "150", "-status", "idle", "-clear-all-errors", "-device-status", "2")
+
+	// 3b. Both coverOpen (3) and interlockOpen (5) must block hrDeviceStatus=2 recovery
+	runSet(false, "-device-status", "5", "-cover-status", "3")
+	runSet(true, "-device-status", "2")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("expected hrDeviceStatus=5 preserved while coverOpen (3), got %d", got)
+	}
+	runSet(false, "-cover-status", "5")
+	runSet(true, "-device-status", "2")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("expected hrDeviceStatus=5 preserved while interlockOpen (5), got %d", got)
+	}
+	runSet(false, "-cover-status", "4", "-device-status", "2")
+	if got := readDevStatus(); got != 2 {
+		t.Fatalf("expected hrDeviceStatus=2 after closing cover/interlock, got %d", got)
+	}
+
+	// 4. Independent device-down injection persists across ordinary mutations
+	runSet(false, "-device-status", "5")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("expected hrDeviceStatus=5 after injection, got %d", got)
+	}
+	runSet(false, "-paper-level", "120", "-status", "idle")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("ordinary set must not clear hrDeviceStatus=5, got %d", got)
+	}
+	if _, err := store.CommitHPImpression(ProfileHP1020W); err != nil {
+		t.Fatalf("CommitHPImpression failed: %v", err)
+	}
+	if err := store.FinishHPExecution(ProfileHP1020W, false); err != nil {
+		t.Fatalf("FinishHPExecution failed: %v", err)
+	}
+	runSet(false, "-restart")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("CommitHPImpression/FinishHPExecution/restart must not clear hrDeviceStatus=5, got %d", got)
+	}
+
+	// 5. Intentional OID omission is preserved
+	runSet(false, "-omit-oid", "1.3.6.1.2.1.25.3.2.1.5.1")
+	stOmit := readReloadedState(t, store)
+	if e := stOmit.findEntry("1.3.6.1.2.1.25.3.2.1.5.1"); e == nil || !e.Omitted {
+		t.Fatalf("expected hrDeviceStatus.1 omission preserved")
+	}
+
+	// 6. Profile reset restores exact captured hrDeviceStatus=5 and non-omitted state
+	if _, err := store.Reset(ProfileHP1020W); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+	stReset := readReloadedState(t, store)
+	eReset := stReset.findEntry("1.3.6.1.2.1.25.3.2.1.5.1")
+	if eReset == nil || eReset.Omitted {
+		t.Fatalf("expected un-omitted hrDeviceStatus.1 after reset")
+	}
+	if v, _ := toInt32(eReset.Value); v != 5 {
+		t.Fatalf("expected hrDeviceStatus=5 after reset, got %d", v)
+	}
+
+	// 7. Generic profile isolation
+	genFile := filepath.Join(tempDir, "gen_dev.json")
+	genStore, err := NewStateStore(genFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("NewStateStore generic failed: %v", err)
+	}
+	cGen := exec.Command(binOut, "set", "-state", genFile, "-status", "idle", "-clear-all-errors")
+	if out, err := cGen.CombinedOutput(); err != nil {
+		t.Fatalf("generic set failed: %v (%s)", err, string(out))
+	}
+	stGen := readReloadedState(t, genStore)
+	if e := stGen.findEntry("1.3.6.1.2.1.25.3.2.1.5.1"); e != nil {
+		t.Fatalf("expected generic profile not to introduce hp hrDeviceStatus.1")
+	}
+}
