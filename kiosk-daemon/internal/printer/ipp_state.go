@@ -71,6 +71,10 @@ type IPPPrinterStateResult struct {
 	RawReasons []string `json:"raw_reasons,omitempty"`
 	// ParsedReasons contains structured reasons with base keyword and severity.
 	ParsedReasons []IPPPrinterReason `json:"parsed_reasons,omitempty"`
+	// StateReasonsPresent indicates whether the IPP response explicitly included printer-state-reasons.
+	StateReasonsPresent bool `json:"state_reasons_present,omitempty"`
+	// StateReasonsValid indicates whether printer-state-reasons was present and well-formed (including explicit "none").
+	StateReasonsValid bool `json:"state_reasons_valid,omitempty"`
 
 	// Recognized physical/hardware conditions parsed from exact reason keywords:
 	PaperJam      bool `json:"paper_jam"`
@@ -220,12 +224,27 @@ func ParseIPPPrinterStateWithSource(out []byte, source, queue, targetURI string)
 		res.AcceptingJobs = NormalizeAcceptingJobs(v)
 	}
 
+	reasonsAttr, hasReasonsAttr := rawAttrs["printer-state-reasons"]
 	var rawReasons []string
-	for _, p := range rawAttrs["printer-state-reasons"] {
-		if !strings.EqualFold(p, "none") && p != "" {
-			rawReasons = append(rawReasons, p)
+	reasonsValid := hasReasonsAttr && len(reasonsAttr) > 0
+	hasExplicitNone := false
+	for _, p := range reasonsAttr {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			reasonsValid = false
+			continue
 		}
+		if strings.EqualFold(trimmed, "none") {
+			hasExplicitNone = true
+			continue
+		}
+		rawReasons = append(rawReasons, trimmed)
 	}
+	if hasExplicitNone && len(rawReasons) > 0 {
+		reasonsValid = false
+	}
+	res.StateReasonsPresent = hasReasonsAttr
+	res.StateReasonsValid = reasonsValid
 	res.RawReasons = rawReasons
 	applyIPPStateReasons(&res, rawReasons)
 
