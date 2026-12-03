@@ -14,11 +14,25 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEST_PORT="${SMOKE_PORT:-8639}"
 TEST_QUEUE="XeroxGoSmoke_${$}"
-TEST_SPOOL="/tmp/xeroxgo-smoke-spool-${$}"
-TEST_PID_FILE="/tmp/xeroxgo-smoke-${$}.pid"
-TEST_LOG_FILE="/tmp/xeroxgo-smoke-${$}.log"
+TEST_RUNTIME_DIR=$(mktemp -d /tmp/xeroxgo-smoke-runtime-XXXXXX)
+TEST_SPOOL="${TEST_RUNTIME_DIR}/spool"
+TEST_PID_FILE="${TEST_RUNTIME_DIR}/emulator.pid"
+TEST_LOG_FILE="${TEST_RUNTIME_DIR}/emulator.log"
 SAMPLE_PDF="${SCRIPT_DIR}/testdata/sample.pdf"
 PROCESSOR="${SCRIPT_DIR}/processor.sh"
+
+export EMU_PROFILE="generic"
+export EMU_EXECUTION_MODE="transport"
+export EMU_HOST="localhost"
+export EMU_PORT="$TEST_PORT"
+export EMU_NAME="$TEST_QUEUE"
+export EMU_CUPS_QUEUE="$TEST_QUEUE"
+export EMU_SPOOL_DIR="${TEST_RUNTIME_DIR}/emu_spool"
+export EMU_PID_FILE="$TEST_PID_FILE"
+export EMU_LOG_FILE="$TEST_LOG_FILE"
+export EMU_META_FILE="${TEST_RUNTIME_DIR}/cups_queue.meta"
+export EMU_FAULT_STATE_FILE="${TEST_RUNTIME_DIR}/fault_state.json"
+export EMU_IPP_PAUSED_FILE="${TEST_RUNTIME_DIR}/ipp_paused.flag"
 
 PASSED_COUNT=0
 FAILED_COUNT=0
@@ -55,21 +69,46 @@ cleanup() {
             lpadmin -x "$TEST_QUEUE" >/dev/null 2>&1 || true
         fi
     fi
-
-    # Kill emulator process if running
-    if [[ -f "$TEST_PID_FILE" ]]; then
-        local pid
-        pid=$(cat "$TEST_PID_FILE" 2>/dev/null || true)
-        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            sleep 0.2
-            kill -9 "$pid" 2>/dev/null || true
+    if command -v lpadmin >/dev/null 2>&1 && [[ -n "${COLLISION_QUEUE:-}" ]]; then
+        if lpstat -p "$COLLISION_QUEUE" >/dev/null 2>&1; then
+            lpadmin -x "$COLLISION_QUEUE" >/dev/null 2>&1 || true
         fi
-        rm -f "$TEST_PID_FILE"
     fi
 
-    # Remove temporary spool and logs
-    rm -rf "$TEST_SPOOL" "$TEST_PID_FILE" "$TEST_LOG_FILE"
+    # Stop any test-owned emulator process via canonical emulator.sh stop (preserve metadata on failure)
+    local cleanup_failed=false
+    local entry pf pport
+    for entry in \
+        "${TEST_PID_FILE}:${TEST_PORT}" \
+        "${TEST_RUNTIME_DIR}/collision.pid:${TEST_PORT}" \
+        "${TEST_RUNTIME_DIR}/occupied.pid:8649" \
+        "${TEST_RUNTIME_DIR}/unowned.pid:8645"
+    do
+        pf="${entry%%:*}"
+        pport="${entry##*:}"
+        if [[ -f "$pf" ]]; then
+            local pid
+            pid=$(cat "$pf" 2>/dev/null || true)
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                if ! EMU_PID_FILE="$pf" "${SCRIPT_DIR}/emulator.sh" stop -p "$pport" -n "$TEST_QUEUE" >/dev/null 2>&1; then
+                    cleanup_failed=true
+                elif kill -0 "$pid" 2>/dev/null; then
+                    cleanup_failed=true
+                else
+                    rm -f "$pf" "${pf}.profile"
+                fi
+            else
+                rm -f "$pf" "${pf}.profile"
+            fi
+        fi
+    done
+
+    # Remove temporary runtime directory only if no test-owned processes remain
+    if [[ "$cleanup_failed" == "false" ]]; then
+        rm -rf "$TEST_RUNTIME_DIR" "$TEST_SPOOL" "$TEST_PID_FILE" "${TEST_PID_FILE}.profile" "$TEST_LOG_FILE"
+    elif [[ $exit_code -eq 0 ]]; then
+        exit_code=1
+    fi
 
     exit "$exit_code"
 }
@@ -378,24 +417,50 @@ COLLISION_QUEUE="XeroxGoCollision_${$}"
 lpadmin -p "$COLLISION_QUEUE" -v "file:///dev/null" -E
 BEFORE_COLLISION_URI=$(lpstat -v "$COLLISION_QUEUE" 2>/dev/null | sed -n 's/^device for [^:]*: *//p' | tr -d ' \t\r\n')
 
+COLLISION_PID_FILE="${TEST_RUNTIME_DIR}/collision.pid"
+COLLISION_LOG_FILE="${TEST_RUNTIME_DIR}/collision.log"
+COLLISION_SPOOL_DIR="${TEST_RUNTIME_DIR}/collision_spool"
+mkdir -p "$COLLISION_SPOOL_DIR"
+
 set +e
-COLLISION_OUT=$("${SCRIPT_DIR}/emulator.sh" setup-cups --queue "$COLLISION_QUEUE" 2>&1)
+COLLISION_OUT=$(EMU_PID_FILE="$COLLISION_PID_FILE" EMU_LOG_FILE="$COLLISION_LOG_FILE" EMU_SPOOL_DIR="$COLLISION_SPOOL_DIR" \
+    "${SCRIPT_DIR}/emulator.sh" setup-cups -p "$TEST_PORT" --queue "$COLLISION_QUEUE" 2>&1)
 COLLISION_STATUS=$?
 set -e
 
 AFTER_COLLISION_URI=$(lpstat -v "$COLLISION_QUEUE" 2>/dev/null | sed -n 's/^device for [^:]*: *//p' | tr -d ' \t\r\n')
 
+# Immediately stop the auto-started collision-test emulator (including failure paths) and verify listener removal
+COLLISION_STOP_OK=true
+if [[ -f "$COLLISION_PID_FILE" ]]; then
+    COLLISION_EMU_PID=$(cat "$COLLISION_PID_FILE" 2>/dev/null || true)
+    if ! EMU_PID_FILE="$COLLISION_PID_FILE" EMU_LOG_FILE="$COLLISION_LOG_FILE" EMU_SPOOL_DIR="$COLLISION_SPOOL_DIR" \
+        "${SCRIPT_DIR}/emulator.sh" stop -p "$TEST_PORT" >/dev/null 2>&1; then
+        COLLISION_STOP_OK=false
+    fi
+    if [[ -n "$COLLISION_EMU_PID" ]] && kill -0 "$COLLISION_EMU_PID" 2>/dev/null; then
+        COLLISION_STOP_OK=false
+    fi
+fi
+if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${TEST_PORT}\b"; then
+    COLLISION_STOP_OK=false
+fi
+if [[ "$COLLISION_STOP_OK" == "true" ]]; then
+    rm -rf "$COLLISION_SPOOL_DIR" "$COLLISION_PID_FILE" "${COLLISION_PID_FILE}.profile" "$COLLISION_LOG_FILE"
+fi
+
 if [[ $COLLISION_STATUS -ne 0 ]] && \
    echo "$COLLISION_OUT" | grep -q "already exists. Refusing to overwrite" && \
-   [[ "$BEFORE_COLLISION_URI" == "$AFTER_COLLISION_URI" ]]; then
+   [[ "$BEFORE_COLLISION_URI" == "$AFTER_COLLISION_URI" ]] && \
+   [[ "$COLLISION_STOP_OK" == "true" ]]; then
     echo "  setup-cups correctly refused to overwrite existing queue '${COLLISION_QUEUE}'"
-    echo "  Verified existing queue configuration was preserved untouched"
+    echo "  Verified existing queue configuration was preserved untouched and test emulator stopped"
     echo "[PASS] Safety Test 8: Existing queue collision protection (setup-cups refuses overwrite)"
     ((PASSED_COUNT++))
 else
     echo "  setup-cups output: $COLLISION_OUT"
-    echo "  Before URI: $BEFORE_COLLISION_URI, After URI: $AFTER_COLLISION_URI"
-    echo "[FAIL] Safety Test 8: setup-cups did not refuse existing queue collision or modified it"
+    echo "  Before URI: $BEFORE_COLLISION_URI, After URI: $AFTER_COLLISION_URI, stop_ok: $COLLISION_STOP_OK"
+    echo "[FAIL] Safety Test 8: setup-cups did not refuse existing queue collision, modified it, or left process/listener"
     ((FAILED_COUNT++))
 fi
 lpadmin -x "$COLLISION_QUEUE" 2>/dev/null || true
@@ -471,10 +536,13 @@ python3 -c "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', $OCCU
 DUMMY_SERVER_PID=$!
 sleep 0.2
 
+OCCUPIED_PID_FILE="${TEST_RUNTIME_DIR}/occupied.pid"
+OCCUPIED_LOG_FILE="${TEST_RUNTIME_DIR}/occupied.log"
 set +e
-PORT_OCCUPIED_OUT=$("${SCRIPT_DIR}/emulator.sh" start -p "$OCCUPIED_PORT" 2>&1)
+PORT_OCCUPIED_OUT=$(EMU_PID_FILE="$OCCUPIED_PID_FILE" EMU_LOG_FILE="$OCCUPIED_LOG_FILE" "${SCRIPT_DIR}/emulator.sh" start -p "$OCCUPIED_PORT" 2>&1)
 PORT_OCCUPIED_STATUS=$?
 set -e
+rm -f "$OCCUPIED_PID_FILE" "${OCCUPIED_PID_FILE}.profile" "$OCCUPIED_LOG_FILE"
 
 kill "$DUMMY_SERVER_PID" 2>/dev/null || true
 wait "$DUMMY_SERVER_PID" 2>/dev/null || true
@@ -528,10 +596,13 @@ PERSONAL_FILE="${UNOWNED_DIR}/personal_document.txt"
 echo "Confidential data" > "$PERSONAL_FILE"
 PERSONAL_MD5_BEFORE=$(md5sum "$PERSONAL_FILE" | awk '{print $1}')
 
+UNOWNED_PID_FILE="${TEST_RUNTIME_DIR}/unowned.pid"
+UNOWNED_LOG_FILE="${TEST_RUNTIME_DIR}/unowned.log"
 set +e
-START_UNOWNED_OUT=$("${SCRIPT_DIR}/emulator.sh" start -p 8645 --spool-dir "$UNOWNED_DIR" 2>&1)
+START_UNOWNED_OUT=$(EMU_PID_FILE="$UNOWNED_PID_FILE" EMU_LOG_FILE="$UNOWNED_LOG_FILE" "${SCRIPT_DIR}/emulator.sh" start -p 8645 --spool-dir "$UNOWNED_DIR" 2>&1)
 START_UNOWNED_STATUS=$?
 set -e
+rm -f "$UNOWNED_PID_FILE" "${UNOWNED_PID_FILE}.profile" "$UNOWNED_LOG_FILE"
 
 PERSONAL_MD5_AFTER=$(md5sum "$PERSONAL_FILE" 2>/dev/null | awk '{print $1}' || echo "missing")
 
@@ -879,8 +950,27 @@ else
     echo "[FAIL] Safety Test 19: Failed restart preservation of unrelated file"
     ((FAILED_COUNT++))
 fi
-rm -rf "$RESTART_SPOOL_DIR" "$RESTART_PID_FILE" "$RESTART_LOG_FILE"
+rm -rf "$RESTART_SPOOL_DIR" "$RESTART_PID_FILE" "${RESTART_PID_FILE}.profile" "$RESTART_LOG_FILE"
 echo ""
+
+# Final isolation check: ensure no test-owned processes, listeners or queues remain
+LEFTOVER_PROCS=$(pgrep -af "ippeveprinter.*${TEST_RUNTIME_DIR}" 2>/dev/null || true)
+LEFTOVER_LISTENER=""
+if command -v ss >/dev/null 2>&1; then
+    LEFTOVER_LISTENER=$(ss -tln 2>/dev/null | grep -E ":${TEST_PORT}\b" || true)
+fi
+LEFTOVER_QUEUE=""
+if command -v lpstat >/dev/null 2>&1; then
+    for q in "$TEST_QUEUE" "${COLLISION_QUEUE:-}" "${ALIEN_QUEUE:-}"; do
+        if [[ -n "$q" ]] && lpstat -p "$q" >/dev/null 2>&1; then
+            LEFTOVER_QUEUE="${LEFTOVER_QUEUE} ${q}"
+        fi
+    done
+fi
+if [[ -n "$LEFTOVER_PROCS" || -n "$LEFTOVER_LISTENER" || -n "$LEFTOVER_QUEUE" ]]; then
+    echo "[FAIL] Final isolation check found leftover test resources: procs='${LEFTOVER_PROCS}' listener='${LEFTOVER_LISTENER}' queues='${LEFTOVER_QUEUE}'"
+    ((FAILED_COUNT++))
+fi
 
 # -----------------------------------------------------------------------------
 # Summary

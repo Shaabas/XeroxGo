@@ -338,9 +338,17 @@ if [[ "${EMU_EXECUTION_MODE:-transport}" == "synthetic" ]]; then
                     echo "[PRINT-PROCESSOR] Native printer process (PID ${ORIG_PPID}) terminated during step barrier." >&2
                     exit 1
                 fi
+                prev_blocking_observed="$BLOCKING_INTERRUPTION_OBSERVED"
                 emit_fault_reasons || { BLOCKING_INTERRUPTION_OBSERVED=true; }
                 if has_blocking_fault_intent || has_snmp_blocking_fault; then
                     BLOCKING_INTERRUPTION_OBSERVED=true
+                fi
+                if [[ "$prev_blocking_observed" != "true" && "$BLOCKING_INTERRUPTION_OBSERVED" == "true" ]]; then
+                    blocking_obs_msg="[PRINT-PROCESSOR] Blocking fault observed during step barrier: native_job_id=${IPP_JOB_NUM:-0} pid=$$ impressions_committed=${IMPRESSIONS_COMMITTED}"
+                    if [[ -n "${EMU_PROCESSOR_LOG_FILE:-}" ]]; then
+                        printf '%s\n' "$blocking_obs_msg" >> "$EMU_PROCESSOR_LOG_FILE"
+                    fi
+                    echo "INFO: ${blocking_obs_msg}" >&2
                 fi
                 sleep 0.05
                 step_tick=$((step_tick + 1))
