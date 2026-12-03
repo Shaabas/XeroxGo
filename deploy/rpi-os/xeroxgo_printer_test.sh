@@ -116,10 +116,34 @@ STALE_UNIT=0
 NEED_DAEMON_RELOAD=no
 FORCE_BAD_DAEMON_ARGS=0
 FAIL_START=0
+FAIL_MAINPID_QUERY=0
 EOF
 }
 
-# Single clean systemctl mock
+# Single clean busctl + systemctl mocks
+cat > "${BIN_DIR}/busctl" <<EOF
+#!/usr/bin/env bash
+source "$MOCK_CFG"
+for arg in "\$@"; do
+    case "\$arg" in
+        GetUnit)
+            echo 'o "/org/freedesktop/systemd1/unit/xeroxgo_2dkiosk_2eservice"'
+            exit 0
+            ;;
+        Conditions)
+            if [[ "\$STALE_UNIT" == "1" ]]; then
+                echo 'a(sbbsi) 0'
+            else
+                echo "a(sbbsi) 1 \"ConditionPathExists\" false true \"${INTERLOCK_FILE}\" 0"
+            fi
+            exit 0
+            ;;
+    esac
+done
+exit 1
+EOF
+chmod +x "${BIN_DIR}/busctl"
+
 cat > "${BIN_DIR}/systemctl" <<EOF
 #!/usr/bin/env bash
 source "$MOCK_CFG"
@@ -154,11 +178,7 @@ case "\${1:-}" in
                 fi
                 ;;
             Conditions)
-                if [[ "\$STALE_UNIT" == "1" ]]; then
-                    echo ""
-                else
-                    echo "ConditionPathExists=!${INTERLOCK_FILE} (succeeded)"
-                fi
+                echo "[unprintable]"
                 ;;
             ActiveState)
                 cat "$SVC_STATE_FILE"
@@ -167,6 +187,10 @@ case "\${1:-}" in
                 if [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]; then echo "running"; else echo "dead"; fi
                 ;;
             MainPID)
+                if [[ "\$FAIL_MAINPID_QUERY" == "1" ]]; then
+                    echo "Failed to query MainPID" >&2
+                    exit 1
+                fi
                 if [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]; then echo "${MOCK_MAIN_PID}"; else echo "0"; fi
                 ;;
             *)
@@ -634,6 +658,17 @@ elif echo "$out" | grep -q "sudo xeroxgo-printer physical 75"; then
     pass "Physical-mode recovery message includes sheet count (75)"
 else
     fail "Physical-mode recovery message missing sheet count: ${out:-}"
+fi
+
+# 17. Failed MainPID query cannot be interpreted as PID 0
+reset_env
+sed -i 's/^FAIL_MAINPID_QUERY=0/FAIL_MAINPID_QUERY=1/' "$MOCK_CFG"
+if out=$(run_ctl emulator 2>&1); then
+    fail "Must fail closed when MainPID query fails after stop"
+elif echo "$out" | grep -q "Failed to query MainPID"; then
+    pass "Failed MainPID query failed closed instead of defaulting to PID 0"
+else
+    fail "Unexpected error on failed MainPID query: ${out:-}"
 fi
 
 echo "============================================================"

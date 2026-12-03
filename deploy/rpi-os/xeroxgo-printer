@@ -55,7 +55,7 @@ die() {
 
 require_tools() {
     local tool
-    for tool in flock lpstat sqlite3 systemctl python3 snmpget ipptool; do
+    for tool in flock lpstat sqlite3 systemctl busctl python3 snmpget ipptool; do
         command -v "$tool" >/dev/null 2>&1 || die "Required command '${tool}' not found in PATH."
     done
 }
@@ -167,6 +167,11 @@ try:
     if os.geteuid() == 0 and uid >= 0 and gid >= 0:
         os.chown(tmp_path, uid, gid)
     os.replace(tmp_path, path)
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 except Exception:
     try:
         os.unlink(tmp_path)
@@ -346,20 +351,37 @@ verify_loaded_service_unit() {
         fi
     done
 
-    loaded_conds=$(systemctl show -p Conditions --value "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to query Conditions for '${XEROXGO_SERVICE_NAME}': ${loaded_conds}"
-    if ! echo "$loaded_conds" | grep -Fq "ConditionPathExists" || ! echo "$loaded_conds" | grep -Fq "!${XEROXGO_INTERLOCK_FILE}"; then
+    local unit_path_out unit_path loaded_conds
+    unit_path_out=$(busctl --no-pager call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to resolve systemd D-Bus unit for '${XEROXGO_SERVICE_NAME}': ${unit_path_out}"
+    unit_path=$(python3 -c 'import shlex, sys; parts = shlex.split(sys.argv[1]); print(parts[1] if len(parts) >= 2 and parts[0] == "o" else "")' "$unit_path_out")
+    [[ -n "$unit_path" ]] || die "Invalid systemd D-Bus unit path response for '${XEROXGO_SERVICE_NAME}': ${unit_path_out}"
+    loaded_conds=$(busctl --no-pager get-property org.freedesktop.systemd1 "$unit_path" org.freedesktop.systemd1.Unit Conditions 2>&1) || die "Failed to query loaded Conditions for '${XEROXGO_SERVICE_NAME}': ${loaded_conds}"
+    if ! python3 - "$loaded_conds" "$XEROXGO_INTERLOCK_FILE" <<'PY'
+import shlex, sys
+tokens = shlex.split(sys.argv[1])
+target = sys.argv[2]
+if len(tokens) < 2 or tokens[0] != "a(sbbsi)":
+    raise SystemExit(1)
+rest = tokens[2:]
+for i in range(0, len(rest) - 4, 5):
+    cond, _trigger, negate, param, _state = rest[i:i+5]
+    if cond == "ConditionPathExists" and negate == "true" and param == target:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+    then
         die "Loaded Conditions for '${XEROXGO_SERVICE_NAME}' missing interlock 'ConditionPathExists=!${XEROXGO_INTERLOCK_FILE}'."
     fi
 }
 
 confirm_service_stopped() {
     local active_state sub_state main_pid
-    active_state=$(systemctl show -p ActiveState --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
-    sub_state=$(systemctl show -p SubState --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
-    main_pid=$(systemctl show -p MainPID --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
+    active_state=$(systemctl show -p ActiveState --value "$XEROXGO_SERVICE_NAME" 2>&1 | tr -d '[:space:]') || die "Failed to query ActiveState for '${XEROXGO_SERVICE_NAME}': ${active_state}"
+    sub_state=$(systemctl show -p SubState --value "$XEROXGO_SERVICE_NAME" 2>&1 | tr -d '[:space:]') || die "Failed to query SubState for '${XEROXGO_SERVICE_NAME}': ${sub_state}"
+    main_pid=$(systemctl show -p MainPID --value "$XEROXGO_SERVICE_NAME" 2>&1 | tr -d '[:space:]') || die "Failed to query MainPID for '${XEROXGO_SERVICE_NAME}': ${main_pid}"
     if [[ "$active_state" != "inactive" && "$active_state" != "failed" ]] || \
        [[ "$sub_state" != "dead" && "$sub_state" != "failed" ]] || \
-       [[ "${main_pid:-0}" != "0" ]]; then
+       [[ ! "$main_pid" =~ ^[0-9]+$ ]] || [[ "$main_pid" != "0" ]]; then
         die "${XEROXGO_SERVICE_NAME} is not fully stopped (ActiveState=${active_state}, SubState=${sub_state}, MainPID=${main_pid})."
     fi
 }
