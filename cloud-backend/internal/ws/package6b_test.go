@@ -165,6 +165,14 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 	}
 	defer conn2.Close(websocket.StatusNormalClosure, "done")
 
+	// Wait until the hub has actually superseded and closed conn1 (setting old.inactive=true)
+	// before sending obsolete frames on conn1.
+	for {
+		if _, _, readErr := conn1.Read(ctx); readErr != nil {
+			break
+		}
+	}
+
 	// Cross-kiosk connection cannot acknowledge kiosk-ws-obs's dispatch intent
 	wsOther := "ws" + strings.TrimPrefix(srv.URL, "http") + "?kiosk_id=other-kiosk"
 	connOther, _, err := websocket.Dial(ctx, wsOther, nil)
@@ -172,6 +180,14 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 		t.Fatalf("Dial other: %v", err)
 	}
 	defer connOther.Close(websocket.StatusNormalClosure, "done")
+
+	deadline = time.Now().Add(3 * time.Second)
+	for !hub.IsConnected("other-kiosk") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !hub.IsConnected("other-kiosk") {
+		t.Fatal("other-kiosk did not register on hub")
+	}
 
 	_ = wsjson.Write(ctx, connOther, wireMessage{
 		Type: "job_ack",
@@ -187,14 +203,17 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 		},
 		OutcomeVersion: 1,
 	})
-	time.Sleep(150 * time.Millisecond)
-
-	ord, err := st.GetOrder(ctx, orderID)
-	if err != nil {
-		t.Fatalf("GetOrder: %v", err)
-	}
-	if ord.Status != contracts.JobStatusDispatched {
-		t.Fatalf("expected obsolete/unauthorized WS to never mutate order status, got %s", ord.Status)
+	// Poll briefly to ensure any server-side handler for connOther/conn1 has run without mutating order status.
+	checkDeadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(checkDeadline) {
+		ord, err := st.GetOrder(ctx, orderID)
+		if err != nil {
+			t.Fatalf("GetOrder: %v", err)
+		}
+		if ord.Status != contracts.JobStatusDispatched {
+			t.Fatalf("expected obsolete/unauthorized WS to never mutate order status, got %s", ord.Status)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }
 

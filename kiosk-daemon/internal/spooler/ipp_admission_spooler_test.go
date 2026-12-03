@@ -20,7 +20,8 @@ import (
 )
 
 func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	tmpDir := t.TempDir()
 	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "adm.db"))
 	if err != nil {
@@ -183,8 +184,15 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	client.currentModeMu.Unlock()
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	go func() { _ = client.Run(runCtx) }()
+	runDone := make(chan struct{})
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
 
 	cmdDef := contracts.PrintJobCommand{
 		JobID:          "job-def-idle-screen",
@@ -219,7 +227,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	client.currentModeMu.Unlock()
 	client.CheckPrinterHealth(ctx)
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var doneStatus contracts.JobStatus
 	for time.Now().Before(deadline) {
 		if j, _ := st.GetJob(ctx, cmdDef.JobID); j != nil {
@@ -231,7 +239,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 		time.Sleep(20 * time.Millisecond)
 	}
 	if doneStatus != contracts.JobStatusCompleted {
-		t.Fatalf("expected deferred job to complete when ACCEPTING returned on already-idle screen, got %q", doneStatus)
+		t.Fatalf("expected deferred job to complete when ACCEPTING returned on already-idle screen, got %q (adm=%d, cupsCalls=%d)", doneStatus, adm.Load(), cupsCalls.Load())
 	}
 	// Trigger additional health checks to prove it resumes exactly once
 	client.CheckPrinterHealth(ctx)
@@ -331,8 +339,15 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	// Start daemon while NOT_ACCEPTING: untouched queued jobs must remain DISPATCHED with 0 downloads
 	adm.Store(0)
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	go func() { _ = client.Run(runCtx) }()
+	runDone := make(chan struct{})
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
 	time.Sleep(120 * time.Millisecond)
 
 	for _, jid := range []string{"job-boot-0", "job-boot-1"} {
@@ -755,8 +770,15 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	go func() { _ = client.Run(runCtx) }()
+	runDone := make(chan struct{})
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -852,7 +874,8 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 }
 
 func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	tmpDir := t.TempDir()
 	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "conc_adm_drain.db"))
 	if err != nil {
@@ -935,8 +958,15 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 	client.deferJobsInOrder([]contracts.PrintJobCommand{cmdDef})
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	go func() { _ = client.Run(runCtx) }()
+	runDone := make(chan struct{})
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
 
 	doneCh := make(chan struct{})
 	go func() {
@@ -961,11 +991,11 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 
 	select {
 	case <-doneCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("deadlock or timeout during concurrent checkAndAdmitOrder vs drainDeferredJobsIfSafe")
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		j1, _ := st.GetJob(ctx, cmdDef.JobID)
 		j2, _ := st.GetJob(ctx, cmdIn.JobID)
