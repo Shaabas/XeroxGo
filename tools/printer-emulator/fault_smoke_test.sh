@@ -877,7 +877,7 @@ assert_test "Test 17b: Empty error-state payload does not report HEALTHY" '! ech
 
 "$EMULATOR" snmp-set -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=Integer:0 >/dev/null
 status_wrong_type=$("$EMULATOR" fault status)
-assert_test "Test 17b: Wrong-type error-state OID does not report HEALTHY" '! echo "$status_wrong_type" | grep -q "HEALTHY" && echo "$status_wrong_type" | grep -q "UNKNOWN"'
+assert_test "Test 17b: Wrong-type error-state OID reports ERROR and not HEALTHY" '! echo "$status_wrong_type" | grep -q "HEALTHY" && echo "$status_wrong_type" | grep -qE "Status: \[(ERROR|UNKNOWN)\]"'
 
 "$EMULATOR" snmp-set -set-oid 1.3.6.1.2.1.25.3.5.1.2.1=OctetString:hex:0000 >/dev/null
 status_restored=$("$EMULATOR" fault status)

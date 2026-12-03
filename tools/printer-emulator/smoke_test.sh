@@ -14,11 +14,25 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEST_PORT="${SMOKE_PORT:-8639}"
 TEST_QUEUE="XeroxGoSmoke_${$}"
-TEST_SPOOL="/tmp/xeroxgo-smoke-spool-${$}"
-TEST_PID_FILE="/tmp/xeroxgo-smoke-${$}.pid"
-TEST_LOG_FILE="/tmp/xeroxgo-smoke-${$}.log"
+TEST_RUNTIME_DIR=$(mktemp -d /tmp/xeroxgo-smoke-runtime-XXXXXX)
+TEST_SPOOL="${TEST_RUNTIME_DIR}/spool"
+TEST_PID_FILE="${TEST_RUNTIME_DIR}/emulator.pid"
+TEST_LOG_FILE="${TEST_RUNTIME_DIR}/emulator.log"
 SAMPLE_PDF="${SCRIPT_DIR}/testdata/sample.pdf"
 PROCESSOR="${SCRIPT_DIR}/processor.sh"
+
+export EMU_PROFILE="generic"
+export EMU_EXECUTION_MODE="transport"
+export EMU_HOST="localhost"
+export EMU_PORT="$TEST_PORT"
+export EMU_NAME="$TEST_QUEUE"
+export EMU_CUPS_QUEUE="$TEST_QUEUE"
+export EMU_SPOOL_DIR="${TEST_RUNTIME_DIR}/emu_spool"
+export EMU_PID_FILE="$TEST_PID_FILE"
+export EMU_LOG_FILE="$TEST_LOG_FILE"
+export EMU_META_FILE="${TEST_RUNTIME_DIR}/cups_queue.meta"
+export EMU_FAULT_STATE_FILE="${TEST_RUNTIME_DIR}/fault_state.json"
+export EMU_IPP_PAUSED_FILE="${TEST_RUNTIME_DIR}/ipp_paused.flag"
 
 PASSED_COUNT=0
 FAILED_COUNT=0
@@ -55,6 +69,11 @@ cleanup() {
             lpadmin -x "$TEST_QUEUE" >/dev/null 2>&1 || true
         fi
     fi
+    if command -v lpadmin >/dev/null 2>&1 && [[ -n "${COLLISION_QUEUE:-}" ]]; then
+        if lpstat -p "$COLLISION_QUEUE" >/dev/null 2>&1; then
+            lpadmin -x "$COLLISION_QUEUE" >/dev/null 2>&1 || true
+        fi
+    fi
 
     # Kill emulator process if running
     if [[ -f "$TEST_PID_FILE" ]]; then
@@ -65,11 +84,11 @@ cleanup() {
             sleep 0.2
             kill -9 "$pid" 2>/dev/null || true
         fi
-        rm -f "$TEST_PID_FILE"
+        rm -f "$TEST_PID_FILE" "${TEST_PID_FILE}.profile"
     fi
 
-    # Remove temporary spool and logs
-    rm -rf "$TEST_SPOOL" "$TEST_PID_FILE" "$TEST_LOG_FILE"
+    # Remove temporary runtime directory, spool and logs
+    rm -rf "$TEST_RUNTIME_DIR" "$TEST_SPOOL" "$TEST_PID_FILE" "${TEST_PID_FILE}.profile" "$TEST_LOG_FILE"
 
     exit "$exit_code"
 }
@@ -379,7 +398,7 @@ lpadmin -p "$COLLISION_QUEUE" -v "file:///dev/null" -E
 BEFORE_COLLISION_URI=$(lpstat -v "$COLLISION_QUEUE" 2>/dev/null | sed -n 's/^device for [^:]*: *//p' | tr -d ' \t\r\n')
 
 set +e
-COLLISION_OUT=$("${SCRIPT_DIR}/emulator.sh" setup-cups --queue "$COLLISION_QUEUE" 2>&1)
+COLLISION_OUT=$("${SCRIPT_DIR}/emulator.sh" setup-cups -p "$TEST_PORT" --queue "$COLLISION_QUEUE" 2>&1)
 COLLISION_STATUS=$?
 set -e
 
@@ -879,7 +898,7 @@ else
     echo "[FAIL] Safety Test 19: Failed restart preservation of unrelated file"
     ((FAILED_COUNT++))
 fi
-rm -rf "$RESTART_SPOOL_DIR" "$RESTART_PID_FILE" "$RESTART_LOG_FILE"
+rm -rf "$RESTART_SPOOL_DIR" "$RESTART_PID_FILE" "${RESTART_PID_FILE}.profile" "$RESTART_LOG_FILE"
 echo ""
 
 # -----------------------------------------------------------------------------
