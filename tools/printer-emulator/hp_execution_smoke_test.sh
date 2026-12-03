@@ -409,8 +409,21 @@ if [[ ! -r "$pwg_ppd" ]]; then
     fail "Test queue PPD missing or unreadable: ${pwg_ppd}"
     exit 1
 fi
+if [[ ! -x /usr/lib/cups/filter/pdftopdf ]]; then
+    fail "Required CUPS filter /usr/lib/cups/filter/pdftopdf missing or not executable"
+    exit 1
+fi
 set +e
-PPD="$pwg_ppd" /usr/lib/cups/filter/pdftoraster 1 user title 1 "media=A4 sides=one-sided print-color-mode=monochrome" "${TEST_TMP}/docs/3page.pdf" \
+PPD="$pwg_ppd" /usr/lib/cups/filter/pdftopdf 1 user title 1 "media=A4 PageSize=A4 sides=one-sided print-color-mode=monochrome" "${TEST_TMP}/docs/3page.pdf" \
+    > "${TEST_TMP}/docs/3page_a4.pdf" 2> "${EVIDENCE_DIR}/pwg_pdftopdf.stderr"
+pdftopdf_rc=$?
+set -e
+if [[ $pdftopdf_rc -ne 0 ]]; then
+    fail "pdftopdf failed (rc=${pdftopdf_rc}); stderr: $(tr '\n' ' ' < "${EVIDENCE_DIR}/pwg_pdftopdf.stderr")"
+    exit 1
+fi
+set +e
+PPD="$pwg_ppd" /usr/lib/cups/filter/pdftoraster 1 user title 1 "media=A4 PageSize=A4 sides=one-sided print-color-mode=monochrome" "${TEST_TMP}/docs/3page_a4.pdf" \
     > "${TEST_TMP}/docs/3page.ras" 2> "${EVIDENCE_DIR}/pwg_pdftoraster.stderr"
 pdf2ras_rc=$?
 set -e
@@ -419,7 +432,7 @@ if [[ $pdf2ras_rc -ne 0 ]]; then
     exit 1
 fi
 set +e
-PPD="$pwg_ppd" /usr/lib/cups/filter/rastertopwg 1 user title 1 "media=A4 sides=one-sided print-color-mode=monochrome" < "${TEST_TMP}/docs/3page.ras" \
+PPD="$pwg_ppd" /usr/lib/cups/filter/rastertopwg 1 user title 1 "media=A4 PageSize=A4 sides=one-sided print-color-mode=monochrome" < "${TEST_TMP}/docs/3page.ras" \
     > "${TEST_TMP}/docs/3page.pwg" 2> "${EVIDENCE_DIR}/pwg_rastertopwg.stderr"
 ras2pwg_rc=$?
 set -e
@@ -428,13 +441,64 @@ if [[ $ras2pwg_rc -ne 0 ]]; then
     exit 1
 fi
 pwg_meta=$(python3 "${SCRIPT_DIR}/raster_info.py" "${TEST_TMP}/docs/3page.pwg" "image/pwg-raster" "one-sided" 2>&1 || true)
-if echo "$pwg_meta" | grep -q '"pages": 3' && echo "$pwg_meta" | grep -q '"simplex": true'; then
-    cp "${TEST_TMP}/docs/3page.pwg" "${EVIDENCE_DIR}/3page.pwg"
-    pass "raster_info.py parsed real CUPS-generated PWG RaS2 3-page A4 simplex document"
-else
+if ! echo "$pwg_meta" | grep -q '"pages": 3' || ! echo "$pwg_meta" | grep -q '"simplex": true'; then
     fail "raster_info.py PWG RaS2 failed: ${pwg_meta}"
     exit 1
 fi
+if ! pwg_libcups_meta=$(python3 - "${TEST_TMP}/docs/3page.pwg" << 'PY'
+import ctypes, os, struct, sys
+
+path = sys.argv[1]
+lib = ctypes.CDLL("libcups.so.2")
+lib.cupsRasterOpen.restype = ctypes.c_void_p
+lib.cupsRasterOpen.argtypes = [ctypes.c_int, ctypes.c_int]
+lib.cupsRasterClose.argtypes = [ctypes.c_void_p]
+lib.cupsRasterReadHeader2.restype = ctypes.c_int
+lib.cupsRasterReadHeader2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+lib.cupsRasterReadPixels.restype = ctypes.c_uint
+lib.cupsRasterReadPixels.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+
+fd = os.open(path, os.O_RDONLY)
+ras = lib.cupsRasterOpen(fd, 0)
+if not ras:
+    os.close(fd)
+    raise SystemExit("cupsRasterOpen failed")
+
+hdr = ctypes.create_string_buffer(1796)
+pages = []
+try:
+    while lib.cupsRasterReadHeader2(ras, hdr):
+        raw = hdr.raw
+        duplex = struct.unpack("<I", raw[272:276])[0]
+        hw_res = struct.unpack("<2I", raw[276:284])
+        page_size = struct.unpack("<2I", raw[352:360])
+        cups_width, cups_height, _media_type, _bpc, _bpp, bytes_per_line, _co, color_space = struct.unpack("<8I", raw[372:404])
+        if page_size != (595, 842):
+            raise SystemExit(f"Expected A4 PageSize=(595, 842), got {page_size}")
+        if duplex != 0:
+            raise SystemExit(f"Expected simplex Duplex=0, got {duplex}")
+        if color_space not in (3, 18):  # CUPS_CSPACE_K=3 or CUPS_CSPACE_SW=18
+            raise SystemExit(f"Expected monochrome color space (3 or 18), got {color_space}")
+        buf = ctypes.create_string_buffer(bytes_per_line)
+        for _ in range(cups_height):
+            if lib.cupsRasterReadPixels(ras, buf, bytes_per_line) != bytes_per_line:
+                raise SystemExit("Short pixel read")
+        pages.append({"page_size": page_size, "hw_res": hw_res, "duplex": duplex, "color_space": color_space, "width": cups_width, "height": cups_height})
+finally:
+    lib.cupsRasterClose(ras)
+    os.close(fd)
+
+if len(pages) != 3:
+    raise SystemExit(f"Expected 3 pages, got {len(pages)}")
+print(f"libcups_verified pages={len(pages)} page_size={pages[0]['page_size']} color_space={pages[0]['color_space']} duplex={pages[0]['duplex']}")
+PY
+); then
+    fail "Independent libcups PWG A4 verification failed: ${pwg_libcups_meta}"
+    exit 1
+fi
+cp "${TEST_TMP}/docs/3page.pwg" "${EVIDENCE_DIR}/3page.pwg"
+cp "${TEST_TMP}/docs/3page_a4.pdf" "${EVIDENCE_DIR}/3page_a4.pdf"
+pass "raster_info.py + libcups verified real CUPS-generated 3-page A4 monochrome simplex PWG (${pwg_libcups_meta})"
 
 # Truncated PWG & NumCopies=2 rejection
 head -c 2000 "${TEST_TMP}/docs/3page.pwg" > "${TEST_TMP}/docs/trunc.pwg"
