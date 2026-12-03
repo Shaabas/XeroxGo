@@ -8,6 +8,7 @@ import (
 	"image/draw"
 	_ "image/jpeg"
 	"image/png"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -101,9 +102,14 @@ var (
 	colorPillGreenBorder= color.RGBA{R: 167, G: 243, B: 208, A: 255} // #A7F3D0
 	colorPillRedBg      = color.RGBA{R: 254, G: 242, B: 242, A: 255} // #FEF2F2
 	colorPillRedBorder  = color.RGBA{R: 254, G: 202, B: 202, A: 255} // #FECACA
+	colorBlack          = color.RGBA{R: 0, G: 0, B: 0, A: 255}
 )
 
-var renderMu sync.Mutex
+var (
+	renderMu         sync.Mutex
+	nowFunc          = time.Now
+	cachedFullCanvas *image.RGBA
+)
 
 // Validate checks that the ScreenState has valid mode and range values.
 func (state ScreenState) Validate() error {
@@ -170,12 +176,15 @@ func RenderTo(dst *image.RGBA, state ScreenState) error {
 		return renderIdle(dst, state)
 	}
 
-	// For non-idle modes (Downloading, Printing, Completed, Error):
+	// For non-idle modes (Downloading, Printing, Completed, Error, PaymentPending):
 	var fullCanvas *image.RGBA
 	if dst.Bounds().Dx() == ScreenWidth && dst.Bounds().Dy() == ScreenHeight {
 		fullCanvas = dst
 	} else {
-		fullCanvas = image.NewRGBA(image.Rect(0, 0, ScreenWidth, ScreenHeight))
+		if cachedFullCanvas == nil {
+			cachedFullCanvas = image.NewRGBA(image.Rect(0, 0, ScreenWidth, ScreenHeight))
+		}
+		fullCanvas = cachedFullCanvas
 	}
 
 	// 1. Base clean Slate-50 background matching portal.css
@@ -183,7 +192,7 @@ func RenderTo(dst *image.RGBA, state ScreenState) error {
 
 	// 2. Top floating header (no background banner, no horizontal divider line, no pipe separator)
 	drawFloatingHeader(fullCanvas)
-	drawClockWidget(fullCanvas, 1880, 47, time.Now())
+	drawClockWidget(fullCanvas, 1880, 47, nowFunc())
 
 	// 4. Mode-specific content
 	switch state.Mode {
@@ -202,7 +211,9 @@ func RenderTo(dst *image.RGBA, state ScreenState) error {
 	}
 
 	if fullCanvas != dst {
-		xdraw.BiLinear.Scale(dst, dst.Bounds(), fullCanvas, fullCanvas.Bounds(), xdraw.Over, nil)
+		vp := ComputeContentViewport(dst.Bounds().Dx(), dst.Bounds().Dy())
+		fillLetterboxMargins(dst, vp)
+		xdraw.BiLinear.Scale(dst, vp, fullCanvas, fullCanvas.Bounds(), xdraw.Over, nil)
 	}
 
 	return nil
@@ -295,6 +306,82 @@ func GetTargetResolution() (int, int) {
 	return targetGeom.Width, targetGeom.Height
 }
 
+// ComputeContentViewport returns the centered, aspect-ratio-preserving destination
+// rectangle within targetW x targetH for the canonical 1920x1080 layout.
+func ComputeContentViewport(targetW, targetH int) image.Rectangle {
+	return computeFittedViewport(ScreenWidth, ScreenHeight, targetW, targetH)
+}
+
+func computeFittedViewport(srcW, srcH, dstW, dstH int) image.Rectangle {
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return image.Rectangle{}
+	}
+	if srcW == dstW && srcH == dstH {
+		return image.Rect(0, 0, dstW, dstH)
+	}
+	scaleX := float64(dstW) / float64(srcW)
+	scaleY := float64(dstH) / float64(srcH)
+	scale := scaleX
+	if scaleY < scale {
+		scale = scaleY
+	}
+	vpW := int(math.Round(float64(srcW) * scale))
+	vpH := int(math.Round(float64(srcH) * scale))
+	if vpW < 1 {
+		vpW = 1
+	} else if vpW > dstW {
+		vpW = dstW
+	}
+	if vpH < 1 {
+		vpH = 1
+	} else if vpH > dstH {
+		vpH = dstH
+	}
+	offX := (dstW - vpW) / 2
+	offY := (dstH - vpH) / 2
+	return image.Rect(offX, offY, offX+vpW, offY+vpH)
+}
+
+func computeViewportScale(vp image.Rectangle) float64 {
+	if vp.Empty() {
+		return 1.0
+	}
+	return float64(vp.Dx()) / float64(ScreenWidth)
+}
+
+func scaleCanonicalPoint(x, y int, vp image.Rectangle, s float64) (int, int) {
+	return vp.Min.X + int(math.Round(float64(x)*s)), vp.Min.Y + int(math.Round(float64(y)*s))
+}
+
+func scaleCanonicalRect(r, vp image.Rectangle, s float64) image.Rectangle {
+	minX, minY := scaleCanonicalPoint(r.Min.X, r.Min.Y, vp, s)
+	maxX, maxY := scaleCanonicalPoint(r.Max.X, r.Max.Y, vp, s)
+	return image.Rect(minX, minY, maxX, maxY)
+}
+
+func fillLetterboxMargins(dst *image.RGBA, vp image.Rectangle) {
+	b := dst.Bounds()
+	if vp.Empty() {
+		fillRect(dst, b, colorBlack)
+		return
+	}
+	if vp == b {
+		return
+	}
+	if vp.Min.Y > b.Min.Y {
+		fillRect(dst, image.Rect(b.Min.X, b.Min.Y, b.Max.X, vp.Min.Y), colorBlack)
+	}
+	if vp.Max.Y < b.Max.Y {
+		fillRect(dst, image.Rect(b.Min.X, vp.Max.Y, b.Max.X, b.Max.Y), colorBlack)
+	}
+	if vp.Min.X > b.Min.X {
+		fillRect(dst, image.Rect(b.Min.X, vp.Min.Y, vp.Min.X, vp.Max.Y), colorBlack)
+	}
+	if vp.Max.X < b.Max.X {
+		fillRect(dst, image.Rect(vp.Max.X, vp.Min.Y, b.Max.X, vp.Max.Y), colorBlack)
+	}
+}
+
 // ConfigureTarget configures the target display resolution and pre-scales static
 // bases and ad slides once at startup, guaranteeing 0 ms downscaling and 0 heap
 // allocations during 60 FPS carousel animation loops on Raspberry Pi hardware.
@@ -335,39 +422,50 @@ func ConfigureTarget(geom FramebufferGeometry) {
 // matching: "11:24 AM | Mon, Apr 28" without bolding and without a symbolic icon.
 // It clears its bounding area with colorBgSlate first to prevent any overlapping or ghosting.
 func drawClockWidget(dst *image.RGBA, rightX, y int, now time.Time) {
+	drawClockWidgetScaled(dst, rightX, y, 1.0, faceReg20, now)
+}
+
+func drawClockWidgetScaled(dst *image.RGBA, rightX, y int, scale float64, face font.Face, now time.Time) {
 	timeStr := now.Format("03:04 PM")
 	dateStr := now.Format("Mon, Jan 2")
 
-	gap := 10
+	gap := int(math.Round(10.0 * scale))
+	if gap < 2 {
+		gap = 2
+	}
 
-	timeW := measureTextWidth(faceReg20, timeStr)
+	timeW := measureTextWidth(face, timeStr)
 	sepStr := "|"
-	sepW := measureTextWidth(faceReg20, sepStr)
-	dateW := measureTextWidth(faceReg20, dateStr)
+	sepW := measureTextWidth(face, sepStr)
+	dateW := measureTextWidth(face, dateStr)
 
 	totalW := timeW + gap + sepW + gap + dateW
 	startX := rightX - totalW
 
 	// Clear the bounding area to prevent ghosting or overlapping with previous frames
-	clearW := 400
-	if dst.Bounds().Dx() != ScreenWidth {
-		clearW = int(float64(400)*float64(dst.Bounds().Dx())/float64(ScreenWidth) + 0.5)
+	clearW := int(math.Round(400.0 * scale))
+	clearH := int(math.Round(40.0 * scale))
+	if clearW < 40 {
+		clearW = 40
 	}
-	clearH := 40
-	if dst.Bounds().Dy() != ScreenHeight {
-		clearH = int(float64(40)*float64(dst.Bounds().Dy())/float64(ScreenHeight) + 0.5)
+	if clearH < 8 {
+		clearH = 8
 	}
-	clearBox := image.Rect(rightX-clearW, y-clearH*2/3, rightX+10, y+clearH/3)
+	rightPad := int(math.Round(10.0 * scale))
+	if rightPad < 2 {
+		rightPad = 2
+	}
+	clearBox := image.Rect(rightX-clearW, y-clearH*2/3, rightX+rightPad, y+clearH/3)
 	fillRect(dst, clearBox, colorBgSlate)
 
 	curX := startX
-	drawText(dst, faceReg20, timeStr, curX, y, colorTextPrimary)
+	drawText(dst, face, timeStr, curX, y, colorTextPrimary)
 
 	curX += timeW + gap
-	drawText(dst, faceReg20, sepStr, curX, y, colorBorderDark)
+	drawText(dst, face, sepStr, curX, y, colorBorderDark)
 
 	curX += sepW + gap
-	drawText(dst, faceReg20, dateStr, curX, y, colorTextPrimary)
+	drawText(dst, face, dateStr, curX, y, colorTextPrimary)
 }
 
 // drawFloatingHeader renders the seamless brand logo and slogan in the top header area.
@@ -386,30 +484,37 @@ func drawFloatingHeader(dst *image.RGBA) {
 	drawText(dst, faceReg22, "Upload, Print, Collect - It's that simple!", sloganX, 47, colorTextSecondary)
 }
 
-// initScaledAdSlides pre-scales all promotional slides into memory buffers once for the target resolution.
-func initScaledAdSlides(targetW, targetH int) {
-	sx := float64(targetW) / float64(ScreenWidth)
-	sy := float64(targetH) / float64(ScreenHeight)
-
-	cardW := int(float64(1220)*sx + 0.5)
-	cardH := int(float64(930)*sy + 0.5)
+func scaleAdSlides(imgs []*image.RGBA, cardW, cardH int) []*image.RGBA {
 	if cardW < 1 {
 		cardW = 1
 	}
 	if cardH < 1 {
 		cardH = 1
 	}
+	scaled := make([]*image.RGBA, len(imgs))
+	for k := range imgs {
+		img := image.NewRGBA(image.Rect(0, 0, cardW, cardH))
+		xdraw.BiLinear.Scale(img, img.Bounds(), imgs[k], imgs[k].Bounds(), xdraw.Over, nil)
+		scaled[k] = img
+	}
+	return scaled
+}
+
+func computeScaledAdCardRect(targetW, targetH int) (image.Rectangle, image.Rectangle, float64) {
+	vp := ComputeContentViewport(targetW, targetH)
+	s := computeViewportScale(vp)
+	adCard := scaleCanonicalRect(image.Rect(40, 110, 1260, 1040), vp, s)
+	return vp, adCard, s
+}
+
+// initScaledAdSlides pre-scales all promotional slides into memory buffers once for the target resolution.
+func initScaledAdSlides(targetW, targetH int) {
+	_, adCard, _ := computeScaledAdCardRect(targetW, targetH)
 
 	adSlidesMu.Lock()
 	defer adSlidesMu.Unlock()
 
-	scaled := make([]*image.RGBA, len(adSlideImgs))
-	for k := range adSlideImgs {
-		img := image.NewRGBA(image.Rect(0, 0, cardW, cardH))
-		xdraw.BiLinear.Scale(img, img.Bounds(), adSlideImgs[k], adSlideImgs[k].Bounds(), xdraw.Over, nil)
-		scaled[k] = img
-	}
-	scaledAdSlideImgs = scaled
+	scaledAdSlideImgs = scaleAdSlides(adSlideImgs, adCard.Dx(), adCard.Dy())
 }
 
 // GetAdSlideCount returns the number of active promotional ad slides.
@@ -464,22 +569,8 @@ func configureAdsInternal(items []contracts.AdItem) {
 
 	var newScaled []*image.RGBA
 	if geom.Width != ScreenWidth || geom.Height != ScreenHeight {
-		sx := float64(geom.Width) / float64(ScreenWidth)
-		sy := float64(geom.Height) / float64(ScreenHeight)
-		cardW := int(float64(1220)*sx + 0.5)
-		cardH := int(float64(930)*sy + 0.5)
-		if cardW < 1 {
-			cardW = 1
-		}
-		if cardH < 1 {
-			cardH = 1
-		}
-		newScaled = make([]*image.RGBA, len(newImgs))
-		for k := range newImgs {
-			scaled := image.NewRGBA(image.Rect(0, 0, cardW, cardH))
-			xdraw.BiLinear.Scale(scaled, scaled.Bounds(), newImgs[k], newImgs[k].Bounds(), xdraw.Over, nil)
-			newScaled[k] = scaled
-		}
+		_, adCard, _ := computeScaledAdCardRect(geom.Width, geom.Height)
+		newScaled = scaleAdSlides(newImgs, adCard.Dx(), adCard.Dy())
 	}
 
 	adSlidesMu.Lock()
@@ -706,46 +797,65 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 	isNative1080p := (targetW == ScreenWidth && targetH == ScreenHeight)
 
 	var (
+		vp           image.Rectangle
 		cardW, cardH int
 		adCard       image.Rectangle
 		srcSlides    []*image.RGBA
-		sx, sy       float64
+		s            float64
+		faces        *scaledFontSet
 	)
 
 	if isNative1080p {
+		vp = image.Rect(0, 0, ScreenWidth, ScreenHeight)
 		copy(dst.Pix, base.Pix)
 		adCard = image.Rect(40, 110, 1260, 1040)
 		cardW = adCard.Dx()
 		cardH = adCard.Dy()
 		srcSlides = adSlideImgs
-		sx = 1.0
-		sy = 1.0
+		s = 1.0
+		faces = getScaledFonts(1.0)
 	} else {
-		idleBaseMu.Lock()
-		if cachedScaledIdleBase == nil || cachedScaledIdleQR != state.QRContent || cachedScaledIdleBase.Bounds().Dx() != targetW || cachedScaledIdleBase.Bounds().Dy() != targetH {
-			scaled := image.NewRGBA(image.Rect(0, 0, targetW, targetH))
-			xdraw.BiLinear.Scale(scaled, scaled.Bounds(), base, base.Bounds(), xdraw.Over, nil)
-			cachedScaledIdleBase = scaled
-			cachedScaledIdleQR = state.QRContent
-		}
-		copy(dst.Pix, cachedScaledIdleBase.Pix)
-		idleBaseMu.Unlock()
-
-		sx = float64(targetW) / float64(ScreenWidth)
-		sy = float64(targetH) / float64(ScreenHeight)
-
-		cardMinX := int(40.0*sx + 0.5)
-		cardMinY := int(110.0*sy + 0.5)
-		cardMaxX := int(1260.0*sx + 0.5)
-		cardMaxY := int(1040.0*sy + 0.5)
-		adCard = image.Rect(cardMinX, cardMinY, cardMaxX, cardMaxY)
+		vp, adCard, s = computeScaledAdCardRect(targetW, targetH)
+		vpW, vpH := vp.Dx(), vp.Dy()
 		cardW = adCard.Dx()
 		cardH = adCard.Dy()
+		faces = getScaledFonts(s)
 
-		srcSlides = scaledAdSlideImgs
-		if len(srcSlides) != numSlides || srcSlides[0] == nil || srcSlides[0].Bounds().Dx() != cardW || srcSlides[0].Bounds().Dy() != cardH {
-			srcSlides = adSlideImgs
+		idleBaseMu.Lock()
+		if cachedScaledIdleBase == nil || cachedScaledIdleQR != qrContent || cachedScaledIdleBase.Bounds().Dx() != vpW || cachedScaledIdleBase.Bounds().Dy() != vpH {
+			scaled := image.NewRGBA(image.Rect(0, 0, vpW, vpH))
+			xdraw.BiLinear.Scale(scaled, scaled.Bounds(), base, base.Bounds(), xdraw.Over, nil)
+			cachedScaledIdleBase = scaled
+			cachedScaledIdleQR = qrContent
 		}
+		fillLetterboxMargins(dst, vp)
+		if vp == dst.Bounds() && dst.Stride == cachedScaledIdleBase.Stride {
+			copy(dst.Pix, cachedScaledIdleBase.Pix)
+		} else {
+			rowBytes := vpW * 4
+			for y := 0; y < vpH; y++ {
+				dstStart := (vp.Min.Y+y)*dst.Stride + vp.Min.X*4
+				srcStart := y * cachedScaledIdleBase.Stride
+				copy(dst.Pix[dstStart:dstStart+rowBytes], cachedScaledIdleBase.Pix[srcStart:srcStart+rowBytes])
+			}
+		}
+		idleBaseMu.Unlock()
+
+		// Ensure scaledAdSlideImgs matches the current viewport's card dimensions.
+		if len(scaledAdSlideImgs) != numSlides || scaledAdSlideImgs[0] == nil || scaledAdSlideImgs[0].Bounds().Dx() != cardW || scaledAdSlideImgs[0].Bounds().Dy() != cardH {
+			adSlidesMu.RUnlock()
+			adSlidesMu.Lock()
+			if len(adSlideImgs) > 0 && (len(scaledAdSlideImgs) != len(adSlideImgs) || scaledAdSlideImgs[0] == nil || scaledAdSlideImgs[0].Bounds().Dx() != cardW || scaledAdSlideImgs[0].Bounds().Dy() != cardH) {
+				scaledAdSlideImgs = scaleAdSlides(adSlideImgs, cardW, cardH)
+			}
+			adSlidesMu.Unlock()
+			adSlidesMu.RLock()
+			numSlides = len(adSlideImgs)
+			if numSlides == 0 {
+				return nil
+			}
+		}
+		srcSlides = scaledAdSlideImgs
 	}
 
 	toIdx := (state.AdSlideIndex%numSlides + numSlides) % numSlides
@@ -802,9 +912,9 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 	}
 
 	// Anti-aliased corner masking with rx=24 against slate background
-	scaledRx := int(24.0*sx + 0.5)
-	if scaledRx < 4 {
-		scaledRx = 4
+	scaledRx := int(24.0*s + 0.5)
+	if scaledRx < 2 {
+		scaledRx = 2
 	}
 	maskCardCorners(dst, adCard, scaledRx, colorBgSlate)
 
@@ -812,9 +922,9 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 	if numSlides > 1 {
 		totalWidth := float64((numSlides-1)*10 + 44 + (numSlides-1)*14)
 		startX := 640.0 - totalWidth/2.0
-		curX := int(startX*sx + 0.5)
-		indY := int(955.0*sy + 0.5)
-		indH := int(10.0*sy + 0.5)
+		curX := vp.Min.X + int(startX*s+0.5)
+		indY := vp.Min.Y + int(955.0*s+0.5)
+		indH := int(10.0*s + 0.5)
 		if indH < 4 {
 			indH = 4
 		}
@@ -828,21 +938,21 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 			var alpha uint8
 			if isTransition {
 				if k == fromIdx {
-					w = int((44.0-34.0*easeProg)*sx + 0.5)
+					w = int((44.0-34.0*easeProg)*s + 0.5)
 					alpha = uint8(255.0 - 140.0*easeProg + 0.5)
 				} else if k == toIdx {
-					w = int((10.0+34.0*easeProg)*sx + 0.5)
+					w = int((10.0+34.0*easeProg)*s + 0.5)
 					alpha = uint8(115.0 + 140.0*easeProg + 0.5)
 				} else {
-					w = int(10.0*sx + 0.5)
+					w = int(10.0*s + 0.5)
 					alpha = 115
 				}
 			} else {
 				if k == toIdx {
-					w = int(44.0*sx + 0.5)
+					w = int(44.0*s + 0.5)
 					alpha = 255
 				} else {
-					w = int(10.0*sx + 0.5)
+					w = int(10.0*s + 0.5)
 					alpha = 115
 				}
 			}
@@ -851,7 +961,7 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 			}
 			pill := image.Rect(curX, indY, curX+w, indY+indH)
 			fillRoundedRect(dst, pill, dotR, color.RGBA{R: 255, G: 255, B: 255, A: alpha})
-			curX += w + int(14.0*sx+0.5)
+			curX += w + int(14.0*s+0.5)
 		}
 	}
 
@@ -866,69 +976,77 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 	startX := rightCard.Min.X + (rightCard.Dx()-totalW)/2
 	boxY := 758
 
+	boxRadius := 16
+	boxStroke := 2
+	if !isNative1080p {
+		boxRadius = int(math.Round(16.0 * s))
+		if boxRadius < 2 {
+			boxRadius = 2
+		}
+		boxStroke = int(math.Round(2.0 * s))
+		if boxStroke < 1 {
+			boxStroke = 1
+		}
+	}
+
 	for i := 0; i < 4; i++ {
 		bx := startX + i*(boxW+spacing)
 		boxRect := image.Rect(bx, boxY, bx+boxW, boxY+boxH)
 		if !isNative1080p {
-			boxRect = image.Rect(
-				int(float64(boxRect.Min.X)*sx+0.5),
-				int(float64(boxRect.Min.Y)*sy+0.5),
-				int(float64(boxRect.Max.X)*sx+0.5),
-				int(float64(boxRect.Max.Y)*sy+0.5),
-			)
+			boxRect = scaleCanonicalRect(boxRect, vp, s)
 		}
 
 		if i < len(state.PINDigits) {
-			fillRoundedRect(dst, boxRect, 16, colorPillBlueBg)
-			strokeRoundedRect(dst, boxRect, 16, 2, colorPrimaryBlue)
+			fillRoundedRect(dst, boxRect, boxRadius, colorPillBlueBg)
+			strokeRoundedRect(dst, boxRect, boxRadius, boxStroke, colorPrimaryBlue)
 			ch := string(state.PINDigits[i])
-			cW := measureTextWidth(faceBold44, ch)
-			drawX := boxRect.Min.X + (boxRect.Dx()-int(float64(cW)*sx+0.5))/2
-			drawY := boxRect.Min.Y + int(21.0*sy+0.5)
-			drawText(dst, faceBold44, ch, drawX, drawY, colorPrimaryBlue)
+			cW := measureTextWidth(faces.bold44, ch)
+			drawX := boxRect.Min.X + (boxRect.Dx()-cW)/2
+			drawY := boxRect.Min.Y + int(21.0*s+0.5)
+			drawText(dst, faces.bold44, ch, drawX, drawY, colorPrimaryBlue)
 		} else if i == len(state.PINDigits) {
-			fillRoundedRect(dst, boxRect, 16, colorCardBg)
-			strokeRoundedRect(dst, boxRect, 16, 2, colorPrimaryBlue)
+			fillRoundedRect(dst, boxRect, boxRadius, colorCardBg)
+			strokeRoundedRect(dst, boxRect, boxRadius, boxStroke, colorPrimaryBlue)
 		} else {
-			fillRoundedRect(dst, boxRect, 16, colorCardBg)
-			strokeRoundedRect(dst, boxRect, 16, 2, colorBorderDark)
+			fillRoundedRect(dst, boxRect, boxRadius, colorCardBg)
+			strokeRoundedRect(dst, boxRect, boxRadius, boxStroke, colorBorderDark)
 		}
 	}
 
 	// Action / Status / Error below the 4 boxes
 	btnRect := image.Rect(1320, 884, 1850, 950)
 	if !isNative1080p {
-		btnRect = image.Rect(
-			int(float64(btnRect.Min.X)*sx+0.5),
-			int(float64(btnRect.Min.Y)*sy+0.5),
-			int(float64(btnRect.Max.X)*sx+0.5),
-			int(float64(btnRect.Max.Y)*sy+0.5),
-		)
+		btnRect = scaleCanonicalRect(btnRect, vp, s)
 	}
 
 	if strings.TrimSpace(state.PINError) != "" {
 		// Error State (matching Image 3): clean inline red message with (!) icon
 		errText := state.PINError
-		errW := measureTextWidth(faceBold20, errText)
-		iconW := 32
-		totalErrW := iconW + 10 + errW
-		startErrX := btnRect.Min.X + (btnRect.Dx()-int(float64(totalErrW)*sx+0.5))/2
-		errY := int(float64(btnRect.Min.Y)*sy+0.5) + int(22.0*sy+0.5)
+		errW := measureTextWidth(faces.bold20, errText)
+		iconW := int(32.0*s + 0.5)
+		iconGap := int(10.0*s + 0.5)
+		totalErrW := iconW + iconGap + errW
+		startErrX := btnRect.Min.X + (btnRect.Dx()-totalErrW)/2
+		errY := btnRect.Min.Y + int(22.0*s+0.5)
 
 		// Red circle with white exclamation icon
-		drawCircle(dst, startErrX+int(14.0*sx+0.5), int(float64(btnRect.Min.Y)*sy+0.5)+int(33.0*sy+0.5), int(12.0*sx+0.5), colorErrorRed)
-		drawText(dst, faceBold18, "!", startErrX+int(11.0*sx+0.5), int(float64(btnRect.Min.Y)*sy+0.5)+int(24.0*sy+0.5), colorTextWhite)
+		errCircleR := int(12.0*s + 0.5)
+		if errCircleR < 2 {
+			errCircleR = 2
+		}
+		drawCircle(dst, startErrX+int(14.0*s+0.5), btnRect.Min.Y+int(33.0*s+0.5), errCircleR, colorErrorRed)
+		drawText(dst, faces.bold18, "!", startErrX+int(11.0*s+0.5), btnRect.Min.Y+int(24.0*s+0.5), colorTextWhite)
 
 		// Red error text
-		drawText(dst, faceBold20, errText, startErrX+int(float64(iconW+10)*sx+0.5), errY, colorErrorRed)
+		drawText(dst, faces.bold20, errText, startErrX+iconW+iconGap, errY, colorErrorRed)
 	} else if state.PINLoading {
 		// Loading State: soft pill
 		drawPill(dst, btnRect, colorPillBlueBg, colorPillBlueBorder)
 		loadMsg := "Verifying PIN with cloud..."
-		lW := measureTextWidth(faceBold22, loadMsg)
-		lX := btnRect.Min.X + (btnRect.Dx()-int(float64(lW)*sx+0.5))/2
-		lY := int(float64(btnRect.Min.Y)*sy+0.5) + int(21.0*sy+0.5)
-		drawText(dst, faceBold22, loadMsg, lX, lY, colorPrimaryBlue)
+		lW := measureTextWidth(faces.bold22, loadMsg)
+		lX := btnRect.Min.X + (btnRect.Dx()-lW)/2
+		lY := btnRect.Min.Y + int(21.0*s+0.5)
+		drawText(dst, faces.bold22, loadMsg, lX, lY, colorPrimaryBlue)
 	} else {
 		// Default / Typing State: Vivid blue pill button without ">"
 		drawPill(dst, btnRect, colorPrimaryBlue, colorPrimaryBlue)
@@ -936,15 +1054,19 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 		if len(state.PINDigits) > 0 {
 			btnLabel = "Press Enter to Continue"
 		}
-		btnLabelW := measureTextWidth(faceBold24, btnLabel)
-		startX := btnRect.Min.X + (btnRect.Dx()-int(float64(btnLabelW)*sx+0.5))/2
-		btnY := int(float64(btnRect.Min.Y)*sy+0.5) + int(21.0*sy+0.5)
+		btnLabelW := measureTextWidth(faces.bold24, btnLabel)
+		labelX := btnRect.Min.X + (btnRect.Dx()-btnLabelW)/2
+		btnY := btnRect.Min.Y + int(21.0*s+0.5)
 
-		drawText(dst, faceBold24, btnLabel, startX, btnY, colorTextWhite)
+		drawText(dst, faces.bold24, btnLabel, labelX, btnY, colorTextWhite)
 	}
 
 	// Dynamic live clock refresh in top-right header
-	drawClockWidget(dst, int(float64(1880)*sx+0.5), int(float64(47)*sy+0.5), time.Now())
+	clockX, clockY := 1880, 47
+	if !isNative1080p {
+		clockX, clockY = scaleCanonicalPoint(1880, 47, vp, s)
+	}
+	drawClockWidgetScaled(dst, clockX, clockY, s, faces.reg20, nowFunc())
 
 	return nil
 }
@@ -1543,7 +1665,9 @@ func FramebufferSinkWithGeometry(fbPath string, geom FramebufferGeometry) Sink {
 			if scaledImg == nil || scaledImg.Bounds().Dx() != geom.Width || scaledImg.Bounds().Dy() != geom.Height {
 				scaledImg = image.NewRGBA(image.Rect(0, 0, geom.Width, geom.Height))
 			}
-			xdraw.BiLinear.Scale(scaledImg, scaledImg.Bounds(), img, canvasBounds, xdraw.Over, nil)
+			vp := computeFittedViewport(canvasW, canvasH, geom.Width, geom.Height)
+			fillLetterboxMargins(scaledImg, vp)
+			xdraw.BiLinear.Scale(scaledImg, vp, img, canvasBounds, xdraw.Over, nil)
 			targetImg = scaledImg
 		}
 
