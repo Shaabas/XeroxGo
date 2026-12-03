@@ -155,3 +155,88 @@ func TestSpoolerCanonical_RetainedCUPSPaperReportRecoveryBarrier(t *testing.T) {
 		t.Fatalf("cycle 3: expected HEALTHY/ready after 3-cycle recovery barrier, got %s (blocking=%+v)", h3.EvaluatedHealth, h3.BlockingReasons)
 	}
 }
+
+func TestSpoolerCanonical_HealthyProcessingWithRetainedCUPSPaperReportsDoesNotCancel(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "cups_paper_report_processing.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore failed: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 150); err != nil {
+		t.Fatalf("ResetPaperTray failed: %v", err)
+	}
+
+	var genuineDepletion atomic.Bool
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" {
+			return []byte("printer XeroxGoHP1020wEmu now printing. enabled"), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-demo",
+		StateStore:             st,
+		CUPSQueue:              "XeroxGoHP1020wEmu",
+		DownloadDir:            tmpDir,
+		IdleQRContent:          "https://xeroxgo.vercel.app",
+		HealthPollInterval:     time.Hour,
+		ConfiguredTrayCapacity: 150,
+		SNMPTarget:             "127.0.0.1",
+		SNMPPort:               1161,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		CUPSRunner:             runner,
+		SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
+			return &mockRecoverySNMPSession{}, nil
+		},
+		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			res := printer.ParseIPPPrinterStateWithSource(
+				[]byte("printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-empty-report,media-needed-report\n"),
+				printer.CapabilitySourceCUPSQueue,
+				queue,
+				"ipp://localhost:631/printers/"+queue,
+			)
+			res.EndpointReachable = true
+			res.QueueAccessible = true
+			res.ObservedAt = time.Now().UTC()
+			return res, nil
+		},
+		MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			raw := "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"
+			if genuineDepletion.Load() {
+				raw = "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n"
+			}
+			res := printer.ParseIPPPrinterStateWithSource(
+				[]byte(raw),
+				printer.CapabilitySourceNativeIPP,
+				queue,
+				"ipp://localhost:18631/ipp/print",
+			)
+			res.EndpointReachable = true
+			res.QueueAccessible = true
+			res.ObservedAt = time.Now().UTC()
+			return res, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	h := client.CheckPrinterHealth(ctx)
+	if isFault, reason, _ := isBlockingHardwareFault(h); isFault {
+		t.Fatalf("expected healthy processing with retained CUPS paper reports not to trigger isBlockingHardwareFault, got fault=%q (health=%s)", reason, h.EvaluatedHealth)
+	}
+	if h.EvaluatedHealth != contracts.EvaluatedHealthHealthy || h.State != "PRINTING" {
+		t.Fatalf("expected HEALTHY/PRINTING, got health=%s state=%s", h.EvaluatedHealth, h.State)
+	}
+
+	// Genuine paper depletion during processing must still trigger isBlockingHardwareFault
+	genuineDepletion.Store(true)
+	hFault := client.CheckPrinterHealth(ctx)
+	if isFault, _, _ := isBlockingHardwareFault(hFault); !isFault || hFault.EvaluatedHealth != contracts.EvaluatedHealthFault {
+		t.Fatalf("expected genuine depletion during processing to trigger blocking fault, got isFault=%v health=%s", isFault, hFault.EvaluatedHealth)
+	}
+}

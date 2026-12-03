@@ -1,6 +1,8 @@
 package printer
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -214,7 +216,7 @@ func ParseIPPPrinterStateWithSource(out []byte, source, queue, targetURI string)
 		return res
 	}
 
-	singleAttrs, rawAttrs, statusCode := parseIPPAttributes(out, false)
+	singleAttrs, _, statusCode := parseIPPAttributes(out, false)
 	res.StatusCode = statusCode
 
 	if v, ok := singleAttrs["printer-state"]; ok {
@@ -224,31 +226,69 @@ func ParseIPPPrinterStateWithSource(out []byte, source, queue, targetURI string)
 		res.AcceptingJobs = NormalizeAcceptingJobs(v)
 	}
 
-	reasonsAttr, hasReasonsAttr := rawAttrs["printer-state-reasons"]
-	var rawReasons []string
-	reasonsValid := hasReasonsAttr && len(reasonsAttr) > 0
-	hasExplicitNone := false
-	for _, p := range reasonsAttr {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
-			reasonsValid = false
-			continue
-		}
-		if strings.EqualFold(trimmed, "none") {
-			hasExplicitNone = true
-			continue
-		}
-		rawReasons = append(rawReasons, trimmed)
-	}
-	if hasExplicitNone && len(rawReasons) > 0 {
-		reasonsValid = false
-	}
-	res.StateReasonsPresent = hasReasonsAttr
-	res.StateReasonsValid = reasonsValid
+	present, valid, rawReasons := parseRawIPPReasonLines(out)
+	res.StateReasonsPresent = present
+	res.StateReasonsValid = valid
 	res.RawReasons = rawReasons
 	applyIPPStateReasons(&res, rawReasons)
 
 	return res
+}
+
+func isValidIPPReasonToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// parseRawIPPReasonLines inspects raw printer-state-reasons lines directly so empty
+// comma-separated elements, empty attribute values, and contradictory "none" tokens
+// are preserved as invalid rather than silently discarded.
+func parseRawIPPReasonLines(out []byte) (present bool, valid bool, nonNoneTokens []string) {
+	valid = true
+	hasExplicitNone := false
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		m := ippAttributeRegex.FindStringSubmatch(scanner.Text())
+		if len(m) < 3 || !strings.EqualFold(strings.TrimSpace(m[1]), "printer-state-reasons") {
+			continue
+		}
+		present = true
+		rawVal := strings.TrimSpace(m[2])
+		if rawVal == "" {
+			valid = false
+			continue
+		}
+		for _, part := range strings.Split(rawVal, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" || !isValidIPPReasonToken(trimmed) {
+				valid = false
+				if trimmed != "" {
+					nonNoneTokens = append(nonNoneTokens, trimmed)
+				}
+				continue
+			}
+			if strings.EqualFold(trimmed, "none") {
+				hasExplicitNone = true
+				continue
+			}
+			nonNoneTokens = append(nonNoneTokens, trimmed)
+		}
+	}
+	if !present {
+		return false, false, nil
+	}
+	if hasExplicitNone && len(nonNoneTokens) > 0 {
+		valid = false
+	}
+	return true, valid, nonNoneTokens
 }
 
 // applyIPPStateReasons classifies RFC 8011 printer-state-reasons by keyword semantics rather

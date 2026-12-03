@@ -563,7 +563,10 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		return false
 	}
 	cs := e.in.CUPSState
-	if cs.State != IPPPrinterStateIdle || cs.AcceptingJobs != AcceptingJobsAccepting {
+	if (cs.State != IPPPrinterStateIdle && cs.State != IPPPrinterStateProcessing) ||
+		cs.AcceptingJobs != AcceptingJobsAccepting ||
+		!cs.StateReasonsPresent ||
+		!cs.StateReasonsValid {
 		return false
 	}
 	hasPaperReport := false
@@ -585,7 +588,7 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		return false
 	}
 	if e.in.IPP.Source != CapabilitySourceNativeIPP ||
-		e.in.IPP.State != IPPPrinterStateIdle ||
+		(e.in.IPP.State != IPPPrinterStateIdle && e.in.IPP.State != IPPPrinterStateProcessing) ||
 		e.in.IPP.AcceptingJobs != AcceptingJobsAccepting ||
 		!e.in.IPP.StateReasonsPresent ||
 		!e.in.IPP.StateReasonsValid ||
@@ -600,7 +603,7 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		return false
 	}
 	if !e.snmpHealth.Online ||
-		e.snmpHealth.State != "IDLE" ||
+		(e.snmpHealth.State != "IDLE" && e.snmpHealth.State != "PRINTING") ||
 		e.in.SNMP.HasBlockingFault ||
 		len(e.in.SNMP.BlockingFaults) > 0 ||
 		len(e.snmpFaults) > 0 ||
@@ -632,7 +635,8 @@ func (e *evaluatorState) analyzeCUPS() {
 			}
 		}
 		joined := strings.Join(e.cupsOverriddenReasons, ", ")
-		msg := fmt.Sprintf("retained CUPS paper-depletion report (%s) contradicted by fresh independent native IPP (none) and SNMP (IDLE, tray=%d)", joined, e.snmpHealth.InputTrayLevel)
+		msg := fmt.Sprintf("retained CUPS paper-depletion report (%s, cups=%s) contradicted by fresh independent native IPP (state=%s, reasons=none) and SNMP (state=%s, tray=%d)",
+			joined, cs.State, e.in.IPP.State, e.snmpHealth.State, e.snmpHealth.InputTrayLevel)
 		e.cupsWarnings = append(e.cupsWarnings, msg)
 		e.contradictions = appendUnique(e.contradictions, msg)
 		e.addDiagnostic(CategoryContradiction, ContradictionHardwareFault, msg, SourceCUPS, strings.Join(e.cupsOverriddenReasons, ","), "NONBLOCKING")

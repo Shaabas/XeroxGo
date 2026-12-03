@@ -148,6 +148,115 @@ func TestCanonicalEvaluator_ExplicitVsMissingOrMalformedIPPReasons(t *testing.T)
 	if res := evalCanonical3Source(now, &cups, ippContradictory, snmp); res.EvaluatedHealth != contracts.EvaluatedHealthFault {
 		t.Fatalf("expected FAULT when native IPP reasons are malformed/contradictory, got %s", res.EvaluatedHealth)
 	}
+
+	// 5. Trailing/empty comma-separated element (which splitIPPValuesWithQuotes discards) -> must NOT qualify
+	for _, badRaw := range []string{
+		"printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = none,\n",
+		"printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = ,none\n",
+		"printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = bad reason\n",
+	} {
+		badIPP := buildNativeIPPFromRaw(now, badRaw)
+		if badIPP.StateReasonsValid {
+			t.Fatalf("expected StateReasonsValid=false for malformed native IPP reasons %q", badRaw)
+		}
+		if res := evalCanonical3Source(now, &cups, badIPP, snmp); res.EvaluatedHealth != contracts.EvaluatedHealthFault {
+			t.Fatalf("expected FAULT for malformed native IPP reasons %q, got %s", badRaw, res.EvaluatedHealth)
+		}
+	}
+
+	// 6. Malformed CUPS reasons (empty comma-separated element or contradictory none) -> must NOT qualify
+	for _, badCUPSRaw := range []string{
+		"printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-empty-report,,media-needed-report\n",
+		"printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = none,media-empty-report\n",
+	} {
+		badCUPS := buildCUPSStateFromRaw(now, badCUPSRaw)
+		if badCUPS.StateReasonsValid {
+			t.Fatalf("expected StateReasonsValid=false for malformed CUPS reasons %q", badCUPSRaw)
+		}
+		if res := evalCanonical3Source(now, &badCUPS, ippExplicit, snmp); res.EvaluatedHealth != contracts.EvaluatedHealthFault {
+			t.Fatalf("expected FAULT for malformed CUPS reasons %q, got %s", badCUPSRaw, res.EvaluatedHealth)
+		}
+	}
+}
+
+func TestCanonicalEvaluator_RetainedCUPSPaperReportProcessingTransitions(t *testing.T) {
+	now := time.Now().UTC()
+	mkSNMP := func(status int64) SNMPObservation {
+		probe := &SNMPProbeResult{
+			TargetHost: "127.0.0.1",
+			Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 2, Status: int(status), ErrorRaw: []byte{0x00}}},
+			Inputs:     []SNMPInputTray{{Index: "1.1", MaxCapacity: 150, CurrentLevel: 150, LevelKnown: true, CapacityKnown: true}},
+		}
+		return EvaluateSNMPProbe(probe, 150, now)
+	}
+
+	cases := []struct {
+		name           string
+		cupsState      string
+		ippState       string
+		snmpStatus     int64
+		wantEffState   string
+		wantDiagSubstr string
+	}{
+		{
+			name:           "trial1_and_2_post_submit_cups_processing_ipp_idle_snmp_idle",
+			cupsState:      "processing",
+			ippState:       "idle",
+			snmpStatus:     3,
+			wantEffState:   "PRINTING",
+			wantDiagSubstr: "cups=processing",
+		},
+		{
+			name:           "mixed_cups_processing_ipp_processing_snmp_idle",
+			cupsState:      "processing",
+			ippState:       "processing",
+			snmpStatus:     3,
+			wantEffState:   "PRINTING",
+			wantDiagSubstr: "state=processing",
+		},
+		{
+			name:           "mixed_cups_idle_ipp_processing_snmp_printing",
+			cupsState:      "idle",
+			ippState:       "processing",
+			snmpStatus:     4,
+			wantEffState:   "IDLE",
+			wantDiagSubstr: "state=PRINTING",
+		},
+		{
+			name:           "all_processing_printing",
+			cupsState:      "processing",
+			ippState:       "processing",
+			snmpStatus:     4,
+			wantEffState:   "PRINTING",
+			wantDiagSubstr: "state=PRINTING",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := buildCUPSStateFromRaw(now, "printer-state (enum) = "+tc.cupsState+"\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-empty-report,media-needed-report\n")
+			i := buildNativeIPPFromRaw(now, "printer-state (enum) = "+tc.ippState+"\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+			s := mkSNMP(tc.snmpStatus)
+
+			res := evalCanonical3Source(now, &c, i, s)
+			if res.EvaluatedHealth != contracts.EvaluatedHealthHealthy || !res.Online || len(res.BlockingReasons) > 0 {
+				t.Fatalf("%s: expected HEALTHY/online, got health=%s state=%s online=%v blocking=%+v", tc.name, res.EvaluatedHealth, res.EffectiveState, res.Online, res.BlockingReasons)
+			}
+			if res.EffectiveState != tc.wantEffState {
+				t.Fatalf("%s: expected EffectiveState=%s, got %s", tc.name, tc.wantEffState, res.EffectiveState)
+			}
+			found := false
+			for _, d := range res.DiagnosticDetails {
+				if d.Category == CategoryContradiction && d.Severity == "NONBLOCKING" && strings.Contains(d.Message, tc.wantDiagSubstr) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("%s: expected diagnostic containing %q, got %+v", tc.name, tc.wantDiagSubstr, res.DiagnosticDetails)
+			}
+		})
+	}
 }
 
 func TestCanonicalEvaluator_RetainedCUPSPaperReportNegativeCases(t *testing.T) {
@@ -273,34 +382,24 @@ func TestCanonicalEvaluator_RetainedCUPSPaperReportNegativeCases(t *testing.T) {
 			wantHealth: contracts.EvaluatedHealthFault,
 		},
 		{
-			name: "processing_cups_printer",
+			name: "genuine_depletion_during_processing_native_ipp",
 			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
 				c := buildCUPSStateFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-empty-report,media-needed-report\n")
-				i := buildNativeIPPFromRaw(now, baseIPP)
-				s := buildHealthySNMPObs(now, 150, true, true, PrinterErrorFlags{})
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				s := buildHealthySNMPObs(now, 0, true, true, PrinterErrorFlags{NoPaper: true})
 				return &c, i, s
 			},
 			wantHealth: contracts.EvaluatedHealthFault,
 		},
 		{
-			name: "processing_native_ipp",
+			name: "genuine_depletion_during_processing_snmp_nopaper",
 			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
-				c := buildCUPSStateFromRaw(now, baseCUPS)
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-empty-report,media-needed-report\n")
 				i := buildNativeIPPFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
-				s := buildHealthySNMPObs(now, 150, true, true, PrinterErrorFlags{})
-				return &c, i, s
-			},
-			wantHealth: contracts.EvaluatedHealthFault,
-		},
-		{
-			name: "processing_snmp_printer",
-			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
-				c := buildCUPSStateFromRaw(now, baseCUPS)
-				i := buildNativeIPPFromRaw(now, baseIPP)
 				probe := &SNMPProbeResult{
 					TargetHost: "127.0.0.1",
-					Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 2, Status: 4, ErrorRaw: []byte{0x00}}},
-					Inputs:     []SNMPInputTray{{Index: "1.1", MaxCapacity: 150, CurrentLevel: 150, LevelKnown: true, CapacityKnown: true}},
+					Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 2, Status: 4, ErrorRaw: []byte{0x40}, ErrorFlags: PrinterErrorFlags{NoPaper: true}}},
+					Inputs:     []SNMPInputTray{{Index: "1.1", MaxCapacity: 150, CurrentLevel: 0, LevelKnown: true, CapacityKnown: true}},
 				}
 				s := EvaluateSNMPProbe(probe, 150, now)
 				return &c, i, s
