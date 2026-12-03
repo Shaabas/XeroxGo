@@ -31,12 +31,16 @@ StandardError=journal
 # Seamless handover: dismiss Plymouth bootsplash so kiosk daemon can access fb0
 ExecStartPre=-/usr/bin/plymouth --quit
 
+Environment=XEROXGO_SNMP_PORT=161
 EnvironmentFile=-/etc/default/xeroxgo-kiosk
 
 ExecStart=/home/xg1/xeroxgo-kiosk \
   --cloud-url=${XEROXGO_CLOUD_WS_URL} \
   --kiosk-id=${XEROXGO_KIOSK_ID} \
   --cups-printer=${XEROXGO_CUPS_PRINTER} \
+  --native-ipp-uri=${XEROXGO_NATIVE_IPP_URI} \
+  --snmp-target=${XEROXGO_SNMP_TARGET} \
+  --snmp-port=${XEROXGO_SNMP_PORT} \
   --printer-model="${XEROXGO_PRINTER_MODEL}" \
   --state-db=/var/kiosk/state.db \
   --download-dir=/var/kiosk/jobs \
@@ -49,7 +53,7 @@ ExecStart=/home/xg1/xeroxgo-kiosk \
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=false
-ReadWritePaths=/var/kiosk /dev/fb0 /dev/tty1
+ReadWritePaths=/var/kiosk -/dev/fb0 -/dev/tty1
 DeviceAllow=/dev/fb0 rw
 DeviceAllow=/dev/tty1 rw
 

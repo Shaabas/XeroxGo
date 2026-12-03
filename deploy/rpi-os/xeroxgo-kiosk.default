@@ -7,8 +7,15 @@ XEROXGO_CLOUD_WS_URL=wss://xeroxgo-cloud.onrender.com/ws
 # Unique identifier for this physical kiosk unit
 XEROXGO_KIOSK_ID=kiosk-demo
 
-# CUPS printer queue name (e.g. HPTank)
-XEROXGO_CUPS_PRINTER=HPTank
+# CUPS printer queue name (e.g. HPTankTest for physical HP, XeroxGoHP1020wEmu for emulator)
+XEROXGO_CUPS_PRINTER=HPTankTest
+
+# Native IPP endpoint URI (auto-discovered if empty; explicit for emulator with -r off)
+XEROXGO_NATIVE_IPP_URI=ipp://10.42.0.210:631/ipp/print
+
+# SNMP monitoring endpoint
+XEROXGO_SNMP_TARGET=10.42.0.210
+XEROXGO_SNMP_PORT=161
 
 # Printer model name displayed on kiosk screen
 XEROXGO_PRINTER_MODEL="HP LaserJet Tank 1020w"
