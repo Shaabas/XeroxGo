@@ -1303,7 +1303,7 @@ func cmdSet(args []string) {
 	clearSupplies := fs.Bool("clear-supplies", false, "Omit all supply OIDs")
 	restoreSupplies := fs.Bool("restore-supplies", false, "Restore all supply OIDs")
 	coverIndex := fs.String("cover-index", "", "Re-index prtCover entries (e.g. 2.1)")
-	coverStatus := fs.Int("cover-status", -1, "Set cover status (3=coverOpen, 4=coverClosed)")
+	coverStatus := fs.Int("cover-status", -1, "Set cover status (3=coverOpen, 4=coverClosed, 5=interlockOpen)")
 	deviceStatus := fs.Int("device-status", -1, "Set hrDeviceStatus (1=unknown, 2=running, 3=warning, 4=testing, 5=down)")
 	uptime := fs.Int64("uptime", -1, "Set sysUpTime in 10ms ticks")
 	restart := fs.Bool("restart", false, "Simulate printer restart (resets sysUpTime to 0)")
@@ -1645,10 +1645,10 @@ func cmdSet(args []string) {
 				if err != nil || (prtVal != 3 && prtVal != 4 && prtVal != 5) {
 					return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while hrPrinterStatus=%v", prtEntry.Value)
 				}
-				if cIdx := s.firstIndexWithPrefix(oidPrtCoverStatusPrefix); cIdx != "" {
-					if covEntry := s.findEntry(oidPrtCoverStatusPrefix + cIdx); covEntry != nil && !covEntry.Omitted && covEntry.Type == TypeInteger {
-						if covVal, err := toInt32(covEntry.Value); err == nil && covVal == 3 {
-							return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while cover is open")
+				for _, entry := range s.Entries {
+					if strings.HasPrefix(entry.OID, oidPrtCoverStatusPrefix) && !entry.Omitted && entry.Type == TypeInteger {
+						if covVal, err := toInt32(entry.Value); err == nil && (covVal == 3 || covVal == 5) {
+							return fmt.Errorf("cannot set hrDeviceStatus=2 (running) on hp-1020w while cover or interlock is open (prtCoverStatus=%d)", covVal)
 						}
 					}
 				}

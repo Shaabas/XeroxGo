@@ -1397,6 +1397,22 @@ func TestHPDeviceStatusRecovery(t *testing.T) {
 	}
 	runSet(false, "-paper-level", "150", "-status", "idle", "-clear-all-errors", "-device-status", "2")
 
+	// 3b. Both coverOpen (3) and interlockOpen (5) must block hrDeviceStatus=2 recovery
+	runSet(false, "-device-status", "5", "-cover-status", "3")
+	runSet(true, "-device-status", "2")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("expected hrDeviceStatus=5 preserved while coverOpen (3), got %d", got)
+	}
+	runSet(false, "-cover-status", "5")
+	runSet(true, "-device-status", "2")
+	if got := readDevStatus(); got != 5 {
+		t.Fatalf("expected hrDeviceStatus=5 preserved while interlockOpen (5), got %d", got)
+	}
+	runSet(false, "-cover-status", "4", "-device-status", "2")
+	if got := readDevStatus(); got != 2 {
+		t.Fatalf("expected hrDeviceStatus=2 after closing cover/interlock, got %d", got)
+	}
+
 	// 4. Independent device-down injection persists across ordinary mutations
 	runSet(false, "-device-status", "5")
 	if got := readDevStatus(); got != 5 {
