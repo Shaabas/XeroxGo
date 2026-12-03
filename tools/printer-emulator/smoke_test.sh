@@ -75,24 +75,24 @@ cleanup() {
         fi
     fi
 
-    # Kill test-owned emulator process if running (verify process identity, preserve metadata on failure)
+    # Stop any test-owned emulator process via canonical emulator.sh stop (preserve metadata on failure)
     local cleanup_failed=false
-    local pf
-    for pf in "$TEST_PID_FILE" "${TEST_RUNTIME_DIR}/collision.pid" "${TEST_RUNTIME_DIR}/occupied.pid" "${TEST_RUNTIME_DIR}/unowned.pid"; do
+    local entry pf pport
+    for entry in \
+        "${TEST_PID_FILE}:${TEST_PORT}" \
+        "${TEST_RUNTIME_DIR}/collision.pid:${TEST_PORT}" \
+        "${TEST_RUNTIME_DIR}/occupied.pid:8649" \
+        "${TEST_RUNTIME_DIR}/unowned.pid:8645"
+    do
+        pf="${entry%%:*}"
+        pport="${entry##*:}"
         if [[ -f "$pf" ]]; then
-            local pid comm
+            local pid
             pid=$(cat "$pf" 2>/dev/null || true)
             if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-                comm=$(ps -p "$pid" -o comm= 2>/dev/null | tr -d ' ' || true)
-                if [[ "$comm" == "ippeveprinter" ]]; then
-                    kill "$pid" 2>/dev/null || true
-                    sleep 0.2
-                    if kill -0 "$pid" 2>/dev/null; then
-                        kill -9 "$pid" 2>/dev/null || true
-                        sleep 0.1
-                    fi
-                fi
-                if kill -0 "$pid" 2>/dev/null; then
+                if ! EMU_PID_FILE="$pf" "${SCRIPT_DIR}/emulator.sh" stop -p "$pport" -n "$TEST_QUEUE" >/dev/null 2>&1; then
+                    cleanup_failed=true
+                elif kill -0 "$pid" 2>/dev/null; then
                     cleanup_failed=true
                 else
                     rm -f "$pf" "${pf}.profile"
@@ -106,6 +106,8 @@ cleanup() {
     # Remove temporary runtime directory only if no test-owned processes remain
     if [[ "$cleanup_failed" == "false" ]]; then
         rm -rf "$TEST_RUNTIME_DIR" "$TEST_SPOOL" "$TEST_PID_FILE" "${TEST_PID_FILE}.profile" "$TEST_LOG_FILE"
+    elif [[ $exit_code -eq 0 ]]; then
+        exit_code=1
     fi
 
     exit "$exit_code"
