@@ -106,9 +106,10 @@ var (
 )
 
 var (
-	renderMu         sync.Mutex
-	nowFunc          = time.Now
-	cachedFullCanvas *image.RGBA
+	renderMu            sync.Mutex
+	nowFunc             = time.Now
+	cachedFullCanvas    *image.RGBA
+	cachedSlideSnapshot []*image.RGBA
 )
 
 // Validate checks that the ScreenState has valid mode and range values.
@@ -500,6 +501,40 @@ func scaleAdSlides(imgs []*image.RGBA, cardW, cardH int) []*image.RGBA {
 	return scaled
 }
 
+func snapshotAdSlides(cardW, cardH int, isNative1080p bool) []*image.RGBA {
+	adSlidesMu.RLock()
+	numSlides := len(adSlideImgs)
+	if numSlides == 0 {
+		adSlidesMu.RUnlock()
+		return nil
+	}
+	if isNative1080p {
+		cachedSlideSnapshot = append(cachedSlideSnapshot[:0], adSlideImgs...)
+		adSlidesMu.RUnlock()
+		return cachedSlideSnapshot
+	}
+	if len(scaledAdSlideImgs) == numSlides && scaledAdSlideImgs[0] != nil &&
+		scaledAdSlideImgs[0].Bounds().Dx() == cardW && scaledAdSlideImgs[0].Bounds().Dy() == cardH {
+		cachedSlideSnapshot = append(cachedSlideSnapshot[:0], scaledAdSlideImgs...)
+		adSlidesMu.RUnlock()
+		return cachedSlideSnapshot
+	}
+	adSlidesMu.RUnlock()
+
+	adSlidesMu.Lock()
+	defer adSlidesMu.Unlock()
+	numSlides = len(adSlideImgs)
+	if numSlides == 0 {
+		return nil
+	}
+	if len(scaledAdSlideImgs) != numSlides || scaledAdSlideImgs[0] == nil ||
+		scaledAdSlideImgs[0].Bounds().Dx() != cardW || scaledAdSlideImgs[0].Bounds().Dy() != cardH {
+		scaledAdSlideImgs = scaleAdSlides(adSlideImgs, cardW, cardH)
+	}
+	cachedSlideSnapshot = append(cachedSlideSnapshot[:0], scaledAdSlideImgs...)
+	return cachedSlideSnapshot
+}
+
 func computeScaledAdCardRect(targetW, targetH int) (image.Rectangle, image.Rectangle, float64) {
 	vp := ComputeContentViewport(targetW, targetH)
 	s := computeViewportScale(vp)
@@ -785,14 +820,6 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 		return err
 	}
 
-	adSlidesMu.RLock()
-	defer adSlidesMu.RUnlock()
-
-	numSlides := len(adSlideImgs)
-	if numSlides == 0 {
-		return nil
-	}
-
 	targetW, targetH := dst.Bounds().Dx(), dst.Bounds().Dy()
 	isNative1080p := (targetW == ScreenWidth && targetH == ScreenHeight)
 
@@ -811,7 +838,6 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 		adCard = image.Rect(40, 110, 1260, 1040)
 		cardW = adCard.Dx()
 		cardH = adCard.Dy()
-		srcSlides = adSlideImgs
 		s = 1.0
 		faces = getScaledFonts(1.0)
 	} else {
@@ -840,22 +866,12 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 			}
 		}
 		idleBaseMu.Unlock()
+	}
 
-		// Ensure scaledAdSlideImgs matches the current viewport's card dimensions.
-		if len(scaledAdSlideImgs) != numSlides || scaledAdSlideImgs[0] == nil || scaledAdSlideImgs[0].Bounds().Dx() != cardW || scaledAdSlideImgs[0].Bounds().Dy() != cardH {
-			adSlidesMu.RUnlock()
-			adSlidesMu.Lock()
-			if len(adSlideImgs) > 0 && (len(scaledAdSlideImgs) != len(adSlideImgs) || scaledAdSlideImgs[0] == nil || scaledAdSlideImgs[0].Bounds().Dx() != cardW || scaledAdSlideImgs[0].Bounds().Dy() != cardH) {
-				scaledAdSlideImgs = scaleAdSlides(adSlideImgs, cardW, cardH)
-			}
-			adSlidesMu.Unlock()
-			adSlidesMu.RLock()
-			numSlides = len(adSlideImgs)
-			if numSlides == 0 {
-				return nil
-			}
-		}
-		srcSlides = scaledAdSlideImgs
+	srcSlides = snapshotAdSlides(cardW, cardH, isNative1080p)
+	numSlides := len(srcSlides)
+	if numSlides == 0 {
+		return nil
 	}
 
 	toIdx := (state.AdSlideIndex%numSlides + numSlides) % numSlides

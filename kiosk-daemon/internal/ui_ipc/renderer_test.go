@@ -2,11 +2,15 @@ package ui_ipc
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -1149,8 +1153,8 @@ func TestDisplayRendering_CacheInvalidationAndPreviewFBEq(t *testing.T) {
 	if len(fbBytes) != 1366*768*4 {
 		t.Fatalf("fb byte len=%d, want %d", len(fbBytes), 1366*768*4)
 	}
-	for y := 0; y < 768; y += 32 {
-		for x := 0; x < 1366; x += 32 {
+	for y := 0; y < 768; y++ {
+		for x := 0; x < 1366; x++ {
 			pr, pg, pb, pa := decodedPNG.At(x, y).RGBA()
 			off := y*1366*4 + x*4
 			fbB, fbG, fbR, fbA := fbBytes[off+0], fbBytes[off+1], fbBytes[off+2], fbBytes[off+3]
@@ -1158,6 +1162,222 @@ func TestDisplayRendering_CacheInvalidationAndPreviewFBEq(t *testing.T) {
 				t.Fatalf("preview vs fb pixel mismatch at (%d,%d): png=(%d,%d,%d,%d) fb=(%d,%d,%d,%d)",
 					x, y, uint8(pr>>8), uint8(pg>>8), uint8(pb>>8), uint8(pa>>8), fbR, fbG, fbB, fbA)
 			}
+		}
+	}
+
+	// Verify 16bpp RGB565 framebuffer parity at 1280x720 across all pixels within RGB565+Bayer quantization bounds.
+	ConfigureTarget(FramebufferGeometry{Width: 1280, Height: 720, BitsPerPixel: 16, Stride: 1280 * 2})
+	rendered720, err := Render(state)
+	if err != nil {
+		t.Fatalf("Render 1280x720: %v", err)
+	}
+	png720Path := filepath.Join(tmpDir, "preview720.png")
+	fb720Path := filepath.Join(tmpDir, "fb720_16bpp.raw")
+	if err := os.WriteFile(fb720Path, []byte{}, 0644); err != nil {
+		t.Fatalf("create fb720Path: %v", err)
+	}
+	if err := FilePreviewSink(png720Path)(rendered720); err != nil {
+		t.Fatalf("FilePreviewSink 720: %v", err)
+	}
+	fb720Geom := FramebufferGeometry{Width: 1280, Height: 720, BitsPerPixel: 16, Stride: 1280 * 2}
+	if err := FramebufferSinkWithGeometry(fb720Path, fb720Geom)(rendered720); err != nil {
+		t.Fatalf("FramebufferSinkWithGeometry 720: %v", err)
+	}
+	png720File, err := os.Open(png720Path)
+	if err != nil {
+		t.Fatalf("open preview720 png: %v", err)
+	}
+	defer png720File.Close()
+	decoded720PNG, _, err := image.Decode(png720File)
+	if err != nil {
+		t.Fatalf("decode preview720 png: %v", err)
+	}
+	fb720Bytes, err := os.ReadFile(fb720Path)
+	if err != nil {
+		t.Fatalf("read fb720Bytes: %v", err)
+	}
+	if len(fb720Bytes) != 1280*720*2 {
+		t.Fatalf("fb720 byte len=%d, want %d", len(fb720Bytes), 1280*720*2)
+	}
+	absDiff := func(a, b int) int {
+		if a < b {
+			return b - a
+		}
+		return a - b
+	}
+	for y := 0; y < 720; y++ {
+		for x := 0; x < 1280; x++ {
+			pr, pg, pb, _ := decoded720PNG.At(x, y).RGBA()
+			off := y*1280*2 + x*2
+			px565 := uint16(fb720Bytes[off]) | (uint16(fb720Bytes[off+1]) << 8)
+			fbR := int(((px565 >> 11) & 0x1F) * 255 / 31)
+			fbG := int(((px565 >> 5) & 0x3F) * 255 / 63)
+			fbB := int((px565 & 0x1F) * 255 / 31)
+			if absDiff(int(pr>>8), fbR) > 12 || absDiff(int(pg>>8), fbG) > 6 || absDiff(int(pb>>8), fbB) > 12 {
+				t.Fatalf("720p RGB565 mismatch at (%d,%d): png=(%d,%d,%d) fb565=(%d,%d,%d)",
+					x, y, pr>>8, pg>>8, pb>>8, fbR, fbG, fbB)
+			}
+		}
+	}
+}
+
+func TestDisplayRendering_1080pBaselinePixelEquivalence(t *testing.T) {
+	origNow := nowFunc
+	fixedTime := time.Date(2026, 12, 3, 21, 15, 0, 0, time.UTC)
+	nowFunc = func() time.Time { return fixedTime }
+	ConfigureAds(nil)
+	ConfigureTarget(FramebufferGeometry{Width: 1920, Height: 1080, BitsPerPixel: 32, Stride: 1920 * 4})
+	defer func() {
+		nowFunc = origNow
+		ConfigureAds(nil)
+		ConfigureTarget(FramebufferGeometry{Width: ScreenWidth, Height: ScreenHeight, BitsPerPixel: 32, Stride: ScreenWidth * 4})
+	}()
+
+	expected := []struct {
+		name  string
+		hash  string
+		state ScreenState
+	}{
+		{"idle", "5aa5ad3f10c9311e6507f1376bdbb2cb4ae45c97ca20a1c1ff06322270d2ad30", ScreenState{Mode: ModeIdle, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", AdSlideIndex: 0, TransitionFrom: -1}},
+		{"pin_digits", "a9564c2c6fbe9ba7e0dda75cb72ef9efc3f07c5ecabe5d13faae5edef9d130c1", ScreenState{Mode: ModePINEntry, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", AdSlideIndex: 0, TransitionFrom: -1, PINDigits: "4829"}},
+		{"pin_error", "8ba43eb7e2f1ebffa788685ad1ccfc29feee8f823000b4d03f479b5f4e0935a7", ScreenState{Mode: ModePINEntry, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", AdSlideIndex: 0, TransitionFrom: -1, PINDigits: "482", PINError: "Invalid PIN code. Please try again."}},
+		{"pin_loading", "5f025fca6bef39e7788de2e69da69b3f7059103ff0aa5deaf4826f16623e98da", ScreenState{Mode: ModePINEntry, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", AdSlideIndex: 0, TransitionFrom: -1, PINDigits: "4829", PINLoading: true}},
+		{"ad_transition", "704f3851a0d1926c4d0fc5beb854356bb68be53a842731dd2c21b3a75d02fc85", ScreenState{Mode: ModeIdle, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", AdSlideIndex: 1, TransitionFrom: 0, TransitionProg: 0.5}},
+		{"checkout_with_qr", "fb95f5e06de1f264f8e01aeffdd562e5fc06c328e4cf3f28eea7d9b8b100016a", ScreenState{Mode: ModePaymentPending, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", OrderSummary: &OrderSummary{OrderID: "ord-ui01-det", TotalPricePaise: 1500, TotalPages: 4, TotalSheets: 4, Copies: 1, Duplex: "simplex", ColorMode: "mono"}, TimeoutSeconds: 45}},
+		{"printing", "5c5586dd0fda2b473b25688bdcb02021520b3c2235d0455bd2e7ed948171685a", ScreenState{Mode: ModePrinting, CurrentPage: 2, TotalPages: 4, Message: "Printing your document..."}},
+		{"completion", "4bcd968e85851fa615d336dc37c3294deb0388876f5932dc171ed7db209329db", ScreenState{Mode: ModeCompleted, Message: "Printing Complete!", Detail: "Please collect your pages."}},
+		{"unavailable", "87bc2b2b06baae410c294dec1d5479c1f12cb58f7d2dfece482301efdd880767", ScreenState{Mode: ModeError, Message: "Printer Unavailable", Detail: "Paper tray is empty."}},
+	}
+
+	buf := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	for _, tc := range expected {
+		if err := RenderTo(buf, tc.state); err != nil {
+			t.Fatalf("RenderTo(%s): %v", tc.name, err)
+		}
+		sum := sha256.Sum256(buf.Pix)
+		got := hex.EncodeToString(sum[:])
+		if got != tc.hash {
+			t.Fatalf("1080p baseline hash mismatch for %s: got %s, want %s", tc.name, got, tc.hash)
+		}
+	}
+}
+
+func TestConcurrentRenderConfigureAdsAndTarget(t *testing.T) {
+	defer func() {
+		ConfigureAds(nil)
+		ConfigureTarget(FramebufferGeometry{Width: ScreenWidth, Height: ScreenHeight, BitsPerPixel: 32, Stride: ScreenWidth * 4})
+	}()
+
+	resolutions := [][2]int{
+		{1920, 1080},
+		{1366, 768},
+		{1280, 720},
+		{1024, 768},
+		{2560, 1440},
+	}
+
+	adSets := [][]contracts.AdItem{
+		nil,
+		defaultAdItems[:1],
+		defaultAdItems[:2],
+		defaultAdItems,
+	}
+
+	states := []ScreenState{
+		{Mode: ModeIdle, QRContent: "https://xeroxgo.vercel.app/kiosk/conc", AdSlideIndex: 0, TransitionFrom: -1},
+		{Mode: ModeIdle, QRContent: "https://xeroxgo.vercel.app/kiosk/conc", AdSlideIndex: 2, TransitionFrom: 0, TransitionProg: 0.45},
+		{Mode: ModePINEntry, QRContent: "https://xeroxgo.vercel.app/kiosk/conc", PINDigits: "1234", PINError: "Invalid PIN"},
+		{Mode: ModePINEntry, QRContent: "https://xeroxgo.vercel.app/kiosk/conc", PINDigits: "12", PINLoading: true},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				res := resolutions[(i+worker)%len(resolutions)]
+				st := states[(i+worker)%len(states)]
+				buf := image.NewRGBA(image.Rect(0, 0, res[0], res[1]))
+				if err := RenderTo(buf, st); err != nil {
+					errCh <- err
+					return
+				}
+				if buf.RGBAAt(res[0]/2, res[1]/2).A != 255 {
+					errCh <- os.ErrInvalid
+					return
+				}
+			}
+		}(r)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			ConfigureAds(adSets[i%len(adSets)])
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			res := resolutions[i%len(resolutions)]
+			ConfigureTarget(FramebufferGeometry{Width: res[0], Height: res[1], BitsPerPixel: 32, Stride: res[0] * 4})
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent render/configure error: %v", err)
+	}
+}
+
+func TestDisplayRendering_QRReadabilityAllResolutions(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed; skipping cv2 QR decode test")
+	}
+	if err := exec.Command("python3", "-c", "import cv2").Run(); err != nil {
+		t.Skip("python3 cv2 not installed; skipping cv2 QR decode test")
+	}
+
+	defer ConfigureTarget(FramebufferGeometry{Width: ScreenWidth, Height: ScreenHeight, BitsPerPixel: 32, Stride: ScreenWidth * 4})
+
+	wantQR := "https://xeroxgo.vercel.app/kiosk/qr-readability"
+	resolutions := [][2]int{
+		{1920, 1080},
+		{1366, 768},
+		{1280, 720},
+		{1024, 768},
+		{2560, 1440},
+	}
+
+	tmpDir := t.TempDir()
+	for _, res := range resolutions {
+		ConfigureTarget(FramebufferGeometry{Width: res[0], Height: res[1], BitsPerPixel: 32, Stride: res[0] * 4})
+		img, err := Render(ScreenState{
+			Mode:           ModeIdle,
+			QRContent:      wantQR,
+			AdSlideIndex:   0,
+			TransitionFrom: -1,
+		})
+		if err != nil {
+			t.Fatalf("Render(%dx%d): %v", res[0], res[1], err)
+		}
+		pngPath := filepath.Join(tmpDir, "qr_"+filepath.Base(t.Name())+".png")
+		if err := FilePreviewSink(pngPath)(img); err != nil {
+			t.Fatalf("FilePreviewSink(%dx%d): %v", res[0], res[1], err)
+		}
+		out, err := exec.Command("python3", "-c", "import cv2,sys; d=cv2.QRCodeDetector(); v,_,_=d.detectAndDecode(cv2.imread(sys.argv[1])); print(v,end='')", pngPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("cv2 QR decode failed at %dx%d: %v (%s)", res[0], res[1], err, string(out))
+		}
+		if string(out) != wantQR {
+			t.Fatalf("QR decoded mismatch at %dx%d: got %q, want %q", res[0], res[1], string(out), wantQR)
 		}
 	}
 }
