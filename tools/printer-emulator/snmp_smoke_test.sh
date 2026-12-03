@@ -505,6 +505,28 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# Test 17: HP 1020w paper-alert lifecycle (prtAlertTable 1.10)
+# -----------------------------------------------------------------------------
+TOTAL_TESTS=$((TOTAL_TESTS + 1))
+echo "--- Test 17: HP 1020w paper-alert lifecycle ---"
+HP_DIR="$(dirname "$TEST_STATE_FILE")"
+HP_STATE_FILE="${HP_DIR}/hp_snmp_state.json"
+HP_PID_FILE="${HP_DIR}/hp_snmp.pid"
+HP_LOG_FILE="${HP_DIR}/hp_snmp.log"
+rm -f "$HP_STATE_FILE" "$HP_PID_FILE" "$HP_LOG_FILE"
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" start-snmp >/dev/null
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -paper-level 150 -status idle -clear-all-errors >/dev/null
+hp_cleared_walk=$(snmpwalk -On -v2c -c public -r 1 -t 2 "127.0.0.1:${TEST_SNMP_PORT}" 1.3.6.1.2.1.43.18.1.1 2>&1 || true)
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -status other -set-error no_paper >/dev/null
+hp_active_get=$(snmpget -On -Oqv -v2c -c public -r 1 -t 2 "127.0.0.1:${TEST_SNMP_PORT}" 1.3.6.1.2.1.43.18.1.1.7.1.10 1.3.6.1.2.1.43.18.1.1.8.1.10 2>&1 || true)
+"$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" cleanup-snmp >/dev/null || true
+if ! echo "$hp_cleared_walk" | grep -q "43\.18\.1\.1\.8\.1\.10" && echo "$hp_active_get" | grep -q "801" && echo "$hp_active_get" | grep -q "TRAY EMPTY"; then
+    pass "Test 17: HP 1020w paper-alert lifecycle"
+else
+    fail "Test 17: HP 1020w paper-alert lifecycle" "cleared='$hp_cleared_walk' active='$hp_active_get'"
+fi
+
+# -----------------------------------------------------------------------------
 # Final Summary
 # -----------------------------------------------------------------------------
 echo "============================================================"

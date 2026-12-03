@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1038,4 +1040,184 @@ func TestCommitHPImpression_AtomicProgressionAndFailClosed(t *testing.T) {
 	if _, err := genStore.CommitHPImpression(ProfileHP1020W); err == nil {
 		t.Fatalf("expected generic profile to fail CommitHPImpression")
 	}
+}
+
+func readReloadedState(t *testing.T, store *StateStore) RuntimeState {
+	t.Helper()
+	store.ReloadIfChanged()
+	return store.GetState()
+}
+
+func assertHPPaperAlertPresent(t *testing.T, st RuntimeState, wantPresent bool) {
+	t.Helper()
+	found := 0
+	for _, want := range hpPaperEmptyAlertEntries {
+		e := st.findEntry(want.OID)
+		if e != nil {
+			found++
+			if wantPresent {
+				if e.Type != want.Type || fmt.Sprintf("%v", e.Value) != fmt.Sprintf("%v", want.Value) {
+					t.Fatalf("alert OID %s mismatch: got (%s, %v), want (%s, %v)", want.OID, e.Type, e.Value, want.Type, want.Value)
+				}
+			}
+		}
+	}
+	if wantPresent && found != len(hpPaperEmptyAlertEntries) {
+		t.Fatalf("expected all %d HP paper-empty alert OIDs present, found %d", len(hpPaperEmptyAlertEntries), found)
+	}
+	if !wantPresent && found != 0 {
+		t.Fatalf("expected 0 HP paper-empty alert OIDs present, found %d", found)
+	}
+}
+
+func TestHPPaperAlertLifecycle(t *testing.T) {
+	tempDir := t.TempDir()
+	hpState := filepath.Join(tempDir, "hp_alert.json")
+	store, err := NewStateStore(hpState, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("NewStateStore failed: %v", err)
+	}
+
+	// 1. Original HP profile fidelity: initial captured state has 0x40 + alert 1.10
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), true)
+
+	// Add an unrelated alert row 1.11 and an unrelated omitted OID to verify preservation
+	if err := store.UpdateExistingStateForProfile(ProfileHP1020W, func(st *RuntimeState) error {
+		if err := st.upsertEntry(OIDEntry{OID: "1.3.6.1.2.1.43.18.1.1.7.1.11", Type: TypeInteger, Value: 999}); err != nil {
+			return err
+		}
+		if err := st.upsertEntry(OIDEntry{OID: "1.3.6.1.2.1.43.18.1.1.8.1.11", Type: TypeOctetString, Value: "UNRELATED ALERT"}); err != nil {
+			return err
+		}
+		return st.upsertEntry(OIDEntry{OID: "1.3.6.1.4.1.99999.2.0", Type: TypeInteger, Value: 42, Omitted: true})
+	}); err != nil {
+		t.Fatalf("seed unrelated alert failed: %v", err)
+	}
+
+	// 2. Loading 150 sheets alone must NOT conceal active no_paper fault
+	cmdSet([]string{"-state", hpState, "-paper-level", "150"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), true)
+
+	// 3. Clearing errors after loading 150 sheets removes complete 1.10 row, preserves unrelated alert & omitted OID
+	cmdSet([]string{"-state", hpState, "-status", "idle", "-clear-all-errors"})
+	stCleared := readReloadedState(t, store)
+	assertHPPaperAlertPresent(t, stCleared, false)
+	if e := stCleared.findEntry("1.3.6.1.2.1.43.18.1.1.7.1.11"); e == nil {
+		t.Fatalf("expected unrelated alert 1.11 preserved")
+	}
+	if e := stCleared.findEntry("1.3.6.1.4.1.99999.2.0"); e == nil || !e.Omitted {
+		t.Fatalf("expected unrelated omitted OID preserved")
+	}
+
+	// Repeated clearance is idempotent
+	cmdSet([]string{"-state", hpState, "-status", "idle", "-clear-all-errors"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), false)
+
+	// 4. SNMP GET / WALK visibility when cleared vs active
+	srv, err := NewServer("127.0.0.1", 0, "public", store, filepath.Join(tempDir, "hp_alert.pid"))
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start failed: %v", err)
+	}
+	defer srv.Stop()
+	client := &gosnmp.GoSNMP{
+		Target:    "127.0.0.1",
+		Port:      uint16(srv.Port()),
+		Community: "public",
+		Version:   gosnmp.Version2c,
+		Timeout:   2 * time.Second,
+		Retries:   1,
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatalf("SNMP Connect failed: %v", err)
+	}
+	defer client.Conn.Close()
+
+	// Walk prtAlertTable while cleared: 1.10 must be absent, 1.11 present
+	walkedCleared := map[string]bool{}
+	if err := client.Walk(oidSubtreePrtAlert, func(pdu gosnmp.SnmpPDU) error {
+		walkedCleared[normalizeOID(pdu.Name)] = true
+		return nil
+	}); err != nil {
+		t.Fatalf("SNMP Walk cleared failed: %v", err)
+	}
+	if walkedCleared["1.3.6.1.2.1.43.18.1.1.8.1.10"] || !walkedCleared["1.3.6.1.2.1.43.18.1.1.8.1.11"] {
+		t.Fatalf("unexpected cleared walk state: %+v", walkedCleared)
+	}
+	getCleared, err := client.Get([]string{"1.3.6.1.2.1.43.18.1.1.7.1.10", "1.3.6.1.2.1.43.18.1.1.8.1.10"})
+	if err != nil || getCleared.Variables[0].Type != gosnmp.NoSuchInstance || getCleared.Variables[1].Type != gosnmp.NoSuchInstance {
+		t.Fatalf("expected NoSuchInstance for cleared 1.10 GET, got err=%v vars=%+v", err, getCleared)
+	}
+
+	// 5. Explicit paper-empty injection with positive inventory (150) + unrelated door_open flag
+	cmdSet([]string{"-state", hpState, "-status", "other", "-set-error", "no_paper,door_open"})
+	cmdSet([]string{"-state", hpState, "-status", "other", "-set-error", "no_paper,door_open"}) // idempotent repeat
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), true)
+
+	// Walk prtAlertTable while active: 1.10 must be visible
+	walkedActive := map[string]bool{}
+	if err := client.Walk(oidSubtreePrtAlert, func(pdu gosnmp.SnmpPDU) error {
+		walkedActive[normalizeOID(pdu.Name)] = true
+		return nil
+	}); err != nil {
+		t.Fatalf("SNMP Walk active failed: %v", err)
+	}
+	if !walkedActive["1.3.6.1.2.1.43.18.1.1.7.1.10"] || !walkedActive["1.3.6.1.2.1.43.18.1.1.8.1.10"] {
+		t.Fatalf("expected 1.10 visible in active walk: %+v", walkedActive)
+	}
+
+	// Clearing only no_paper preserves unrelated door_open flag and removes 1.10
+	cmdSet([]string{"-state", hpState, "-clear-error", "no_paper"})
+	stDoorOnly := readReloadedState(t, store)
+	assertHPPaperAlertPresent(t, stDoorOnly, false)
+	if b0, _, _ := stDoorOnly.errorBytes(); b0&FlagDoorOpen == 0 {
+		t.Fatalf("expected unrelated door_open flag preserved, got b0=0x%02x", b0)
+	}
+	cmdSet([]string{"-state", hpState, "-status", "idle", "-clear-all-errors"})
+
+	// 6. Final-sheet consumption (1 -> 0) atomically establishes 1.10
+	cmdSet([]string{"-state", hpState, "-paper-level", "1"})
+	resLast, err := store.CommitHPImpression(ProfileHP1020W)
+	if err != nil || resLast.PaperLevel != 0 {
+		t.Fatalf("expected final sheet commit 1->0, got res=%+v err=%v", resLast, err)
+	}
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), true)
+
+	// Zero inventory with -clear-all-errors must NOT remove 1.10
+	cmdSet([]string{"-state", hpState, "-clear-all-errors"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), true)
+
+	// Attempted impression with zero inventory retains 1.10 and returns errPaperEmpty
+	if _, err := store.CommitHPImpression(ProfileHP1020W); !errors.Is(err, errPaperEmpty) {
+		t.Fatalf("expected errPaperEmpty on 0 sheets, got %v", err)
+	}
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), true)
+
+	// 7. Refill and recovery removes 1.10 and persists across StateStore restart
+	cmdSet([]string{"-state", hpState, "-paper-level", "150"})
+	cmdSet([]string{"-state", hpState, "-status", "idle", "-clear-all-errors"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, store), false)
+
+	restartedStore, err := NewStateStore(hpState, ProfileHP1020W)
+	if err != nil {
+		t.Fatalf("restart NewStateStore failed: %v", err)
+	}
+	assertHPPaperAlertPresent(t, restartedStore.GetState(), false)
+
+	// 8. Profile reset restores original captured state including 1.10
+	if _, err := restartedStore.Reset(ProfileHP1020W); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+	assertHPPaperAlertPresent(t, restartedStore.GetState(), true)
+
+	// 9. Generic profile isolation: no_paper / paper-level 0 never creates HP alert 1.10
+	genFile := filepath.Join(tempDir, "gen_alert.json")
+	genStore, err := NewStateStore(genFile, ProfileGeneric)
+	if err != nil {
+		t.Fatalf("NewStateStore generic failed: %v", err)
+	}
+	cmdSet([]string{"-state", genFile, "-status", "other", "-set-error", "no_paper"})
+	assertHPPaperAlertPresent(t, readReloadedState(t, genStore), false)
 }

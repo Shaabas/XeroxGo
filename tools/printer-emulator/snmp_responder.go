@@ -141,6 +141,57 @@ func (s *RuntimeState) upsertEntry(entry OIDEntry) error {
 	return nil
 }
 
+var hpPaperEmptyAlertEntries = []OIDEntry{
+	{OID: "1.3.6.1.2.1.43.18.1.1.2.1.10", Type: TypeInteger, Value: 3},
+	{OID: "1.3.6.1.2.1.43.18.1.1.3.1.10", Type: TypeInteger, Value: 3},
+	{OID: "1.3.6.1.2.1.43.18.1.1.4.1.10", Type: TypeInteger, Value: 8},
+	{OID: "1.3.6.1.2.1.43.18.1.1.5.1.10", Type: TypeInteger, Value: 3},
+	{OID: "1.3.6.1.2.1.43.18.1.1.6.1.10", Type: TypeInteger, Value: 41900},
+	{OID: "1.3.6.1.2.1.43.18.1.1.7.1.10", Type: TypeInteger, Value: 801},
+	{OID: "1.3.6.1.2.1.43.18.1.1.8.1.10", Type: TypeOctetString, Value: "TRAY EMPTY"},
+	{OID: "1.3.6.1.2.1.43.18.1.1.9.1.10", Type: TypeInteger, Value: 0},
+}
+
+// syncHPPaperEmptyAlert keeps the canonical HP 1.10 prtAlertTable row ("TRAY EMPTY", code 801)
+// synchronized with the active paper-empty condition (noPaper/inputTrayEmpty flag or 0 paper).
+func (s *RuntimeState) syncHPPaperEmptyAlert() error {
+	if s.Profile != ProfileHP1020W {
+		return nil
+	}
+	b0, b1, _ := s.errorBytes()
+	paperEmptyActive := (b0&FlagNoPaper) != 0 || (b1&FlagInputTrayEmpty) != 0
+	if !paperEmptyActive {
+		if curEntry := s.findEntry(oidPrtInputCurrentLevel); curEntry != nil && !curEntry.Omitted && curEntry.Type == TypeInteger {
+			if val, err := toInt32(curEntry.Value); err == nil && val == 0 {
+				paperEmptyActive = true
+			}
+		}
+	}
+	if paperEmptyActive {
+		for _, entry := range hpPaperEmptyAlertEntries {
+			if err := s.upsertEntry(entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	filtered := s.Entries[:0]
+	for _, entry := range s.Entries {
+		isHPPaperAlertOID := false
+		for _, target := range hpPaperEmptyAlertEntries {
+			if entry.OID == target.OID {
+				isHPPaperAlertOID = true
+				break
+			}
+		}
+		if !isHPPaperAlertOID {
+			filtered = append(filtered, entry)
+		}
+	}
+	s.Entries = filtered
+	return nil
+}
+
 func (s RuntimeState) firstIndexWithPrefix(prefix string) string {
 	for _, e := range s.Entries {
 		if strings.HasPrefix(e.OID, prefix) {
@@ -1410,6 +1461,12 @@ func cmdSet(args []string) {
 			}
 		}
 
+		if *clearAllErrors || *setError != "" || *clearError != "" || *errorByte0 != "" || *errorByte1 != "" || *paperLevel != -999 {
+			if err := s.syncHPPaperEmptyAlert(); err != nil {
+				return err
+			}
+		}
+
 		if *clearOmitted {
 			for i := range s.Entries {
 				s.Entries[i].Omitted = false
@@ -1692,7 +1749,10 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 			if err := st.upsertEntry(OIDEntry{OID: oidHrPrinterStatus, Type: TypeInteger, Value: 1}); err != nil {
 				return err
 			}
-			return st.writeErrorBytes(b0|FlagNoPaper, b1, b1 != 0)
+			if err := st.writeErrorBytes(b0|FlagNoPaper, b1, b1 != 0); err != nil {
+				return err
+			}
+			return st.syncHPPaperEmptyAlert()
 		}
 		if curPaper < 0 || curPaper > maxCap {
 			return fmt.Errorf("canonical paper inventory %d is uninitialized or out of bounds (1..%d)", curPaper, maxCap)
@@ -1718,6 +1778,9 @@ func (s *StateStore) CommitHPImpression(expectedProfile string) (ImpressionCommi
 			return err
 		}
 		if err := st.upsertEntry(OIDEntry{OID: oidPrtInputCurrentLevel, Type: TypeInteger, Value: nextPaper}); err != nil {
+			return err
+		}
+		if err := st.syncHPPaperEmptyAlert(); err != nil {
 			return err
 		}
 		res = ImpressionCommitResult{
