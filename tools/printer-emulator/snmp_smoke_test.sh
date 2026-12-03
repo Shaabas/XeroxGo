@@ -551,6 +551,32 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# Test 18: Shell fault recovery rejects unknown/zero/omitted HP inventory
+# -----------------------------------------------------------------------------
+TOTAL_TESTS=$((TOTAL_TESTS + 1))
+echo "--- Test 18: Shell fault recovery rejects unknown/zero/omitted HP inventory ---"
+rm -f "$HP_STATE_FILE" "$HP_PID_FILE" "$HP_LOG_FILE"
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" start-snmp >/dev/null
+rc_unk=0
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" fault set --target snmp healthy >/dev/null 2>&1 || rc_unk=$?
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -paper-level 0 >/dev/null
+rc_zero=0
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" fault set --target snmp healthy >/dev/null 2>&1 || rc_zero=$?
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -paper-level 150 -omit-oid 1.3.6.1.2.1.43.8.2.1.10.1.1 >/dev/null
+rc_omit=0
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" fault set --target snmp healthy >/dev/null 2>&1 || rc_omit=$?
+"$EMULATOR_SCRIPT" --snmp-state "$HP_STATE_FILE" snmp-set -unomit-oid 1.3.6.1.2.1.43.8.2.1.10.1.1 >/dev/null
+rc_ok=0
+SNMP_PROFILE=hp-1020w "$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" fault set --target snmp healthy >/dev/null 2>&1 || rc_ok=$?
+dev_after=$(snmpget -On -Oe -Oqv -v2c -c public -r 1 -t 2 "127.0.0.1:${TEST_SNMP_PORT}" 1.3.6.1.2.1.25.3.2.1.5.1 2>/dev/null | tr -d '[:space:]' || true)
+"$EMULATOR_SCRIPT" --snmp-port "$TEST_SNMP_PORT" --snmp-pid "$HP_PID_FILE" --snmp-state "$HP_STATE_FILE" --snmp-log "$HP_LOG_FILE" cleanup-snmp >/dev/null
+if [[ $rc_unk -ne 0 && $rc_zero -ne 0 && $rc_omit -ne 0 && $rc_ok -eq 0 && "$dev_after" == "2" ]]; then
+    pass "Test 18: Shell fault recovery rejected unknown/zero/omitted inventory and recovered with 150 sheets"
+else
+    fail "Test 18: Shell fault recovery" "rc_unk=${rc_unk} rc_zero=${rc_zero} rc_omit=${rc_omit} rc_ok=${rc_ok} dev_after=${dev_after}"
+fi
+
+# -----------------------------------------------------------------------------
 # Final Summary
 # -----------------------------------------------------------------------------
 echo "============================================================"

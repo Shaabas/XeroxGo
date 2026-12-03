@@ -94,10 +94,11 @@ func TestHPEmulator_CanonicalHealthQualification(t *testing.T) {
 		res.ObservedAt = now
 		return res
 	}
+	persistentMon := NewSNMPMonitor(SNMPConfig{Target: "127.0.0.1", Port: port, Community: "public", Timeout: time.Second, Retries: 0}, nil)
+
 	evalNow := func(cups *IPPPrinterStateResult, ipp IPPPrinterStateResult) ReconciledHealthResult {
 		now := time.Now().UTC()
-		mon := NewSNMPMonitor(SNMPConfig{Target: "127.0.0.1", Port: port, Community: "public", Timeout: time.Second, Retries: 0}, nil)
-		obs := mon.Poll(context.Background(), 150)
+		obs := persistentMon.Poll(context.Background(), 150)
 		return EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
 			CUPSState:              cups,
 			CUPSQueried:            true,

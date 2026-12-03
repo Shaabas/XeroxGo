@@ -1868,7 +1868,7 @@ if d.get("profile") == "hp-1020w":
         healthy|recovery|clear)
             snmp_scen="healthy"
             snmp_args=(-status idle -clear-all-errors -cover-status 4 -offline false)
-            if [[ "$resolved_snmp_profile" == "hp-1020w" && "$cur_hp_paper" =~ ^[0-9]+$ && "$cur_hp_paper" -gt 0 ]]; then
+            if [[ "$resolved_snmp_profile" == "hp-1020w" ]]; then
                 snmp_args+=(-device-status 2)
             fi
             ;;
@@ -1914,10 +1914,10 @@ if d.get("profile") == "hp-1020w":
         fi
     fi
 
-    # Reject clearing to healthy when canonical HP paper inventory is explicitly 0 (requires explicit paper loading)
-    if [[ "$snmp_scen" == "healthy" ]] && [[ "$target" == "both" || "$target" == "snmp" ]] && [[ -f "$SNMP_STATE_FILE" ]]; then
-        if [[ "$cur_hp_paper" == "0" ]]; then
-            echo "ERROR: Cannot clear fault to healthy while canonical HP paper inventory is 0 (load paper explicitly with 'snmp-set -paper-level <1..150>')." >&2
+    # Reject clearing to healthy when canonical HP paper inventory is not valid and positive
+    if [[ "$snmp_scen" == "healthy" ]] && [[ "$target" == "both" || "$target" == "snmp" ]] && [[ "$resolved_snmp_profile" == "hp-1020w" ]]; then
+        if [[ ! "$cur_hp_paper" =~ ^[0-9]+$ ]] || [[ "$cur_hp_paper" -le 0 ]]; then
+            echo "ERROR: Cannot recover hp-1020w to healthy without valid positive paper inventory (got '${cur_hp_paper:-missing}'; load paper explicitly with 'snmp-set -paper-level <1..150>')." >&2
             return 1
         fi
     fi
@@ -2098,7 +2098,7 @@ if d.get("profile") == "hp-1020w":
                         echo "ERROR: SNMP healthy postcondition failed (status=${st_v}, bytes=${b0}:${b1})." >&2
                         return 1
                     fi
-                    if [[ "$resolved_snmp_profile" == "hp-1020w" && "$cur_hp_paper" =~ ^[0-9]+$ && "$cur_hp_paper" -gt 0 ]]; then
+                    if [[ "$resolved_snmp_profile" == "hp-1020w" ]]; then
                         local dev_st
                         dev_st=$(snmpget -On -Oe -Oqv -v2c -c "$SNMP_COMMUNITY" -r 1 -t 2 "${SNMP_HOST}:${SNMP_PORT}" 1.3.6.1.2.1.25.3.2.1.5.1 2>/dev/null | tr -d '[:space:]' || true)
                         if [[ "$dev_st" != "2" ]]; then

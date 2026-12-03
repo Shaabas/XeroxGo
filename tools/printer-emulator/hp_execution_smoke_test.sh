@@ -185,7 +185,7 @@ fi
 export EMU_EXECUTION_MODE=synthetic
 "$EMULATOR" start --profile hp-1020w >/dev/null
 "$EMULATOR" setup-cups --profile hp-1020w >/dev/null
-"$EMULATOR" --profile hp-1020w fault clear >/dev/null
+"$EMULATOR" --profile hp-1020w fault clear --target ipp >/dev/null
 
 # Submit 1-page job while tray level is still -2 -> must fail closed, counter stays 68544
 uninit_res=$(submit_cups_job "E2B_UninitPaper" "$SAMPLE_PDF" 1)
