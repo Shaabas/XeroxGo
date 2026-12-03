@@ -593,9 +593,15 @@ func configureAdsInternal(items []contracts.AdItem) {
 		active = defaultAdItems
 	}
 
+	adTitleFace, adDescFace := newAdSlideFonts()
+	defer func() {
+		_ = adTitleFace.Close()
+		_ = adDescFace.Close()
+	}()
+
 	newImgs := make([]*image.RGBA, len(active))
 	for i, it := range active {
-		newImgs[i] = renderSingleAdSlide(it)
+		newImgs[i] = renderSingleAdSlide(it, adTitleFace, adDescFace)
 	}
 
 	targetGeomMu.RLock()
@@ -614,7 +620,7 @@ func configureAdsInternal(items []contracts.AdItem) {
 	adSlidesMu.Unlock()
 }
 
-func renderSingleAdSlide(ad contracts.AdItem) *image.RGBA {
+func renderSingleAdSlide(ad contracts.AdItem, titleFace, descFace font.Face) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, 1220, 930))
 
 	if ad.Type == contracts.AdTypeImage && ad.ImageURL != "" {
@@ -640,10 +646,10 @@ func renderSingleAdSlide(ad contracts.AdItem) *image.RGBA {
 
 	startX := 80
 	if ad.Title != "" {
-		drawText(img, faceBold56, ad.Title, startX, 350, colorTextWhite)
+		drawText(img, titleFace, ad.Title, startX, 350, colorTextWhite)
 	}
 	if ad.Description != "" {
-		drawText(img, faceReg28, ad.Description, startX, 436, color.RGBA{R: 226, G: 232, B: 240, A: 255})
+		drawText(img, descFace, ad.Description, startX, 436, color.RGBA{R: 226, G: 232, B: 240, A: 255})
 	}
 	return img
 }

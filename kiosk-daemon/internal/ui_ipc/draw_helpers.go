@@ -188,6 +188,30 @@ func getScaledFonts(scale float64) *scaledFontSet {
 	return cachedScaledFont
 }
 
+// newAdSlideFonts creates dedicated local font.Face instances for advertisement rendering
+// so ConfigureAds never shares mutable opentype.Face state with concurrent screen rendering.
+// Caller must ensure initUIAssets() has already initialized parsedFontBold and parsedFontReg.
+func newAdSlideFonts() (titleFace font.Face, descFace font.Face) {
+	var err error
+	titleFace, err = opentype.NewFace(parsedFontBold, &opentype.FaceOptions{
+		Size:    56,
+		DPI:     72,
+		Hinting: font.HintingFull,
+	})
+	if err != nil {
+		panic("failed to create ad title face: " + err.Error())
+	}
+	descFace, err = opentype.NewFace(parsedFontReg, &opentype.FaceOptions{
+		Size:    28,
+		DPI:     72,
+		Hinting: font.HintingFull,
+	})
+	if err != nil {
+		panic("failed to create ad desc face: " + err.Error())
+	}
+	return titleFace, descFace
+}
+
 // maskCardCorners clips the 4 corners of a rectangular region r with radius,
 // anti-aliasing and blending any pixel outside the radius with the background color bg.
 func maskCardCorners(dst *image.RGBA, r image.Rectangle, radius int, bg color.RGBA) {
