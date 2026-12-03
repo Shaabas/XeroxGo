@@ -61,7 +61,8 @@ require_tools() {
 }
 
 run_as_service_user() {
-    if [[ "$(id -u)" -eq 0 ]] && id "$XEROXGO_SERVICE_USER" >/dev/null 2>&1; then
+    if [[ "$(id -u)" -eq 0 || "${XEROXGO_TEST_AS_ROOT:-0}" == "1" ]]; then
+        id "$XEROXGO_SERVICE_USER" >/dev/null 2>&1 || die "Service account '${XEROXGO_SERVICE_USER}' does not exist; refusing to execute user-owned code as root."
         if command -v runuser >/dev/null 2>&1; then
             runuser -u "$XEROXGO_SERVICE_USER" -- "$@"
         else
@@ -178,7 +179,7 @@ PY
 check_sqlite_safe() {
     [[ -r "$XEROXGO_STATE_DB" ]] || die "SQLite state database not readable: ${XEROXGO_STATE_DB}"
 
-    local nonterminal pending_sync unresolved
+    local nonterminal pending_sync
     nonterminal=$(sqlite3 -readonly "$XEROXGO_STATE_DB" \
         "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE');")
     [[ "$nonterminal" =~ ^[0-9]+$ ]] || die "Invalid nonterminal job query result: '${nonterminal}'"
@@ -191,13 +192,6 @@ check_sqlite_safe() {
     [[ "$pending_sync" =~ ^[0-9]+$ ]] || die "Invalid pending outcome sync query result: '${pending_sync}'"
     if [[ "$pending_sync" -ne 0 ]]; then
         die "Refusing switch: ${pending_sync} job(s) have pending outcome synchronization."
-    fi
-
-    unresolved=$(sqlite3 -readonly "$XEROXGO_STATE_DB" \
-        "SELECT COUNT(*) FROM jobs WHERE status = 'PAUSED_ERROR' OR (submitted_to_printer = 1 AND status NOT IN ('COMPLETED','FAILED_REFUNDABLE'));")
-    [[ "$unresolved" =~ ^[0-9]+$ ]] || die "Invalid unresolved output query result: '${unresolved}'"
-    if [[ "$unresolved" -ne 0 ]]; then
-        die "Refusing switch: ${unresolved} job(s) have unresolved physical output."
     fi
 }
 
@@ -340,14 +334,34 @@ query_emulator_inventory() {
 }
 
 verify_loaded_service_unit() {
-    local unit_txt
-    unit_txt=$(systemctl cat "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to inspect loaded systemd unit '${XEROXGO_SERVICE_NAME}': ${unit_txt}"
+    local need_reload loaded_exec loaded_conds
+    need_reload=$(systemctl show -p NeedDaemonReload --value "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to query NeedDaemonReload for '${XEROXGO_SERVICE_NAME}': ${need_reload}"
+    [[ "$need_reload" == "no" ]] || die "Loaded systemd unit '${XEROXGO_SERVICE_NAME}' requires daemon-reload (NeedDaemonReload=${need_reload})."
+
+    loaded_exec=$(systemctl show -p ExecStart --value "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to query ExecStart for '${XEROXGO_SERVICE_NAME}': ${loaded_exec}"
     local req
-    for req in "--cups-printer=" "--native-ipp-uri=" "--snmp-target=" "--snmp-port=" "ConditionPathExists=!${XEROXGO_INTERLOCK_FILE}"; do
-        if ! echo "$unit_txt" | grep -Fq -- "$req"; then
-            die "Loaded systemd unit '${XEROXGO_SERVICE_NAME}' is missing required directive '${req}'."
+    for req in "--cups-printer=" "--native-ipp-uri=" "--snmp-target=" "--snmp-port="; do
+        if ! echo "$loaded_exec" | grep -Fq -- "$req"; then
+            die "Loaded ExecStart for '${XEROXGO_SERVICE_NAME}' is missing required argument '${req}'."
         fi
     done
+
+    loaded_conds=$(systemctl show -p Conditions --value "$XEROXGO_SERVICE_NAME" 2>&1) || die "Failed to query Conditions for '${XEROXGO_SERVICE_NAME}': ${loaded_conds}"
+    if ! echo "$loaded_conds" | grep -Fq "ConditionPathExists" || ! echo "$loaded_conds" | grep -Fq "!${XEROXGO_INTERLOCK_FILE}"; then
+        die "Loaded Conditions for '${XEROXGO_SERVICE_NAME}' missing interlock 'ConditionPathExists=!${XEROXGO_INTERLOCK_FILE}'."
+    fi
+}
+
+confirm_service_stopped() {
+    local active_state sub_state main_pid
+    active_state=$(systemctl show -p ActiveState --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
+    sub_state=$(systemctl show -p SubState --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
+    main_pid=$(systemctl show -p MainPID --value "$XEROXGO_SERVICE_NAME" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ "$active_state" != "inactive" && "$active_state" != "failed" ]] || \
+       [[ "$sub_state" != "dead" && "$sub_state" != "failed" ]] || \
+       [[ "${main_pid:-0}" != "0" ]]; then
+        die "${XEROXGO_SERVICE_NAME} is not fully stopped (ActiveState=${active_state}, SubState=${sub_state}, MainPID=${main_pid})."
+    fi
 }
 
 verify_running_daemon_args() {
@@ -407,8 +421,22 @@ read_printer_state() {
 
 set_interlock() {
     local mode="$1"
-    printf 'mode=%s\ntimestamp=%s\n' "$mode" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$XEROXGO_INTERLOCK_FILE"
-    chmod 644 "$XEROXGO_INTERLOCK_FILE"
+    python3 - "$XEROXGO_INTERLOCK_FILE" "$mode" <<'PY'
+import os, sys, time
+path, mode = sys.argv[1], sys.argv[2]
+content = f"mode={mode}\ntimestamp={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+try:
+    os.write(fd, content.encode("utf-8"))
+    os.fsync(fd)
+finally:
+    os.close(fd)
+dir_fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+try:
+    os.fsync(dir_fd)
+finally:
+    os.close(dir_fd)
+PY
 }
 
 cmd_status() {
@@ -420,9 +448,9 @@ cmd_status() {
     cur_snmp_port=$(read_env_value "XEROXGO_SNMP_PORT" "$XEROXGO_ENV_FILE")
 
     local mode="custom"
-    if [[ "$cur_queue" == "$XEROXGO_EMULATOR_CUPS_QUEUE" && "$cur_snmp_host" == "$XEROXGO_EMULATOR_SNMP_TARGET" && "$cur_snmp_port" == "$XEROXGO_EMULATOR_SNMP_PORT" ]]; then
+    if [[ "$cur_queue" == "$XEROXGO_EMULATOR_CUPS_QUEUE" && "$cur_ipp" == "$XEROXGO_EMULATOR_NATIVE_IPP_URI" && "$cur_snmp_host" == "$XEROXGO_EMULATOR_SNMP_TARGET" && "$cur_snmp_port" == "$XEROXGO_EMULATOR_SNMP_PORT" ]]; then
         mode="emulator"
-    elif [[ "$cur_queue" == "$XEROXGO_PHYSICAL_CUPS_QUEUE" && "$cur_snmp_host" == "$XEROXGO_PHYSICAL_SNMP_TARGET" && "$cur_snmp_port" == "$XEROXGO_PHYSICAL_SNMP_PORT" ]]; then
+    elif [[ "$cur_queue" == "$XEROXGO_PHYSICAL_CUPS_QUEUE" && ( "$cur_ipp" == "$XEROXGO_PHYSICAL_NATIVE_IPP_URI" || -z "$cur_ipp" ) && "$cur_snmp_host" == "$XEROXGO_PHYSICAL_SNMP_TARGET" && "$cur_snmp_port" == "$XEROXGO_PHYSICAL_SNMP_PORT" ]]; then
         mode="physical"
     fi
 
@@ -515,19 +543,22 @@ switch_printer() {
         return 0
     fi
 
-    # Graceful daemon shutdown
+    local recovery_cmd="sudo xeroxgo-printer ${target_mode}"
+    if [[ "$target_mode" == "physical" ]]; then
+        recovery_cmd="${recovery_cmd} ${target_sheets}"
+    fi
+
+    # Graceful daemon shutdown and full-stop confirmation
     if systemctl is-active --quiet "$XEROXGO_SERVICE_NAME"; then
         systemctl stop "$XEROXGO_SERVICE_NAME" || die "Failed to stop ${XEROXGO_SERVICE_NAME}."
     fi
-    if systemctl is-active --quiet "$XEROXGO_SERVICE_NAME"; then
-        die "${XEROXGO_SERVICE_NAME} remained active after stop."
-    fi
+    confirm_service_stopped
 
     # Post-shutdown recheck to close admission race (leave stopped on failure)
     check_sqlite_safe
     check_cups_idle "$cur_queue"
 
-    # Engage persistent switching interlock before mutating env or calibration
+    # Engage durable switching interlock before mutating env or calibration
     set_interlock "$target_mode"
 
     # Atomic environment update (leave stopped & interlocked on failure)
@@ -535,14 +566,24 @@ switch_printer() {
 
     # Calibrate via canonical daemon --refill (leave stopped & interlocked on failure)
     if ! run_calibration "$target_sheets"; then
-        die "Calibration failed for ${target_mode} (${target_sheets} sheets); ${XEROXGO_SERVICE_NAME} left stopped with interlock active. Rerun 'sudo xeroxgo-printer ${target_mode}' to recover."
+        die "Calibration failed for ${target_mode} (${target_sheets} sheets); ${XEROXGO_SERVICE_NAME} left stopped with interlock active. Rerun '${recovery_cmd}' to recover."
+    fi
+
+    # Verify written environment and calibrated inventory before clearing interlock
+    local verify_q verify_ipp verify_shost verify_sport
+    verify_q=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_ENV_FILE")
+    verify_ipp=$(read_env_value "XEROXGO_NATIVE_IPP_URI" "$XEROXGO_ENV_FILE")
+    verify_shost=$(read_env_value "XEROXGO_SNMP_TARGET" "$XEROXGO_ENV_FILE")
+    verify_sport=$(read_env_value "XEROXGO_SNMP_PORT" "$XEROXGO_ENV_FILE")
+    if [[ "$verify_q" != "$target_queue" || "$verify_ipp" != "$target_ipp" || "$verify_shost" != "$target_snmp_host" || "$verify_sport" != "$target_snmp_port" ]]; then
+        die "Post-write environment verification failed; ${XEROXGO_SERVICE_NAME} left stopped with interlock active. Rerun '${recovery_cmd}' to recover."
     fi
 
     pstate=$(read_printer_state)
     est_sheets="${pstate%%|*}"
     is_cal="${pstate##*|}"
     if [[ "$is_cal" != "1" || "$est_sheets" != "$target_sheets" ]]; then
-        die "Post-calibration SQLite verification failed (estimated_sheets=${est_sheets}, is_calibrated=${is_cal}); ${XEROXGO_SERVICE_NAME} left stopped with interlock active."
+        die "Post-calibration SQLite verification failed (estimated_sheets=${est_sheets}, is_calibrated=${is_cal}); ${XEROXGO_SERVICE_NAME} left stopped with interlock active. Rerun '${recovery_cmd}' to recover."
     fi
 
     # Clear persistent interlock only after verified env + calibration
@@ -550,11 +591,16 @@ switch_printer() {
 
     # Start existing service and verify effective MainPID & running process arguments
     if ! systemctl start "$XEROXGO_SERVICE_NAME"; then
-        die "Failed to start ${XEROXGO_SERVICE_NAME}."
+        set_interlock "$target_mode"
+        systemctl stop "$XEROXGO_SERVICE_NAME" >/dev/null 2>&1 || true
+        confirm_service_stopped
+        die "Failed to start ${XEROXGO_SERVICE_NAME}; interlock restored and service stopped. Rerun '${recovery_cmd}' to recover."
     fi
     if ! verify_running_daemon_args "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port"; then
+        set_interlock "$target_mode"
         systemctl stop "$XEROXGO_SERVICE_NAME" >/dev/null 2>&1 || true
-        die "Post-start verification failed; ${XEROXGO_SERVICE_NAME} stopped."
+        confirm_service_stopped
+        die "Post-start verification failed; interlock restored and ${XEROXGO_SERVICE_NAME} stopped. Rerun '${recovery_cmd}' to recover."
     fi
 
     echo "Switched ${XEROXGO_SERVICE_NAME} to ${target_mode}: queue=${target_queue}, ipp=${target_ipp}, snmp=${target_snmp_host}:${target_snmp_port}, calibrated_sheets=${target_sheets}"

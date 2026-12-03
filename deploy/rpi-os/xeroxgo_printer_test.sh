@@ -113,7 +113,9 @@ EMU_COUNTER=68557
 FAIL_REFILL=0
 POST_STOP_INJECT_JOB=0
 STALE_UNIT=0
+NEED_DAEMON_RELOAD=no
 FORCE_BAD_DAEMON_ARGS=0
+FAIL_START=0
 EOF
 }
 
@@ -131,20 +133,55 @@ case "\${1:-}" in
         exit 0
         ;;
     show)
-        echo "${MOCK_MAIN_PID}"
+        prop=""
+        for arg in "\$@"; do
+            case "\$arg" in
+                -p) ;;
+                --value) ;;
+                NeedDaemonReload|ExecStart|Conditions|ActiveState|SubState|MainPID) prop="\$arg" ;;
+            esac
+        done
+        if [[ "\$2" == "-p" ]]; then prop="\$3"; fi
+        case "\$prop" in
+            NeedDaemonReload)
+                echo "\$NEED_DAEMON_RELOAD"
+                ;;
+            ExecStart)
+                if [[ "\$STALE_UNIT" == "1" ]]; then
+                    echo "{ path=/home/xg1/xeroxgo-kiosk ; argv[]=/home/xg1/xeroxgo-kiosk --cups-printer=\${XEROXGO_CUPS_PRINTER} }"
+                else
+                    echo "{ path=/home/xg1/xeroxgo-kiosk ; argv[]=/home/xg1/xeroxgo-kiosk --cups-printer=\\\${XEROXGO_CUPS_PRINTER} --native-ipp-uri=\\\${XEROXGO_NATIVE_IPP_URI} --snmp-target=\\\${XEROXGO_SNMP_TARGET} --snmp-port=\\\${XEROXGO_SNMP_PORT} }"
+                fi
+                ;;
+            Conditions)
+                if [[ "\$STALE_UNIT" == "1" ]]; then
+                    echo ""
+                else
+                    echo "ConditionPathExists=!${INTERLOCK_FILE} (succeeded)"
+                fi
+                ;;
+            ActiveState)
+                cat "$SVC_STATE_FILE"
+                ;;
+            SubState)
+                if [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]; then echo "running"; else echo "dead"; fi
+                ;;
+            MainPID)
+                if [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]; then echo "${MOCK_MAIN_PID}"; else echo "0"; fi
+                ;;
+            *)
+                echo "${MOCK_MAIN_PID}"
+                ;;
+        esac
         exit 0
         ;;
     cat)
-        if [[ "\$STALE_UNIT" == "1" ]]; then
-            echo "ExecStart=/home/xg1/xeroxgo-kiosk --cups-printer=\${XEROXGO_CUPS_PRINTER}"
-        else
-            cat <<UNIT
+        cat <<UNIT
 [Unit]
 ConditionPathExists=!${INTERLOCK_FILE}
 [Service]
 ExecStart=/home/xg1/xeroxgo-kiosk --cups-printer=\\\${XEROXGO_CUPS_PRINTER} --native-ipp-uri=\\\${XEROXGO_NATIVE_IPP_URI} --snmp-target=\\\${XEROXGO_SNMP_TARGET} --snmp-port=\\\${XEROXGO_SNMP_PORT}
 UNIT
-        fi
         exit 0
         ;;
     stop)
@@ -156,6 +193,10 @@ UNIT
         ;;
     start)
         echo "systemctl start \${2:-}" >> "$CALL_LOG"
+        if [[ "\$FAIL_START" == "1" ]]; then
+            echo "Simulated start failure" >&2
+            exit 1
+        fi
         if [[ -e "$INTERLOCK_FILE" ]]; then
             echo "ConditionPathExists=!${INTERLOCK_FILE} was not met" >&2
             exit 1
@@ -451,14 +492,22 @@ else
     pass "Failed lpstat -o query failed closed"
 fi
 
-# 8. Stale loaded service configuration rejected before stop
+# 8. Updated unit on disk but stale loaded systemd config (NeedDaemonReload=yes or stale ExecStart) rejected before stop
+reset_env
+sed -i 's/^NEED_DAEMON_RELOAD=no/NEED_DAEMON_RELOAD=yes/' "$MOCK_CFG"
+: > "$CALL_LOG"
+if run_ctl emulator >/dev/null 2>&1 || grep -q "systemctl stop" "$CALL_LOG"; then
+    fail "Must reject NeedDaemonReload=yes even when unit on disk is updated"
+else
+    pass "Rejected NeedDaemonReload=yes before stopping daemon"
+fi
 reset_env
 sed -i 's/^STALE_UNIT=0/STALE_UNIT=1/' "$MOCK_CFG"
 : > "$CALL_LOG"
 if run_ctl emulator >/dev/null 2>&1 || grep -q "systemctl stop" "$CALL_LOG"; then
-    fail "Must reject stale loaded service unit before stopping daemon"
+    fail "Must reject stale loaded ExecStart/Conditions before stopping daemon"
 else
-    pass "Rejected stale loaded service unit before stopping daemon"
+    pass "Rejected stale loaded ExecStart/Conditions before stopping daemon"
 fi
 
 # 9. Active CUPS job, nonterminal SQLite job, pending outcome sync, invalid sheet counts
@@ -520,15 +569,25 @@ else
     fail "Post-shutdown admission race mutated env or restarted kiosk"
 fi
 
-# 12. Post-start daemon arg verification failure stops daemon
+# 12. Post-start daemon arg mismatch & failed start restore interlock and stop daemon
 reset_env
 sed -i 's/^FORCE_BAD_DAEMON_ARGS=0/FORCE_BAD_DAEMON_ARGS=1/' "$MOCK_CFG"
 if run_ctl emulator >/dev/null 2>&1; then
     fail "Must fail when started daemon has mismatched args"
-elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" ]]; then
-    pass "Post-start mismatched daemon args stopped service and failed closed"
+elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" && -e "$INTERLOCK_FILE" ]]; then
+    pass "Post-start mismatched daemon args restored interlock and stopped service"
 else
-    fail "Service remained active with mismatched daemon args"
+    fail "Service remained active or interlock missing after mismatched daemon args"
+fi
+
+reset_env
+sed -i 's/^FAIL_START=0/FAIL_START=1/' "$MOCK_CFG"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Must fail when systemctl start fails"
+elif [[ "$(cat "$SVC_STATE_FILE")" == "inactive" && -e "$INTERLOCK_FILE" ]]; then
+    pass "Failed systemctl start restored interlock and left service stopped"
+else
+    fail "Interlock missing or service active after failed systemctl start"
 fi
 
 # 13. Concurrent switch rejected via flock
@@ -553,6 +612,28 @@ if st_out=$(run_ctl status 2>&1) && [[ ! -s "$CALL_LOG" ]] && echo "$st_out" | g
     pass "Status is strictly read-only"
 else
     fail "Status check failed: ${st_out:-}"
+fi
+
+# 15. Missing service account cannot trigger root execution
+reset_env
+: > "$CALL_LOG"
+if out=$(XEROXGO_TEST_AS_ROOT=1 XEROXGO_SERVICE_USER=nonexistent_xg_user run_ctl emulator 2>&1); then
+    fail "Must fail closed when service account does not exist under root"
+elif echo "$out" | grep -q "does not exist; refusing to execute user-owned code as root" && [[ ! -s "$CALL_LOG" ]]; then
+    pass "Missing service account failed closed without root execution"
+else
+    fail "Missing service account error mismatch: ${out:-}"
+fi
+
+# 16. Physical-mode recovery message includes required sheet count
+reset_env
+sed -i 's/^FAIL_REFILL=0/FAIL_REFILL=1/' "$MOCK_CFG"
+if out=$(run_ctl physical 75 2>&1); then
+    fail "Physical calibration failure should fail"
+elif echo "$out" | grep -q "sudo xeroxgo-printer physical 75"; then
+    pass "Physical-mode recovery message includes sheet count (75)"
+else
+    fail "Physical-mode recovery message missing sheet count: ${out:-}"
 fi
 
 echo "============================================================"
