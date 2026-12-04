@@ -54,7 +54,7 @@ ExecStart=/home/xg1/xeroxgo-kiosk \
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=false
-ReadWritePaths=/var/kiosk -/dev/fb0 -/dev/tty1
+ReadWritePaths=/var/kiosk -/dev/fb0 -/dev/tty1 -/run/xeroxgo-cups-repair
 DeviceAllow=/dev/fb0 rw
 DeviceAllow=/dev/tty1 rw
 

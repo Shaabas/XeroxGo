@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -517,9 +519,30 @@ type NativeIPPJobsResult struct {
 	Error             string
 }
 
+const controlledGetJobsTest = `{
+	NAME "Get all not-completed jobs"
+	OPERATION Get-Jobs
+	GROUP operation-attributes-tag
+	ATTR charset attributes-charset utf-8
+	ATTR language attributes-natural-language en
+	ATTR uri printer-uri $uri
+	ATTR name requesting-user-name "xeroxgo"
+	ATTR keyword which-jobs not-completed
+	ATTR boolean my-jobs false
+	ATTR keyword requested-attributes job-id,job-uri,job-state,job-state-reasons,job-name,job-originating-user-name
+	STATUS successful-ok
+	DISPLAY job-id
+	DISPLAY job-state
+	DISPLAY job-state-reasons
+	DISPLAY job-name
+	DISPLAY job-originating-user-name
+}
+`
+
 // QueryNativeIPPActiveJobs executes a bounded read-only IPP Get-Jobs query against a native
-// printer IPP URI (`ipptool -tv <uri> get-jobs.test`) to verify whether any not-completed jobs
-// exist on the physical printer. Fails closed on transport, timeout, IPP error, or inconclusive output.
+// printer IPP URI using a controlled all-jobs not-completed Get-Jobs request to verify whether
+// any outstanding jobs exist on the physical printer. Fails closed on transport, timeout, IPP error,
+// malformed job groups, or inconclusive/truncated output.
 func QueryNativeIPPActiveJobs(ctx context.Context, runner CommandRunner, ippURI string) NativeIPPJobsResult {
 	if err := validateNativeIPPEndpointURI(ippURI); err != nil {
 		return NativeIPPJobsResult{Error: err.Error()}
@@ -531,32 +554,98 @@ func QueryNativeIPPActiveJobs(ctx context.Context, runner CommandRunner, ippURI 
 		ctx = context.Background()
 	}
 
+	tmpFile, err := os.CreateTemp("", "xeroxgo-get-jobs-*.test")
+	if err != nil {
+		return NativeIPPJobsResult{Error: fmt.Sprintf("failed to create controlled Get-Jobs request: %v", err)}
+	}
+	testPath := tmpFile.Name()
+	defer os.Remove(testPath)
+	if _, err := tmpFile.WriteString(controlledGetJobsTest); err != nil {
+		_ = tmpFile.Close()
+		return NativeIPPJobsResult{Error: fmt.Sprintf("failed to write controlled Get-Jobs request: %v", err)}
+	}
+	if err := tmpFile.Close(); err != nil {
+		return NativeIPPJobsResult{Error: fmt.Sprintf("failed to close controlled Get-Jobs request: %v", err)}
+	}
+
 	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	out, runnerErr := runner(queryCtx, "ipptool", "-tv", ippURI, "get-jobs.test")
-	_, rawAttrs, statusCode := parseIPPAttributes(out, true)
-	if isIPPFailureStatus(statusCode) {
-		return NativeIPPJobsResult{
-			Error: fmt.Sprintf("native IPP Get-Jobs returned failure status %q for %s", statusCode, stripURLCredentials(ippURI)),
-		}
-	}
+	out, runnerErr := runner(queryCtx, "ipptool", "-tv", ippURI, testPath)
 	if runnerErr != nil {
 		return NativeIPPJobsResult{
 			Error: fmt.Sprintf("native IPP Get-Jobs failed for %s: %v", stripURLCredentials(ippURI), runnerErr),
 		}
 	}
 
-	jobIDs := append([]string(nil), rawAttrs["job-id"]...)
-	if len(jobIDs) == 0 && len(rawAttrs["job-state"]) > 0 {
-		for i := range rawAttrs["job-state"] {
-			jobIDs = append(jobIDs, fmt.Sprintf("active-job-%d", i+1))
+	return ParseNativeIPPActiveJobsResponse(out, ippURI)
+}
+
+// ParseNativeIPPActiveJobsResponse strictly parses and validates `ipptool -tv` Get-Jobs output.
+func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsResult {
+	if len(bytes.TrimSpace(out)) == 0 {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("empty native IPP Get-Jobs response from %s", stripURLCredentials(ippURI)),
 		}
 	}
-	if statusCode == "" && len(jobIDs) == 0 {
-		return NativeIPPJobsResult{
-			Error: fmt.Sprintf("inconclusive native IPP Get-Jobs response (missing status-code) for %s", stripURLCredentials(ippURI)),
+
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		trimmed := strings.TrimSpace(scanner.Text())
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "ipptool:") || strings.HasPrefix(trimmed, "FAIL") || strings.Contains(lower, "unexpected") {
+			return NativeIPPJobsResult{
+				Error: fmt.Sprintf("native IPP Get-Jobs reported parser/execution error (%q) for %s", trimmed, stripURLCredentials(ippURI)),
+			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return NativeIPPJobsResult{Error: fmt.Sprintf("failed scanning Get-Jobs response: %v", err)}
+	}
+
+	_, rawAttrs, statusCode := parseIPPAttributes(out, true)
+	if isIPPFailureStatus(statusCode) {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("native IPP Get-Jobs returned failure status %q for %s", statusCode, stripURLCredentials(ippURI)),
+		}
+	}
+	if statusCode != "successful-ok" {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("native IPP Get-Jobs did not confirm successful-ok status (got %q) for %s", statusCode, stripURLCredentials(ippURI)),
+		}
+	}
+
+	rawJobIDs := rawAttrs["job-id"]
+	rawJobStates := rawAttrs["job-state"]
+	if len(rawJobIDs) != len(rawJobStates) {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("malformed or truncated native IPP Get-Jobs group (job-id=%d, job-state=%d) for %s",
+				len(rawJobIDs), len(rawJobStates), stripURLCredentials(ippURI)),
+		}
+	}
+	if len(rawJobIDs) == 0 && (len(rawAttrs["job-uri"]) > 0 || len(rawAttrs["job-name"]) > 0 || len(rawAttrs["job-state-reasons"]) > 0 || len(rawAttrs["job-originating-user-name"]) > 0) {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("malformed native IPP Get-Jobs response: job attributes present without job-id/job-state for %s", stripURLCredentials(ippURI)),
+		}
+	}
+
+	var jobIDs []string
+	for i, rawID := range rawJobIDs {
+		idNum, convErr := strconv.Atoi(strings.TrimSpace(rawID))
+		if convErr != nil || idNum <= 0 {
+			return NativeIPPJobsResult{
+				Error: fmt.Sprintf("malformed job-id %q in native IPP Get-Jobs response for %s", rawID, stripURLCredentials(ippURI)),
+			}
+		}
+		st := strings.ToLower(strings.TrimSpace(rawJobStates[i]))
+		switch st {
+		case "pending", "pending-held", "processing", "processing-stopped", "canceled", "aborted", "completed":
+		default:
+			return NativeIPPJobsResult{
+				Error: fmt.Sprintf("malformed job-state %q for job-id %d in native IPP Get-Jobs response for %s", rawJobStates[i], idNum, stripURLCredentials(ippURI)),
+			}
+		}
+		jobIDs = append(jobIDs, strconv.Itoa(idNum))
 	}
 
 	return NativeIPPJobsResult{

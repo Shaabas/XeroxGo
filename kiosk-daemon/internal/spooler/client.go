@@ -113,6 +113,8 @@ type ClientConfig struct {
 	MockCUPSState                func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error)
 	MockSNMPHealth               func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth
 	MockIPPState                 func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error)
+	CUPSRepairSocket             string
+	CUPSRepairFunc               func(ctx context.Context, expectedReasons []string) (printer.CUPSRepairResponse, error)
 	JobQueueCapacity             int
 	PingInterval                 time.Duration
 	PingTimeout                  time.Duration
@@ -204,9 +206,13 @@ type Client struct {
 	lastRecoverySeq uint64
 	snapshotMu      sync.RWMutex
 	latestSnap      telemetrySnapshot
-	reconcileMu     sync.Mutex
-	reconciling     atomic.Bool
-	persistenceMu         sync.Mutex
+	reconcileMu       sync.Mutex
+	reconciling       atomic.Bool
+	repairMu          sync.Mutex
+	lastRepairAttempt time.Time
+	lastCanonicalMu   sync.Mutex
+	lastCanonicalIn   *printer.CanonicalHealthInput
+	persistenceMu     sync.Mutex
 	pendingFinalizations  map[string]pendingFinalizeOp
 	persistenceReadErr    string
 	startupRecoveryFailed bool
@@ -3745,12 +3751,8 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 		} else {
 			switch cupsInfo.State {
 			case printer.CUPSJobStatePending, printer.CUPSJobStateProcessing, printer.CUPSJobStateHeld, printer.CUPSJobStateProcessingStopped:
-				// Preserve already-held jobs during an active hardware fault until fault clears;
-				// always attempt termination for active resumable (pending/processing) CUPS jobs.
-				if c.isHardwareFaultActive() && (cupsInfo.State == printer.CUPSJobStateHeld || cupsInfo.State == printer.CUPSJobStateProcessingStopped) {
-					targetStatus = contracts.JobStatusPausedError
-					break
-				}
+				// Safely cancel the exact known interrupted CUPS job without waiting for hardware recovery;
+				// verifyPostTerminationQuiescence still keeps PAUSED_ERROR until hardware quiescence is proven.
 				cancelCtx, cancelCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				cancelRes := printer.CancelAndVerifyCUPSJob(cancelCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, stored.CUPSJobID)
 				cancelCancel()
@@ -4081,9 +4083,17 @@ func (c *Client) CheckPrinterHealth(ctx context.Context) contracts.PrinterHealth
 
 		// Reconcile any interrupted CUPS job that was paused during the fault without auto-reprinting.
 		c.reconcileInterruptedCUPSJob(ctx)
-	} else if !c.isHardwareFaultActive() && effectiveH.EvaluatedHealth == contracts.EvaluatedHealthHealthy && !c.reconciling.Load() {
-		// Bounded repeatable reconciliation independent of requiring another hardware-fault transition.
+	} else if !c.reconciling.Load() && ((!c.isHardwareFaultActive() && effectiveH.EvaluatedHealth == contracts.EvaluatedHealthHealthy) ||
+		(c.isHardwareFaultActive() && (len(effectiveH.BlockingReasons) == 0 || effectiveH.BlockingReasons[0].Code != "recovery_barrier_active"))) {
+		// Bounded repeatable reconciliation: runs when healthy, and during active non-barrier faults
+		// so durably paused/held CUPS jobs are safely canceled without advancing the recovery streak.
 		c.reconcileInterruptedCUPSJob(ctx)
+	}
+
+	if c.isHardwareFaultActive() {
+		if repairedH, repaired := c.tryTargetedCUPSJamRepair(ctx); repaired {
+			effectiveH = repairedH
+		}
 	}
 
 	c.syncCustomerServiceState(ctx)
@@ -4462,23 +4472,29 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 			snmpValidPtr = &v
 		}
 
-		rec = printer.EvaluateCanonicalPrinterHealth(printer.CanonicalHealthInput{
-			CUPSState:        cupsStatePtr,
-			CUPSQueried:      cupsQueried,
-			IPP:              nativeIPP,
-			RequireNativeIPP: (c.cfg.MockIPPState == nil),
-			RequireCUPS:      true,
-			RequireIPP:       true,
-			SNMP:             snmpObs,
-			LegacySNMP:       legacySNMP,
-			SNMPValid:        snmpValidPtr,
-			SNMPQueried:      (c.snmpMonitor != nil || c.cfg.MockSNMPHealth != nil),
-			RequireSNMP:      true,
-			QueueEvidence:    queueEvidence,
+		canonIn := printer.CanonicalHealthInput{
+			CUPSState:              cupsStatePtr,
+			CUPSQueried:            cupsQueried,
+			IPP:                    nativeIPP,
+			RequireNativeIPP:       (c.cfg.MockIPPState == nil),
+			RequireCUPS:            true,
+			RequireIPP:             true,
+			SNMP:                   snmpObs,
+			LegacySNMP:             legacySNMP,
+			SNMPValid:              snmpValidPtr,
+			SNMPQueried:            (c.snmpMonitor != nil || c.cfg.MockSNMPHealth != nil),
+			RequireSNMP:            true,
+			QueueEvidence:          queueEvidence,
 			EvalTime:               time.Now().UTC(),
 			MaxSourceAge:           DefaultTelemetryMaxAge,
 			ConfiguredTrayCapacity: c.configuredTrayCapacity(),
-		})
+		}
+		c.lastCanonicalMu.Lock()
+		canonCopy := canonIn
+		c.lastCanonicalIn = &canonCopy
+		c.lastCanonicalMu.Unlock()
+
+		rec = printer.EvaluateCanonicalPrinterHealth(canonIn)
 		h = rec.ToContract(sheets, calibrated, execSafe, execReason)
 		h.ConfiguredTrayCapacity = c.configuredTrayCapacity()
 		rawTrayStatus = rec.PaperTrayStatus
@@ -4777,6 +4793,115 @@ func (c *Client) isJobActive(jobID string) bool {
 	active := c.activeJobs[jobID]
 	c.activeMu.Unlock()
 	return active
+}
+
+func (c *Client) hasActiveJobOrLiveMonitor() bool {
+	c.activeMu.Lock()
+	defer c.activeMu.Unlock()
+	return len(c.activeJobs) > 0 || len(c.monitoredJobs) > 0
+}
+
+func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.PrinterHealth, bool) {
+	c.lastCanonicalMu.Lock()
+	lastIn := c.lastCanonicalIn
+	c.lastCanonicalMu.Unlock()
+	if lastIn == nil || !printer.HasRetainedCUPSJamReason(lastIn.CUPSState) {
+		return contracts.PrinterHealth{}, false
+	}
+	if c.hasActiveJobOrLiveMonitor() {
+		return contracts.PrinterHealth{}, false
+	}
+
+	c.repairMu.Lock()
+	defer c.repairMu.Unlock()
+
+	const repairCooldown = 10 * time.Second
+	if !c.lastRepairAttempt.IsZero() && time.Since(c.lastRepairAttempt) < repairCooldown {
+		return contracts.PrinterHealth{}, false
+	}
+	if c.hasActiveJobOrLiveMonitor() {
+		return contracts.PrinterHealth{}, false
+	}
+
+	cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// Re-read CUPS and queue quiescence immediately before evaluating repair eligibility
+	// (an interrupted job may have just been canceled in this cycle).
+	var freshCUPS printer.IPPPrinterStateResult
+	var cupsErr error
+	if c.cfg.MockCUPSState != nil {
+		freshCUPS, cupsErr = c.cfg.MockCUPSState(opCtx, cupsQ)
+		if cupsErr != nil && freshCUPS.Error == "" {
+			freshCUPS.Error = cupsErr.Error()
+		}
+	} else if cupsQ != "" {
+		freshCUPS, cupsErr = printer.QueryIPPPrinterState(opCtx, c.cfg.CUPSRunner, cupsQ)
+		if cupsErr != nil && freshCUPS.Error == "" {
+			freshCUPS.Error = cupsErr.Error()
+		}
+	}
+	if !printer.HasRetainedCUPSJamReason(&freshCUPS) {
+		return contracts.PrinterHealth{}, false
+	}
+
+	var qe printer.QueueQuiescenceEvidence
+	if cupsQ != "" {
+		qe.CUPSQueueChecked = true
+		if err := printer.VerifyNoUnrelatedActiveCUPSJob(opCtx, c.cfg.CUPSRunner, cupsQ, ""); err != nil {
+			qe.CUPSQueueError = err.Error()
+		} else {
+			qe.CUPSQueueEmpty = true
+		}
+	}
+	c.nativeIPPMu.Lock()
+	nativeURI := c.resolvedIPPURI
+	c.nativeIPPMu.Unlock()
+	if nativeURI == "" {
+		nativeURI = lastIn.IPP.TargetURI
+	}
+	qe.NativeIPPChecked = true
+	jobsRes := printer.QueryNativeIPPActiveJobs(opCtx, c.cfg.CUPSRunner, nativeURI)
+	if !jobsRes.Verified {
+		qe.NativeIPPError = jobsRes.Error
+	} else if len(jobsRes.OutstandingJobIDs) > 0 {
+		qe.NativeIPPError = fmt.Sprintf("outstanding native IPP jobs: %v", jobsRes.OutstandingJobIDs)
+	} else {
+		qe.NativeIPPEmpty = true
+	}
+
+	freshIn := *lastIn
+	freshIn.CUPSState = &freshCUPS
+	freshIn.QueueEvidence = &qe
+	freshIn.EvalTime = time.Now().UTC()
+
+	elig := printer.EvaluateRetainedCUPSJamRepairEligibility(freshIn)
+	if !elig.Eligible {
+		return contracts.PrinterHealth{}, false
+	}
+
+	c.lastRepairAttempt = time.Now()
+
+	var resp printer.CUPSRepairResponse
+	var repErr error
+	if c.cfg.CUPSRepairFunc != nil {
+		resp, repErr = c.cfg.CUPSRepairFunc(opCtx, freshCUPS.RawReasons)
+	} else {
+		resp, repErr = printer.RequestCUPSJamRepair(opCtx, c.cfg.CUPSRepairSocket, freshCUPS.RawReasons)
+	}
+	if repErr != nil || !resp.OK {
+		log.Printf("[CUPS-REPAIR] Retained CUPS media-jam-error repair failed/rejected on queue %q: %v", cupsQ, repErr)
+		return contracts.PrinterHealth{}, false
+	}
+
+	log.Printf("[CUPS-REPAIR] Removed %s from CUPS queue %q (before=%v, after=%v); acquiring fresh canonical telemetry",
+		resp.RemovedReason, cupsQ, resp.BeforeReasons, resp.AfterReasons)
+
+	// A successful administrative repair alone never establishes health; re-acquire fresh
+	// canonical telemetry and pass through the existing 3-cycle recovery barrier.
+	repairedH, _, _ := c.refreshPrinterHealthTelemetry(ctx)
+	return repairedH, true
 }
 
 func (c *Client) isLiveMonitoredJob(jobID string) bool {

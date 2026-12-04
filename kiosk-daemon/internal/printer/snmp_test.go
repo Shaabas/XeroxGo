@@ -649,3 +649,134 @@ func TestEvaluateSNMPProbe_PaperPresenceEvidence(t *testing.T) {
 		}
 	})
 }
+
+func TestWalkPrtAlertTable_StrictVerification(t *testing.T) {
+	t.Run("empty_successful_walk", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error { return nil },
+		}
+		alerts, err := walkPrtAlertTable(sess)
+		if err != nil || len(alerts) != 0 {
+			t.Fatalf("expected nil err and 0 alerts, got err=%v alerts=%+v", err, alerts)
+		}
+	})
+
+	t.Run("complete_valid_nonblocking_alert_row", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 4})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.7.1.1", Type: gosnmp.Integer, Value: 26})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.8.1.1", Type: gosnmp.OctetString, Value: []byte("toner low")})
+				return nil
+			},
+		}
+		alerts, err := walkPrtAlertTable(sess)
+		if err != nil || len(alerts) != 1 || alerts[0].Severity != 4 {
+			t.Fatalf("expected nil err and 1 warning alert, got err=%v alerts=%+v", err, alerts)
+		}
+	})
+
+	t.Run("active_critical_alert", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 3})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.7.1.1", Type: gosnmp.Integer, Value: 8})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.8.1.1", Type: gosnmp.OctetString, Value: []byte("Clear jam and then press [OK].")})
+				return nil
+			},
+		}
+		alerts, err := walkPrtAlertTable(sess)
+		if err != nil || len(alerts) != 1 || alerts[0].Severity != 3 {
+			t.Fatalf("expected nil err and 1 critical alert, got err=%v alerts=%+v", err, alerts)
+		}
+	})
+
+	t.Run("partial_walk_followed_by_error_preserves_alerts_and_fails_verification", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 3})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.7.1.1", Type: gosnmp.Integer, Value: 8})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.8.1.1", Type: gosnmp.OctetString, Value: []byte("Clear jam and then press [OK].")})
+				return errors.New("snmp walk error mid-table")
+			},
+		}
+		alerts, err := walkPrtAlertTable(sess)
+		if err == nil {
+			t.Fatal("expected error on partial walk failure")
+		}
+		if len(alerts) != 1 || alerts[0].Severity != 3 {
+			t.Fatalf("expected partial blocking alert preserved despite error, got %+v", alerts)
+		}
+	})
+
+	t.Run("malformed_severity_rejected", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 99})
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.7.1.1", Type: gosnmp.Integer, Value: 8})
+				return nil
+			},
+		}
+		if _, err := walkPrtAlertTable(sess); err == nil {
+			t.Fatal("expected error for malformed severity 99")
+		}
+	})
+
+	t.Run("row_missing_classification_info_rejected", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 4})
+				return nil
+			},
+		}
+		if _, err := walkPrtAlertTable(sess); err == nil {
+			t.Fatal("expected error for alert row missing code and description")
+		}
+	})
+
+	t.Run("walk_limit_exceeded_rejected", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				for i := 0; i < 600; i++ {
+					if err := walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 4}); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+		if _, err := walkPrtAlertTable(sess); err == nil {
+			t.Fatal("expected error when walk exceeds maxAlertWalkPDUs")
+		}
+	})
+
+	t.Run("fallback_or_unsupported_alert_table_not_verified", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				return errors.New("walk unsupported")
+			},
+			getFunc: func(oids []string) (*gosnmp.SnmpPacket, error) {
+				vars := make([]gosnmp.SnmpPDU, 0, len(oids))
+				for _, oid := range oids {
+					norm := strings.TrimPrefix(oid, ".")
+					switch norm {
+					case "1.3.6.1.2.1.25.3.5.1.1.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 3})
+					case "1.3.6.1.2.1.25.3.5.1.2.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.OctetString, Value: []byte{0x00}})
+					default:
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.NoSuchObject})
+					}
+				}
+				return &gosnmp.SnmpPacket{Variables: vars}, nil
+			},
+		}
+		mon := NewSNMPMonitor(SNMPConfig{Target: "127.0.0.1", Port: 1161}, func(ctx context.Context, cfg SNMPConfig) (DynamicSNMPSession, error) {
+			return sess, nil
+		})
+		obs := mon.Poll(context.Background(), 150)
+		if obs.AlertTableVerified {
+			t.Fatal("expected AlertTableVerified=false in fallback/unsupported walk mode")
+		}
+	})
+}

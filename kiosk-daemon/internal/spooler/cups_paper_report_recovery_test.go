@@ -623,29 +623,47 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 	var jamActive atomic.Bool
 	jamActive.Store(true)
 	var nativeJobsActive atomic.Bool
+	var cupsJobHeld atomic.Bool
+	cupsJobHeld.Store(true)
+	var cupsRepaired atomic.Bool
 	var alertFail atomic.Bool
 	var cupsPrints atomic.Int32
 	var lpCalls atomic.Int32
+	var cancelCalls atomic.Int32
+	var repairCalls atomic.Int32
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		switch name {
 		case "lp":
 			lpCalls.Add(1)
 			return nil, fmt.Errorf("unexpected lp invocation during recovery: %v", args)
+		case "cancel":
+			cancelCalls.Add(1)
+			cupsJobHeld.Store(false)
+			return []byte(""), nil
 		case "lpstat":
 			for _, a := range args {
 				if a == "-p" {
 					return []byte("printer HPTankTest is idle. enabled"), nil
 				}
+				if a == "-o" && cupsJobHeld.Load() {
+					return []byte("HPTankTest-217 kiosk 1024 Fri 04 Dec 2026\n"), nil
+				}
 			}
 			return []byte(""), nil
 		case "ipptool":
 			for _, a := range args {
-				if a == "get-jobs.test" {
+				if strings.Contains(a, "get-jobs") {
 					if nativeJobsActive.Load() {
-						return []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 99\njob-state (enum) = processing\n"), nil
+						return []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 742\njob-state (enum) = processing-stopped\n"), nil
 					}
 					return []byte("status-code = successful-ok (successful-ok)\n"), nil
+				}
+				if strings.Contains(a, "get-job-attributes") {
+					if cupsJobHeld.Load() {
+						return []byte("job-state (enum) = pending-held\njob-impressions-completed (integer) = 0\n"), nil
+					}
+					return []byte("job-state (enum) = canceled\njob-impressions-completed (integer) = 0\n"), nil
 				}
 			}
 			return []byte("job-state (enum) = canceled\njob-impressions-completed (integer) = 0\n"), nil
@@ -666,6 +684,16 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		SNMPPort:               1161,
 		ScreenSink:             func(*image.RGBA) error { return nil },
 		CUPSRunner:             runner,
+		CUPSRepairFunc: func(ctx context.Context, expectedReasons []string) (printer.CUPSRepairResponse, error) {
+			repairCalls.Add(1)
+			cupsRepaired.Store(true)
+			return printer.CUPSRepairResponse{
+				OK:            true,
+				RemovedReason: "media-jam-error",
+				BeforeReasons: expectedReasons,
+				AfterReasons:  []string{"toner-low-warning", "wifi-not-configured-report"},
+			}, nil
+		},
 		MockCUPSPrint: func(ctx context.Context, queue string, c contracts.PrintJobCommand, pdfPath string, onPage func(int)) error {
 			cupsPrints.Add(1)
 			return nil
@@ -674,9 +702,12 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 			return &mockRetainedJamSNMPSession{jamActive: &jamActive, alertFail: &alertFail}, nil
 		},
 		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
-			// CUPS retains media-jam-error alongside legitimate warnings even after physical recovery.
+			raw := "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-jam-error,toner-low-warning,wifi-not-configured-report\n"
+			if cupsRepaired.Load() {
+				raw = "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = toner-low-warning,wifi-not-configured-report\n"
+			}
 			res := printer.ParseIPPPrinterStateWithSource(
-				[]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-jam-error,toner-low-warning,wifi-not-configured-report\n"),
+				[]byte(raw),
 				printer.CapabilitySourceCUPSQueue,
 				queue,
 				"ipp://localhost:631/printers/"+queue,
@@ -707,36 +738,45 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		t.Fatalf("NewClient failed: %v", err)
 	}
 
-	// Active jam blocks execution and keeps job PAUSED_ERROR
+	// Step 1-4: Active jam blocks execution; held CUPS job is safely canceled during fault
+	// without waiting for hardware recovery, while job remains PAUSED_ERROR and repair is forbidden.
 	h0 := client.CheckPrinterHealth(ctx)
 	if h0.Online || h0.EvaluatedHealth != contracts.EvaluatedHealthFault {
 		t.Fatalf("expected FAULT during active jam, got %s", h0.EvaluatedHealth)
+	}
+	if cancelCalls.Load() != 1 || cupsJobHeld.Load() {
+		t.Fatalf("expected held CUPS job to be safely canceled during active fault, cancelCalls=%d held=%v", cancelCalls.Load(), cupsJobHeld.Load())
+	}
+	if repairCalls.Load() != 0 {
+		t.Fatalf("expected 0 repair calls while printer is physically jammed, got %d", repairCalls.Load())
 	}
 	if j0, _ := st.GetJob(ctx, cmd0.JobID); j0 == nil || j0.Status != contracts.JobStatusPausedError {
 		t.Fatalf("expected job to remain PAUSED_ERROR during active jam, got %+v", j0)
 	}
 
-	// Physical power-cycle clears firmware jam, but outstanding native IPP job still blocks recovery.
+	// Step 5-6: Physical power-cycle clears firmware jam, but outstanding native IPP job still blocks repair.
 	jamActive.Store(false)
 	nativeJobsActive.Store(true)
 	hOutstanding := client.CheckPrinterHealth(ctx)
-	if hOutstanding.Online || hOutstanding.EvaluatedHealth != contracts.EvaluatedHealthFault {
-		t.Fatalf("expected FAULT when native IPP has outstanding job, got %s", hOutstanding.EvaluatedHealth)
-	}
-	if j0, _ := st.GetJob(ctx, cmd0.JobID); j0 == nil || j0.Status != contracts.JobStatusPausedError {
-		t.Fatalf("expected job to remain PAUSED_ERROR while native job is active, got %+v", j0)
+	if hOutstanding.Online || hOutstanding.EvaluatedHealth != contracts.EvaluatedHealthFault || repairCalls.Load() != 0 {
+		t.Fatalf("expected FAULT and 0 repairs when native IPP has outstanding job, got health=%s repairs=%d", hOutstanding.EvaluatedHealth, repairCalls.Load())
 	}
 
-	// Clear native job -> cycles 1 and 2 remain blocked by recovery barrier, then recurring jam resets streak!
+	// Step 7-8: Clear native job -> targeted repair removes media-jam-error and cycle 1 remains in recovery barrier.
 	nativeJobsActive.Store(false)
-	for cycle := 1; cycle < client.requiredRecoveryCount; cycle++ {
-		h := client.CheckPrinterHealth(ctx)
-		if h.Online || h.EvaluatedHealth != contracts.EvaluatedHealthFault || len(h.BlockingReasons) == 0 || h.BlockingReasons[0].Code != "recovery_barrier_active" {
-			t.Fatalf("pre-reset cycle %d: expected recovery_barrier_active, got online=%v health=%s blocking=%+v",
-				cycle, h.Online, h.EvaluatedHealth, h.BlockingReasons)
-		}
+	h1 := client.CheckPrinterHealth(ctx)
+	if repairCalls.Load() != 1 || !cupsRepaired.Load() {
+		t.Fatalf("expected 1 targeted CUPS repair after empty queues verified, got repairCalls=%d repaired=%v", repairCalls.Load(), cupsRepaired.Load())
 	}
-	// Recurring fault resets recovery streak
+	if h1.Online || h1.EvaluatedHealth != contracts.EvaluatedHealthFault || len(h1.BlockingReasons) == 0 || h1.BlockingReasons[0].Code != "recovery_barrier_active" {
+		t.Fatalf("cycle 1 after repair: expected recovery_barrier_active, got online=%v health=%s blocking=%+v", h1.Online, h1.EvaluatedHealth, h1.BlockingReasons)
+	}
+
+	// Cycle 2 remains in recovery barrier, then recurring jam resets streak!
+	h2 := client.CheckPrinterHealth(ctx)
+	if h2.Online || h2.EvaluatedHealth != contracts.EvaluatedHealthFault || len(h2.BlockingReasons) == 0 || h2.BlockingReasons[0].Code != "recovery_barrier_active" {
+		t.Fatalf("cycle 2: expected recovery_barrier_active, got online=%v health=%s blocking=%+v", h2.Online, h2.EvaluatedHealth, h2.BlockingReasons)
+	}
 	jamActive.Store(true)
 	hRecurring := client.CheckPrinterHealth(ctx)
 	if hRecurring.Online || hRecurring.EvaluatedHealth != contracts.EvaluatedHealthFault {
@@ -744,7 +784,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 	}
 	jamActive.Store(false)
 
-	// After reset, cycles 1 and 2 must again remain blocked by recovery_barrier_active
+	// Step 9: After reset, cycles 1 and 2 must again remain blocked by recovery_barrier_active
 	for cycle := 1; cycle < client.requiredRecoveryCount; cycle++ {
 		h := client.CheckPrinterHealth(ctx)
 		if h.Online || h.EvaluatedHealth != contracts.EvaluatedHealthFault || len(h.BlockingReasons) == 0 || h.BlockingReasons[0].Code != "recovery_barrier_active" {
@@ -756,7 +796,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		}
 	}
 
-	// Cycle 3 clears the hardware barrier and automatically reconciles the entire order without reprint.
+	// Step 10: Cycle 3 clears the hardware barrier and automatically reconciles the entire order without reprint.
 	h3 := client.CheckPrinterHealth(ctx)
 	if !h3.Online || h3.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
 		t.Fatalf("cycle 3: expected HEALTHY/Online, got online=%v health=%s blocking=%+v",
@@ -775,7 +815,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		t.Fatalf("expected 0 physical print submissions and 0 lp invocations, got cupsPrints=%d lpCalls=%d", cupsPrints.Load(), lpCalls.Load())
 	}
 
-	// Pending outcome sync blocks customer readiness even after hardware recovery
+	// Step 11-12: Outcome sync and inventory calibration remain enforced, then readiness returns.
 	if ready, _, _ := client.effectiveCustomerServiceReadiness(ctx); ready {
 		t.Fatal("customer service must remain unavailable while outcome sync is pending")
 	}
@@ -789,7 +829,6 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		t.Fatal("customer service must remain unavailable while inventory is uncalibrated")
 	}
 
-	// Calibrate tray and run final health check -> customer service becomes available
 	if err := st.CalibratePaperTray(ctx, 100); err != nil {
 		t.Fatalf("expected CalibratePaperTray to succeed after reconciliation, got %v", err)
 	}
@@ -801,4 +840,152 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 	if ready, reason, _ := client.effectiveCustomerServiceReadiness(ctx); !ready {
 		t.Fatalf("expected customer service ready after outcome sync + calibration, got %q", reason)
 	}
+
+	// Step 13: Subsequent health check stays HEALTHY (no old retained jam interrupting prints).
+	hNext := client.CheckPrinterHealth(ctx)
+	if !hNext.Online || hNext.EvaluatedHealth != contracts.EvaluatedHealthHealthy || hNext.PaperJam {
+		t.Fatalf("expected subsequent health check to remain HEALTHY without jam, got %+v", hNext)
+	}
+
+	// Step 14: A new genuine jam is detected and blocks operation normally.
+	jamActive.Store(true)
+	hNewJam := client.CheckPrinterHealth(ctx)
+	if hNewJam.Online || hNewJam.EvaluatedHealth != contracts.EvaluatedHealthFault || !hNewJam.PaperJam {
+		t.Fatalf("expected new genuine jam to block operation, got online=%v health=%s jam=%v", hNewJam.Online, hNewJam.EvaluatedHealth, hNewJam.PaperJam)
+	}
+}
+
+func TestSpoolerCanonical_RetainedCUPSJam_NegativeAndRestartCases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("helper_unavailable_keeps_fault", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		st, err := state.Open(filepath.Join(tmpDir, "kiosk.db"))
+		if err != nil {
+			t.Fatalf("state.Open failed: %v", err)
+		}
+		defer st.Close()
+		var jamActive atomic.Bool
+		client, err := NewClient(ClientConfig{
+			CloudURL:               "ws://127.0.0.1:1/ws",
+			KioskID:                "kiosk-no-helper",
+			StateStore:             st,
+			CUPSQueue:              "HPTankTest",
+			DownloadDir:            tmpDir,
+			IdleQRContent:          "https://xeroxgo.vercel.app",
+			HealthPollInterval:     time.Hour,
+			ConfiguredTrayCapacity: 150,
+			SNMPTarget:             "127.0.0.1",
+			SNMPPort:               1161,
+			ScreenSink:             func(*image.RGBA) error { return nil },
+			CUPSRepairSocket:       filepath.Join(tmpDir, "missing.sock"),
+			CUPSRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ipptool" {
+					return []byte("status-code = successful-ok (successful-ok)\n"), nil
+				}
+				return []byte(""), nil
+			},
+			SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
+				return &mockRetainedJamSNMPSession{jamActive: &jamActive}, nil
+			},
+			MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+				res := printer.ParseIPPPrinterStateWithSource([]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n"), printer.CapabilitySourceCUPSQueue, queue, "")
+				res.EndpointReachable = true
+				res.QueueAccessible = true
+				res.ObservedAt = time.Now().UTC()
+				return res, nil
+			},
+			MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+				res := printer.ParseIPPPrinterStateWithSource([]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"), printer.CapabilitySourceNativeIPP, queue, "ipp://169.254.83.201:631/ipp/print")
+				res.EndpointReachable = true
+				res.QueueAccessible = true
+				res.ObservedAt = time.Now().UTC()
+				return res, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		h := client.CheckPrinterHealth(ctx)
+		if h.Online || h.EvaluatedHealth != contracts.EvaluatedHealthFault {
+			t.Fatalf("expected FAULT when repair helper is unavailable, got %s", h.EvaluatedHealth)
+		}
+	})
+
+	t.Run("daemon_restart_during_recovery_completes_safely", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "kiosk.db")
+		st1, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatalf("state.Open failed: %v", err)
+		}
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-restart-jam", OrderID: "ord-restart-jam", TotalDocuments: 1,
+			KioskID: "kiosk-restart", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: "SIMPLEX", StartFromPage: 1,
+		}
+		_ = st1.SaveJob(ctx, cmd, contracts.JobStatusPrinting)
+		_ = st1.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "SNMP", 0, time.Now().UTC())
+		_ = st1.RecordJobSubmission(ctx, cmd.JobID, "HPTankTest-219")
+		_, _ = st1.FinalizeOrderFailure(ctx, cmd.OrderID, cmd.JobID, contracts.JobProgressEvent{
+			JobID: cmd.JobID, KioskID: cmd.KioskID, Status: contracts.JobStatusPausedError, ErrorReason: "jam", Timestamp: time.Now().UTC(),
+		}, true)
+		_ = st1.Close()
+
+		// Reopen store in new Client (simulating daemon restart after CUPS repair)
+		st2, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatalf("state.Open(2) failed: %v", err)
+		}
+		defer st2.Close()
+
+		var jamActive atomic.Bool
+		client2, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-restart", StateStore: st2,
+			CUPSQueue: "HPTankTest", DownloadDir: tmpDir, IdleQRContent: "https://xeroxgo.vercel.app", HealthPollInterval: time.Hour,
+			ConfiguredTrayCapacity: 150, SNMPTarget: "127.0.0.1", SNMPPort: 1161,
+			ScreenSink: func(*image.RGBA) error { return nil },
+			CUPSRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ipptool" {
+					return []byte("job-state (enum) = canceled\njob-impressions-completed (integer) = 0\n"), nil
+				}
+				if name == "lpstat" {
+					for _, a := range args {
+						if a == "-p" {
+							return []byte("printer HPTankTest is idle. enabled"), nil
+						}
+					}
+					return []byte(""), nil
+				}
+				return []byte(""), nil
+			},
+			SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
+				return &mockRetainedJamSNMPSession{jamActive: &jamActive}, nil
+			},
+			MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+				res := printer.ParseIPPPrinterStateWithSource([]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"), printer.CapabilitySourceCUPSQueue, queue, "")
+				res.EndpointReachable = true
+				res.QueueAccessible = true
+				res.ObservedAt = time.Now().UTC()
+				return res, nil
+			},
+			MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+				res := printer.ParseIPPPrinterStateWithSource([]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"), printer.CapabilitySourceNativeIPP, queue, "ipp://169.254.83.201:631/ipp/print")
+				res.EndpointReachable = true
+				res.QueueAccessible = true
+				res.ObservedAt = time.Now().UTC()
+				return res, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient(2) failed: %v", err)
+		}
+		for i := 0; i < 3; i++ {
+			client2.CheckPrinterHealth(ctx)
+		}
+		jAfter, _ := st2.GetJob(ctx, cmd.JobID)
+		if jAfter == nil || jAfter.Status != contracts.JobStatusFailedRefundable {
+			t.Fatalf("expected restarted daemon to reconcile paused job to FAILED_REFUNDABLE, got %+v", jAfter)
+		}
+	})
 }

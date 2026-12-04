@@ -314,12 +314,12 @@ func DiscoverSNMPDynamic(ctx context.Context, session DynamicSNMPSession, host s
 
 		// Walk prtAlertTable (1.3.6.1.2.1.43.18.1.1)
 		alerts, errAlerts := walkPrtAlertTable(session)
+		if len(alerts) > 0 {
+			res.Alerts = alerts
+			walkCount++
+		}
 		if errAlerts == nil {
 			res.AlertTableVerified = true
-			if len(alerts) > 0 {
-				res.Alerts = alerts
-				walkCount++
-			}
 		}
 	}
 
@@ -797,6 +797,7 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 
 	const maxAlertWalkPDUs = 512
 	walkPDUs := 0
+	var rowMalformed bool
 	err := session.Walk(root, func(pdu gosnmp.SnmpPDU) error {
 		walkPDUs++
 		if walkPDUs > maxAlertWalkPDUs {
@@ -811,6 +812,8 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 		case 2:
 			if v, ok := pduToInt64(pdu); ok {
 				sevMap[idx] = v
+			} else {
+				rowMalformed = true
 			}
 		case 3:
 			if v, ok := pduToInt64(pdu); ok {
@@ -823,6 +826,8 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 		case 7:
 			if v, ok := pduToInt64(pdu); ok {
 				codMap[idx] = v
+			} else {
+				rowMalformed = true
 			}
 		case 8:
 			if s, ok := pduToString(pdu); ok {
@@ -835,26 +840,38 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 		}
 		return nil
 	})
-	if err != nil && len(sevMap) == 0 && len(dscMap) == 0 {
-		return nil, err
-	}
 
 	var alerts []SNMPAlert
 	seen := make(map[string]bool)
 	for idx := range sevMap {
 		seen[idx] = true
 	}
+	for idx := range trnMap {
+		seen[idx] = true
+	}
+	for idx := range grpMap {
+		seen[idx] = true
+	}
+	for idx := range codMap {
+		seen[idx] = true
+	}
 	for idx := range dscMap {
 		seen[idx] = true
 	}
 
+	var validationErr error
 	for _, idx := range sortedKeys(seen) {
-		sev := sevMap[idx]
+		sev, hasSev := sevMap[idx]
 		trn := trnMap[idx]
 		grp := grpMap[idx]
-		cod := codMap[idx]
+		cod, hasCod := codMap[idx]
 		desc := dscMap[idx]
 		tm := timMap[idx]
+
+		if !hasSev || (sev != 3 && sev != 4 && sev != 5) || (!hasCod && strings.TrimSpace(desc) == "") {
+			validationErr = fmt.Errorf("malformed or unclassifiable SNMP alert row %s (hasSev=%v sev=%d hasCode=%v desc=%q)",
+				idx, hasSev, sev, hasCod, desc)
+		}
 
 		alerts = append(alerts, SNMPAlert{
 			Index:        idx,
@@ -869,6 +886,15 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 			Description:  desc,
 			Time:         tm,
 		})
+	}
+	if err != nil {
+		return alerts, err
+	}
+	if rowMalformed {
+		return alerts, fmt.Errorf("malformed SNMP alert column value encountered during walk")
+	}
+	if validationErr != nil {
+		return alerts, validationErr
 	}
 	return alerts, nil
 }

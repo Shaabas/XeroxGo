@@ -683,46 +683,75 @@ func TestCanonicalEvaluator_RetainedCUPSJamReconciliation(t *testing.T) {
 		})
 	}
 
-	// 1 & 15: Exact observed HP retained jam scenario with -3 sentinel & harmless warnings, plus positive numeric tray
+	// 1: Logical jam override MUST be removed; retained media-jam-error keeps canonical evaluation FAULT,
+	// while EvaluateRetainedCUPSJamRepairEligibility authorizes targeted CUPS repair.
 	for _, tc := range []struct {
-		name      string
-		trayLevel int
-		trayKnown bool
-		wantTray  string
+		name            string
+		cupsReasons     string
+		trayLevel       int
+		trayKnown       bool
+		wantReplacement string
+		wantPreserved   int
 	}{
-		{"exact_hp_retained_jam_minus3_and_harmless_reasons", -3, false, "tray=atLeastOneUnit(-3)"},
-		{"retained_jam_known_positive_tray", 120, true, "tray=120"},
+		{
+			name:            "exact_hp_retained_jam_minus3_and_harmless_reasons",
+			cupsReasons:     "media-jam-error,toner-low-warning,wifi-not-configured-report",
+			trayLevel:       -3,
+			trayKnown:       false,
+			wantReplacement: "toner-low-warning,wifi-not-configured-report",
+			wantPreserved:   2,
+		},
+		{
+			name:            "retained_jam_preserves_paper_depletion_report_too",
+			cupsReasons:     "media-jam-error,media-empty-report,toner-low-warning",
+			trayLevel:       120,
+			trayKnown:       true,
+			wantReplacement: "media-empty-report,toner-low-warning",
+			wantPreserved:   2,
+		},
+		{
+			name:            "retained_jam_only_replaces_with_none",
+			cupsReasons:     "media-jam-error",
+			trayLevel:       120,
+			trayKnown:       true,
+			wantReplacement: "none",
+			wantPreserved:   0,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-jam-error,toner-low-warning,wifi-not-configured-report\n")
+			c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = "+tc.cupsReasons+"\n")
 			i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = wifi-not-configured-report,toner-low-warning\n")
 			s := buildJamVerifiedSNMP(now, tc.trayLevel, tc.trayKnown, true, PrinterErrorFlags{}, true, nil)
 
-			res := evalWithQueues(&c, i, s, emptyQueues)
-			if !res.IsReady() || res.EvaluatedHealth != contracts.EvaluatedHealthHealthy || res.EffectiveState != "IDLE" || res.PaperJam {
-				t.Fatalf("expected HEALTHY/IDLE/IsReady/PaperJam=false, got health=%s state=%s ready=%v jam=%v blocking=%+v",
-					res.EvaluatedHealth, res.EffectiveState, res.IsReady(), res.PaperJam, res.BlockingReasons)
+			in := CanonicalHealthInput{
+				CUPSState:              &c,
+				CUPSQueried:            true,
+				IPP:                    i,
+				RequireNativeIPP:       true,
+				SNMP:                   s,
+				SNMPQueried:            true,
+				RequireCUPS:            true,
+				RequireIPP:             true,
+				RequireSNMP:            true,
+				QueueEvidence:          emptyQueues,
+				EvalTime:               now,
+				MaxSourceAge:           DefaultMaxSourceAge,
+				ConfiguredTrayCapacity: 150,
 			}
-			if len(res.RawCUPSReasons) != 3 {
-				t.Fatalf("expected all 3 RawCUPSReasons preserved, got %v", res.RawCUPSReasons)
+
+			// Canonical evaluation MUST remain FAULT/PaperJam until CUPS is actually repaired.
+			res := EvaluateCanonicalPrinterHealth(in)
+			if res.IsReady() || res.EvaluatedHealth != contracts.EvaluatedHealthFault || !res.PaperJam {
+				t.Fatalf("expected canonical evaluation to remain FAULT/PaperJam before CUPS repair, got health=%s ready=%v jam=%v",
+					res.EvaluatedHealth, res.IsReady(), res.PaperJam)
 			}
-			joinedWarns := strings.Join(res.NonblockingWarnings, " | ")
-			if !strings.Contains(joinedWarns, "toner-low") || !strings.Contains(joinedWarns, "wifi-not-configured") {
-				t.Fatalf("expected legitimate warnings preserved, got %v", res.NonblockingWarnings)
+
+			elig := EvaluateRetainedCUPSJamRepairEligibility(in)
+			if !elig.Eligible {
+				t.Fatalf("expected repair eligibility=true, got false (%s)", elig.Reason)
 			}
-			var rawTokens, msgs []string
-			for _, d := range res.DiagnosticDetails {
-				if d.Category == CategoryContradiction && d.Severity == "NONBLOCKING" && d.Source == SourceCUPS {
-					rawTokens = append(rawTokens, d.RawToken)
-					msgs = append(msgs, d.Message)
-				}
-			}
-			if len(rawTokens) != 1 || rawTokens[0] != "media-jam-error" {
-				t.Fatalf("expected RawToken=media-jam-error in contradiction diagnostic, got %v", rawTokens)
-			}
-			joined := strings.Join(msgs, " | ")
-			if !strings.Contains(joined, tc.wantTray) || !strings.Contains(joined, "alerts=verifiedEmpty") || !strings.Contains(joined, "jobs=empty") || !strings.Contains(joined, "empty CUPS queue") {
-				t.Fatalf("expected detailed contradiction diagnostic, got %q", joined)
+			if elig.RemovedReason != "media-jam-error" || elig.ReplacementReasonString != tc.wantReplacement || len(elig.PreservedReasons) != tc.wantPreserved {
+				t.Fatalf("unexpected repair plan: %+v", elig)
 			}
 		})
 	}
@@ -931,6 +960,24 @@ func TestCanonicalEvaluator_RetainedCUPSJamReconciliation(t *testing.T) {
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
 			c, i, s, qe := tc.build()
+			elig := EvaluateRetainedCUPSJamRepairEligibility(CanonicalHealthInput{
+				CUPSState:              c,
+				CUPSQueried:            true,
+				IPP:                    i,
+				RequireNativeIPP:       true,
+				SNMP:                   s,
+				SNMPQueried:            true,
+				RequireCUPS:            true,
+				RequireIPP:             true,
+				RequireSNMP:            true,
+				QueueEvidence:          qe,
+				EvalTime:               now,
+				MaxSourceAge:           DefaultMaxSourceAge,
+				ConfiguredTrayCapacity: 150,
+			})
+			if elig.Eligible {
+				t.Fatalf("%s: expected Eligible==false, got Eligible==true (%s)", tc.name, elig.Reason)
+			}
 			res := evalWithQueues(c, i, s, qe)
 			if res.IsReady() || res.EvaluatedHealth == contracts.EvaluatedHealthHealthy {
 				t.Fatalf("%s: expected non-healthy / IsReady()==false, got health=%s state=%s ready=%v",
@@ -943,23 +990,56 @@ func TestCanonicalEvaluator_RetainedCUPSJamReconciliation(t *testing.T) {
 func TestQueryNativeIPPActiveJobs(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("empty_queue_verified", func(t *testing.T) {
+	t.Run("hp_empty_successful_response", func(t *testing.T) {
+		out := []byte("\"Get all not-completed jobs\":\n    Get-Jobs:\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n        printer-uri (uri) = ipp://169.254.83.201:631/ipp/print\n        which-jobs (keyword) = not-completed\n        my-jobs (boolean) = false\n    status-code = successful-ok (successful-ok)\n")
 		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return []byte("status-code = successful-ok (successful-ok)\n"), nil
+			return out, nil
 		}, "ipp://169.254.83.201:631/ipp/print")
 		if !res.Verified || len(res.OutstandingJobIDs) != 0 {
 			t.Fatalf("expected Verified=true and 0 jobs, got %+v", res)
 		}
 	})
 
-	t.Run("outstanding_job_detected", func(t *testing.T) {
+	t.Run("hp_native_job_742_processing_stopped", func(t *testing.T) {
+		out := []byte("\"Get all not-completed jobs\":\n    Get-Jobs:\n    status-code = successful-ok (successful-ok)\n    job-id (integer) = 742\n    job-state (enum) = processing-stopped\n    job-state-reasons (keyword) = job-stopped\n")
 		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 42\njob-state (enum) = processing\n"), nil
+			return out, nil
 		}, "ipp://169.254.83.201:631/ipp/print")
-		if !res.Verified || len(res.OutstandingJobIDs) != 1 || res.OutstandingJobIDs[0] != "42" {
-			t.Fatalf("expected Verified=true with job 42, got %+v", res)
+		if !res.Verified || len(res.OutstandingJobIDs) != 1 || res.OutstandingJobIDs[0] != "742" {
+			t.Fatalf("expected Verified=true with job 742, got %+v", res)
 		}
 	})
+
+	t.Run("multiple_outstanding_jobs", func(t *testing.T) {
+		out := []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 742\njob-state (enum) = processing-stopped\njob-id (integer) = 743\njob-state (enum) = pending\n")
+		res := ParseNativeIPPActiveJobsResponse(out, "ipp://169.254.83.201:631/ipp/print")
+		if !res.Verified || len(res.OutstandingJobIDs) != 2 || res.OutstandingJobIDs[0] != "742" || res.OutstandingJobIDs[1] != "743" {
+			t.Fatalf("expected 2 jobs [742 743], got %+v", res)
+		}
+	})
+
+	malformed := []struct {
+		name string
+		out  string
+	}{
+		{"empty_output", ""},
+		{"missing_status_code", "Get-Jobs:\n    attributes-charset (charset) = utf-8\n"},
+		{"unknown_status_code", "status-code = vendor-mystery-status\n"},
+		{"failure_status_code", "status-code = client-error-not-found\n"},
+		{"truncated_job_group_missing_state", "status-code = successful-ok\njob-id (integer) = 742\n"},
+		{"truncated_job_group_missing_id", "status-code = successful-ok\njob-state (enum) = processing-stopped\n"},
+		{"job_attrs_without_id_or_state", "status-code = successful-ok\njob-name (nameWithoutLanguage) = test.pdf\n"},
+		{"non_numeric_job_id", "status-code = successful-ok\njob-id (integer) = bad\njob-state (enum) = pending\n"},
+		{"ipptool_error_line", "ipptool: Unable to connect to 169.254.83.201:631\n"},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ParseNativeIPPActiveJobsResponse([]byte(tc.out), "ipp://169.254.83.201:631/ipp/print")
+			if res.Verified {
+				t.Fatalf("%s: expected Verified=false, got %+v", tc.name, res)
+			}
+		})
+	}
 
 	t.Run("runner_error_fails_closed", func(t *testing.T) {
 		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -967,15 +1047,6 @@ func TestQueryNativeIPPActiveJobs(t *testing.T) {
 		}, "ipp://169.254.83.201:631/ipp/print")
 		if res.Verified {
 			t.Fatalf("expected Verified=false on error, got %+v", res)
-		}
-	})
-
-	t.Run("inconclusive_empty_output_fails_closed", func(t *testing.T) {
-		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return []byte(""), nil
-		}, "ipp://169.254.83.201:631/ipp/print")
-		if res.Verified {
-			t.Fatalf("expected Verified=false on inconclusive empty output, got %+v", res)
 		}
 	})
 }

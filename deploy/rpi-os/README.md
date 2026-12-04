@@ -30,3 +30,26 @@ sudo xeroxgo-printer emulator
 # or:
 sudo xeroxgo-printer physical <sheets>
 ```
+
+## Restricted CUPS Jam Repair Helper
+
+To allow the unprivileged `xg1` kiosk daemon (`NoNewPrivileges=true`, `ProtectSystem=strict`) to clear a retained `media-jam-error` from local CUPS `printer-state-reasons` after physical recovery is independently verified, install the root-owned helper and systemd socket:
+
+1. Build the ARM64 helper binary from repository root:
+   ```bash
+   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/xeroxgo-cups-repair-helper ./kiosk-daemon/cmd/cups-repair-helper
+   ```
+2. Install binary and systemd units as `root`:
+   ```bash
+   sudo install -o root -g root -m 0755 /tmp/xeroxgo-cups-repair-helper /usr/local/sbin/xeroxgo-cups-repair-helper
+   sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.socket /etc/systemd/system/xeroxgo-cups-repair.socket
+   sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.service /etc/systemd/system/xeroxgo-cups-repair.service
+   sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-kiosk.service /etc/systemd/system/xeroxgo-kiosk.service
+   ```
+3. Enable and start the socket (the service activates on demand):
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now xeroxgo-cups-repair.socket
+   ```
+
+The socket `/run/xeroxgo-cups-repair/repair.sock` is owned by `xg1:xg1` (`0660`). The helper resolves the permitted CUPS queue solely from root-owned `/etc/default/xeroxgo-kiosk` (`XEROXGO_CUPS_PRINTER`), accepts only `remove_retained_media_jam`, verifies local idle/empty-queue/reason-set preconditions before mutation, removes only `media-jam-error`, and verifies the post-repair CUPS state.

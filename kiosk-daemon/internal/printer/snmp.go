@@ -499,12 +499,13 @@ func (m *SNMPHealthMonitor) pollTargetedWithPlan(
 
 	// Bounded walk of prtAlertTable for active critical alerts (skip on fallback-only agents)
 	if plan.DiscoveryMode != "SNMP_GET_FALLBACK" && ctx.Err() == nil {
-		if alerts, aErr := walkPrtAlertTable(session); aErr == nil {
+		alerts, aErr := walkPrtAlertTable(session)
+		if len(alerts) > 0 {
+			probe.Alerts = alerts
+		}
+		if aErr == nil {
 			probe.AlertTableVerified = true
-			if len(alerts) > 0 {
-				probe.Alerts = alerts
-			}
-		} else if aErr != nil && isTimeoutError(aErr) {
+		} else if isTimeoutError(aErr) {
 			return nil, fmt.Errorf("SNMP alert table walk timed out: %w", aErr)
 		}
 	}
