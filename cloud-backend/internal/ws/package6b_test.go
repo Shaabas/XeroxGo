@@ -128,6 +128,7 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 	orderID := "ord-ws-obs"
 	jobID := "job-ws-obs"
 	kioskID := "kiosk-ws-obs"
+	now := time.Now().UTC()
 	if err := st.CreateOrder(ctx, store.Order{
 		OrderID: orderID,
 		Command: contracts.PrintJobCommand{
@@ -136,10 +137,39 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 			SHA256Checksum: "deadbeef", TotalPages: 2, TotalSheets: 2, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		},
-		Status: contracts.JobStatusDispatched, PricePaise: 500, TotalPages: 2, TotalSheets: 2,
-		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+		Documents: []store.OrderDocument{{
+			JobID: jobID, OrderID: orderID, DocumentIndex: 0,
+			OriginalFilename: "doc.pdf", DownloadURL: "http://localhost/doc.pdf", SHA256Checksum: "deadbeef",
+			Duplex: contracts.DuplexSimplex, ColorMode: "BW",
+			TotalPages: 2, TotalSheets: 2, Copies: 1, PricePaise: 500,
+		}},
+		Status: contracts.JobStatusPendingPayment, PricePaise: 500, TotalPages: 2, TotalSheets: 2,
+		PINExpiresAt: now.Add(10 * time.Minute),
 	}); err != nil {
 		t.Fatalf("CreateOrder: %v", err)
+	}
+	sess, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, orderID, 50, 2*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSessionWithPaperCheck: %v", err)
+	}
+	if _, err := st.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+		OrderID:     orderID,
+		PaymentID:   "pay_" + orderID,
+		KioskID:     kioskID,
+		SessionID:   sess.SessionID,
+		Provider:    "DEMO",
+		Status:      "captured",
+		AmountPaise: 500,
+	}, now); err != nil {
+		t.Fatalf("CapturePaymentAndCheckDispatch: %v", err)
+	}
+	// Mark intent SENT so it is genuinely acknowledgeable (and matches live dispatch state)
+	if err := st.AuthorizeAndMarkDispatchSent(ctx, orderID, jobID, kioskID, true, func() error { return nil }); err != nil {
+		t.Fatalf("AuthorizeAndMarkDispatchSent: %v", err)
+	}
+	initIntents, err := st.GetDispatchIntentsByOrder(ctx, orderID)
+	if err != nil || len(initIntents) != 1 || initIntents[0].Status != "SENT" || initIntents[0].AcknowledgedAtNS != 0 {
+		t.Fatalf("expected seeded SENT unacknowledged dispatch intent, got %+v (err=%v)", initIntents, err)
 	}
 
 	hub := NewHub(st)
@@ -153,10 +183,20 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 	}
 	defer conn1.Close(websocket.StatusNormalClosure, "done")
 
-	// Wait until conn1 is registered, then replace it with conn2
-	deadline := time.Now().Add(2 * time.Second)
-	for !hub.IsConnected(kioskID) && time.Now().Before(deadline) {
+	// Explicitly verify original session registration and capture its server-side identity
+	deadline := time.Now().Add(3 * time.Second)
+	var origSess *kioskSession
+	for time.Now().Before(deadline) {
+		hub.mu.RLock()
+		origSess = hub.sessions[kioskID]
+		hub.mu.RUnlock()
+		if origSess != nil && hub.IsConnected(kioskID) {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if origSess == nil || !hub.IsConnected(kioskID) || !hub.isActiveSession(kioskID, origSess) {
+		t.Fatalf("original session failed to register cleanly on hub (origSess=%v, connected=%v)", origSess != nil, hub.IsConnected(kioskID))
 	}
 
 	conn2, _, err := websocket.Dial(ctx, wsURL1, nil)
@@ -165,12 +205,36 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 	}
 	defer conn2.Close(websocket.StatusNormalClosure, "done")
 
-	// Wait until the hub has actually superseded and closed conn1 (setting old.inactive=true)
-	// before sending obsolete frames on conn1.
-	for {
-		if _, _, readErr := conn1.Read(ctx); readErr != nil {
+	// Wait for replacement under hub synchronization
+	deadline = time.Now().Add(3 * time.Second)
+	var newSess *kioskSession
+	for time.Now().Before(deadline) {
+		hub.mu.RLock()
+		cur := hub.sessions[kioskID]
+		hub.mu.RUnlock()
+		if cur != nil && cur != origSess {
+			newSess = cur
 			break
 		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if newSess == nil {
+		t.Fatal("replacement session did not supersede original session on hub")
+	}
+	if !origSess.inactive.Load() {
+		t.Fatal("expected original session inactive flag to be true after replacement")
+	}
+	if hub.isActiveSession(kioskID, origSess) {
+		t.Fatal("expected active-session guard to reject superseded original session")
+	}
+	if !hub.isActiveSession(kioskID, newSess) {
+		t.Fatal("expected active-session guard to accept replacement session")
+	}
+
+	// Verify the expected supersession close reason on conn1
+	_, _, readErr := conn1.Read(ctx)
+	if readErr == nil || websocket.CloseStatus(readErr) != websocket.StatusPolicyViolation || !strings.Contains(readErr.Error(), "replaced by new connection") {
+		t.Fatalf("expected PolicyViolation ('replaced by new connection') close on conn1, got status=%v err=%v", websocket.CloseStatus(readErr), readErr)
 	}
 
 	// Cross-kiosk connection cannot acknowledge kiosk-ws-obs's dispatch intent
@@ -189,31 +253,87 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 		t.Fatal("other-kiosk did not register on hub")
 	}
 
-	_ = wsjson.Write(ctx, connOther, wireMessage{
+	// Start active readers for connOther and conn2 so Ping/Pong synchronization barriers complete cleanly
+	otherReadDone := make(chan struct{})
+	go func() {
+		defer close(otherReadDone)
+		for {
+			var m wireMessage
+			if err := wsjson.Read(ctx, connOther, &m); err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = connOther.CloseNow()
+		<-otherReadDone
+	}()
+
+	conn2ReadDone := make(chan struct{})
+	go func() {
+		defer close(conn2ReadDone)
+		for {
+			var m wireMessage
+			if err := wsjson.Read(ctx, conn2, &m); err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = conn2.CloseNow()
+		<-conn2ReadDone
+	}()
+
+	if err := wsjson.Write(ctx, connOther, wireMessage{
 		Type: "job_ack",
 		Job:  &contracts.PrintJobCommand{JobID: jobID, KioskID: kioskID},
-	})
+	}); err != nil {
+		t.Fatalf("write cross-kiosk job_ack: %v", err)
+	}
+	// Ping barrier guarantees hub's read loop has processed connOther's job_ack
+	if err := connOther.Ping(ctx); err != nil {
+		t.Fatalf("connOther ping barrier: %v", err)
+	}
 
-	// Obsolete conn1 must not mutate progress
-	_ = wsjson.Write(ctx, conn1, wireMessage{
-		Type: "progress",
-		Progress: &contracts.JobProgressEvent{
-			JobID: jobID, KioskID: kioskID, Status: contracts.JobStatusFailedRefundable,
-			Timestamp: time.Now().UTC(),
-		},
-		OutcomeVersion: 1,
-	})
-	// Poll briefly to ensure any server-side handler for connOther/conn1 has run without mutating order status.
-	checkDeadline := time.Now().Add(200 * time.Millisecond)
-	for time.Now().Before(checkDeadline) {
-		ord, err := st.GetOrder(ctx, orderID)
-		if err != nil {
-			t.Fatalf("GetOrder: %v", err)
-		}
-		if ord.Status != contracts.JobStatusDispatched {
-			t.Fatalf("expected obsolete/unauthorized WS to never mutate order status, got %s", ord.Status)
-		}
-		time.Sleep(15 * time.Millisecond)
+	afterCrossIntents, err := st.GetDispatchIntentsByOrder(ctx, orderID)
+	if err != nil || len(afterCrossIntents) != 1 {
+		t.Fatalf("GetDispatchIntentsByOrder after cross-kiosk ack: %+v (err=%v)", afterCrossIntents, err)
+	}
+	if afterCrossIntents[0].Status != "SENT" || afterCrossIntents[0].AcknowledgedAtNS != 0 {
+		t.Fatalf("cross-kiosk ack must not mutate dispatch intent: got status=%q ackNS=%d", afterCrossIntents[0].Status, afterCrossIntents[0].AcknowledgedAtNS)
+	}
+	ord, err := st.GetOrder(ctx, orderID)
+	if err != nil {
+		t.Fatalf("GetOrder: %v", err)
+	}
+	if ord.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected unauthorized WS to never mutate order status, got %s", ord.Status)
+	}
+
+	// Positive control: authorized replacement session conn2 acknowledges the same job_ack
+	if err := wsjson.Write(ctx, conn2, wireMessage{
+		Type: "job_ack",
+		Job:  &contracts.PrintJobCommand{JobID: jobID, KioskID: kioskID},
+	}); err != nil {
+		t.Fatalf("write authorized job_ack on conn2: %v", err)
+	}
+	if err := conn2.Ping(ctx); err != nil {
+		t.Fatalf("conn2 ping barrier: %v", err)
+	}
+
+	afterAuthIntents, err := st.GetDispatchIntentsByOrder(ctx, orderID)
+	if err != nil || len(afterAuthIntents) != 1 {
+		t.Fatalf("GetDispatchIntentsByOrder after authorized ack: %+v (err=%v)", afterAuthIntents, err)
+	}
+	if afterAuthIntents[0].Status != "ACKNOWLEDGED" || afterAuthIntents[0].AcknowledgedAtNS == 0 {
+		t.Fatalf("expected authorized job_ack on replacement session to acknowledge intent, got status=%q ackNS=%d", afterAuthIntents[0].Status, afterAuthIntents[0].AcknowledgedAtNS)
+	}
+	ordAfter, err := st.GetOrder(ctx, orderID)
+	if err != nil {
+		t.Fatalf("GetOrder after authorized ack: %v", err)
+	}
+	if ordAfter.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected order status to remain DISPATCHED, got %s", ordAfter.Status)
 	}
 }
 

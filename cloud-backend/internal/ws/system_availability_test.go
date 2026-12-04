@@ -452,7 +452,10 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h3}); err != nil {
 		t.Fatalf("write h3: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	// Ping barrier guarantees hub's read loop has processed h3 and any resulting dispatches
+	if err := conn.Ping(ctx); err != nil {
+		t.Fatalf("ping barrier after h3: %v", err)
+	}
 
 	mu.Lock()
 	countAfterAck := received["job-ord_unack"]
