@@ -551,6 +551,12 @@ func isRetainedCUPSPaperReportReason(r IPPPrinterReason) bool {
 	return r.Severity == SeverityReport && (kw == "media-empty" || kw == "media-needed")
 }
 
+func isVerifiedHarmlessHPReason(r IPPPrinterReason) bool {
+	kw := strings.ToLower(strings.TrimSpace(r.Keyword))
+	return (r.Severity == SeverityWarning && kw == "toner-low") ||
+		(r.Severity == SeverityReport && kw == "wifi-not-configured")
+}
+
 func snmpErrorFlagsClear(f PrinterErrorFlags) bool {
 	return !f.NoPaper && !f.LowPaper && !f.DoorOpen && !f.Jammed &&
 		!f.Offline && !f.ServiceRequested && !f.InputTrayMissing &&
@@ -575,10 +581,14 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		if kw == "" || kw == "none" {
 			continue
 		}
-		if !isRetainedCUPSPaperReportReason(r) {
-			return false
+		if isRetainedCUPSPaperReportReason(r) {
+			hasPaperReport = true
+			continue
 		}
-		hasPaperReport = true
+		if isVerifiedHarmlessHPReason(r) {
+			continue
+		}
+		return false
 	}
 	if !hasPaperReport {
 		return false
@@ -592,14 +602,28 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		e.in.IPP.AcceptingJobs != AcceptingJobsAccepting ||
 		!e.in.IPP.StateReasonsPresent ||
 		!e.in.IPP.StateReasonsValid ||
-		len(e.in.IPP.RawReasons) > 0 ||
-		len(e.in.IPP.ParsedReasons) > 0 ||
+		(len(e.in.IPP.RawReasons) > 0 && len(e.in.IPP.ParsedReasons) == 0) ||
 		e.in.IPP.HasHardwareFault ||
 		e.ippJam || e.ippCover || e.ippOutputFull || e.ippPaperEmpty || len(e.ippFaults) > 0 {
 		return false
 	}
+	for _, r := range e.in.IPP.ParsedReasons {
+		kw := strings.ToLower(strings.TrimSpace(r.Keyword))
+		if kw == "" || kw == "none" {
+			continue
+		}
+		if !isVerifiedHarmlessHPReason(r) {
+			return false
+		}
+	}
 
 	if !e.snmpValid || !e.snmpFresh.Available || !e.snmpFresh.Fresh {
+		return false
+	}
+	hasKnownPositiveTray := e.snmpHealth.InputTrayLevelKnown && e.snmpHealth.InputTrayLevel > 0
+	hasAtLeastOneTray := e.in.SNMP.InputTrayPaperPresence == SNMPPaperPresenceAtLeastOne
+	if e.in.SNMP.InputTrayPaperPresence == SNMPPaperPresenceEmpty ||
+		e.in.SNMP.InputTrayPaperPresence == SNMPPaperPresenceInsufficient {
 		return false
 	}
 	if !e.snmpHealth.Online ||
@@ -611,8 +635,7 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		!e.in.SNMP.HasErrorFlags ||
 		!snmpErrorFlagsClear(e.in.SNMP.ErrorFlags) ||
 		e.snmpHealth.PaperTrayStatus != "OK" ||
-		!e.snmpHealth.InputTrayLevelKnown ||
-		e.snmpHealth.InputTrayLevel <= 0 {
+		(!hasKnownPositiveTray && !hasAtLeastOneTray) {
 		return false
 	}
 
@@ -629,14 +652,30 @@ func (e *evaluatorState) analyzeCUPS() {
 	cs := e.in.CUPSState
 	if e.canOverrideRetainedCUPSPaperReports() {
 		e.cupsPaperReportOverridden = true
+		var remainingReasons []IPPPrinterReason
 		for _, r := range cs.ParsedReasons {
-			if isRetainedCUPSPaperReportReason(r) && r.Raw != "" {
-				e.cupsOverriddenReasons = append(e.cupsOverriddenReasons, r.Raw)
+			if isRetainedCUPSPaperReportReason(r) {
+				if r.Raw != "" {
+					e.cupsOverriddenReasons = append(e.cupsOverriddenReasons, r.Raw)
+				}
+				continue
 			}
+			remainingReasons = append(remainingReasons, r)
+		}
+		if len(remainingReasons) > 0 {
+			e.classifyIPPReasons(SourceCUPS, "cups", remainingReasons, &e.cupsJam, &e.cupsCover, &e.cupsOutputFull, &e.cupsPaperEmpty, &e.cupsPaperLow, &e.cupsFaults, &e.cupsWarnings)
+		}
+		ippReasonsDesc := "none"
+		if len(e.in.IPP.RawReasons) > 0 {
+			ippReasonsDesc = strings.Join(e.in.IPP.RawReasons, ",")
+		}
+		snmpTrayDesc := "tray=atLeastOneUnit(-3)"
+		if e.snmpHealth.InputTrayLevelKnown {
+			snmpTrayDesc = fmt.Sprintf("tray=%d", e.snmpHealth.InputTrayLevel)
 		}
 		joined := strings.Join(e.cupsOverriddenReasons, ", ")
-		msg := fmt.Sprintf("retained CUPS paper-depletion report (%s, cups=%s) contradicted by fresh independent native IPP (state=%s, reasons=none) and SNMP (state=%s, tray=%d)",
-			joined, cs.State, e.in.IPP.State, e.snmpHealth.State, e.snmpHealth.InputTrayLevel)
+		msg := fmt.Sprintf("retained CUPS paper-depletion report (%s, cups=%s) contradicted by fresh independent native IPP (state=%s, reasons=%s) and SNMP (state=%s, %s)",
+			joined, cs.State, e.in.IPP.State, ippReasonsDesc, e.snmpHealth.State, snmpTrayDesc)
 		e.cupsWarnings = append(e.cupsWarnings, msg)
 		e.contradictions = appendUnique(e.contradictions, msg)
 		e.addDiagnostic(CategoryContradiction, ContradictionHardwareFault, msg, SourceCUPS, strings.Join(e.cupsOverriddenReasons, ","), "NONBLOCKING")

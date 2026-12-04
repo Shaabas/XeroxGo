@@ -459,3 +459,160 @@ func TestCanonicalEvaluator_RetainedCUPSPaperReportNegativeCases(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalEvaluator_PhysicalHPRetainedCUPSPaperReportRecovery(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Exact verified physical HP LaserJet Tank 1020w telemetry combination
+	t.Run("exact_physical_hp_telemetry_minus3_and_harmless_reasons", func(t *testing.T) {
+		cups := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = toner-low-warning,wifi-not-configured-report,media-empty-report\n")
+		ipp := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = wifi-not-configured-report,toner-low-warning\n")
+		snmp := buildHealthySNMPObs(now, -3, false, true, PrinterErrorFlags{})
+
+		res := evalCanonical3Source(now, &cups, ipp, snmp)
+		if !res.IsReady() || res.EvaluatedHealth != contracts.EvaluatedHealthHealthy || res.EffectiveState != "IDLE" {
+			t.Fatalf("expected HEALTHY/IDLE/IsReady, got health=%s state=%s ready=%v blocking=%+v",
+				res.EvaluatedHealth, res.EffectiveState, res.IsReady(), res.BlockingReasons)
+		}
+		if res.InputTrayLevelKnown || res.InputTrayLevel > 0 {
+			t.Fatalf("must not fabricate known numeric tray level for -3, got known=%v lvl=%d", res.InputTrayLevelKnown, res.InputTrayLevel)
+		}
+		if len(res.RawCUPSReasons) != 3 {
+			t.Fatalf("expected all 3 RawCUPSReasons preserved, got %v", res.RawCUPSReasons)
+		}
+		// Legitimate warnings and accurate contradiction diagnostics must be preserved
+		joinedWarns := strings.Join(res.NonblockingWarnings, " | ")
+		if !strings.Contains(joinedWarns, "toner-low") || !strings.Contains(joinedWarns, "wifi-not-configured") {
+			t.Fatalf("expected legitimate warnings preserved in NonblockingWarnings, got %v", res.NonblockingWarnings)
+		}
+		var contradictionMsgs []string
+		var rawTokens []string
+		for _, d := range res.DiagnosticDetails {
+			if d.Category == CategoryContradiction && d.Severity == "NONBLOCKING" && d.Source == SourceCUPS {
+				contradictionMsgs = append(contradictionMsgs, d.Message)
+				rawTokens = append(rawTokens, d.RawToken)
+			}
+		}
+		if len(rawTokens) != 1 || rawTokens[0] != "media-empty-report" {
+			t.Fatalf("expected only media-empty-report overridden in contradiction rawToken, got %v", rawTokens)
+		}
+		joinedContradictions := strings.Join(contradictionMsgs, " | ")
+		if !strings.Contains(joinedContradictions, "reasons=wifi-not-configured-report,toner-low-warning") || !strings.Contains(joinedContradictions, "tray=atLeastOneUnit(-3)") {
+			t.Fatalf("expected accurate IPP reasons and -3 tray text in contradiction, got %q", joinedContradictions)
+		}
+		if strings.Contains(joinedContradictions, "reasons=none") {
+			t.Fatalf("contradiction must not falsely claim reasons=none: %q", joinedContradictions)
+		}
+	})
+
+	t.Run("media_needed_report_and_processing_with_minus3", func(t *testing.T) {
+		cups := buildCUPSStateFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = toner-low-warning,media-needed-report\n")
+		ipp := buildNativeIPPFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = wifi-not-configured-report\n")
+		snmp := EvaluateSNMPProbe(&SNMPProbeResult{
+			TargetHost: "127.0.0.1",
+			Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 2, Status: 4, ErrorRaw: []byte{0x00}}},
+			Inputs:     []SNMPInputTray{{Index: "1.1", CurrentLevel: -3, LevelKnown: false, MaxCapacity: 150, CapacityKnown: true}},
+		}, 150, now)
+
+		res := evalCanonical3Source(now, &cups, ipp, snmp)
+		if !res.Online || res.EvaluatedHealth != contracts.EvaluatedHealthHealthy || res.EffectiveState != "PRINTING" || len(res.BlockingReasons) > 0 {
+			t.Fatalf("expected HEALTHY/PRINTING/Online, got health=%s state=%s online=%v blocking=%+v",
+				res.EvaluatedHealth, res.EffectiveState, res.Online, res.BlockingReasons)
+		}
+	})
+
+	negCases := []struct {
+		name  string
+		build func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation)
+	}{
+		{
+			name: "cups_unrecognized_extra_warning",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-empty-report,other-warning\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+				return c, i, buildHealthySNMPObs(now, -3, false, true, PrinterErrorFlags{})
+			},
+		},
+		{
+			name: "ipp_unrecognized_extra_warning",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = toner-low-warning,media-low-warning\n")
+				return c, i, buildHealthySNMPObs(now, -3, false, true, PrinterErrorFlags{})
+			},
+		},
+		{
+			name: "ipp_toner_low_error_severity_rejected",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = toner-low-error\n")
+				return c, i, buildHealthySNMPObs(now, -3, false, true, PrinterErrorFlags{})
+			},
+		},
+		{
+			name: "snmp_tray_minus_one_other_rejected",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+				return c, i, buildHealthySNMPObs(now, -1, false, true, PrinterErrorFlags{})
+			},
+		},
+		{
+			name: "snmp_contradictory_tray_minus3_and_zero_rejected",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+				s := EvaluateSNMPProbe(&SNMPProbeResult{
+					TargetHost: "127.0.0.1",
+					Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 2, Status: 3, ErrorRaw: []byte{0x00}}},
+					Inputs: []SNMPInputTray{
+						{Index: "1.1", CurrentLevel: -3, LevelKnown: false},
+						{Index: "1.2", CurrentLevel: 0, LevelKnown: true},
+					},
+				}, 150, now)
+				return c, i, s
+			},
+		},
+		{
+			name: "snmp_critical_alert_rejected",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+				s := EvaluateSNMPProbe(&SNMPProbeResult{
+					TargetHost: "127.0.0.1",
+					Printers:   []SNMPPrinterDevice{{Index: "1", DeviceStatus: 2, Status: 3, ErrorRaw: []byte{0x00}}},
+					Inputs:     []SNMPInputTray{{Index: "1.1", CurrentLevel: -3, LevelKnown: false}},
+					Alerts:     []SNMPAlert{{Index: "1.10", Severity: 3, Code: 801, Description: "TRAY EMPTY"}},
+				}, 150, now)
+				return c, i, s
+			},
+		},
+		{
+			name: "cups_media_needed_error_rejected",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-needed-error\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+				return c, i, buildHealthySNMPObs(now, -3, false, true, PrinterErrorFlags{})
+			},
+		},
+		{
+			name: "ipp_missing_reasons_rejected",
+			build: func() (IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n")
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\n")
+				return c, i, buildHealthySNMPObs(now, -3, false, true, PrinterErrorFlags{})
+			},
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, i, s := tc.build()
+			res := evalCanonical3Source(now, &c, i, s)
+			if res.IsReady() {
+				t.Fatalf("%s: expected IsReady()==false, got health=%s ready=%v blocking=%+v",
+					tc.name, res.EvaluatedHealth, res.IsReady(), res.BlockingReasons)
+			}
+		})
+	}
+}

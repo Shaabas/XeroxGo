@@ -3,6 +3,7 @@ package printer
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +153,31 @@ func pduToInt64(pdu gosnmp.SnmpPDU) (int64, bool) {
 	}
 }
 
+// pduToPrtInputCurrentLevel strictly extracts an RFC 3805 prtInputCurrentLevel value
+// from a signed SNMP Integer (Integer32) PDU. It accepts nonnegative Integer32 levels
+// and the defined RFC 3805 negative sentinels (-1=other, -2=unknown, -3=atLeastOneUnit),
+// rejecting non-Integer ASN.1 types, unsigned representations, overflow, and out-of-range values.
+func pduToPrtInputCurrentLevel(pdu gosnmp.SnmpPDU) (int64, bool) {
+	if pdu.Type != gosnmp.Integer {
+		return 0, false
+	}
+	var val int64
+	switch v := pdu.Value.(type) {
+	case int:
+		val = int64(v)
+	case int32:
+		val = int64(v)
+	case int64:
+		val = v
+	default:
+		return 0, false
+	}
+	if val > math.MaxInt32 || val < -3 {
+		return 0, false
+	}
+	return val, true
+}
+
 // DynamicSessionFactory constructs a DynamicSNMPSession for target inspection and polling.
 type DynamicSessionFactory func(ctx context.Context, cfg SNMPConfig) (DynamicSNMPSession, error)
 
@@ -159,6 +185,16 @@ type DynamicSessionFactory func(ctx context.Context, cfg SNMPConfig) (DynamicSNM
 func PollSNMPDynamic(ctx context.Context, cfg SNMPConfig, estimatedSheets int) SNMPObservation {
 	return NewSNMPMonitor(cfg, nil).Poll(ctx, estimatedSheets)
 }
+
+// SNMPPaperPresence represents normalized RFC 3805 physical paper-presence evidence.
+type SNMPPaperPresence string
+
+const (
+	SNMPPaperPresenceInsufficient  SNMPPaperPresence = "INSUFFICIENT"
+	SNMPPaperPresenceEmpty         SNMPPaperPresence = "EMPTY"
+	SNMPPaperPresenceAtLeastOne    SNMPPaperPresence = "AT_LEAST_ONE"
+	SNMPPaperPresenceKnownPositive SNMPPaperPresence = "KNOWN_POSITIVE"
+)
 
 // SNMPObservation captures normalized RFC 2790/3805 physical printer telemetry from one SNMP cycle.
 type SNMPObservation struct {
@@ -177,6 +213,7 @@ type SNMPObservation struct {
 	DrumKnown              bool                     `json:"drum_known"`
 	InputTrayLevel         int                      `json:"input_tray_level"`
 	InputTrayLevelKnown    bool                     `json:"input_tray_level_known"`
+	InputTrayPaperPresence SNMPPaperPresence        `json:"input_tray_paper_presence,omitempty"`
 	InputTrayCapacity      int                      `json:"input_tray_capacity"`
 	InputTrayCapacityKnown bool                     `json:"input_tray_capacity_known"`
 	HasBlockingFault       bool                     `json:"has_blocking_fault"`
@@ -443,7 +480,7 @@ func (m *SNMPHealthMonitor) pollTargetedWithPlan(
 			}
 		}
 		if pdu, ok := findPDU(packet, "1.3.6.1.2.1.43.8.2.1.10."+trayIdx, -1); ok && isValidPDU(pdu) {
-			if v, okV := pduToInt64(pdu); okV {
+			if v, okV := pduToPrtInputCurrentLevel(pdu); okV {
 				lvl = v
 				hasLvl = true
 			}
@@ -576,16 +613,25 @@ func EvaluateSNMPProbe(probe *SNMPProbeResult, estimatedSheets int, now time.Tim
 		}
 	}
 
-	// Dynamic input tray levels (RFC 3805: -2 unknown is NEVER coerced to 0)
+	// Dynamic input tray levels (RFC 3805: -2 unknown is NEVER coerced to 0; -3 is atLeastOneUnit)
 	trayEmptyConfirmed := false
+	hasPositiveKnown := false
+	hasAtLeastOne := false
 	for _, tray := range probe.Inputs {
 		if tray.CapacityKnown && !obs.InputTrayCapacityKnown {
 			obs.InputTrayCapacity = int(tray.MaxCapacity)
 			obs.InputTrayCapacityKnown = true
 		}
-		if tray.LevelKnown && !obs.InputTrayLevelKnown {
-			obs.InputTrayLevel = int(tray.CurrentLevel)
-			obs.InputTrayLevelKnown = true
+		if tray.LevelKnown && tray.CurrentLevel >= 0 && tray.CurrentLevel <= math.MaxInt32 {
+			if !obs.InputTrayLevelKnown {
+				obs.InputTrayLevel = int(tray.CurrentLevel)
+				obs.InputTrayLevelKnown = true
+			}
+			if tray.CurrentLevel > 0 {
+				hasPositiveKnown = true
+			}
+		} else if !tray.LevelKnown && tray.CurrentLevel == -3 {
+			hasAtLeastOne = true
 		}
 		if tray.LevelKnown && tray.CurrentLevel == 0 {
 			trayEmptyConfirmed = true
@@ -603,6 +649,16 @@ func EvaluateSNMPProbe(probe *SNMPProbeResult, estimatedSheets int, now time.Tim
 	paperJam := flags.Jammed
 	outputFull := flags.OutputFull
 	paperEmpty := flags.NoPaper || flags.InputTrayEmpty || flags.InputTrayMissing || trayEmptyConfirmed
+	switch {
+	case paperEmpty:
+		obs.InputTrayPaperPresence = SNMPPaperPresenceEmpty
+	case hasPositiveKnown:
+		obs.InputTrayPaperPresence = SNMPPaperPresenceKnownPositive
+	case hasAtLeastOne:
+		obs.InputTrayPaperPresence = SNMPPaperPresenceAtLeastOne
+	default:
+		obs.InputTrayPaperPresence = SNMPPaperPresenceInsufficient
+	}
 	tonerEmpty := flags.NoToner
 	paperLow := flags.LowPaper
 	tonerLow := flags.LowToner || (obs.TonerKnown && obs.TonerPercent <= 10 && obs.TonerPercent > 0)

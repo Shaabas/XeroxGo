@@ -460,7 +460,7 @@ func walkPrtInputTable(session DynamicSNMPSession) ([]SNMPInputTray, error) {
 				maxMap[idx] = v
 			}
 		case 10:
-			if v, ok := pduToInt64(pdu); ok {
+			if v, ok := pduToPrtInputCurrentLevel(pdu); ok {
 				lvlMap[idx] = v
 			}
 		case 11:
