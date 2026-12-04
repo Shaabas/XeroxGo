@@ -3364,47 +3364,6 @@ func (c *Client) completeJob(ctx context.Context, cmd contracts.PrintJobCommand)
 	}
 }
 
-func formatCustomerError(cmd contracts.PrintJobCommand, pagesPrinted int, reason string) (string, string) {
-	lower := strings.ToLower(reason)
-	var msg string
-	switch {
-	case strings.Contains(lower, "jam"):
-		msg = "A paper feed issue occurred with the printer."
-	case strings.Contains(lower, "out of paper") || strings.Contains(lower, "empty") || strings.Contains(lower, "tray supply insufficient") || strings.Contains(lower, "media-empty") || strings.Contains(lower, "media-needed"):
-		msg = "The printer has run out of paper."
-	case strings.Contains(lower, "cover") || strings.Contains(lower, "door"):
-		msg = "The printer cover was opened."
-	case strings.Contains(lower, "bin full") || strings.Contains(lower, "output"):
-		msg = "The printer output bin is full."
-	case strings.Contains(lower, "offline") || strings.Contains(lower, "unreachable"):
-		msg = "The printer is offline or unreachable."
-	case strings.Contains(lower, "download failed") || strings.Contains(lower, "load"):
-		msg = "We could not load your document."
-	default:
-		msg = "A hardware issue interrupted printing your document."
-	}
-
-	jobRef := cmd.JobID
-	if strings.TrimSpace(jobRef) == "" {
-		jobRef = "Order"
-	}
-	var detail string
-	if cmd.TotalDocuments > 1 {
-		orderRef := cmd.OrderID
-		if orderRef == "" {
-			orderRef = cmd.DisplayCode
-		}
-		if orderRef == "" {
-			orderRef = jobRef
-		}
-		detail = fmt.Sprintf("Order Ref: %s • Doc %d of %d • Completed: %d of %d pages",
-			orderRef, cmd.DocumentIndex+1, cmd.TotalDocuments, pagesPrinted, cmd.TotalPages)
-	} else {
-		detail = fmt.Sprintf("Order Ref: %s • Completed: %d of %d pages", jobRef, pagesPrinted, cmd.TotalPages)
-	}
-	return msg, detail
-}
-
 func (c *Client) handleJobError(ctx context.Context, cmd contracts.PrintJobCommand, pagesPrinted, sheetsPrinted int, reason string) {
 	log.Printf("[SPOOLER] Job %s error: %s", cmd.JobID, reason)
 

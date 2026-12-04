@@ -71,8 +71,8 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 			NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 			LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 			PaperTrayStatus:    "OK",
-			EstimatedSheets: sheets,
-			UpdatedAt:       time.Now().UTC(),
+			EstimatedSheets:    sheets,
+			UpdatedAt:          time.Now().UTC(),
 		}
 	}
 
@@ -450,8 +450,8 @@ func TestHealthScreen_Recovery_RefreshesScreenWithoutReprintingOrCompleting(t *t
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -554,35 +554,49 @@ func TestHealthScreen_Recovery_RefreshesScreenWithoutReprintingOrCompleting(t *t
 	}
 }
 
-// TestHealthScreen_OtherHardwareFaults verifies cover open, paper empty, and output bin full messages.
+// TestHealthScreen_OtherHardwareFaults verifies cover open, paper empty, output bin full, and printer offline presentations.
 func TestHealthScreen_OtherHardwareFaults(t *testing.T) {
-	cmd := contracts.PrintJobCommand{JobID: "job-hw", TotalPages: 4}
+	now := time.Now().UTC()
 
 	t.Run("cover_open", func(t *testing.T) {
-		msg, _ := formatCustomerError(cmd, 2, "printer cover is open")
-		if !strings.Contains(msg, "cover was opened") {
-			t.Errorf("msg = %q, want 'cover was opened'", msg)
+		snap := healthyBaseSnapshot(now)
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.CoverOpen = true
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Printer Unavailable" {
+			t.Errorf("Title = %q, want %q", p.Title, "Printer Unavailable")
 		}
 	})
 
 	t.Run("paper_empty", func(t *testing.T) {
-		msg, _ := formatCustomerError(cmd, 1, "printer paper tray is empty")
-		if !strings.Contains(msg, "run out of paper") {
-			t.Errorf("msg = %q, want 'run out of paper'", msg)
+		snap := healthyBaseSnapshot(now)
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.PaperTrayStatus = "EMPTY"
+		snap.EstimatedSheets = 0
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Out of Paper" {
+			t.Errorf("Title = %q, want %q", p.Title, "Out of Paper")
 		}
 	})
 
 	t.Run("output_bin_full", func(t *testing.T) {
-		msg, _ := formatCustomerError(cmd, 3, "printer output bin full")
-		if !strings.Contains(msg, "output bin is full") {
-			t.Errorf("msg = %q, want 'output bin is full'", msg)
+		snap := healthyBaseSnapshot(now)
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.OutputBinFull = true
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Output Tray Full" {
+			t.Errorf("Title = %q, want %q", p.Title, "Output Tray Full")
 		}
 	})
 
 	t.Run("printer_offline", func(t *testing.T) {
-		msg, _ := formatCustomerError(cmd, 0, "printer is offline or unreachable")
-		if !strings.Contains(msg, "offline or unreachable") {
-			t.Errorf("msg = %q, want 'offline or unreachable'", msg)
+		snap := healthyBaseSnapshot(now)
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.Online = false
+		snap.State = "OFFLINE"
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Printer Offline" {
+			t.Errorf("Title = %q, want %q", p.Title, "Printer Offline")
 		}
 	})
 }
@@ -633,8 +647,8 @@ func TestHealthScreen_SimultaneousProgressAndFault_RaceFree(t *testing.T) {
 			NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 			LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 			PaperTrayStatus:    "OK",
-			EstimatedSheets: sheets,
-			UpdatedAt:       time.Now().UTC(),
+			EstimatedSheets:    sheets,
+			UpdatedAt:          time.Now().UTC(),
 		}
 	}
 
@@ -1021,9 +1035,11 @@ func TestHealthScreen_JamDuringCUPS_PreservesCUPSJobWithoutCancel(t *testing.T) 
 		HealthPollInterval: 15 * time.Millisecond,
 		ScreenSink:         func(*image.RGBA) error { return nil },
 		CUPSRunner:         customRunner,
-		SNMPPoller:         func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockIPPState:       testHealthyIPPState,
-		MockSNMPHealth:     testHealthySNMPHealth,
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		MockIPPState:   testHealthyIPPState,
+		MockSNMPHealth: testHealthySNMPHealth,
 	}
 
 	client, err := NewClient(cfg)
@@ -1245,8 +1261,8 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 			NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 			LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 			PaperTrayStatus:    "OK",
-			EstimatedSheets: sheets,
-			UpdatedAt:       time.Now().UTC(),
+			EstimatedSheets:    sheets,
+			UpdatedAt:          time.Now().UTC(),
 		}
 	}
 
@@ -1428,8 +1444,8 @@ func TestHealthScreen_IndependentCUPSRecovery_ReconcilesSheetsWithoutAutoComplet
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -1443,13 +1459,13 @@ func TestHealthScreen_IndependentCUPSRecovery_ReconcilesSheetsWithoutAutoComplet
 	}
 
 	cfg := ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
-		KioskID:          "kiosk-recov",
-		StateStore:       store,
-		CUPSQueue:        "HPTank",
-		DownloadDir:      tmpDir,
-		IdleQRContent:    "https://kiosk.test/recov",
-		ScreenSink:       func(*image.RGBA) error { return nil },
+		CloudURL:                     "ws://127.0.0.1:8080/ws",
+		KioskID:                      "kiosk-recov",
+		StateStore:                   store,
+		CUPSQueue:                    "HPTank",
+		DownloadDir:                  tmpDir,
+		IdleQRContent:                "https://kiosk.test/recov",
+		ScreenSink:                   func(*image.RGBA) error { return nil },
 		MockHealth:                   healthMock,
 		CUPSRunner:                   customRunner,
 		RequiredRecoveryHealthyCount: 3,
@@ -1565,8 +1581,8 @@ func TestHealthScreen_IndependentCUPSResume_HoldsActiveJob(t *testing.T) {
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -1580,13 +1596,13 @@ func TestHealthScreen_IndependentCUPSResume_HoldsActiveJob(t *testing.T) {
 	}
 
 	cfg := ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
-		KioskID:          "kiosk-hold",
-		StateStore:       store,
-		CUPSQueue:        "HPTank",
-		DownloadDir:      tmpDir,
-		IdleQRContent:    "https://kiosk.test/hold",
-		ScreenSink:       func(*image.RGBA) error { return nil },
+		CloudURL:                     "ws://127.0.0.1:8080/ws",
+		KioskID:                      "kiosk-hold",
+		StateStore:                   store,
+		CUPSQueue:                    "HPTank",
+		DownloadDir:                  tmpDir,
+		IdleQRContent:                "https://kiosk.test/hold",
+		ScreenSink:                   func(*image.RGBA) error { return nil },
 		MockHealth:                   healthMock,
 		CUPSRunner:                   customRunner,
 		RequiredRecoveryHealthyCount: 3,
@@ -1855,8 +1871,8 @@ func TestHealthScreen_HoldCommandFailure_PreservesPausedErrorAndReportsRisk(t *t
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -1976,8 +1992,8 @@ func TestHealthScreen_JobRemainingProcessingAfterHold_PreservesPausedError(t *te
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -2090,8 +2106,8 @@ func TestHealthScreen_UncertainHeldState_PreservesPausedError(t *testing.T) {
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -2201,8 +2217,8 @@ func TestHealthScreen_CompletedCUPSWithoutPhysicalProof_NeverSynthesizesTotalShe
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: 100,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    100,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -2463,8 +2479,8 @@ func TestHealthScreen_UnverifiedCUPSCounters_CannotDecrementInventoryOrFabricate
 				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
 				PaperTrayStatus:    "OK",
-				EstimatedSheets: sheets,
-				UpdatedAt:       time.Now().UTC(),
+				EstimatedSheets:    sheets,
+				UpdatedAt:          time.Now().UTC(),
 			}
 		}
 		return contracts.PrinterHealth{
@@ -2617,19 +2633,19 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 	}
 
 	cfg := ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-odo",
-		StateStore:          store,
-		CUPSQueue:           "HPTank",
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://kiosk.test/ready",
-		ScreenSink:          func(*image.RGBA) error { return nil },
-		CUPSRunner:          runner,
-		SNMPPoller:          poller,
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-odo",
+		StateStore:       store,
+		CUPSQueue:        "HPTank",
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://kiosk.test/ready",
+		ScreenSink:       func(*image.RGBA) error { return nil },
+		CUPSRunner:       runner,
+		SNMPPoller:       poller,
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	}
 
 	client, err := NewClient(cfg)
@@ -2740,19 +2756,19 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 
 	// No SNMP poller configured: odometer is missing
 	cfg := ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-noodo",
-		StateStore:          store,
-		CUPSQueue:           "HPTank",
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://kiosk.test/ready",
-		ScreenSink:          func(*image.RGBA) error { return nil },
-		CUPSRunner:          runner,
-		SNMPPoller:          nil, // MISSING ODONOMETER
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-noodo",
+		StateStore:       store,
+		CUPSQueue:        "HPTank",
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://kiosk.test/ready",
+		ScreenSink:       func(*image.RGBA) error { return nil },
+		CUPSRunner:       runner,
+		SNMPPoller:       nil, // MISSING ODONOMETER
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	}
 
 	client, err := NewClient(cfg)
@@ -2860,18 +2876,20 @@ func TestCompletionAccounting_RestartRecovery_WithoutPhysicalProof_PreservesPaus
 	}
 
 	cfg := ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-rec",
-		StateStore:          store,
-		CUPSQueue:           "HPTank",
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://kiosk.test/ready",
-		ScreenSink:          func(*image.RGBA) error { return nil },
-		CUPSRunner:          runner,
-		SNMPPoller:          func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
+		CloudURL:      "ws://127.0.0.1:8080/ws",
+		KioskID:       "kiosk-rec",
+		StateStore:    store,
+		CUPSQueue:     "HPTank",
+		DownloadDir:   tmpDir,
+		IdleQRContent: "https://kiosk.test/ready",
+		ScreenSink:    func(*image.RGBA) error { return nil },
+		CUPSRunner:    runner,
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		MockCUPSState:  testHealthyCUPSState,
+		MockIPPState:   testHealthyIPPState,
+		MockSNMPHealth: testHealthySNMPHealth,
 	}
 
 	client, err := NewClient(cfg)
@@ -3002,19 +3020,19 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 	}
 
 	cfg := ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-full",
-		StateStore:          store,
-		CUPSQueue:           "HPTank",
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://kiosk.test/ready",
-		ScreenSink:          func(*image.RGBA) error { return nil },
-		CUPSRunner:          runner,
-		SNMPPoller:          poller,
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-full",
+		StateStore:       store,
+		CUPSQueue:        "HPTank",
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://kiosk.test/ready",
+		ScreenSink:       func(*image.RGBA) error { return nil },
+		CUPSRunner:       runner,
+		SNMPPoller:       poller,
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	}
 
 	client, err := NewClient(cfg)

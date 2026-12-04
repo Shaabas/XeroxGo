@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -222,6 +223,230 @@ func TestResolveServiceErrorPresentation_ApprovedCatalogue(t *testing.T) {
 		if p2.Title != "Temporarily Unavailable" {
 			t.Fatalf("got %+v", p2)
 		}
+	})
+
+	t.Run("actual effective recovery barrier snapshot with ERROR state and active hardware fault barrier", func(t *testing.T) {
+		snap := healthyBaseSnapshot(now)
+		snap.Online = false
+		snap.State = "ERROR"
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.ErrorMessage = "recovering from printer fault (1/3 verified healthy cycles): paper feed jam detected in printer"
+		snap.BlockingReasons = []contracts.HealthReason{{
+			Code:    "recovery_barrier_active",
+			Source:  "spooler",
+			Message: snap.ErrorMessage,
+		}}
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Temporarily Unavailable" || p.Description != "Printing is temporarily unavailable." {
+			t.Fatalf("expected Temporarily Unavailable for active recovery barrier snapshot, got %+v", p)
+		}
+		assertNoMisleadingCopy(t, p)
+	})
+}
+
+func TestResolveServiceErrorPresentation_CanonicalReconciliation(t *testing.T) {
+	now := time.Now().UTC()
+
+	healthyIPP := func(source string) printer.IPPPrinterStateResult {
+		return printer.IPPPrinterStateResult{
+			Source:              source,
+			State:               printer.IPPPrinterStateIdle,
+			RawState:            "idle",
+			AcceptingJobs:       printer.AcceptingJobsAccepting,
+			RawReasons:          []string{"none"},
+			StateReasonsPresent: true,
+			StateReasonsValid:   true,
+			EndpointReachable:   true,
+			QueueAccessible:     true,
+			ObservedAt:          now,
+		}
+	}
+
+	healthySNMP := func() *printer.SNMPObservation {
+		return &printer.SNMPObservation{
+			Available:              true,
+			ObservedAt:             now,
+			DeviceStatus:           2, // running
+			PrinterStatus:          3, // idle
+			TonerKnown:             true,
+			TonerPercent:           80,
+			InputTrayPaperPresence: printer.SNMPPaperPresenceKnownPositive,
+			InputTrayCapacityKnown: true,
+			InputTrayCapacity:      150,
+		}
+	}
+
+	eval := func(cups, ipp printer.IPPPrinterStateResult, snmp *printer.SNMPObservation) contracts.PrinterHealth {
+		snmp.Health = contracts.PrinterHealth{
+			Online:            !snmp.HasBlockingFault && snmp.DeviceStatus != 5,
+			State:             "IDLE",
+			PaperTrayStatus:   "OK",
+			TonerLevelKnown:   snmp.TonerKnown,
+			TonerLevelPercent: snmp.TonerPercent,
+			UpdatedAt:         now,
+		}
+		res := printer.EvaluateCanonicalPrinterHealth(printer.CanonicalHealthInput{
+			CUPSState:              &cups,
+			CUPSQueried:            true,
+			IPP:                    ipp,
+			RequireCUPS:            true,
+			RequireIPP:             true,
+			RequireNativeIPP:       true,
+			SNMP:                   *snmp,
+			SNMPQueried:            true,
+			RequireSNMP:            true,
+			EvalTime:               now,
+			MaxSourceAge:           printer.DefaultMaxSourceAge,
+			ConfiguredTrayCapacity: 150,
+		})
+		return res.ToContract(50, true, true, "")
+	}
+
+	t.Run("paper jam plus stopped queue consequence resolves to Paper Jam", func(t *testing.T) {
+		cups := healthyIPP(printer.CapabilitySourceCUPSQueue)
+		cups.State = printer.IPPPrinterStateStopped
+		cups.RawState = "stopped"
+		cups.RawReasons = []string{"media-jam-error"}
+		cups.ParsedReasons = []printer.IPPPrinterReason{{Raw: "media-jam-error", Keyword: "media-jam", Severity: printer.SeverityError}}
+		cups.PaperJam = true
+		cups.HasHardwareFault = true
+
+		ipp := healthyIPP(printer.CapabilitySourceNativeIPP)
+		ipp.State = printer.IPPPrinterStateStopped
+		ipp.RawState = "stopped"
+		ipp.RawReasons = []string{"media-jam-error"}
+		ipp.ParsedReasons = []printer.IPPPrinterReason{{Raw: "media-jam-error", Keyword: "media-jam", Severity: printer.SeverityError}}
+		ipp.PaperJam = true
+		ipp.HasHardwareFault = true
+
+		snmp := healthySNMP()
+		snmp.DeviceStatus = 5
+		snmp.PrinterStatus = 1
+		snmp.HasErrorFlags = true
+		snmp.ErrorFlags.Jammed = true
+		snmp.HasBlockingFault = true
+
+		snap := eval(cups, ipp, snmp)
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Paper Jam" {
+			t.Fatalf("expected Paper Jam (blocking=%+v), got %+v", snap.BlockingReasons, p)
+		}
+		assertNoMisleadingCopy(t, p)
+	})
+
+	t.Run("standalone stopped queue without specific diagnosis resolves to Printer Error", func(t *testing.T) {
+		cups := healthyIPP(printer.CapabilitySourceCUPSQueue)
+		cups.State = printer.IPPPrinterStateStopped
+		cups.RawState = "stopped"
+		cups.RawReasons = []string{"paused"}
+
+		snap := eval(cups, healthyIPP(printer.CapabilitySourceNativeIPP), healthySNMP())
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Printer Error" {
+			t.Fatalf("expected Printer Error for standalone stopped queue (blocking=%+v), got %+v", snap.BlockingReasons, p)
+		}
+		assertNoMisleadingCopy(t, p)
+	})
+
+	t.Run("confirmed empty toner with MARKER_EMPTY evidence resolves to Toner Empty", func(t *testing.T) {
+		ipp := healthyIPP(printer.CapabilitySourceNativeIPP)
+		ipp.State = printer.IPPPrinterStateStopped
+		ipp.RawState = "stopped"
+		ipp.RawReasons = []string{"marker-supply-empty-error"}
+		ipp.ParsedReasons = []printer.IPPPrinterReason{{Raw: "marker-supply-empty-error", Keyword: "marker-supply-empty", Severity: printer.SeverityError}}
+		ipp.MarkerEmpty = true
+		ipp.HasHardwareFault = true
+
+		snmp := healthySNMP()
+		snmp.TonerKnown = true
+		snmp.TonerPercent = 0
+
+		snap := eval(healthyIPP(printer.CapabilitySourceCUPSQueue), ipp, snmp)
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Toner Empty" {
+			t.Fatalf("expected Toner Empty (blocking=%+v), got %+v", snap.BlockingReasons, p)
+		}
+		assertNoMisleadingCopy(t, p)
+	})
+
+	t.Run("generic MARKER_EMPTY without confirmed toner exhaustion resolves to Printer Error", func(t *testing.T) {
+		ipp := healthyIPP(printer.CapabilitySourceNativeIPP)
+		ipp.State = printer.IPPPrinterStateStopped
+		ipp.RawState = "stopped"
+		ipp.RawReasons = []string{"marker-supply-empty-error"}
+		ipp.ParsedReasons = []printer.IPPPrinterReason{{Raw: "marker-supply-empty-error", Keyword: "marker-supply-empty", Severity: printer.SeverityError}}
+		ipp.MarkerEmpty = true
+		ipp.HasHardwareFault = true
+
+		snmp := healthySNMP()
+		snmp.DeviceStatus = 5
+		snmp.PrinterStatus = 1
+		snmp.TonerKnown = true
+		snmp.TonerPercent = 45
+		snmp.HasErrorFlags = true
+		snmp.HasBlockingFault = true
+
+		snap := eval(healthyIPP(printer.CapabilitySourceCUPSQueue), ipp, snmp)
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Printer Error" {
+			t.Fatalf("expected Printer Error for generic MARKER_EMPTY (blocking=%+v), got %+v", snap.BlockingReasons, p)
+		}
+		assertNoMisleadingCopy(t, p)
+	})
+
+	t.Run("confirmed empty toner plus independent paper jam resolves to Printer Unavailable", func(t *testing.T) {
+		ipp := healthyIPP(printer.CapabilitySourceNativeIPP)
+		ipp.State = printer.IPPPrinterStateStopped
+		ipp.RawState = "stopped"
+		ipp.RawReasons = []string{"media-jam-error", "marker-supply-empty-error"}
+		ipp.ParsedReasons = []printer.IPPPrinterReason{
+			{Raw: "media-jam-error", Keyword: "media-jam", Severity: printer.SeverityError},
+			{Raw: "marker-supply-empty-error", Keyword: "marker-supply-empty", Severity: printer.SeverityError},
+		}
+		ipp.PaperJam = true
+		ipp.MarkerEmpty = true
+		ipp.HasHardwareFault = true
+
+		snmp := healthySNMP()
+		snmp.TonerKnown = true
+		snmp.TonerPercent = 0
+		snmp.HasErrorFlags = true
+		snmp.ErrorFlags.Jammed = true
+		snmp.ErrorFlags.NoToner = true
+		snmp.HasBlockingFault = true
+		snmp.BlockingFaults = []contracts.HealthReason{{Code: "paper_jam", Source: "SNMP", Message: "paper jam"}}
+
+		snap := eval(healthyIPP(printer.CapabilitySourceCUPSQueue), ipp, snmp)
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Printer Unavailable" {
+			t.Fatalf("expected Printer Unavailable for simultaneous toner empty + jam (blocking=%+v), got %+v", snap.BlockingReasons, p)
+		}
+		assertNoMisleadingCopy(t, p)
+	})
+
+	t.Run("unknown toner level with MARKER_EMPTY does not claim Toner Empty", func(t *testing.T) {
+		ipp := healthyIPP(printer.CapabilitySourceNativeIPP)
+		ipp.State = printer.IPPPrinterStateStopped
+		ipp.RawState = "stopped"
+		ipp.RawReasons = []string{"marker-supply-empty-error"}
+		ipp.ParsedReasons = []printer.IPPPrinterReason{{Raw: "marker-supply-empty-error", Keyword: "marker-supply-empty", Severity: printer.SeverityError}}
+		ipp.MarkerEmpty = true
+		ipp.HasHardwareFault = true
+
+		snmp := healthySNMP()
+		snmp.DeviceStatus = 5
+		snmp.PrinterStatus = 1
+		snmp.TonerKnown = false
+		snmp.TonerPercent = -1
+		snmp.HasErrorFlags = true
+		snmp.HasBlockingFault = true
+
+		snap := eval(healthyIPP(printer.CapabilitySourceCUPSQueue), ipp, snmp)
+		p := resolveServiceErrorPresentation(snap, false, true, false, now)
+		if p.Title != "Printer Error" {
+			t.Fatalf("expected Printer Error when toner level unknown (blocking=%+v), got %+v", snap.BlockingReasons, p)
+		}
+		assertNoMisleadingCopy(t, p)
 	})
 }
 

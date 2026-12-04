@@ -98,9 +98,14 @@ var (
 )
 
 // collectConfirmedFaultKinds returns the set of distinct confirmed printer fault categories
-// from authoritative PrinterHealth fields, deduplicating repeated observations across sources.
+// from authoritative PrinterHealth fields, deduplicating repeated observations across sources
+// and ignoring operational consequences (such as queue_stopped or generic marker_empty) when a
+// more specific confirmed physical fault already accounts for them.
 func collectConfirmedFaultKinds(snap contracts.PrinterHealth) (faults map[string]bool, recoveryActive bool) {
 	faults = make(map[string]bool)
+	queueStopped := false
+	hardwareError := false
+	markerEmpty := false
 
 	if snap.PaperJam {
 		faults["paper_jam"] = true
@@ -134,6 +139,12 @@ func collectConfirmedFaultKinds(snap contracts.PrinterHealth) (faults map[string
 			faults["out_of_paper"] = true
 		case "toner_empty":
 			faults["toner_empty"] = true
+		case "marker_empty":
+			markerEmpty = true
+		case "queue_stopped":
+			queueStopped = true
+		case "hardware_error":
+			hardwareError = true
 		case "snmp_offline", "cups_offline", "offline", "queue_offline":
 			faults["printer_offline"] = true
 		default:
@@ -143,12 +154,19 @@ func collectConfirmedFaultKinds(snap contracts.PrinterHealth) (faults map[string
 		}
 	}
 
+	if markerEmpty && !faults["toner_empty"] {
+		faults["printer_error"] = true
+	}
+
 	state := strings.ToUpper(strings.TrimSpace(snap.State))
-	if state == "OFFLINE" || (len(faults) == 0 && !snap.Online && snap.EvaluatedHealth != contracts.EvaluatedHealthUnverified &&
+	if state == "OFFLINE" || (len(faults) == 0 && !recoveryActive && !snap.Online && snap.EvaluatedHealth != contracts.EvaluatedHealthUnverified &&
 		state != "UNKNOWN" && state != "" && state != "IDLE" && state != "PRINTING" && state != "READY" && state != "WARMING_UP" && state != "ERROR") {
 		faults["printer_offline"] = true
 	}
-	if len(faults) == 0 && (state == "ERROR" || snap.EvaluatedHealth == contracts.EvaluatedHealthFault) {
+	if len(faults) == 0 && (queueStopped || hardwareError) {
+		faults["printer_error"] = true
+	}
+	if len(faults) == 0 && !recoveryActive && (state == "ERROR" || snap.EvaluatedHealth == contracts.EvaluatedHealthFault) {
 		faults["printer_error"] = true
 	}
 	return faults, recoveryActive
