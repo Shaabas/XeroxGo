@@ -901,9 +901,9 @@ func TestDisplayRenderingConsistency_MultiResolution(t *testing.T) {
 	}
 
 	states := []struct {
-		name       string
+		name        string
 		singleSlide bool
-		state      ScreenState
+		state       ScreenState
 	}{
 		{
 			name: "idle_carousel",
@@ -1252,7 +1252,7 @@ func TestDisplayRendering_1080pBaselinePixelEquivalence(t *testing.T) {
 		{"checkout_with_qr", "fb95f5e06de1f264f8e01aeffdd562e5fc06c328e4cf3f28eea7d9b8b100016a", ScreenState{Mode: ModePaymentPending, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", OrderSummary: &OrderSummary{OrderID: "ord-ui01-det", TotalPricePaise: 1500, TotalPages: 4, TotalSheets: 4, Copies: 1, Duplex: "simplex", ColorMode: "mono"}, TimeoutSeconds: 45}},
 		{"printing", "5c5586dd0fda2b473b25688bdcb02021520b3c2235d0455bd2e7ed948171685a", ScreenState{Mode: ModePrinting, CurrentPage: 2, TotalPages: 4, Message: "Printing your document..."}},
 		{"completion", "4bcd968e85851fa615d336dc37c3294deb0388876f5932dc171ed7db209329db", ScreenState{Mode: ModeCompleted, Message: "Printing Complete!", Detail: "Please collect your pages."}},
-		{"unavailable", "87bc2b2b06baae410c294dec1d5479c1f12cb58f7d2dfece482301efdd880767", ScreenState{Mode: ModeError, Message: "Printer Unavailable", Detail: "Paper tray is empty."}},
+		{"unavailable", "4f8dc3a20a1db07f809979f6266e7df9fec9998e5ea602b7ffd73eecfc42ef61", ScreenState{Mode: ModeError, Message: "Printer Unavailable", Detail: "Paper tray is empty."}},
 	}
 
 	buf := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
@@ -1265,6 +1265,121 @@ func TestDisplayRendering_1080pBaselinePixelEquivalence(t *testing.T) {
 		if got != tc.hash {
 			t.Fatalf("1080p baseline hash mismatch for %s: got %s, want %s", tc.name, got, tc.hash)
 		}
+	}
+}
+
+func TestRenderErrorScreen_ApprovedDesign(t *testing.T) {
+	origNow := nowFunc
+	nowFunc = func() time.Time { return time.Date(2026, 12, 4, 14, 35, 0, 0, time.UTC) }
+	defer func() { nowFunc = origNow }()
+
+	buf := image.NewRGBA(image.Rect(0, 0, ScreenWidth, ScreenHeight))
+	state := ScreenState{
+		Mode:             ModeError,
+		ErrorTitle:       "Paper Jam",
+		ErrorDescription: "A paper jam has been detected inside the printer.",
+		ErrorInstruction: "Please try again later.",
+		ErrorCode:        "XG-101",
+	}
+	if err := RenderTo(buf, state); err != nil {
+		t.Fatalf("RenderTo failed: %v", err)
+	}
+
+	// Verify #FEE2E2 circle at (960, 390), diameter 264 (radius 132)
+	inside := buf.RGBAAt(960, 280)
+	if inside != colorCircleRedBg {
+		t.Fatalf("expected #FEE2E2 inside warning circle at (960,280), got %+v", inside)
+	}
+	outside := buf.RGBAAt(960, 240)
+	if outside != colorBgSlate {
+		t.Fatalf("expected #F8FAFC outside warning circle at (960,240), got %+v", outside)
+	}
+
+	// Verify red (#EF4444) title pixels exist in the title band (y=565..635) and no #1E293B title pixels
+	redTitlePixels := 0
+	for y := 565; y <= 635; y++ {
+		for x := 600; x <= 1320; x++ {
+			c := buf.RGBAAt(x, y)
+			if c == colorErrorRed {
+				redTitlePixels++
+			}
+			if c == colorTextPrimary {
+				t.Fatalf("unexpected dark slate #1E293B pixel in red title band at (%d,%d)", x, y)
+			}
+		}
+	}
+	if redTitlePixels < 200 {
+		t.Fatalf("expected substantial red (#EF4444) title pixels, got %d", redTitlePixels)
+	}
+
+	// Verify NO residual bottom-right error code
+	for y := 1000; y < ScreenHeight; y++ {
+		for x := 1500; x < ScreenWidth; x++ {
+			if buf.RGBAAt(x, y) != colorBgSlate {
+				t.Fatalf("unexpected residual pixel in bottom-right corner at (%d,%d)", x, y)
+			}
+		}
+	}
+
+	// Verify centered ERROR CODE label (#64748B) around baseline y=858
+	labelPixels := 0
+	for y := 838; y <= 862; y++ {
+		for x := 840; x <= 1080; x++ {
+			if buf.RGBAAt(x, y) == colorTextSecondary {
+				labelPixels++
+			}
+		}
+	}
+	if labelPixels < 40 {
+		t.Fatalf("expected centered ERROR CODE label pixels in #64748B, got %d", labelPixels)
+	}
+
+	// Verify centered XG-101 code (#334155) around baseline y=898
+	codePixels := 0
+	for y := 870; y <= 905; y++ {
+		for x := 840; x <= 1080; x++ {
+			if buf.RGBAAt(x, y) == colorTextMutedDark {
+				codePixels++
+			}
+		}
+	}
+	if codePixels < 80 {
+		t.Fatalf("expected centered XG-101 code pixels in #334155, got %d", codePixels)
+	}
+
+	// Verify long description & instruction wrap cleanly and shift centered code down without clipping
+	longState := ScreenState{
+		Mode:             ModeError,
+		ErrorTitle:       "Temporarily Unavailable",
+		ErrorDescription: "Printing is temporarily unavailable while the kiosk completes verification and recovers safely from an interrupted telemetry cycle.",
+		ErrorInstruction: "Please try again later once service readiness has been restored.",
+		ErrorCode:        "XG-201",
+	}
+	if err := RenderTo(buf, longState); err != nil {
+		t.Fatalf("RenderTo(longState) failed: %v", err)
+	}
+	for y := 650; y <= 960; y++ {
+		for x := 0; x < 120; x++ {
+			if buf.RGBAAt(x, y) != colorBgSlate {
+				t.Fatalf("long text overflowed left margin at (%d,%d)", x, y)
+			}
+		}
+		for x := 1800; x < ScreenWidth; x++ {
+			if buf.RGBAAt(x, y) != colorBgSlate {
+				t.Fatalf("long text overflowed right margin at (%d,%d)", x, y)
+			}
+		}
+	}
+	wrappedCodePixels := 0
+	for y := 915; y <= 960; y++ {
+		for x := 840; x <= 1080; x++ {
+			if buf.RGBAAt(x, y) == colorTextMutedDark {
+				wrappedCodePixels++
+			}
+		}
+	}
+	if wrappedCodePixels < 80 {
+		t.Fatalf("expected shifted XG-201 code pixels below wrapped description, got %d", wrappedCodePixels)
 	}
 }
 
@@ -1424,4 +1539,3 @@ func TestFramebufferSink_AspectPreservingLetterbox(t *testing.T) {
 		t.Fatalf("expected blue center pixel, got BGRA=%v", fbBytes[midOff:midOff+4])
 	}
 }
-
