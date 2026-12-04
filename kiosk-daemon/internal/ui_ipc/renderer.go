@@ -109,7 +109,6 @@ var (
 	colorPillRedBg       = color.RGBA{R: 254, G: 242, B: 242, A: 255} // #FEF2F2
 	colorPillRedBorder   = color.RGBA{R: 254, G: 202, B: 202, A: 255} // #FECACA
 	colorCircleRedBg     = color.RGBA{R: 254, G: 226, B: 226, A: 255} // #FEE2E2
-	colorErrorCodeMuted  = color.RGBA{R: 148, G: 163, B: 184, A: 255} // #94A3B8
 	colorBlack           = color.RGBA{R: 0, G: 0, B: 0, A: 255}
 )
 
@@ -1265,8 +1264,15 @@ func renderError(dst *image.RGBA, state ScreenState) {
 		drawTextBaselineCentered(dst, faceReg28, line, 960, instrY+i*38, colorTextSecondary)
 	}
 
+	extraInstrLines := 0
+	if len(instrLines) > 1 {
+		extraInstrLines = len(instrLines) - 1
+	}
+
 	if code := strings.TrimSpace(state.ErrorCode); code != "" {
-		drawTextBaselineRight(dst, faceReg22, "Error Code: "+code, 1880, 1035, colorErrorCodeMuted)
+		extraY := extraDescLines*46 + extraInstrLines*38
+		drawTextBaselineCenteredSpaced(dst, faceReg20, "ERROR CODE", 960, 858+extraY, 2.5, colorTextSecondary)
+		drawTextBaselineCenteredSpaced(dst, faceBold32, code, 960, 898+extraY, 1.5, colorTextMutedDark)
 	}
 }
 

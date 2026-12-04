@@ -1312,35 +1312,53 @@ func TestRenderErrorScreen_ApprovedDesign(t *testing.T) {
 		t.Fatalf("expected substantial red (#EF4444) title pixels, got %d", redTitlePixels)
 	}
 
-	// Verify bottom-right error code (#94A3B8) is rendered right-aligned at x=1880, baseline y=1035
-	codePixels := 0
-	for y := 1015; y <= 1042; y++ {
-		for x := 1620; x <= 1880; x++ {
+	// Verify NO residual bottom-right error code
+	for y := 1000; y < ScreenHeight; y++ {
+		for x := 1500; x < ScreenWidth; x++ {
 			if buf.RGBAAt(x, y) != colorBgSlate {
-				codePixels++
+				t.Fatalf("unexpected residual pixel in bottom-right corner at (%d,%d)", x, y)
 			}
 		}
-		for x := 1882; x < ScreenWidth; x++ {
-			if buf.RGBAAt(x, y) != colorBgSlate {
-				t.Fatalf("error code overflowed 40px right margin at (%d,%d)", x, y)
+	}
+
+	// Verify centered ERROR CODE label (#64748B) around baseline y=858
+	labelPixels := 0
+	for y := 838; y <= 862; y++ {
+		for x := 840; x <= 1080; x++ {
+			if buf.RGBAAt(x, y) == colorTextSecondary {
+				labelPixels++
+			}
+		}
+	}
+	if labelPixels < 40 {
+		t.Fatalf("expected centered ERROR CODE label pixels in #64748B, got %d", labelPixels)
+	}
+
+	// Verify centered XG-101 code (#334155) around baseline y=898
+	codePixels := 0
+	for y := 870; y <= 905; y++ {
+		for x := 840; x <= 1080; x++ {
+			if buf.RGBAAt(x, y) == colorTextMutedDark {
+				codePixels++
 			}
 		}
 	}
 	if codePixels < 80 {
-		t.Fatalf("expected bottom-right error code pixels, got %d", codePixels)
+		t.Fatalf("expected centered XG-101 code pixels in #334155, got %d", codePixels)
 	}
 
-	// Verify long description & instruction wrap cleanly within horizontal margins [150, 1770]
+	// Verify long description & instruction wrap cleanly and shift centered code down without clipping
 	longState := ScreenState{
 		Mode:             ModeError,
 		ErrorTitle:       "Temporarily Unavailable",
 		ErrorDescription: "Printing is temporarily unavailable while the kiosk completes verification and recovers safely from an interrupted telemetry cycle.",
 		ErrorInstruction: "Please try again later once service readiness has been restored.",
+		ErrorCode:        "XG-201",
 	}
 	if err := RenderTo(buf, longState); err != nil {
 		t.Fatalf("RenderTo(longState) failed: %v", err)
 	}
-	for y := 650; y <= 880; y++ {
+	for y := 650; y <= 960; y++ {
 		for x := 0; x < 120; x++ {
 			if buf.RGBAAt(x, y) != colorBgSlate {
 				t.Fatalf("long text overflowed left margin at (%d,%d)", x, y)
@@ -1351,6 +1369,17 @@ func TestRenderErrorScreen_ApprovedDesign(t *testing.T) {
 				t.Fatalf("long text overflowed right margin at (%d,%d)", x, y)
 			}
 		}
+	}
+	wrappedCodePixels := 0
+	for y := 915; y <= 960; y++ {
+		for x := 840; x <= 1080; x++ {
+			if buf.RGBAAt(x, y) == colorTextMutedDark {
+				wrappedCodePixels++
+			}
+		}
+	}
+	if wrappedCodePixels < 80 {
+		t.Fatalf("expected shifted XG-201 code pixels below wrapped description, got %d", wrappedCodePixels)
 	}
 }
 

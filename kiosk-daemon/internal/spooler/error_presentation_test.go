@@ -528,6 +528,23 @@ func TestResolveJobErrorPresentation_ExecutionPaths(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", p, errPresPaperJam)
 		}
 	})
+
+	t.Run("actual effective recovery barrier snapshot resolves to XG-202", func(t *testing.T) {
+		recov := healthyBaseSnapshot(now)
+		recov.Online = false
+		recov.State = "ERROR"
+		recov.EvaluatedHealth = contracts.EvaluatedHealthFault
+		recov.ErrorMessage = "recovering from printer fault (1/3 verified healthy cycles): paper feed jam detected in printer"
+		recov.BlockingReasons = []contracts.HealthReason{{
+			Code:    "recovery_barrier_active",
+			Source:  "spooler",
+			Message: recov.ErrorMessage,
+		}}
+		p := resolveJobErrorPresentation(recov, true, true, false)
+		if p != errPresRecoveryBarrier {
+			t.Fatalf("got %+v, want %+v", p, errPresRecoveryBarrier)
+		}
+	})
 }
 
 func TestRenderScreen_DistinguishesDifferentErrorCodesWithSharedText(t *testing.T) {

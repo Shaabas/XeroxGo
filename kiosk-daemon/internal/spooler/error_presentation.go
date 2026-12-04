@@ -272,7 +272,7 @@ func resolveJobErrorPresentation(
 	jobSubmitted bool,
 	isDownloadFailure bool,
 ) errorPresentation {
-	faults, _ := collectConfirmedFaultKinds(snap)
+	faults, recoveryActive := collectConfirmedFaultKinds(snap)
 	if len(faults) > 1 {
 		return errPresMultiplePrinterFaults
 	}
@@ -280,6 +280,9 @@ func resolveJobErrorPresentation(
 		for k := range faults {
 			return mapSingleFaultKind(k)
 		}
+	}
+	if recoveryActive {
+		return errPresRecoveryBarrier
 	}
 	if hardwareFaultActive {
 		return errPresGenericHardwareFault

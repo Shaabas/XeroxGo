@@ -830,16 +830,36 @@ func drawTextBaselineCentered(dst *image.RGBA, face font.Face, text string, cx, 
 	d.DrawString(text)
 }
 
-// drawTextBaselineRight draws text right-aligned to rightX at the exact baselineY.
-func drawTextBaselineRight(dst *image.RGBA, face font.Face, text string, rightX, baselineY int, col color.RGBA) {
-	w := measureTextWidth(face, text)
+// drawTextBaselineCenteredSpaced draws text horizontally centered around cx at baselineY
+// with additional letterSpacing (in pixels) between adjacent runes.
+func drawTextBaselineCenteredSpaced(dst *image.RGBA, face font.Face, text string, cx, baselineY int, letterSpacing float64, col color.RGBA) {
+	runes := []rune(text)
+	if len(runes) == 0 {
+		return
+	}
+	spacingFixed := fixed.Int26_6(math.Round(letterSpacing * 64.0))
+	var totalW fixed.Int26_6
+	for i, r := range runes {
+		if adv, ok := face.GlyphAdvance(r); ok {
+			totalW += adv
+		}
+		if i < len(runes)-1 {
+			totalW += spacingFixed
+		}
+	}
+
 	d := &font.Drawer{
 		Dst:  dst,
 		Src:  image.NewUniform(col),
 		Face: face,
-		Dot:  fixed.P(rightX-w, baselineY),
+		Dot:  fixed.Point26_6{X: fixed.I(cx) - totalW/2, Y: fixed.I(baselineY)},
 	}
-	d.DrawString(text)
+	for i, r := range runes {
+		d.DrawString(string(r))
+		if i < len(runes)-1 {
+			d.Dot.X += spacingFixed
+		}
+	}
 }
 
 // wrapCenteredLines splits text into lines that fit within maxWidth for centered rendering.
