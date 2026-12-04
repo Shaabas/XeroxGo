@@ -1,0 +1,20 @@
+[Unit]
+Description=XeroxGo Restricted CUPS Jam Repair Helper
+Requires=xeroxgo-cups-repair.socket
+After=cups.service xeroxgo-cups-repair.socket
+ConditionPathExists=!/etc/xeroxgo-printer.switching
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/default/xeroxgo-kiosk
+ExecStart=/usr/local/sbin/xeroxgo-cups-repair-helper --config=/etc/default/xeroxgo-kiosk
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run/xeroxgo-cups-repair /etc/cups
+
+[Install]
+WantedBy=multi-user.target

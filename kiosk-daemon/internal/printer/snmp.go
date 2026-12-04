@@ -207,6 +207,7 @@ type SNMPObservation struct {
 	HasErrorFlags          bool                     `json:"has_error_flags"`
 	ErrorFlags             PrinterErrorFlags        `json:"error_flags"`
 	Alerts                 []SNMPAlert              `json:"alerts,omitempty"`
+	AlertTableVerified     bool                     `json:"alert_table_verified,omitempty"`
 	TonerPercent           int                      `json:"toner_percent"`
 	TonerKnown             bool                     `json:"toner_known"`
 	DrumPercent            int                      `json:"drum_percent"`
@@ -295,6 +296,19 @@ func (m *SNMPHealthMonitor) Poll(ctx context.Context, estimatedSheets int) SNMPO
 
 	probe, err := m.pollTargetedWithPlan(pollCtx, session, cfg, plan)
 	if err != nil {
+		if probe != nil && len(probe.Alerts) > 0 && isTimeoutError(err) {
+			obs := EvaluateSNMPProbe(probe, estimatedSheets, time.Now().UTC())
+			obs.Available = false
+			obs.AlertTableVerified = false
+			obs.Error = err.Error()
+			obs.Health.Online = false
+			obs.Health.ErrorMessage = err.Error()
+			if !obs.HasBlockingFault {
+				obs.Health.EvaluatedHealth = contracts.EvaluatedHealthUnverified
+				obs.Health.State = "OFFLINE"
+			}
+			return obs
+		}
 		// Invalidate cached indexes once and retry discovery in case dynamic indexes shifted or walk fallback is needed.
 		m.mu.Lock()
 		m.plan = nil
@@ -498,10 +512,14 @@ func (m *SNMPHealthMonitor) pollTargetedWithPlan(
 
 	// Bounded walk of prtAlertTable for active critical alerts (skip on fallback-only agents)
 	if plan.DiscoveryMode != "SNMP_GET_FALLBACK" && ctx.Err() == nil {
-		if alerts, aErr := walkPrtAlertTable(session); aErr == nil && len(alerts) > 0 {
+		alerts, aErr := walkPrtAlertTable(session)
+		if len(alerts) > 0 {
 			probe.Alerts = alerts
-		} else if aErr != nil && isTimeoutError(aErr) {
-			return nil, fmt.Errorf("SNMP alert table walk timed out: %w", aErr)
+		}
+		if aErr == nil {
+			probe.AlertTableVerified = true
+		} else if isTimeoutError(aErr) {
+			return probe, fmt.Errorf("SNMP alert table walk timed out: %w", aErr)
 		}
 	}
 
@@ -560,9 +578,10 @@ func EvaluateSNMPProbe(probe *SNMPProbeResult, estimatedSheets int, now time.Tim
 		Available:         true,
 		ObservedAt:        now,
 		TargetHost:        probe.TargetHost,
-		DiscoveryMode:     probe.DiscoveryMode,
-		Alerts:            append([]SNMPAlert(nil), probe.Alerts...),
-		TonerPercent:      -1,
+		DiscoveryMode:      probe.DiscoveryMode,
+		Alerts:             append([]SNMPAlert(nil), probe.Alerts...),
+		AlertTableVerified: probe.AlertTableVerified,
+		TonerPercent:       -1,
 		DrumPercent:       -1,
 		InputTrayLevel:    -1,
 		InputTrayCapacity: -1,
