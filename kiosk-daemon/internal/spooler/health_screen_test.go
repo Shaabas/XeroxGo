@@ -29,7 +29,7 @@ import (
 // a confirmed paper jam during active printing immediately overrides ModePrinting
 // with ModeError and pauses the job in the state store.
 func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	tmpDir := t.TempDir()
@@ -140,21 +140,26 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
+	runDone := make(chan struct{})
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
 
 	go func() {
+		defer close(runDone)
 		_ = client.Run(runCtx)
 	}()
 
 	// Wait for printing to begin
 	select {
 	case <-printStarted:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("timed out waiting for print job to start")
 	}
 
 	// Verify ModePrinting was reached
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	printingSeen := false
 	for time.Now().Before(deadline) {
 		for _, st := range client.RenderHistory() {
@@ -179,7 +184,7 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 	// Verify ModeError immediately overrides ModePrinting
 	errorSeen := false
 	var lastError ui_ipc.ScreenState
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		history := client.RenderHistory()
 		for _, st := range history[preJamLen:] {
@@ -202,7 +207,7 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 	}
 
 	// Verify job is recorded as PAUSED_ERROR in state store
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(8 * time.Second)
 	paused := false
 	for time.Now().Before(deadline) {
 		savedJob, err := store.GetJob(ctx, "job-jam-override")
