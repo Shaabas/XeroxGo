@@ -37,6 +37,13 @@ var (
 	rawGlobeImg image.Image
 	rawLockImg  image.Image
 
+	parsedFontReg  *opentype.Font
+	parsedFontBold *opentype.Font
+
+	scaledFontsMu    sync.Mutex
+	cachedFontScale  float64
+	cachedScaledFont *scaledFontSet
+
 	faceReg16 font.Face
 	faceReg18 font.Face
 	faceReg20 font.Face
@@ -68,6 +75,8 @@ func initUIAssets() {
 		if err != nil {
 			panic("failed to parse Inter-Bold: " + err.Error())
 		}
+		parsedFontReg = fReg
+		parsedFontBold = fBold
 
 		makeFace := func(f *opentype.Font, size float64) font.Face {
 			face, err := opentype.NewFace(f, &opentype.FaceOptions{
@@ -120,6 +129,87 @@ func initUIAssets() {
 		// 3. Pre-render solid-color ad slide cards for zero-latency carousel transitions
 		initAdSlides()
 	})
+}
+
+type scaledFontSet struct {
+	reg20  font.Face
+	bold18 font.Face
+	bold20 font.Face
+	bold22 font.Face
+	bold24 font.Face
+	bold44 font.Face
+}
+
+func getScaledFonts(scale float64) *scaledFontSet {
+	initUIAssets()
+	if math.Abs(scale-1.0) < 1e-6 {
+		return &scaledFontSet{
+			reg20:  faceReg20,
+			bold18: faceBold18,
+			bold20: faceBold20,
+			bold22: faceBold22,
+			bold24: faceBold24,
+			bold44: faceBold44,
+		}
+	}
+
+	scaledFontsMu.Lock()
+	defer scaledFontsMu.Unlock()
+
+	if cachedScaledFont != nil && math.Abs(cachedFontScale-scale) < 1e-6 {
+		return cachedScaledFont
+	}
+
+	makeScaled := func(f *opentype.Font, baseSize float64) font.Face {
+		sz := baseSize * scale
+		if sz < 4 {
+			sz = 4
+		}
+		face, err := opentype.NewFace(f, &opentype.FaceOptions{
+			Size:    sz,
+			DPI:     72,
+			Hinting: font.HintingFull,
+		})
+		if err != nil {
+			panic("failed to create scaled face: " + err.Error())
+		}
+		return face
+	}
+
+	cachedScaledFont = &scaledFontSet{
+		reg20:  makeScaled(parsedFontReg, 20),
+		bold18: makeScaled(parsedFontBold, 18),
+		bold20: makeScaled(parsedFontBold, 20),
+		bold22: makeScaled(parsedFontBold, 22),
+		bold24: makeScaled(parsedFontBold, 24),
+		bold44: makeScaled(parsedFontBold, 44),
+	}
+	cachedFontScale = scale
+	return cachedScaledFont
+}
+
+// newAdSlideFonts creates dedicated local font.Face instances for advertisement rendering
+// so ConfigureAds never shares mutable opentype.Face state with concurrent screen rendering.
+// Caller must ensure initUIAssets() has already initialized parsedFontBold and parsedFontReg.
+func newAdSlideFonts() (titleFace font.Face, descFace font.Face) {
+	var err error
+	titleFace, err = opentype.NewFace(parsedFontBold, &opentype.FaceOptions{
+		Size:    56,
+		DPI:     72,
+		Hinting: font.HintingFull,
+	})
+	if err != nil {
+		panic("failed to create ad title face: " + err.Error())
+	}
+	descFace, err = opentype.NewFace(parsedFontReg, &opentype.FaceOptions{
+		Size:    28,
+		DPI:     72,
+		Hinting: font.HintingFull,
+	})
+	if err != nil {
+		panic("failed to create ad desc face: " + err.Error())
+	}
+	return titleFace, descFace
 }
 
 // maskCardCorners clips the 4 corners of a rectangular region r with radius,
