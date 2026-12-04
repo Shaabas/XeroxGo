@@ -563,8 +563,8 @@ func TestHealthScreen_OtherHardwareFaults(t *testing.T) {
 		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
 		snap.CoverOpen = true
 		p := resolveServiceErrorPresentation(snap, false, true, false, now)
-		if p.Title != "Printer Unavailable" {
-			t.Errorf("Title = %q, want %q", p.Title, "Printer Unavailable")
+		if p.Code != ErrCodeCoverOpen || p.Copy.Title != "Temporarily Unavailable" {
+			t.Errorf("got %+v, want XG-105 Temporarily Unavailable", p)
 		}
 	})
 
@@ -574,8 +574,8 @@ func TestHealthScreen_OtherHardwareFaults(t *testing.T) {
 		snap.PaperTrayStatus = "EMPTY"
 		snap.EstimatedSheets = 0
 		p := resolveServiceErrorPresentation(snap, false, true, false, now)
-		if p.Title != "Out of Paper" {
-			t.Errorf("Title = %q, want %q", p.Title, "Out of Paper")
+		if p.Code != ErrCodeOutOfPaper || p.Copy.Title != "Out of Paper" {
+			t.Errorf("got %+v, want XG-102 Out of Paper", p)
 		}
 	})
 
@@ -584,8 +584,8 @@ func TestHealthScreen_OtherHardwareFaults(t *testing.T) {
 		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
 		snap.OutputBinFull = true
 		p := resolveServiceErrorPresentation(snap, false, true, false, now)
-		if p.Title != "Output Tray Full" {
-			t.Errorf("Title = %q, want %q", p.Title, "Output Tray Full")
+		if p.Code != ErrCodeOutputTrayFull || p.Copy.Title != "Output Tray Full" {
+			t.Errorf("got %+v, want XG-104 Output Tray Full", p)
 		}
 	})
 
@@ -595,8 +595,8 @@ func TestHealthScreen_OtherHardwareFaults(t *testing.T) {
 		snap.Online = false
 		snap.State = "OFFLINE"
 		p := resolveServiceErrorPresentation(snap, false, true, false, now)
-		if p.Title != "Printer Offline" {
-			t.Errorf("Title = %q, want %q", p.Title, "Printer Offline")
+		if p.Code != ErrCodePrinterOffline || p.Copy.Title != "Temporarily Unavailable" {
+			t.Errorf("got %+v, want XG-106 Temporarily Unavailable", p)
 		}
 	})
 }

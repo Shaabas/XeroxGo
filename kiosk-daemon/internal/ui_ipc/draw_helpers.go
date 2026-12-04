@@ -830,6 +830,18 @@ func drawTextBaselineCentered(dst *image.RGBA, face font.Face, text string, cx, 
 	d.DrawString(text)
 }
 
+// drawTextBaselineRight draws text right-aligned to rightX at the exact baselineY.
+func drawTextBaselineRight(dst *image.RGBA, face font.Face, text string, rightX, baselineY int, col color.RGBA) {
+	w := measureTextWidth(face, text)
+	d := &font.Drawer{
+		Dst:  dst,
+		Src:  image.NewUniform(col),
+		Face: face,
+		Dot:  fixed.P(rightX-w, baselineY),
+	}
+	d.DrawString(text)
+}
+
 // wrapCenteredLines splits text into lines that fit within maxWidth for centered rendering.
 func wrapCenteredLines(face font.Face, text string, maxWidth int) []string {
 	words := strings.Fields(text)

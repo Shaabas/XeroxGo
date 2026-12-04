@@ -81,6 +81,7 @@ type ScreenState struct {
 	ErrorTitle       string
 	ErrorDescription string
 	ErrorInstruction string
+	ErrorCode        string
 }
 
 type Sink func(*image.RGBA) error
@@ -108,6 +109,7 @@ var (
 	colorPillRedBg       = color.RGBA{R: 254, G: 242, B: 242, A: 255} // #FEF2F2
 	colorPillRedBorder   = color.RGBA{R: 254, G: 202, B: 202, A: 255} // #FECACA
 	colorCircleRedBg     = color.RGBA{R: 254, G: 226, B: 226, A: 255} // #FEE2E2
+	colorErrorCodeMuted  = color.RGBA{R: 148, G: 163, B: 184, A: 255} // #94A3B8
 	colorBlack           = color.RGBA{R: 0, G: 0, B: 0, A: 255}
 )
 
@@ -1233,7 +1235,7 @@ func renderError(dst *image.RGBA, state ScreenState) {
 		desc = strings.TrimSpace(state.Detail)
 	}
 	if desc == "" {
-		desc = "Printing is temporarily unavailable."
+		desc = "Printing services are currently unavailable."
 	}
 
 	instr := strings.TrimSpace(state.ErrorInstruction)
@@ -1261,6 +1263,10 @@ func renderError(dst *image.RGBA, state ScreenState) {
 	instrY := 768 + extraDescLines*46
 	for i, line := range instrLines {
 		drawTextBaselineCentered(dst, faceReg28, line, 960, instrY+i*38, colorTextSecondary)
+	}
+
+	if code := strings.TrimSpace(state.ErrorCode); code != "" {
+		drawTextBaselineRight(dst, faceReg22, "Error Code: "+code, 1880, 1035, colorErrorCodeMuted)
 	}
 }
 

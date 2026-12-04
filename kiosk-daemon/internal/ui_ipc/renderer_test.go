@@ -1279,6 +1279,7 @@ func TestRenderErrorScreen_ApprovedDesign(t *testing.T) {
 		ErrorTitle:       "Paper Jam",
 		ErrorDescription: "A paper jam has been detected inside the printer.",
 		ErrorInstruction: "Please try again later.",
+		ErrorCode:        "XG-101",
 	}
 	if err := RenderTo(buf, state); err != nil {
 		t.Fatalf("RenderTo failed: %v", err)
@@ -1309,6 +1310,24 @@ func TestRenderErrorScreen_ApprovedDesign(t *testing.T) {
 	}
 	if redTitlePixels < 200 {
 		t.Fatalf("expected substantial red (#EF4444) title pixels, got %d", redTitlePixels)
+	}
+
+	// Verify bottom-right error code (#94A3B8) is rendered right-aligned at x=1880, baseline y=1035
+	codePixels := 0
+	for y := 1015; y <= 1042; y++ {
+		for x := 1620; x <= 1880; x++ {
+			if buf.RGBAAt(x, y) != colorBgSlate {
+				codePixels++
+			}
+		}
+		for x := 1882; x < ScreenWidth; x++ {
+			if buf.RGBAAt(x, y) != colorBgSlate {
+				t.Fatalf("error code overflowed 40px right margin at (%d,%d)", x, y)
+			}
+		}
+	}
+	if codePixels < 80 {
+		t.Fatalf("expected bottom-right error code pixels, got %d", codePixels)
 	}
 
 	// Verify long description & instruction wrap cleanly within horizontal margins [150, 1770]

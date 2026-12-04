@@ -170,6 +170,7 @@ type Client struct {
 	currentMode     ui_ipc.ScreenMode
 	lastErrorMsg    string
 	lastErrorDetail string
+	lastErrorCode   string
 	adSlideIndex    int
 
 	faultMu               sync.Mutex
@@ -4902,6 +4903,7 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	currentMode := c.currentMode
 	lastErrMsg := c.lastErrorMsg
 	lastErrDetail := c.lastErrorDetail
+	lastErrCode := c.lastErrorCode
 	c.currentModeMu.Unlock()
 
 	if ready {
@@ -4921,7 +4923,7 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 
 	pres := resolveServiceErrorPresentation(snap, cloudDisconnected, c.isHardwareFaultActive(), c.isPersistenceBlocked(), time.Now().UTC())
 	errState := pres.screenState()
-	if currentMode == ui_ipc.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail {
+	if currentMode == ui_ipc.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail && lastErrCode == errState.ErrorCode {
 		return
 	}
 	_ = c.renderScreen(errState)
@@ -5274,6 +5276,7 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 	currentMode := c.currentMode
 	lastErrMsg := c.lastErrorMsg
 	lastErrDetail := c.lastErrorDetail
+	lastErrCode := c.lastErrorCode
 	c.currentModeMu.Unlock()
 
 	isFault := c.isHardwareFaultActive()
@@ -5285,7 +5288,7 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 	}
 
 	// Prevent redundant ModeError renders when an active hardware fault or identical unavailable screen is already shown
-	if state.Mode == ui_ipc.ModeError && currentMode == ui_ipc.ModeError && (isFault || (state.Message == lastErrMsg && state.Detail == lastErrDetail)) {
+	if state.Mode == ui_ipc.ModeError && currentMode == ui_ipc.ModeError && (isFault || (state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode)) {
 		if isFault {
 			log.Printf("[SPOOLER] Suppressing duplicate ModeError render: screen already in ModeError (%s)", c.getFaultReason())
 		}
@@ -5321,9 +5324,11 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 	if state.Mode == ui_ipc.ModeError {
 		c.lastErrorMsg = state.Message
 		c.lastErrorDetail = state.Detail
+		c.lastErrorCode = state.ErrorCode
 	} else {
 		c.lastErrorMsg = ""
 		c.lastErrorDetail = ""
+		c.lastErrorCode = ""
 	}
 	c.currentModeMu.Unlock()
 
