@@ -253,6 +253,18 @@ type SourceValidity struct {
 	MaxAge           time.Duration
 }
 
+// QueueQuiescenceEvidence captures bounded read-only queue emptiness checks
+// acquired only when evaluating reconciliation of a retained CUPS hardware fault (e.g. media-jam-error).
+type QueueQuiescenceEvidence struct {
+	CUPSQueueChecked bool
+	CUPSQueueEmpty   bool
+	CUPSQueueError   string
+
+	NativeIPPChecked bool
+	NativeIPPEmpty   bool
+	NativeIPPError   string
+}
+
 // CanonicalHealthInput bundles telemetry from CUPS IPP, native printer IPP, and SNMP for pure evaluation.
 type CanonicalHealthInput struct {
 	CUPSState   *IPPPrinterStateResult
@@ -268,6 +280,8 @@ type CanonicalHealthInput struct {
 	RequireSNMP      bool
 	RequireIPP       bool
 	RequireCUPS      bool
+
+	QueueEvidence *QueueQuiescenceEvidence
 
 	EvalTime               time.Time
 	MaxSourceAge           time.Duration
@@ -358,7 +372,7 @@ type evaluatorState struct {
 	snmpFaults, snmpWarnings []string
 
 	cupsJam, cupsCover, cupsOutputFull, cupsPaperEmpty, cupsPaperLow bool
-	cupsPaperReportOverridden                                      bool
+	cupsRetainedFaultOverridden                                    bool
 	cupsOverriddenReasons                                          []string
 	ippJam, ippCover, ippOutputFull, ippPaperEmpty, ippPaperLow      bool
 	snmpJam, snmpCover, snmpOutputFull, snmpPaperEmpty, snmpPaperLow bool
@@ -546,9 +560,43 @@ func (e *evaluatorState) validateSources() {
 	e.snmpFresh.Fresh = e.snmpValid && snmpFreshOK
 }
 
-func isRetainedCUPSPaperReportReason(r IPPPrinterReason) bool {
+func isRetainedCUPSPaperReason(r IPPPrinterReason) bool {
 	kw := strings.ToLower(strings.TrimSpace(r.Keyword))
 	return r.Severity == SeverityReport && (kw == "media-empty" || kw == "media-needed")
+}
+
+func isRetainedCUPSJamReason(r IPPPrinterReason) bool {
+	kw := strings.ToLower(strings.TrimSpace(r.Keyword))
+	return r.Severity == SeverityError && kw == "media-jam"
+}
+
+func isRetainedCUPSReconcilableReason(r IPPPrinterReason) bool {
+	return isRetainedCUPSPaperReason(r) || isRetainedCUPSJamReason(r)
+}
+
+// HasRetainedCUPSJamReason reports whether CUPS telemetry contains a reconcilable
+// retained media-jam-error reason alongside an idle, accepting queue.
+func HasRetainedCUPSJamReason(cs *IPPPrinterStateResult) bool {
+	if cs == nil || cs.State != IPPPrinterStateIdle || cs.AcceptingJobs != AcceptingJobsAccepting ||
+		!cs.StateReasonsPresent || !cs.StateReasonsValid {
+		return false
+	}
+	hasJam := false
+	for _, r := range cs.ParsedReasons {
+		kw := strings.ToLower(strings.TrimSpace(r.Keyword))
+		if kw == "" || kw == "none" {
+			continue
+		}
+		if isRetainedCUPSJamReason(r) {
+			hasJam = true
+			continue
+		}
+		if isRetainedCUPSPaperReason(r) || isVerifiedHarmlessHPReason(r) {
+			continue
+		}
+		return false
+	}
+	return hasJam
 }
 
 func isVerifiedHarmlessHPReason(r IPPPrinterReason) bool {
@@ -564,38 +612,47 @@ func snmpErrorFlagsClear(f PrinterErrorFlags) bool {
 		!f.NoToner && !f.MarkerSupplyMissing
 }
 
-func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
+func (e *evaluatorState) canReconcileRetainedCUPSReasons() (bool, bool) {
 	if !e.cupsValid || !e.cupsFresh.Available || !e.cupsFresh.Fresh || e.in.CUPSState == nil {
-		return false
+		return false, false
 	}
 	cs := e.in.CUPSState
 	if (cs.State != IPPPrinterStateIdle && cs.State != IPPPrinterStateProcessing) ||
 		cs.AcceptingJobs != AcceptingJobsAccepting ||
 		!cs.StateReasonsPresent ||
 		!cs.StateReasonsValid {
-		return false
+		return false, false
 	}
-	hasPaperReport := false
+	hasRetained := false
+	hasJam := false
 	for _, r := range cs.ParsedReasons {
 		kw := strings.ToLower(strings.TrimSpace(r.Keyword))
 		if kw == "" || kw == "none" {
 			continue
 		}
-		if isRetainedCUPSPaperReportReason(r) {
-			hasPaperReport = true
+		if isRetainedCUPSJamReason(r) {
+			hasRetained = true
+			hasJam = true
+			continue
+		}
+		if isRetainedCUPSPaperReason(r) {
+			hasRetained = true
 			continue
 		}
 		if isVerifiedHarmlessHPReason(r) {
 			continue
 		}
-		return false
+		return false, false
 	}
-	if !hasPaperReport {
-		return false
+	if !hasRetained {
+		return false, false
+	}
+	if hasJam && cs.State != IPPPrinterStateIdle {
+		return false, false
 	}
 
 	if !e.ippValid || !e.ippFresh.Available || !e.ippFresh.Fresh {
-		return false
+		return false, false
 	}
 	if e.in.IPP.Source != CapabilitySourceNativeIPP ||
 		(e.in.IPP.State != IPPPrinterStateIdle && e.in.IPP.State != IPPPrinterStateProcessing) ||
@@ -605,7 +662,10 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		(len(e.in.IPP.RawReasons) > 0 && len(e.in.IPP.ParsedReasons) == 0) ||
 		e.in.IPP.HasHardwareFault ||
 		e.ippJam || e.ippCover || e.ippOutputFull || e.ippPaperEmpty || len(e.ippFaults) > 0 {
-		return false
+		return false, false
+	}
+	if hasJam && e.in.IPP.State != IPPPrinterStateIdle {
+		return false, false
 	}
 	for _, r := range e.in.IPP.ParsedReasons {
 		kw := strings.ToLower(strings.TrimSpace(r.Keyword))
@@ -613,18 +673,18 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 			continue
 		}
 		if !isVerifiedHarmlessHPReason(r) {
-			return false
+			return false, false
 		}
 	}
 
 	if !e.snmpValid || !e.snmpFresh.Available || !e.snmpFresh.Fresh {
-		return false
+		return false, false
 	}
 	hasKnownPositiveTray := e.snmpHealth.InputTrayLevelKnown && e.snmpHealth.InputTrayLevel > 0
 	hasAtLeastOneTray := e.in.SNMP.InputTrayPaperPresence == SNMPPaperPresenceAtLeastOne
 	if e.in.SNMP.InputTrayPaperPresence == SNMPPaperPresenceEmpty ||
 		e.in.SNMP.InputTrayPaperPresence == SNMPPaperPresenceInsufficient {
-		return false
+		return false, false
 	}
 	if !e.snmpHealth.Online ||
 		(e.snmpHealth.State != "IDLE" && e.snmpHealth.State != "PRINTING") ||
@@ -636,10 +696,30 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 		!snmpErrorFlagsClear(e.in.SNMP.ErrorFlags) ||
 		e.snmpHealth.PaperTrayStatus != "OK" ||
 		(!hasKnownPositiveTray && !hasAtLeastOneTray) {
-		return false
+		return false, false
 	}
 
-	return true
+	if hasJam {
+		if e.snmpHealth.State != "IDLE" {
+			return false, false
+		}
+		if !e.in.SNMP.AlertTableVerified {
+			return false, false
+		}
+		for _, al := range e.in.SNMP.Alerts {
+			if al.Severity == 3 {
+				return false, false
+			}
+		}
+		qe := e.in.QueueEvidence
+		if qe == nil ||
+			!qe.CUPSQueueChecked || !qe.CUPSQueueEmpty || qe.CUPSQueueError != "" ||
+			!qe.NativeIPPChecked || !qe.NativeIPPEmpty || qe.NativeIPPError != "" {
+			return false, false
+		}
+	}
+
+	return true, hasJam
 }
 
 func (e *evaluatorState) analyzeCUPS() {
@@ -650,11 +730,11 @@ func (e *evaluatorState) analyzeCUPS() {
 	}
 
 	cs := e.in.CUPSState
-	if e.canOverrideRetainedCUPSPaperReports() {
-		e.cupsPaperReportOverridden = true
+	if ok, hasJam := e.canReconcileRetainedCUPSReasons(); ok {
+		e.cupsRetainedFaultOverridden = true
 		var remainingReasons []IPPPrinterReason
 		for _, r := range cs.ParsedReasons {
-			if isRetainedCUPSPaperReportReason(r) {
+			if isRetainedCUPSReconcilableReason(r) {
 				if r.Raw != "" {
 					e.cupsOverriddenReasons = append(e.cupsOverriddenReasons, r.Raw)
 				}
@@ -674,8 +754,14 @@ func (e *evaluatorState) analyzeCUPS() {
 			snmpTrayDesc = fmt.Sprintf("tray=%d", e.snmpHealth.InputTrayLevel)
 		}
 		joined := strings.Join(e.cupsOverriddenReasons, ", ")
-		msg := fmt.Sprintf("retained CUPS paper-depletion report (%s, cups=%s) contradicted by fresh independent native IPP (state=%s, reasons=%s) and SNMP (state=%s, %s)",
-			joined, cs.State, e.in.IPP.State, ippReasonsDesc, e.snmpHealth.State, snmpTrayDesc)
+		var msg string
+		if hasJam {
+			msg = fmt.Sprintf("retained CUPS hardware fault (%s, cups=%s) contradicted by fresh independent native IPP (state=%s, reasons=%s, jobs=empty), SNMP (state=%s, %s, alerts=verifiedEmpty), and empty CUPS queue",
+				joined, cs.State, e.in.IPP.State, ippReasonsDesc, e.snmpHealth.State, snmpTrayDesc)
+		} else {
+			msg = fmt.Sprintf("retained CUPS paper-depletion report (%s, cups=%s) contradicted by fresh independent native IPP (state=%s, reasons=%s) and SNMP (state=%s, %s)",
+				joined, cs.State, e.in.IPP.State, ippReasonsDesc, e.snmpHealth.State, snmpTrayDesc)
+		}
 		e.cupsWarnings = append(e.cupsWarnings, msg)
 		e.contradictions = appendUnique(e.contradictions, msg)
 		e.addDiagnostic(CategoryContradiction, ContradictionHardwareFault, msg, SourceCUPS, strings.Join(e.cupsOverriddenReasons, ","), "NONBLOCKING")
@@ -1034,7 +1120,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 	hasHardwareFault := paperJam || coverOpen || outputFull || paperEmpty ||
 		(e.snmpValid && (e.snmpHealth.State == "ERROR" || e.snmpDeviceDown || e.snmpCriticalAlert)) ||
 		(e.ippValid && e.in.IPP.HasHardwareFault) ||
-		(e.cupsValid && e.in.CUPSState != nil && e.in.CUPSState.HasHardwareFault && !e.cupsPaperReportOverridden) ||
+		(e.cupsValid && e.in.CUPSState != nil && e.in.CUPSState.HasHardwareFault && !e.cupsRetainedFaultOverridden) ||
 		(e.cupsValid && cupsStateStr == "ERROR")
 
 	var effectiveState string

@@ -509,3 +509,58 @@ func queryIPPEndpointState(ctx context.Context, runner CommandRunner, source, qu
 	res.QueueAccessible = true
 	return res, nil
 }
+
+// NativeIPPJobsResult captures the bounded read-only result of a native IPP Get-Jobs query.
+type NativeIPPJobsResult struct {
+	Verified          bool
+	OutstandingJobIDs []string
+	Error             string
+}
+
+// QueryNativeIPPActiveJobs executes a bounded read-only IPP Get-Jobs query against a native
+// printer IPP URI (`ipptool -tv <uri> get-jobs.test`) to verify whether any not-completed jobs
+// exist on the physical printer. Fails closed on transport, timeout, IPP error, or inconclusive output.
+func QueryNativeIPPActiveJobs(ctx context.Context, runner CommandRunner, ippURI string) NativeIPPJobsResult {
+	if err := validateNativeIPPEndpointURI(ippURI); err != nil {
+		return NativeIPPJobsResult{Error: err.Error()}
+	}
+	if runner == nil {
+		runner = defaultCommandRunner
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	out, runnerErr := runner(queryCtx, "ipptool", "-tv", ippURI, "get-jobs.test")
+	_, rawAttrs, statusCode := parseIPPAttributes(out, true)
+	if isIPPFailureStatus(statusCode) {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("native IPP Get-Jobs returned failure status %q for %s", statusCode, stripURLCredentials(ippURI)),
+		}
+	}
+	if runnerErr != nil {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("native IPP Get-Jobs failed for %s: %v", stripURLCredentials(ippURI), runnerErr),
+		}
+	}
+
+	jobIDs := append([]string(nil), rawAttrs["job-id"]...)
+	if len(jobIDs) == 0 && len(rawAttrs["job-state"]) > 0 {
+		for i := range rawAttrs["job-state"] {
+			jobIDs = append(jobIDs, fmt.Sprintf("active-job-%d", i+1))
+		}
+	}
+	if statusCode == "" && len(jobIDs) == 0 {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("inconclusive native IPP Get-Jobs response (missing status-code) for %s", stripURLCredentials(ippURI)),
+		}
+	}
+
+	return NativeIPPJobsResult{
+		Verified:          true,
+		OutstandingJobIDs: jobIDs,
+	}
+}

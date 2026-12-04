@@ -4404,6 +4404,50 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 
 		wg.Wait()
 
+		var queueEvidence *printer.QueueQuiescenceEvidence
+		if cupsQueried && printer.HasRetainedCUPSJamReason(&cupsState) &&
+			nativeIPP.Source == printer.CapabilitySourceNativeIPP &&
+			nativeIPP.State == printer.IPPPrinterStateIdle &&
+			nativeIPP.AcceptingJobs == printer.AcceptingJobsAccepting &&
+			snmpObs.Available && snmpObs.Health.Online && snmpObs.Health.State == "IDLE" &&
+			snmpObs.AlertTableVerified {
+			var qe printer.QueueQuiescenceEvidence
+			var qwg sync.WaitGroup
+			if cupsQ != "" {
+				qwg.Add(1)
+				go func() {
+					defer qwg.Done()
+					qe.CUPSQueueChecked = true
+					if err := printer.VerifyNoUnrelatedActiveCUPSJob(acqCtx, c.cfg.CUPSRunner, cupsQ, ""); err != nil {
+						qe.CUPSQueueError = err.Error()
+					} else {
+						qe.CUPSQueueEmpty = true
+					}
+				}()
+			}
+			c.nativeIPPMu.Lock()
+			nativeURI := c.resolvedIPPURI
+			c.nativeIPPMu.Unlock()
+			if nativeURI == "" {
+				nativeURI = nativeIPP.TargetURI
+			}
+			qwg.Add(1)
+			go func() {
+				defer qwg.Done()
+				qe.NativeIPPChecked = true
+				jobsRes := printer.QueryNativeIPPActiveJobs(acqCtx, c.cfg.CUPSRunner, nativeURI)
+				if !jobsRes.Verified {
+					qe.NativeIPPError = jobsRes.Error
+				} else if len(jobsRes.OutstandingJobIDs) > 0 {
+					qe.NativeIPPError = fmt.Sprintf("outstanding native IPP jobs: %v", jobsRes.OutstandingJobIDs)
+				} else {
+					qe.NativeIPPEmpty = true
+				}
+			}()
+			qwg.Wait()
+			queueEvidence = &qe
+		}
+
 		var cupsStatePtr *printer.IPPPrinterStateResult
 		if cupsQueried {
 			cupsStatePtr = &cupsState
@@ -4430,6 +4474,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 			SNMPValid:        snmpValidPtr,
 			SNMPQueried:      (c.snmpMonitor != nil || c.cfg.MockSNMPHealth != nil),
 			RequireSNMP:      true,
+			QueueEvidence:    queueEvidence,
 			EvalTime:               time.Now().UTC(),
 			MaxSourceAge:           DefaultTelemetryMaxAge,
 			ConfiguredTrayCapacity: c.configuredTrayCapacity(),

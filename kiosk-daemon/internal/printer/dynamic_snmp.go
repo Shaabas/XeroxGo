@@ -196,9 +196,10 @@ type SNMPProbeResult struct {
 	Covers        []SNMPCover         `json:"covers,omitempty"`
 	Inputs        []SNMPInputTray     `json:"inputs,omitempty"`
 	Markers       []SNMPMarker        `json:"markers,omitempty"`
-	Supplies      []SNMPSupply        `json:"supplies,omitempty"`
-	Alerts        []SNMPAlert         `json:"alerts,omitempty"`
-	ProbeError    string              `json:"probe_error,omitempty"`
+	Supplies           []SNMPSupply        `json:"supplies,omitempty"`
+	Alerts             []SNMPAlert         `json:"alerts,omitempty"`
+	AlertTableVerified bool                `json:"alert_table_verified,omitempty"`
+	ProbeError         string              `json:"probe_error,omitempty"`
 }
 
 // DiscoverSNMPDynamic walks standard SNMP tables dynamically.
@@ -313,9 +314,12 @@ func DiscoverSNMPDynamic(ctx context.Context, session DynamicSNMPSession, host s
 
 		// Walk prtAlertTable (1.3.6.1.2.1.43.18.1.1)
 		alerts, errAlerts := walkPrtAlertTable(session)
-		if errAlerts == nil && len(alerts) > 0 {
-			res.Alerts = alerts
-			walkCount++
+		if errAlerts == nil {
+			res.AlertTableVerified = true
+			if len(alerts) > 0 {
+				res.Alerts = alerts
+				walkCount++
+			}
 		}
 	}
 

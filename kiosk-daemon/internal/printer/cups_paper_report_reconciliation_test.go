@@ -1,6 +1,8 @@
 package printer
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -615,4 +617,365 @@ func TestCanonicalEvaluator_PhysicalHPRetainedCUPSPaperReportRecovery(t *testing
 			}
 		})
 	}
+}
+
+func buildJamVerifiedSNMP(now time.Time, trayLevel int, trayKnown bool, hasFlags bool, flags PrinterErrorFlags, alertVerified bool, alerts []SNMPAlert) SNMPObservation {
+	var errRaw []byte
+	if hasFlags {
+		if flags.Jammed {
+			errRaw = []byte{0x04}
+		} else {
+			errRaw = []byte{0x00}
+		}
+	}
+	probe := &SNMPProbeResult{
+		TargetHost:         "127.0.0.1",
+		DiscoveryMode:      "SNMP_TARGETED_PLAN",
+		AlertTableVerified: alertVerified,
+		Alerts:             alerts,
+		Printers: []SNMPPrinterDevice{
+			{
+				Index:        "1",
+				DeviceStatus: 2,
+				Status:       3,
+				ErrorRaw:     errRaw,
+				ErrorFlags:   flags,
+			},
+		},
+		Inputs: []SNMPInputTray{
+			{
+				Index:         "1.1",
+				MaxCapacity:   150,
+				CurrentLevel:  int64(trayLevel),
+				LevelKnown:    trayKnown,
+				CapacityKnown: true,
+			},
+		},
+	}
+	return EvaluateSNMPProbe(probe, 150, now)
+}
+
+func TestCanonicalEvaluator_RetainedCUPSJamReconciliation(t *testing.T) {
+	now := time.Now().UTC()
+
+	emptyQueues := &QueueQuiescenceEvidence{
+		CUPSQueueChecked: true,
+		CUPSQueueEmpty:   true,
+		NativeIPPChecked: true,
+		NativeIPPEmpty:   true,
+	}
+
+	evalWithQueues := func(c *IPPPrinterStateResult, i IPPPrinterStateResult, s SNMPObservation, qe *QueueQuiescenceEvidence) ReconciledHealthResult {
+		return EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:              c,
+			CUPSQueried:            true,
+			IPP:                    i,
+			RequireNativeIPP:       true,
+			SNMP:                   s,
+			SNMPQueried:            true,
+			RequireCUPS:            true,
+			RequireIPP:             true,
+			RequireSNMP:            true,
+			QueueEvidence:          qe,
+			EvalTime:               now,
+			MaxSourceAge:           DefaultMaxSourceAge,
+			ConfiguredTrayCapacity: 150,
+		})
+	}
+
+	// 1 & 15: Exact observed HP retained jam scenario with -3 sentinel & harmless warnings, plus positive numeric tray
+	for _, tc := range []struct {
+		name      string
+		trayLevel int
+		trayKnown bool
+		wantTray  string
+	}{
+		{"exact_hp_retained_jam_minus3_and_harmless_reasons", -3, false, "tray=atLeastOneUnit(-3)"},
+		{"retained_jam_known_positive_tray", 120, true, "tray=120"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-jam-error,toner-low-warning,wifi-not-configured-report\n")
+			i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = wifi-not-configured-report,toner-low-warning\n")
+			s := buildJamVerifiedSNMP(now, tc.trayLevel, tc.trayKnown, true, PrinterErrorFlags{}, true, nil)
+
+			res := evalWithQueues(&c, i, s, emptyQueues)
+			if !res.IsReady() || res.EvaluatedHealth != contracts.EvaluatedHealthHealthy || res.EffectiveState != "IDLE" || res.PaperJam {
+				t.Fatalf("expected HEALTHY/IDLE/IsReady/PaperJam=false, got health=%s state=%s ready=%v jam=%v blocking=%+v",
+					res.EvaluatedHealth, res.EffectiveState, res.IsReady(), res.PaperJam, res.BlockingReasons)
+			}
+			if len(res.RawCUPSReasons) != 3 {
+				t.Fatalf("expected all 3 RawCUPSReasons preserved, got %v", res.RawCUPSReasons)
+			}
+			joinedWarns := strings.Join(res.NonblockingWarnings, " | ")
+			if !strings.Contains(joinedWarns, "toner-low") || !strings.Contains(joinedWarns, "wifi-not-configured") {
+				t.Fatalf("expected legitimate warnings preserved, got %v", res.NonblockingWarnings)
+			}
+			var rawTokens, msgs []string
+			for _, d := range res.DiagnosticDetails {
+				if d.Category == CategoryContradiction && d.Severity == "NONBLOCKING" && d.Source == SourceCUPS {
+					rawTokens = append(rawTokens, d.RawToken)
+					msgs = append(msgs, d.Message)
+				}
+			}
+			if len(rawTokens) != 1 || rawTokens[0] != "media-jam-error" {
+				t.Fatalf("expected RawToken=media-jam-error in contradiction diagnostic, got %v", rawTokens)
+			}
+			joined := strings.Join(msgs, " | ")
+			if !strings.Contains(joined, tc.wantTray) || !strings.Contains(joined, "alerts=verifiedEmpty") || !strings.Contains(joined, "jobs=empty") || !strings.Contains(joined, "empty CUPS queue") {
+				t.Fatalf("expected detailed contradiction diagnostic, got %q", joined)
+			}
+		})
+	}
+
+	// 2-14: Negative / fail-closed table-driven cases
+	baseCUPS := "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-jam-error,toner-low-warning,wifi-not-configured-report\n"
+	baseIPP := "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = wifi-not-configured-report,toner-low-warning\n"
+
+	negCases := []struct {
+		name  string
+		build func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence)
+	}{
+		{
+			name: "native_ipp_still_reports_jam",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = stopped\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n")
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "snmp_jam_bit_still_active",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{Jammed: true}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "active_blocking_snmp_alert",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, []SNMPAlert{
+					{Index: "1.1", Severity: 3, Code: 8, Description: "Clear jam and then press [OK]."},
+				})
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "failed_or_unavailable_snmp_alert_acquisition",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, false, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "stale_cups_telemetry",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now.Add(-20*time.Second), baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "stale_native_ipp_telemetry",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now.Add(-20*time.Second), baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "stale_snmp_telemetry",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now.Add(-20*time.Second), -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "missing_snmp_error_flags",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, false, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "cups_stopped",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = stopped\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-jam-error\n")
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "cups_rejecting_jobs",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = false\nprinter-state-reasons (keyword) = media-jam-error\n")
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "native_ipp_processing",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n")
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "native_ipp_rejecting_jobs",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = false\nprinter-state-reasons (keyword) = none\n")
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "additional_blocking_cups_reason",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = media-jam-error,cover-open-error\n")
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "outstanding_cups_jobs",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, &QueueQuiescenceEvidence{
+					CUPSQueueChecked: true,
+					CUPSQueueEmpty:   false,
+					CUPSQueueError:   "unrelated active CUPS job HPTankTest-218 present",
+					NativeIPPChecked: true,
+					NativeIPPEmpty:   true,
+				}
+			},
+		},
+		{
+			name: "outstanding_native_printer_jobs",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, &QueueQuiescenceEvidence{
+					CUPSQueueChecked: true,
+					CUPSQueueEmpty:   true,
+					NativeIPPChecked: true,
+					NativeIPPEmpty:   false,
+					NativeIPPError:   "outstanding native IPP jobs: [42]",
+				}
+			},
+		},
+		{
+			name: "failed_or_missing_queue_queries",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, nil
+			},
+		},
+		{
+			name: "inconclusive_native_queue_query",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -3, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, &QueueQuiescenceEvidence{
+					CUPSQueueChecked: true,
+					CUPSQueueEmpty:   true,
+					NativeIPPChecked: true,
+					NativeIPPEmpty:   false,
+					NativeIPPError:   "inconclusive native IPP Get-Jobs response",
+				}
+			},
+		},
+		{
+			name: "unknown_paper_presence_minus2",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, -2, false, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+		{
+			name: "empty_paper_presence_zero",
+			build: func() (*IPPPrinterStateResult, IPPPrinterStateResult, SNMPObservation, *QueueQuiescenceEvidence) {
+				c := buildCUPSStateFromRaw(now, baseCUPS)
+				i := buildNativeIPPFromRaw(now, baseIPP)
+				s := buildJamVerifiedSNMP(now, 0, true, true, PrinterErrorFlags{}, true, nil)
+				return &c, i, s, emptyQueues
+			},
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, i, s, qe := tc.build()
+			res := evalWithQueues(c, i, s, qe)
+			if res.IsReady() || res.EvaluatedHealth == contracts.EvaluatedHealthHealthy {
+				t.Fatalf("%s: expected non-healthy / IsReady()==false, got health=%s state=%s ready=%v",
+					tc.name, res.EvaluatedHealth, res.EffectiveState, res.IsReady())
+			}
+		})
+	}
+}
+
+func TestQueryNativeIPPActiveJobs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty_queue_verified", func(t *testing.T) {
+		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("status-code = successful-ok (successful-ok)\n"), nil
+		}, "ipp://169.254.83.201:631/ipp/print")
+		if !res.Verified || len(res.OutstandingJobIDs) != 0 {
+			t.Fatalf("expected Verified=true and 0 jobs, got %+v", res)
+		}
+	})
+
+	t.Run("outstanding_job_detected", func(t *testing.T) {
+		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 42\njob-state (enum) = processing\n"), nil
+		}, "ipp://169.254.83.201:631/ipp/print")
+		if !res.Verified || len(res.OutstandingJobIDs) != 1 || res.OutstandingJobIDs[0] != "42" {
+			t.Fatalf("expected Verified=true with job 42, got %+v", res)
+		}
+	})
+
+	t.Run("runner_error_fails_closed", func(t *testing.T) {
+		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, errors.New("connection refused")
+		}, "ipp://169.254.83.201:631/ipp/print")
+		if res.Verified {
+			t.Fatalf("expected Verified=false on error, got %+v", res)
+		}
+	})
+
+	t.Run("inconclusive_empty_output_fails_closed", func(t *testing.T) {
+		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte(""), nil
+		}, "ipp://169.254.83.201:631/ipp/print")
+		if res.Verified {
+			t.Fatalf("expected Verified=false on inconclusive empty output, got %+v", res)
+		}
+	})
 }
