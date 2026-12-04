@@ -991,7 +991,7 @@ func TestQueryNativeIPPActiveJobs(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("hp_empty_successful_response", func(t *testing.T) {
-		out := []byte("\"Get all not-completed jobs\":\n    Get-Jobs:\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n        printer-uri (uri) = ipp://169.254.83.201:631/ipp/print\n        which-jobs (keyword) = not-completed\n        my-jobs (boolean) = false\n    status-code = successful-ok (successful-ok)\n")
+		out := []byte("\"/tmp/xeroxgo-get-jobs.test\":\n    Get-Jobs:\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n        printer-uri (uri) = ipp://169.254.83.201:631/ipp/print\n        which-jobs (keyword) = not-completed\n        my-jobs (boolean) = false\n    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 72 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n")
 		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return out, nil
 		}, "ipp://169.254.83.201:631/ipp/print")
@@ -1001,7 +1001,7 @@ func TestQueryNativeIPPActiveJobs(t *testing.T) {
 	})
 
 	t.Run("hp_native_job_742_processing_stopped", func(t *testing.T) {
-		out := []byte("\"Get all not-completed jobs\":\n    Get-Jobs:\n    status-code = successful-ok (successful-ok)\n    job-id (integer) = 742\n    job-state (enum) = processing-stopped\n    job-state-reasons (keyword) = job-stopped\n")
+		out := []byte("\"/tmp/xeroxgo-get-jobs.test\":\n    Get-Jobs:\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 164 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n        job-id (integer) = 742\n        job-state (enum) = processing-stopped\n        job-state-reasons (keyword) = job-stopped\n")
 		res := QueryNativeIPPActiveJobs(ctx, func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return out, nil
 		}, "ipp://169.254.83.201:631/ipp/print")
@@ -1011,7 +1011,7 @@ func TestQueryNativeIPPActiveJobs(t *testing.T) {
 	})
 
 	t.Run("multiple_outstanding_jobs", func(t *testing.T) {
-		out := []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 742\njob-state (enum) = processing-stopped\njob-id (integer) = 743\njob-state (enum) = pending\n")
+		out := []byte("    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 240 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n        job-id (integer) = 742\n        job-state (enum) = processing-stopped\n        job-id (integer) = 743\n        job-state (enum) = pending\n")
 		res := ParseNativeIPPActiveJobsResponse(out, "ipp://169.254.83.201:631/ipp/print")
 		if !res.Verified || len(res.OutstandingJobIDs) != 2 || res.OutstandingJobIDs[0] != "742" || res.OutstandingJobIDs[1] != "743" {
 			t.Fatalf("expected 2 jobs [742 743], got %+v", res)
@@ -1023,14 +1023,16 @@ func TestQueryNativeIPPActiveJobs(t *testing.T) {
 		out  string
 	}{
 		{"empty_output", ""},
+		{"truncated_request_header_and_status_only", "Get-Jobs:\nstatus-code = successful-ok\n"},
+		{"request_attrs_without_received_response_block", "Get-Jobs:\n    attributes-charset (charset) = utf-8\n    attributes-natural-language (naturalLanguage) = en\n    status-code = successful-ok\n"},
 		{"bare_status_code_without_get_jobs_structure", "status-code = successful-ok (successful-ok)\n"},
 		{"missing_status_code", "Get-Jobs:\n    attributes-charset (charset) = utf-8\n"},
-		{"unknown_status_code", "status-code = vendor-mystery-status\n"},
-		{"failure_status_code", "status-code = client-error-not-found\n"},
-		{"truncated_job_group_missing_state", "status-code = successful-ok\njob-id (integer) = 742\n"},
-		{"truncated_job_group_missing_id", "status-code = successful-ok\njob-state (enum) = processing-stopped\n"},
-		{"job_attrs_without_id_or_state", "status-code = successful-ok\njob-name (nameWithoutLanguage) = test.pdf\n"},
-		{"non_numeric_job_id", "status-code = successful-ok\njob-id (integer) = bad\njob-state (enum) = pending\n"},
+		{"unknown_status_code", "[PASS]\nRECEIVED: 72 bytes in response\nstatus-code = vendor-mystery-status\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\n"},
+		{"failure_status_code", "[PASS]\nRECEIVED: 72 bytes in response\nstatus-code = client-error-not-found\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\n"},
+		{"truncated_job_group_missing_state", "[PASS]\nRECEIVED: 100 bytes in response\nstatus-code = successful-ok\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\njob-id (integer) = 742\n"},
+		{"truncated_job_group_missing_id", "[PASS]\nRECEIVED: 100 bytes in response\nstatus-code = successful-ok\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\njob-state (enum) = processing-stopped\n"},
+		{"job_attrs_without_id_or_state", "[PASS]\nRECEIVED: 100 bytes in response\nstatus-code = successful-ok\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\njob-name (nameWithoutLanguage) = test.pdf\n"},
+		{"non_numeric_job_id", "[PASS]\nRECEIVED: 100 bytes in response\nstatus-code = successful-ok\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\njob-id (integer) = bad\njob-state (enum) = pending\n"},
 		{"ipptool_error_line", "ipptool: Unable to connect to 169.254.83.201:631\n"},
 	}
 	for _, tc := range malformed {

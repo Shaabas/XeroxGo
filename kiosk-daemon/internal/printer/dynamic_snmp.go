@@ -798,6 +798,7 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 	const maxAlertWalkPDUs = 512
 	walkPDUs := 0
 	var rowMalformed bool
+	seen := make(map[string]bool)
 	err := session.Walk(root, func(pdu gosnmp.SnmpPDU) error {
 		walkPDUs++
 		if walkPDUs > maxAlertWalkPDUs {
@@ -808,6 +809,7 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 		if !ok {
 			return nil
 		}
+		seen[idx] = true
 		switch col {
 		case 2:
 			if v, ok := pduToInt64(pdu); ok {
@@ -842,26 +844,6 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 	})
 
 	var alerts []SNMPAlert
-	seen := make(map[string]bool)
-	for idx := range sevMap {
-		seen[idx] = true
-	}
-	for idx := range trnMap {
-		seen[idx] = true
-	}
-	for idx := range grpMap {
-		seen[idx] = true
-	}
-	for idx := range codMap {
-		seen[idx] = true
-	}
-	for idx := range dscMap {
-		seen[idx] = true
-	}
-	for idx := range timMap {
-		seen[idx] = true
-	}
-
 	var validationErr error
 	for _, idx := range sortedKeys(seen) {
 		sev, hasSev := sevMap[idx]

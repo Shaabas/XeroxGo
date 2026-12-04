@@ -15,14 +15,14 @@ import (
 	"xeroxgo/kiosk-daemon/internal/printer"
 )
 
-func startTestHelper(t *testing.T, queue string, cooldown time.Duration, runner printer.CommandRunner) string {
+func startTestHelperWithInterlock(t *testing.T, queue string, cooldown time.Duration, interlockFile string, runner printer.CommandRunner) string {
 	t.Helper()
 	sockPath := filepath.Join(t.TempDir(), "repair.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("net.Listen failed: %v", err)
 	}
-	srv := newRepairServer(queue, runner, cooldown)
+	srv := newRepairServer(queue, runner, cooldown, interlockFile)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -39,6 +39,10 @@ func startTestHelper(t *testing.T, queue string, cooldown time.Duration, runner 
 		<-done
 	})
 	return sockPath
+}
+
+func startTestHelper(t *testing.T, queue string, cooldown time.Duration, runner printer.CommandRunner) string {
+	return startTestHelperWithInterlock(t, queue, cooldown, "", runner)
 }
 
 func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
@@ -244,6 +248,20 @@ func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
 		_ = os.WriteFile(badCfg, []byte("XEROXGO_CUPS_PRINTER=bad;rm -rf\n"), 0600)
 		if _, err := resolveTrustedQueue(badCfg); err == nil {
 			t.Fatal("expected invalid queue name to be rejected")
+		}
+	})
+
+	t.Run("rejects_repair_when_switch_interlock_active", func(t *testing.T) {
+		interlock := filepath.Join(t.TempDir(), "xeroxgo-printer.switching")
+		if err := os.WriteFile(interlock, []byte("switching\n"), 0o644); err != nil {
+			t.Fatalf("write interlock failed: %v", err)
+		}
+		sock := startTestHelperWithInterlock(t, "HPTankTest", 0, interlock, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected command execution while switch interlock active: %s", name)
+			return nil, nil
+		})
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error"}); err == nil || !strings.Contains(err.Error(), "interlock") {
+			t.Fatalf("expected interlock rejection, got %v", err)
 		}
 	})
 }

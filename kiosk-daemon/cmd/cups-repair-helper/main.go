@@ -27,18 +27,20 @@ const (
 )
 
 type repairServer struct {
-	queue      string
-	runner     printer.CommandRunner
-	cooldown   time.Duration
-	mu         sync.Mutex
-	lastRepair time.Time
+	queue         string
+	runner        printer.CommandRunner
+	cooldown      time.Duration
+	interlockFile string
+	mu            sync.Mutex
+	lastRepair    time.Time
 }
 
-func newRepairServer(queue string, runner printer.CommandRunner, cooldown time.Duration) *repairServer {
+func newRepairServer(queue string, runner printer.CommandRunner, cooldown time.Duration, interlockFile string) *repairServer {
 	return &repairServer{
-		queue:    queue,
-		runner:   runner,
-		cooldown: cooldown,
+		queue:         queue,
+		runner:        runner,
+		cooldown:      cooldown,
+		interlockFile: interlockFile,
 	}
 }
 
@@ -94,6 +96,16 @@ func (s *repairServer) handleConn(conn net.Conn) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if strings.TrimSpace(s.interlockFile) != "" {
+		if _, err := os.Stat(s.interlockFile); err == nil {
+			writeResp(printer.CUPSRepairResponse{OK: false, Error: "printer switch interlock active; repair forbidden"})
+			return
+		} else if !os.IsNotExist(err) {
+			writeResp(printer.CUPSRepairResponse{OK: false, Error: fmt.Sprintf("failed to verify switch interlock: %v", err)})
+			return
+		}
+	}
 
 	if s.cooldown > 0 && !s.lastRepair.IsZero() && time.Since(s.lastRepair) < s.cooldown {
 		writeResp(printer.CUPSRepairResponse{OK: false, Error: "repair rate limit active; retry later"})
@@ -190,6 +202,7 @@ func listenSystemdSocket() (net.Listener, error) {
 func main() {
 	configFile := flag.String("config", "/etc/default/xeroxgo-kiosk", "Path to root-owned environment file containing XEROXGO_CUPS_PRINTER")
 	cooldown := flag.Duration("cooldown", defaultCooldown, "Minimum interval between CUPS repair attempts")
+	interlockFile := flag.String("interlock", "/etc/xeroxgo-printer.switching", "Path to persistent printer-switch interlock file")
 	flag.Parse()
 
 	queue, err := resolveTrustedQueue(*configFile)
@@ -203,7 +216,7 @@ func main() {
 	}
 	defer ln.Close()
 
-	srv := newRepairServer(queue, nil, *cooldown)
+	srv := newRepairServer(queue, nil, *cooldown, *interlockFile)
 	log.Printf("[CUPS-REPAIR] Listening for queue %q", queue)
 
 	sigCh := make(chan os.Signal, 1)

@@ -150,6 +150,14 @@ source "$MOCK_CFG"
 case "\${1:-}" in
     is-active)
         if [[ "\${2:-}" == "--quiet" ]]; then
+            unit="\${3:-}"
+            if [[ "\$unit" == "xeroxgo-cups-repair.socket" ]]; then
+                [[ "\${REPAIR_HELPER_INSTALLED:-1}" == "1" && "\$(cat "${TEST_TMP}/repair_sock_state" 2>/dev/null || echo active)" == "active" ]]
+                exit \$?
+            elif [[ "\$unit" == "xeroxgo-cups-repair.service" ]]; then
+                [[ "\${REPAIR_HELPER_INSTALLED:-1}" == "1" && "\$(cat "${TEST_TMP}/repair_svc_state" 2>/dev/null || echo active)" == "active" ]]
+                exit \$?
+            fi
             [[ "\$(cat "$SVC_STATE_FILE")" == "active" ]]
             exit \$?
         fi
@@ -200,6 +208,9 @@ case "\${1:-}" in
         exit 0
         ;;
     cat)
+        if [[ "\${2:-}" == "xeroxgo-cups-repair.socket" || "\${2:-}" == "xeroxgo-cups-repair.service" ]]; then
+            [[ "\${REPAIR_HELPER_INSTALLED:-1}" == "1" ]] || exit 1
+        fi
         cat <<UNIT
 [Unit]
 ConditionPathExists=!${INTERLOCK_FILE}
@@ -210,6 +221,13 @@ UNIT
         ;;
     stop)
         echo "systemctl stop \${2:-}" >> "$CALL_LOG"
+        if [[ "\${2:-}" == "xeroxgo-cups-repair.socket" ]]; then
+            echo "inactive" > "${TEST_TMP}/repair_sock_state"
+            exit 0
+        elif [[ "\${2:-}" == "xeroxgo-cups-repair.service" ]]; then
+            echo "inactive" > "${TEST_TMP}/repair_svc_state"
+            exit 0
+        fi
         echo "inactive" > "$SVC_STATE_FILE"
         if [[ "\$POST_STOP_INJECT_JOB" == "1" ]]; then
             sqlite3 "$STATE_DB" "INSERT INTO jobs (job_id, status, submitted_to_printer, outcome_version, outcome_synced_version) VALUES ('job_race', 'SPOOLING', 0, 1, 0);"
@@ -217,6 +235,14 @@ UNIT
         ;;
     start)
         echo "systemctl start \${2:-}" >> "$CALL_LOG"
+        if [[ "\${2:-}" == "xeroxgo-cups-repair.socket" ]]; then
+            if [[ -e "$INTERLOCK_FILE" ]]; then
+                echo "ConditionPathExists=!${INTERLOCK_FILE} was not met" >&2
+                exit 1
+            fi
+            echo "active" > "${TEST_TMP}/repair_sock_state"
+            exit 0
+        fi
         if [[ "\$FAIL_START" == "1" ]]; then
             echo "Simulated start failure" >&2
             exit 1
@@ -671,28 +697,62 @@ else
     fail "Unexpected error on failed MainPID query: ${out:-}"
 fi
 
-# 18. Repair helper service is stopped during physical->emulator and emulator->physical switches, and interrupted switch leaves interlock active
+# 18. Shutdown order, socket reactivation prevention, interrupted switch, and missing helper units
 reset_env
 : > "$CALL_LOG"
-if run_ctl emulator >/dev/null 2>&1 && grep -q "systemctl stop xeroxgo-cups-repair.service" "$CALL_LOG"; then
-    pass "Physical->emulator switch stops xeroxgo-cups-repair.service before env update"
+echo "active" > "${TEST_TMP}/repair_sock_state"
+echo "active" > "${TEST_TMP}/repair_svc_state"
+if run_ctl emulator >/dev/null 2>&1; then
+    kiosk_stop_line=$(grep -n "systemctl stop xeroxgo-kiosk.service" "$CALL_LOG" | head -n1 | cut -d: -f1)
+    sock_stop_line=$(grep -n "systemctl stop xeroxgo-cups-repair.socket" "$CALL_LOG" | head -n1 | cut -d: -f1)
+    svc_stop_line=$(grep -n "systemctl stop xeroxgo-cups-repair.service" "$CALL_LOG" | head -n1 | cut -d: -f1)
+    sock_start_line=$(grep -n "systemctl start xeroxgo-cups-repair.socket" "$CALL_LOG" | head -n1 | cut -d: -f1)
+    kiosk_start_line=$(grep -n "systemctl start xeroxgo-kiosk.service" "$CALL_LOG" | head -n1 | cut -d: -f1)
+    if [[ -n "$kiosk_stop_line" && -n "$sock_stop_line" && -n "$svc_stop_line" && -n "$sock_start_line" && -n "$kiosk_start_line" ]] &&
+       (( kiosk_stop_line < sock_stop_line && sock_stop_line < svc_stop_line && svc_stop_line < sock_start_line && sock_start_line < kiosk_start_line )); then
+        pass "Physical->emulator switch enforces stop(daemon -> socket -> repair) and start(socket -> daemon)"
+    else
+        fail "Unexpected shutdown/startup order in CALL_LOG: kiosk_stop=$kiosk_stop_line sock_stop=$sock_stop_line svc_stop=$svc_stop_line sock_start=$sock_start_line kiosk_start=$kiosk_start_line"
+    fi
 else
-    fail "Physical->emulator switch did not stop xeroxgo-cups-repair.service"
+    fail "Physical->emulator switch failed"
 fi
+
 : > "$CALL_LOG"
-if run_ctl physical 100 >/dev/null 2>&1 && grep -q "systemctl stop xeroxgo-cups-repair.service" "$CALL_LOG"; then
-    pass "Emulator->physical switch stops xeroxgo-cups-repair.service before env update"
+echo "active" > "${TEST_TMP}/repair_sock_state"
+echo "active" > "${TEST_TMP}/repair_svc_state"
+if run_ctl physical 100 >/dev/null 2>&1 &&
+   grep -q "systemctl stop xeroxgo-cups-repair.socket" "$CALL_LOG" &&
+   grep -q "systemctl start xeroxgo-cups-repair.socket" "$CALL_LOG"; then
+    pass "Emulator->physical switch stops and restores xeroxgo-cups-repair.socket"
 else
-    fail "Emulator->physical switch did not stop xeroxgo-cups-repair.service"
+    fail "Emulator->physical switch did not manage xeroxgo-cups-repair.socket"
 fi
+
 reset_env
 sed -i 's/^FAIL_REFILL=0/FAIL_REFILL=1/' "$MOCK_CFG"
+: > "$CALL_LOG"
+echo "active" > "${TEST_TMP}/repair_sock_state"
+echo "active" > "${TEST_TMP}/repair_svc_state"
 if run_ctl emulator >/dev/null 2>&1; then
     fail "Interrupted switch should fail"
-elif [[ -f "$INTERLOCK_FILE" ]]; then
-    pass "Interrupted switch leaves interlock file active to block daemon and repair helper"
+elif [[ -f "$INTERLOCK_FILE" ]] &&
+     grep -q "systemctl stop xeroxgo-cups-repair.socket" "$CALL_LOG" &&
+     ! grep -q "systemctl start xeroxgo-cups-repair.socket" "$CALL_LOG" &&
+     [[ "$(cat "${TEST_TMP}/repair_sock_state")" == "inactive" ]]; then
+    pass "Interrupted switch keeps repair socket inactive and interlock active"
 else
-    fail "Interrupted switch did not leave interlock file active"
+    fail "Interrupted switch did not keep repair socket inactive with interlock"
+fi
+
+# 19. Safe behavior when repair helper units are not installed
+reset_env
+: > "$CALL_LOG"
+if REPAIR_HELPER_INSTALLED=0 run_ctl emulator >/dev/null 2>&1 &&
+   ! grep -q "xeroxgo-cups-repair" "$CALL_LOG"; then
+    pass "Switch succeeds cleanly when repair helper units are not installed"
+else
+    fail "Switch failed or touched repair units when not installed"
 fi
 
 echo "============================================================"

@@ -223,4 +223,21 @@ DefaultAuthType None
 	if r := ExecuteCUPSJamRepair(ctx, runner, queue, queue, []string{"media-jam-error"}); r.OK {
 		t.Fatal("expected rejection when local CUPS queue is stopped")
 	}
+
+	// 4. Validate controlled QueryNativeIPPActiveJobs against real isolated cupsd
+	jobsEmpty := QueryNativeIPPActiveJobs(ctx, runner, fmt.Sprintf("ipp://%s/printers/%s", serverAddr, queue))
+	if !jobsEmpty.Verified || len(jobsEmpty.OutstandingJobIDs) != 0 {
+		t.Fatalf("expected real cupsd Get-Jobs empty queue Verified=true, got %+v", jobsEmpty)
+	}
+	samplePDF := filepath.Join(tmp, "sample.ps")
+	if err := os.WriteFile(samplePDF, []byte("%!PS-Adobe-3.0\nshowpage\n%%EOF\n"), 0o644); err != nil {
+		t.Fatalf("write sample.ps failed: %v", err)
+	}
+	if out, err := runner(ctx, "lp", "-d", queue, "-o", "job-hold-until=indefinite", samplePDF); err != nil {
+		t.Fatalf("lp hold failed: %v (%s)", err, string(out))
+	}
+	jobsHeld := QueryNativeIPPActiveJobs(ctx, runner, fmt.Sprintf("ipp://%s/printers/%s", serverAddr, queue))
+	if !jobsHeld.Verified || len(jobsHeld.OutstandingJobIDs) != 1 {
+		t.Fatalf("expected real cupsd Get-Jobs to detect 1 held job, got %+v", jobsHeld)
+	}
 }

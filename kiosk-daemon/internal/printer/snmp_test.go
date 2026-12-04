@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -743,6 +744,89 @@ func TestWalkPrtAlertTable_StrictVerification(t *testing.T) {
 		}
 		if _, err := walkPrtAlertTable(sess); err == nil {
 			t.Fatal("expected error for alert row represented only by prtAlertTime")
+		}
+	})
+
+	t.Run("row_represented_only_by_location_or_group_index_rejected", func(t *testing.T) {
+		for _, oid := range []string{
+			".1.3.6.1.2.1.43.18.1.1.5.1.1", // prtAlertGroupIndex
+			".1.3.6.1.2.1.43.18.1.1.6.1.1", // prtAlertLocation
+		} {
+			sess := &fakeSnmpSession{
+				walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+					_ = walkFn(gosnmp.SnmpPDU{Name: oid, Type: gosnmp.Integer, Value: 1})
+					return nil
+				},
+			}
+			if _, err := walkPrtAlertTable(sess); err == nil {
+				t.Fatalf("expected error for alert row represented only by %s", oid)
+			}
+		}
+	})
+
+	t.Run("targeted_poll_alert_walk_timeout_preserves_critical_alerts_and_marks_unavailable", func(t *testing.T) {
+		var walkTimeout atomic.Bool
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				switch strings.TrimPrefix(rootOid, ".") {
+				case "1.3.6.1.2.1.25.3.2.1":
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.2.1.5.1", Type: gosnmp.Integer, Value: 2})
+				case "1.3.6.1.2.1.25.3.5.1":
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.1.1", Type: gosnmp.Integer, Value: 3})
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.2.1", Type: gosnmp.OctetString, Value: []byte{0x00}})
+				case "1.3.6.1.2.1.43.8.2.1":
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.9.1.1", Type: gosnmp.Integer, Value: 150})
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.10.1.1", Type: gosnmp.Integer, Value: 100})
+				case "1.3.6.1.2.1.43.18.1.1":
+					if walkTimeout.Load() {
+						_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.2.1.1", Type: gosnmp.Integer, Value: 3})
+						_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.7.1.1", Type: gosnmp.Integer, Value: 8})
+						_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.8.1.1", Type: gosnmp.OctetString, Value: []byte("Clear jam and then press [OK].")})
+						return errors.New("request timeout")
+					}
+				}
+				return nil
+			},
+			getFunc: func(oids []string) (*gosnmp.SnmpPacket, error) {
+				vars := make([]gosnmp.SnmpPDU, 0, len(oids))
+				for _, oid := range oids {
+					norm := strings.TrimPrefix(oid, ".")
+					switch norm {
+					case "1.3.6.1.2.1.25.3.2.1.5.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 2})
+					case "1.3.6.1.2.1.25.3.5.1.1.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 3})
+					case "1.3.6.1.2.1.25.3.5.1.2.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.OctetString, Value: []byte{0x00}})
+					case "1.3.6.1.2.1.43.8.2.1.9.1.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 150})
+					case "1.3.6.1.2.1.43.8.2.1.10.1.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 100})
+					default:
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.NoSuchObject})
+					}
+				}
+				return &gosnmp.SnmpPacket{Variables: vars}, nil
+			},
+		}
+		mon := NewSNMPMonitor(SNMPConfig{Target: "127.0.0.1", Port: 1161}, func(ctx context.Context, cfg SNMPConfig) (DynamicSNMPSession, error) {
+			return sess, nil
+		})
+		// 1st poll caches targeted plan
+		obs1 := mon.Poll(context.Background(), 150)
+		if !obs1.Available || !obs1.AlertTableVerified {
+			t.Fatalf("expected 1st poll Available=true and AlertTableVerified=true, got %+v", obs1)
+		}
+		// 2nd poll: targeted alert walk observes critical jam alert then times out
+		walkTimeout.Store(true)
+		obs2 := mon.Poll(context.Background(), 150)
+		if obs2.Available || obs2.AlertTableVerified || obs2.Health.Online {
+			t.Fatalf("expected unavailable/unverified/offline on alert timeout, got avail=%v verified=%v online=%v",
+				obs2.Available, obs2.AlertTableVerified, obs2.Health.Online)
+		}
+		if len(obs2.Alerts) != 1 || !obs2.HasBlockingFault || !obs2.Health.PaperJam {
+			t.Fatalf("expected critical jam alert preserved despite walk timeout, got alerts=%+v blocking=%v jam=%v",
+				obs2.Alerts, obs2.HasBlockingFault, obs2.Health.PaperJam)
 		}
 	})
 

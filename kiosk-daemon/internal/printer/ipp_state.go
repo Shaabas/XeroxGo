@@ -581,7 +581,8 @@ func QueryNativeIPPActiveJobs(ctx context.Context, runner CommandRunner, ippURI 
 	return ParseNativeIPPActiveJobsResponse(out, ippURI)
 }
 
-// ParseNativeIPPActiveJobsResponse strictly parses and validates `ipptool -tv` Get-Jobs output.
+// ParseNativeIPPActiveJobsResponse strictly parses and validates `ipptool -tv` Get-Jobs output,
+// distinguishing outgoing request attributes from the received IPP response block (`[PASS]` + `RECEIVED:`).
 func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsResult {
 	if len(bytes.TrimSpace(out)) == 0 {
 		return NativeIPPJobsResult{
@@ -589,25 +590,41 @@ func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsRe
 		}
 	}
 
-	hasGetJobsStructure := false
+	var sawPass, sawReceived bool
+	var respLines []string
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
-		trimmed := strings.TrimSpace(scanner.Text())
+		line := scanner.Text()
+		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "ipptool:") || strings.HasPrefix(trimmed, "FAIL") || strings.Contains(lower, "unexpected") {
+		if strings.HasPrefix(lower, "ipptool:") || strings.HasPrefix(trimmed, "FAIL") ||
+			strings.Contains(trimmed, "[FAIL]") || strings.Contains(lower, "unexpected") {
 			return NativeIPPJobsResult{
 				Error: fmt.Sprintf("native IPP Get-Jobs reported parser/execution error (%q) for %s", trimmed, stripURLCredentials(ippURI)),
 			}
 		}
-		if trimmed == "Get-Jobs:" || strings.HasPrefix(lower, "attributes-charset") || strings.HasPrefix(lower, "printer-uri") {
-			hasGetJobsStructure = true
+		if strings.Contains(trimmed, "[PASS]") {
+			sawPass = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "RECEIVED:") && strings.Contains(lower, "bytes in response") {
+			sawReceived = true
+			continue
+		}
+		if sawReceived {
+			respLines = append(respLines, line)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return NativeIPPJobsResult{Error: fmt.Sprintf("failed scanning Get-Jobs response: %v", err)}
 	}
+	if !sawPass || !sawReceived || len(respLines) == 0 {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("incomplete native IPP Get-Jobs response (missing [PASS] or RECEIVED response block) for %s", stripURLCredentials(ippURI)),
+		}
+	}
 
-	_, rawAttrs, statusCode := parseIPPAttributes(out, true)
+	_, rawAttrs, statusCode := parseIPPAttributes([]byte(strings.Join(respLines, "\n")), true)
 	if isIPPFailureStatus(statusCode) {
 		return NativeIPPJobsResult{
 			Error: fmt.Sprintf("native IPP Get-Jobs returned failure status %q for %s", statusCode, stripURLCredentials(ippURI)),
@@ -618,9 +635,9 @@ func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsRe
 			Error: fmt.Sprintf("native IPP Get-Jobs did not confirm successful-ok status (got %q) for %s", statusCode, stripURLCredentials(ippURI)),
 		}
 	}
-	if !hasGetJobsStructure && len(rawAttrs["job-id"]) == 0 {
+	if len(rawAttrs["attributes-charset"]) == 0 || len(rawAttrs["attributes-natural-language"]) == 0 {
 		return NativeIPPJobsResult{
-			Error: fmt.Sprintf("incomplete native IPP Get-Jobs response (missing Get-Jobs/attributes-charset structure) for %s", stripURLCredentials(ippURI)),
+			Error: fmt.Sprintf("incomplete native IPP Get-Jobs response (missing response charset/language attributes) for %s", stripURLCredentials(ippURI)),
 		}
 	}
 

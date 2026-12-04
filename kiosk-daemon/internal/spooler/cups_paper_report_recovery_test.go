@@ -659,9 +659,9 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 			for _, a := range args {
 				if strings.Contains(a, "get-jobs") {
 					if nativeJobsActive.Load() {
-						return []byte("Get-Jobs:\n    attributes-charset (charset) = utf-8\n    status-code = successful-ok (successful-ok)\n    job-id (integer) = 742\n    job-state (enum) = processing-stopped\n"), nil
+						return []byte("    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 164 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n        job-id (integer) = 742\n        job-state (enum) = processing-stopped\n"), nil
 					}
-					return []byte("Get-Jobs:\n    attributes-charset (charset) = utf-8\n    status-code = successful-ok (successful-ok)\n"), nil
+					return []byte("    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 72 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n"), nil
 				}
 				if strings.Contains(a, "get-job-attributes") {
 					if cupsJobHeld.Load() {
@@ -934,7 +934,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_NegativeAndRestartCases(t *testing.T) 
 			CUPSRepairSocket:       filepath.Join(tmpDir, "missing.sock"),
 			CUPSRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 				if name == "ipptool" {
-					return []byte("status-code = successful-ok (successful-ok)\n"), nil
+					return []byte("    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 72 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n"), nil
 				}
 				return []byte(""), nil
 			},

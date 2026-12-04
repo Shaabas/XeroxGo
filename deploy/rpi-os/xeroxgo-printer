@@ -15,6 +15,7 @@ export PATH="${PATH}:/usr/sbin:/sbin"
 
 XEROXGO_ENV_FILE="${XEROXGO_ENV_FILE:-/etc/default/xeroxgo-kiosk}"
 XEROXGO_SERVICE_NAME="${XEROXGO_SERVICE_NAME:-xeroxgo-kiosk.service}"
+XEROXGO_REPAIR_SOCKET_NAME="${XEROXGO_REPAIR_SOCKET_NAME:-xeroxgo-cups-repair.socket}"
 XEROXGO_REPAIR_SERVICE_NAME="${XEROXGO_REPAIR_SERVICE_NAME:-xeroxgo-cups-repair.service}"
 XEROXGO_SERVICE_USER="${XEROXGO_SERVICE_USER:-xg1}"
 XEROXGO_KIOSK_BIN="${XEROXGO_KIOSK_BIN:-/home/xg1/xeroxgo-kiosk}"
@@ -571,14 +572,25 @@ switch_printer() {
         recovery_cmd="${recovery_cmd} ${target_sheets}"
     fi
 
-    # Graceful daemon and repair-helper shutdown before mutating env
-    if systemctl is-active --quiet "$XEROXGO_REPAIR_SERVICE_NAME"; then
-        systemctl stop "$XEROXGO_REPAIR_SERVICE_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SERVICE_NAME}."
-    fi
+    # Graceful kiosk daemon shutdown first, then stop repair socket and service to prevent reactivation during switch
     if systemctl is-active --quiet "$XEROXGO_SERVICE_NAME"; then
         systemctl stop "$XEROXGO_SERVICE_NAME" || die "Failed to stop ${XEROXGO_SERVICE_NAME}."
     fi
     confirm_service_stopped
+
+    local repair_socket_installed=0
+    if systemctl cat "$XEROXGO_REPAIR_SOCKET_NAME" >/dev/null 2>&1; then
+        repair_socket_installed=1
+        if systemctl is-active --quiet "$XEROXGO_REPAIR_SOCKET_NAME"; then
+            systemctl stop "$XEROXGO_REPAIR_SOCKET_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SOCKET_NAME}."
+        fi
+        if systemctl is-active --quiet "$XEROXGO_REPAIR_SOCKET_NAME"; then
+            die "${XEROXGO_REPAIR_SOCKET_NAME} remained active after stop."
+        fi
+    fi
+    if systemctl is-active --quiet "$XEROXGO_REPAIR_SERVICE_NAME"; then
+        systemctl stop "$XEROXGO_REPAIR_SERVICE_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SERVICE_NAME}."
+    fi
 
     # Post-shutdown recheck to close admission race (leave stopped on failure)
     check_sqlite_safe
@@ -614,6 +626,14 @@ switch_printer() {
 
     # Clear persistent interlock only after verified env + calibration
     rm -f "$XEROXGO_INTERLOCK_FILE"
+
+    # Restore repair socket before restarting kiosk daemon (if installed)
+    if [[ "$repair_socket_installed" -eq 1 ]]; then
+        if ! systemctl start "$XEROXGO_REPAIR_SOCKET_NAME"; then
+            set_interlock "$target_mode"
+            die "Failed to start ${XEROXGO_REPAIR_SOCKET_NAME}; interlock restored and ${XEROXGO_SERVICE_NAME} left stopped. Rerun '${recovery_cmd}' to recover."
+        fi
+    fi
 
     # Start existing service and verify effective MainPID & running process arguments
     if ! systemctl start "$XEROXGO_SERVICE_NAME"; then

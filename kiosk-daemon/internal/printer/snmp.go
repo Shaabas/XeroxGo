@@ -296,6 +296,19 @@ func (m *SNMPHealthMonitor) Poll(ctx context.Context, estimatedSheets int) SNMPO
 
 	probe, err := m.pollTargetedWithPlan(pollCtx, session, cfg, plan)
 	if err != nil {
+		if probe != nil && len(probe.Alerts) > 0 && isTimeoutError(err) {
+			obs := EvaluateSNMPProbe(probe, estimatedSheets, time.Now().UTC())
+			obs.Available = false
+			obs.AlertTableVerified = false
+			obs.Error = err.Error()
+			obs.Health.Online = false
+			obs.Health.ErrorMessage = err.Error()
+			if !obs.HasBlockingFault {
+				obs.Health.EvaluatedHealth = contracts.EvaluatedHealthUnverified
+				obs.Health.State = "OFFLINE"
+			}
+			return obs
+		}
 		// Invalidate cached indexes once and retry discovery in case dynamic indexes shifted or walk fallback is needed.
 		m.mu.Lock()
 		m.plan = nil
@@ -506,7 +519,7 @@ func (m *SNMPHealthMonitor) pollTargetedWithPlan(
 		if aErr == nil {
 			probe.AlertTableVerified = true
 		} else if isTimeoutError(aErr) {
-			return nil, fmt.Errorf("SNMP alert table walk timed out: %w", aErr)
+			return probe, fmt.Errorf("SNMP alert table walk timed out: %w", aErr)
 		}
 	}
 
