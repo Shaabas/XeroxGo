@@ -734,6 +734,18 @@ func TestWalkPrtAlertTable_StrictVerification(t *testing.T) {
 		}
 	})
 
+	t.Run("row_represented_only_by_time_column_rejected", func(t *testing.T) {
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.18.1.1.9.1.1", Type: gosnmp.TimeTicks, Value: uint32(12345)})
+				return nil
+			},
+		}
+		if _, err := walkPrtAlertTable(sess); err == nil {
+			t.Fatal("expected error for alert row represented only by prtAlertTime")
+		}
+	})
+
 	t.Run("walk_limit_exceeded_rejected", func(t *testing.T) {
 		sess := &fakeSnmpSession{
 			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {

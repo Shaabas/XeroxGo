@@ -858,6 +858,9 @@ func walkPrtAlertTable(session DynamicSNMPSession) ([]SNMPAlert, error) {
 	for idx := range dscMap {
 		seen[idx] = true
 	}
+	for idx := range timMap {
+		seen[idx] = true
+	}
 
 	var validationErr error
 	for _, idx := range sortedKeys(seen) {

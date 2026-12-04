@@ -15,6 +15,7 @@ export PATH="${PATH}:/usr/sbin:/sbin"
 
 XEROXGO_ENV_FILE="${XEROXGO_ENV_FILE:-/etc/default/xeroxgo-kiosk}"
 XEROXGO_SERVICE_NAME="${XEROXGO_SERVICE_NAME:-xeroxgo-kiosk.service}"
+XEROXGO_REPAIR_SERVICE_NAME="${XEROXGO_REPAIR_SERVICE_NAME:-xeroxgo-cups-repair.service}"
 XEROXGO_SERVICE_USER="${XEROXGO_SERVICE_USER:-xg1}"
 XEROXGO_KIOSK_BIN="${XEROXGO_KIOSK_BIN:-/home/xg1/xeroxgo-kiosk}"
 XEROXGO_STATE_DB="${XEROXGO_STATE_DB:-/var/kiosk/state.db}"
@@ -570,7 +571,10 @@ switch_printer() {
         recovery_cmd="${recovery_cmd} ${target_sheets}"
     fi
 
-    # Graceful daemon shutdown and full-stop confirmation
+    # Graceful daemon and repair-helper shutdown before mutating env
+    if systemctl is-active --quiet "$XEROXGO_REPAIR_SERVICE_NAME"; then
+        systemctl stop "$XEROXGO_REPAIR_SERVICE_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SERVICE_NAME}."
+    fi
     if systemctl is-active --quiet "$XEROXGO_SERVICE_NAME"; then
         systemctl stop "$XEROXGO_SERVICE_NAME" || die "Failed to stop ${XEROXGO_SERVICE_NAME}."
     fi

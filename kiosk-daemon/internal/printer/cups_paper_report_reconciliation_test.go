@@ -1023,6 +1023,7 @@ func TestQueryNativeIPPActiveJobs(t *testing.T) {
 		out  string
 	}{
 		{"empty_output", ""},
+		{"bare_status_code_without_get_jobs_structure", "status-code = successful-ok (successful-ok)\n"},
 		{"missing_status_code", "Get-Jobs:\n    attributes-charset (charset) = utf-8\n"},
 		{"unknown_status_code", "status-code = vendor-mystery-status\n"},
 		{"failure_status_code", "status-code = client-error-not-found\n"},

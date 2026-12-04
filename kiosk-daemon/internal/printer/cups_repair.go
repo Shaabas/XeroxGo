@@ -27,6 +27,7 @@ const (
 // to the restricted root-owned CUPS repair helper.
 type CUPSRepairRequest struct {
 	Operation              string   `json:"operation"`
+	ExpectedQueue          string   `json:"expected_queue"`
 	ExpectedCurrentReasons []string `json:"expected_current_reasons"`
 }
 
@@ -40,10 +41,14 @@ type CUPSRepairResponse struct {
 }
 
 // RequestCUPSJamRepair sends a bounded remove_retained_media_jam request over the restricted
-// Unix domain socket and validates the structured response.
-func RequestCUPSJamRepair(ctx context.Context, socketPath string, expectedReasons []string) (CUPSRepairResponse, error) {
+// Unix domain socket, binding the request to expectedQueue and expectedReasons.
+func RequestCUPSJamRepair(ctx context.Context, socketPath, expectedQueue string, expectedReasons []string) (CUPSRepairResponse, error) {
 	if strings.TrimSpace(socketPath) == "" {
 		socketPath = DefaultCUPSRepairSocketPath
+	}
+	expectedQueue = strings.TrimSpace(expectedQueue)
+	if !ValidateCUPSQueueName(expectedQueue) {
+		return CUPSRepairResponse{}, fmt.Errorf("invalid expected_queue %q", expectedQueue)
 	}
 	if len(expectedReasons) == 0 {
 		return CUPSRepairResponse{}, errors.New("expected_current_reasons cannot be empty")
@@ -68,6 +73,7 @@ func RequestCUPSJamRepair(ctx context.Context, socketPath string, expectedReason
 
 	payload, err := json.Marshal(CUPSRepairRequest{
 		Operation:              CUPSRepairOpRemoveMediaJam,
+		ExpectedQueue:          expectedQueue,
 		ExpectedCurrentReasons: append([]string(nil), expectedReasons...),
 	})
 	if err != nil {
@@ -144,18 +150,26 @@ func reasonSetsEqual(a, b []string) bool {
 }
 
 // ExecuteCUPSJamRepair performs the restricted local CUPS reason repair on the trusted queue:
-// 1. Independently verifies local CUPS queue idle state, admission, empty active queue, and exact expected reasons.
-// 2. Computes replacement reasons by removing only media-jam-error (preserving all other reasons, or "none").
-// 3. Mutates printer-state-reasons via direct lpadmin invocation (no shell interpolation).
-// 4. Immediately re-reads CUPS and verifies media-jam-error is cleared and remaining reasons match.
-func ExecuteCUPSJamRepair(ctx context.Context, runner CommandRunner, queue string, expectedReasons []string) CUPSRepairResponse {
+// 1. Verifies expectedQueue matches the helper's trusted configuredQueue (never switching targets).
+// 2. Independently verifies local CUPS queue idle state, admission, empty active queue, and exact expected reasons.
+// 3. Computes replacement reasons by removing only media-jam-error (preserving all other reasons, or "none").
+// 4. Mutates printer-state-reasons via direct lpadmin invocation (no shell interpolation).
+// 5. Immediately re-reads CUPS and verifies media-jam-error is cleared and remaining reasons match.
+func ExecuteCUPSJamRepair(ctx context.Context, runner CommandRunner, configuredQueue, expectedQueue string, expectedReasons []string) CUPSRepairResponse {
 	fail := func(msg string) CUPSRepairResponse {
 		return CUPSRepairResponse{OK: false, Error: msg}
 	}
 
-	queue = strings.TrimSpace(queue)
+	queue := strings.TrimSpace(configuredQueue)
 	if !ValidateCUPSQueueName(queue) {
 		return fail(fmt.Sprintf("invalid configured CUPS queue name %q", queue))
+	}
+	expectedQueue = strings.TrimSpace(expectedQueue)
+	if !ValidateCUPSQueueName(expectedQueue) {
+		return fail(fmt.Sprintf("invalid expected_queue %q", expectedQueue))
+	}
+	if expectedQueue != queue {
+		return fail(fmt.Sprintf("queue identity mismatch (requested=%q, configured=%q)", expectedQueue, queue))
 	}
 	if len(expectedReasons) == 0 {
 		return fail("expected_current_reasons cannot be empty")

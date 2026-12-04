@@ -589,6 +589,7 @@ func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsRe
 		}
 	}
 
+	hasGetJobsStructure := false
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
 		trimmed := strings.TrimSpace(scanner.Text())
@@ -597,6 +598,9 @@ func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsRe
 			return NativeIPPJobsResult{
 				Error: fmt.Sprintf("native IPP Get-Jobs reported parser/execution error (%q) for %s", trimmed, stripURLCredentials(ippURI)),
 			}
+		}
+		if trimmed == "Get-Jobs:" || strings.HasPrefix(lower, "attributes-charset") || strings.HasPrefix(lower, "printer-uri") {
+			hasGetJobsStructure = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -612,6 +616,11 @@ func ParseNativeIPPActiveJobsResponse(out []byte, ippURI string) NativeIPPJobsRe
 	if statusCode != "successful-ok" {
 		return NativeIPPJobsResult{
 			Error: fmt.Sprintf("native IPP Get-Jobs did not confirm successful-ok status (got %q) for %s", statusCode, stripURLCredentials(ippURI)),
+		}
+	}
+	if !hasGetJobsStructure && len(rawAttrs["job-id"]) == 0 {
+		return NativeIPPJobsResult{
+			Error: fmt.Sprintf("incomplete native IPP Get-Jobs response (missing Get-Jobs/attributes-charset structure) for %s", stripURLCredentials(ippURI)),
 		}
 	}
 

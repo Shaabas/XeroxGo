@@ -63,7 +63,7 @@ func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
 		}
 
 		sock := startTestHelper(t, "HPTankTest", 0, runner)
-		resp, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{
+		resp, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{
 			"media-jam-error", "toner-low-warning", "wifi-not-configured-report",
 		})
 		if err != nil || !resp.OK {
@@ -99,7 +99,7 @@ func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
 		}
 
 		sock := startTestHelper(t, "HPTankTest", 0, runner)
-		resp, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{"media-jam-error"})
+		resp, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error"})
 		if err != nil || !resp.OK {
 			t.Fatalf("expected repair success, got resp=%+v err=%v", resp, err)
 		}
@@ -131,14 +131,17 @@ func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
 			return resp
 		}
 
-		if r := sendRaw(`{"operation":"arbitrary_cmd","expected_current_reasons":["media-jam-error"]}`); r.OK {
+		if r := sendRaw(`{"operation":"arbitrary_cmd","expected_queue":"HPTankTest","expected_current_reasons":["media-jam-error"]}`); r.OK {
 			t.Fatal("expected unknown operation to be rejected")
 		}
-		if r := sendRaw(`{"operation":"remove_retained_media_jam","expected_current_reasons":["media-jam-error"],"queue":"EvilQueue"}`); r.OK {
+		if r := sendRaw(`{"operation":"remove_retained_media_jam","expected_queue":"HPTankTest","expected_current_reasons":["media-jam-error"],"queue":"EvilQueue"}`); r.OK {
 			t.Fatal("expected unknown field 'queue' to be rejected")
 		}
+		if r := sendRaw(`{"operation":"remove_retained_media_jam","expected_queue":"HPTankTest","expected_current_reasons":["media-jam-error"]}{"extra":1}`); r.OK {
+			t.Fatal("expected trailing JSON content to be rejected")
+		}
 		oversized := strings.Repeat("a", 5000)
-		if r := sendRaw(`{"operation":"remove_retained_media_jam","expected_current_reasons":["` + oversized + `"]}`); r.OK {
+		if r := sendRaw(`{"operation":"remove_retained_media_jam","expected_queue":"HPTankTest","expected_current_reasons":["` + oversized + `"]}`); r.OK {
 			t.Fatal("expected oversized request to be rejected")
 		}
 	})
@@ -164,18 +167,22 @@ func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
 		}
 
 		sock := startTestHelper(t, "HPTankTest", 0, runner)
+		// Queue identity mismatch (e.g. stale helper configuration vs switched daemon queue)
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "XeroxGoHP1020wEmu", []string{"media-jam-error", "cover-open-error"}); err == nil || !strings.Contains(err.Error(), "queue identity mismatch") {
+			t.Fatalf("expected queue identity mismatch rejection, got %v", err)
+		}
 		// Changed reasons before mutation
-		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{"media-jam-error"}); err == nil {
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error"}); err == nil {
 			t.Fatal("expected changed reason set to be rejected")
 		}
 		// Active CUPS job
 		mode.Store(1)
-		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{"media-jam-error", "cover-open-error"}); err == nil {
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error", "cover-open-error"}); err == nil {
 			t.Fatal("expected active CUPS job to be rejected")
 		}
 		// Post-repair jam persists
 		mode.Store(2)
-		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{"media-jam-error"}); err == nil {
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error"}); err == nil {
 			t.Fatal("expected persistent media-jam-error after lpadmin to fail verification")
 		}
 	})
@@ -198,21 +205,40 @@ func TestRepairHelper_SecurityBoundaryAndValidation(t *testing.T) {
 			return nil, nil
 		}
 		sock := startTestHelper(t, "HPTankTest", 10*time.Second, runner)
-		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{"media-jam-error"}); err != nil {
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error"}); err != nil {
 			t.Fatalf("first repair failed: %v", err)
 		}
 		repaired.Store(false)
-		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, []string{"media-jam-error"}); err == nil || !strings.Contains(err.Error(), "rate limit") {
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"media-jam-error"}); err == nil || !strings.Contains(err.Error(), "rate limit") {
 			t.Fatalf("expected rate limit rejection on immediate second repair, got %v", err)
 		}
 	})
 
-	t.Run("resolveTrustedQueue_validates_config", func(t *testing.T) {
+	t.Run("rate_limits_failed_mutation_attempts_too", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = cover-open-error\n"), nil
+		}
+		sock := startTestHelper(t, "HPTankTest", 10*time.Second, runner)
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"cover-open-error"}); err == nil {
+			t.Fatal("expected first invalid repair to fail")
+		}
+		if _, err := printer.RequestCUPSJamRepair(context.Background(), sock, "HPTankTest", []string{"cover-open-error"}); err == nil || !strings.Contains(err.Error(), "rate limit") {
+			t.Fatalf("expected rate limit on immediate retry after failed mutation, got %v", err)
+		}
+	})
+
+	t.Run("resolveTrustedQueue_validates_config_and_permissions", func(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "env")
 		_ = os.WriteFile(cfg, []byte("XEROXGO_CUPS_PRINTER=HPTankTest\n"), 0600)
 		q, err := resolveTrustedQueue(cfg)
 		if err != nil || q != "HPTankTest" {
 			t.Fatalf("expected HPTankTest, got %q err=%v", q, err)
+		}
+		worldWritable := filepath.Join(t.TempDir(), "world")
+		_ = os.WriteFile(worldWritable, []byte("XEROXGO_CUPS_PRINTER=HPTankTest\n"), 0666)
+		_ = os.Chmod(worldWritable, 0666)
+		if _, err := resolveTrustedQueue(worldWritable); err == nil {
+			t.Fatal("expected group/world-writable config to be rejected")
 		}
 		badCfg := filepath.Join(t.TempDir(), "bad")
 		_ = os.WriteFile(badCfg, []byte("XEROXGO_CUPS_PRINTER=bad;rm -rf\n"), 0600)

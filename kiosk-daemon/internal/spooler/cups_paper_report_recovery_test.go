@@ -2,8 +2,12 @@ package spooler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"image"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -655,9 +659,9 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 			for _, a := range args {
 				if strings.Contains(a, "get-jobs") {
 					if nativeJobsActive.Load() {
-						return []byte("status-code = successful-ok (successful-ok)\njob-id (integer) = 742\njob-state (enum) = processing-stopped\n"), nil
+						return []byte("Get-Jobs:\n    attributes-charset (charset) = utf-8\n    status-code = successful-ok (successful-ok)\n    job-id (integer) = 742\n    job-state (enum) = processing-stopped\n"), nil
 					}
-					return []byte("status-code = successful-ok (successful-ok)\n"), nil
+					return []byte("Get-Jobs:\n    attributes-charset (charset) = utf-8\n    status-code = successful-ok (successful-ok)\n"), nil
 				}
 				if strings.Contains(a, "get-job-attributes") {
 					if cupsJobHeld.Load() {
@@ -684,7 +688,10 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		SNMPPort:               1161,
 		ScreenSink:             func(*image.RGBA) error { return nil },
 		CUPSRunner:             runner,
-		CUPSRepairFunc: func(ctx context.Context, expectedReasons []string) (printer.CUPSRepairResponse, error) {
+		CUPSRepairFunc: func(ctx context.Context, expectedQueue string, expectedReasons []string) (printer.CUPSRepairResponse, error) {
+			if expectedQueue != "HPTankTest" {
+				return printer.CUPSRepairResponse{}, fmt.Errorf("unexpected queue %q", expectedQueue)
+			}
 			repairCalls.Add(1)
 			cupsRepaired.Store(true)
 			return printer.CUPSRepairResponse{
@@ -696,6 +703,11 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		},
 		MockCUPSPrint: func(ctx context.Context, queue string, c contracts.PrintJobCommand, pdfPath string, onPage func(int)) error {
 			cupsPrints.Add(1)
+			for p := 1; p <= c.TotalSheets; p++ {
+				if onPage != nil {
+					onPage(p)
+				}
+			}
 			return nil
 		},
 		SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
@@ -841,10 +853,50 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		t.Fatalf("expected customer service ready after outcome sync + calibration, got %q", reason)
 	}
 
-	// Step 13: Subsequent health check stays HEALTHY (no old retained jam interrupting prints).
-	hNext := client.CheckPrinterHealth(ctx)
-	if !hNext.Online || hNext.EvaluatedHealth != contracts.EvaluatedHealthHealthy || hNext.PaperJam {
-		t.Fatalf("expected subsequent health check to remain HEALTHY without jam, got %+v", hNext)
+	// Step 13: Actual mocked customer print lifecycle completes cleanly without retained-jam interruption.
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 595 842]/Parent 2 0 R>>endobj\n4 0 obj<</Type/Page/MediaBox[0 0 595 842]/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n")
+	sum := sha256.Sum256(pdfBytes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write(pdfBytes)
+	}))
+	defer srv.Close()
+
+	newCmd := contracts.PrintJobCommand{
+		JobID:          "job-post-recovery-1",
+		OrderID:        "ord-post-recovery-1",
+		DocumentIndex:  0,
+		TotalDocuments: 1,
+		KioskID:        "kiosk-hp-jam",
+		DownloadURL:    srv.URL + "/doc.pdf",
+		SHA256Checksum: hex.EncodeToString(sum[:]),
+		TotalPages:     2,
+		TotalSheets:    2,
+		Copies:         1,
+		Duplex:         "SIMPLEX",
+		StartFromPage:  1,
+	}
+	if err := st.SaveJob(ctx, newCmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob(post-recovery) failed: %v", err)
+	}
+	client.processJob(ctx, newCmd)
+
+	postJob, err := st.GetJob(ctx, newCmd.JobID)
+	if err != nil || postJob == nil || postJob.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected post-recovery customer job to reach COMPLETED, got %+v (err=%v)", postJob, err)
+	}
+	if postJob.SheetsPrinted != 2 || postJob.PagesPrinted != 2 {
+		t.Fatalf("expected 2 sheets/pages verified, got sheets=%d pages=%d", postJob.SheetsPrinted, postJob.PagesPrinted)
+	}
+	if cupsPrints.Load() != 1 {
+		t.Fatalf("expected exactly 1 physical print submission (new job only, 0 reprints of interrupted order), got %d", cupsPrints.Load())
+	}
+	if sheetsLeft, cal, err := st.GetPaperSupply(ctx); err != nil || !cal || sheetsLeft != 98 {
+		t.Fatalf("expected inventory deducted from 100 to 98 and calibrated=true, got sheets=%d cal=%v err=%v", sheetsLeft, cal, err)
+	}
+	// Interrupted order jobs must remain FAILED_REFUNDABLE (never reprinted)
+	if j0Final, _ := st.GetJob(ctx, cmd0.JobID); j0Final == nil || j0Final.Status != contracts.JobStatusFailedRefundable {
+		t.Fatalf("interrupted doc 0 must remain FAILED_REFUNDABLE, got %+v", j0Final)
 	}
 
 	// Step 14: A new genuine jam is detected and blocks operation normally.

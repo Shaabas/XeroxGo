@@ -114,7 +114,7 @@ type ClientConfig struct {
 	MockSNMPHealth               func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth
 	MockIPPState                 func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error)
 	CUPSRepairSocket             string
-	CUPSRepairFunc               func(ctx context.Context, expectedReasons []string) (printer.CUPSRepairResponse, error)
+	CUPSRepairFunc               func(ctx context.Context, expectedQueue string, expectedReasons []string) (printer.CUPSRepairResponse, error)
 	JobQueueCapacity             int
 	PingInterval                 time.Duration
 	PingTimeout                  time.Duration
@@ -210,8 +210,6 @@ type Client struct {
 	reconciling       atomic.Bool
 	repairMu          sync.Mutex
 	lastRepairAttempt time.Time
-	lastCanonicalMu   sync.Mutex
-	lastCanonicalIn   *printer.CanonicalHealthInput
 	persistenceMu     sync.Mutex
 	pendingFinalizations  map[string]pendingFinalizeOp
 	persistenceReadErr    string
@@ -4090,7 +4088,7 @@ func (c *Client) CheckPrinterHealth(ctx context.Context) contracts.PrinterHealth
 		c.reconcileInterruptedCUPSJob(ctx)
 	}
 
-	if c.isHardwareFaultActive() {
+	if c.isHardwareFaultActive() && effectiveH.PaperJam {
 		if repairedH, repaired := c.tryTargetedCUPSJamRepair(ctx); repaired {
 			effectiveH = repairedH
 		}
@@ -4112,7 +4110,7 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	}
 
 	c.acqMu.Lock()
-	rawH, rec, rawTrayStatus, seq, acqTime := c.acquireTelemetryCycleLocked(ctx)
+	rawH, rec, rawTrayStatus, seq, acqTime, _ := c.acquireTelemetryCycleLocked(ctx)
 
 	isRawFault, reason, custMsg := isBlockingHardwareFault(rawH)
 	evalNow := time.Now().UTC()
@@ -4224,7 +4222,7 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	return effectiveH, wasFault, isNowFault
 }
 
-func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.PrinterHealth, printer.ReconciledHealthResult, string, uint64, time.Time) {
+func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.PrinterHealth, printer.ReconciledHealthResult, string, uint64, time.Time, *printer.CanonicalHealthInput) {
 	c.acqSeq++
 	seq := c.acqSeq
 	now := time.Now().UTC()
@@ -4239,6 +4237,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 	var h contracts.PrinterHealth
 	var rec printer.ReconciledHealthResult
 	var rawTrayStatus string
+	var canonOut *printer.CanonicalHealthInput
 
 	switch {
 	case c.healthPoller != nil:
@@ -4489,10 +4488,8 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 			MaxSourceAge:           DefaultTelemetryMaxAge,
 			ConfiguredTrayCapacity: c.configuredTrayCapacity(),
 		}
-		c.lastCanonicalMu.Lock()
 		canonCopy := canonIn
-		c.lastCanonicalIn = &canonCopy
-		c.lastCanonicalMu.Unlock()
+		canonOut = &canonCopy
 
 		rec = printer.EvaluateCanonicalPrinterHealth(canonIn)
 		h = rec.ToContract(sheets, calibrated, execSafe, execReason)
@@ -4503,7 +4500,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 	if h.ConfiguredTrayCapacity <= 0 {
 		h.ConfiguredTrayCapacity = c.configuredTrayCapacity()
 	}
-	return h, rec, rawTrayStatus, seq, time.Now().UTC()
+	return h, rec, rawTrayStatus, seq, time.Now().UTC(), canonOut
 }
 
 func (c *Client) capabilityPolicy() printer.PrinterCapabilityPolicy {
@@ -4802,12 +4799,6 @@ func (c *Client) hasActiveJobOrLiveMonitor() bool {
 }
 
 func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.PrinterHealth, bool) {
-	c.lastCanonicalMu.Lock()
-	lastIn := c.lastCanonicalIn
-	c.lastCanonicalMu.Unlock()
-	if lastIn == nil || !printer.HasRetainedCUPSJamReason(lastIn.CUPSState) {
-		return contracts.PrinterHealth{}, false
-	}
 	if c.hasActiveJobOrLiveMonitor() {
 		return contracts.PrinterHealth{}, false
 	}
@@ -4819,65 +4810,30 @@ func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.Printe
 	if !c.lastRepairAttempt.IsZero() && time.Since(c.lastRepairAttempt) < repairCooldown {
 		return contracts.PrinterHealth{}, false
 	}
-	if c.hasActiveJobOrLiveMonitor() {
+
+	cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
+	if cupsQ == "" {
 		return contracts.PrinterHealth{}, false
 	}
 
-	cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
 	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// Re-read CUPS and queue quiescence immediately before evaluating repair eligibility
-	// (an interrupted job may have just been canceled in this cycle).
-	var freshCUPS printer.IPPPrinterStateResult
-	var cupsErr error
-	if c.cfg.MockCUPSState != nil {
-		freshCUPS, cupsErr = c.cfg.MockCUPSState(opCtx, cupsQ)
-		if cupsErr != nil && freshCUPS.Error == "" {
-			freshCUPS.Error = cupsErr.Error()
-		}
-	} else if cupsQ != "" {
-		freshCUPS, cupsErr = printer.QueryIPPPrinterState(opCtx, c.cfg.CUPSRunner, cupsQ)
-		if cupsErr != nil && freshCUPS.Error == "" {
-			freshCUPS.Error = cupsErr.Error()
-		}
-	}
-	if !printer.HasRetainedCUPSJamReason(&freshCUPS) {
+	// Serialize against canonical telemetry acquisition so no concurrent acquisition
+	// can supersede the eligibility evidence before the repair request is issued.
+	c.acqMu.Lock()
+	if c.hasActiveJobOrLiveMonitor() {
+		c.acqMu.Unlock()
 		return contracts.PrinterHealth{}, false
 	}
-
-	var qe printer.QueueQuiescenceEvidence
-	if cupsQ != "" {
-		qe.CUPSQueueChecked = true
-		if err := printer.VerifyNoUnrelatedActiveCUPSJob(opCtx, c.cfg.CUPSRunner, cupsQ, ""); err != nil {
-			qe.CUPSQueueError = err.Error()
-		} else {
-			qe.CUPSQueueEmpty = true
-		}
+	_, _, _, _, _, canonIn := c.acquireTelemetryCycleLocked(opCtx)
+	if canonIn == nil || !printer.HasRetainedCUPSJamReason(canonIn.CUPSState) {
+		c.acqMu.Unlock()
+		return contracts.PrinterHealth{}, false
 	}
-	c.nativeIPPMu.Lock()
-	nativeURI := c.resolvedIPPURI
-	c.nativeIPPMu.Unlock()
-	if nativeURI == "" {
-		nativeURI = lastIn.IPP.TargetURI
-	}
-	qe.NativeIPPChecked = true
-	jobsRes := printer.QueryNativeIPPActiveJobs(opCtx, c.cfg.CUPSRunner, nativeURI)
-	if !jobsRes.Verified {
-		qe.NativeIPPError = jobsRes.Error
-	} else if len(jobsRes.OutstandingJobIDs) > 0 {
-		qe.NativeIPPError = fmt.Sprintf("outstanding native IPP jobs: %v", jobsRes.OutstandingJobIDs)
-	} else {
-		qe.NativeIPPEmpty = true
-	}
-
-	freshIn := *lastIn
-	freshIn.CUPSState = &freshCUPS
-	freshIn.QueueEvidence = &qe
-	freshIn.EvalTime = time.Now().UTC()
-
-	elig := printer.EvaluateRetainedCUPSJamRepairEligibility(freshIn)
+	elig := printer.EvaluateRetainedCUPSJamRepairEligibility(*canonIn)
 	if !elig.Eligible {
+		c.acqMu.Unlock()
 		return contracts.PrinterHealth{}, false
 	}
 
@@ -4886,10 +4842,12 @@ func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.Printe
 	var resp printer.CUPSRepairResponse
 	var repErr error
 	if c.cfg.CUPSRepairFunc != nil {
-		resp, repErr = c.cfg.CUPSRepairFunc(opCtx, freshCUPS.RawReasons)
+		resp, repErr = c.cfg.CUPSRepairFunc(opCtx, cupsQ, canonIn.CUPSState.RawReasons)
 	} else {
-		resp, repErr = printer.RequestCUPSJamRepair(opCtx, c.cfg.CUPSRepairSocket, freshCUPS.RawReasons)
+		resp, repErr = printer.RequestCUPSJamRepair(opCtx, c.cfg.CUPSRepairSocket, cupsQ, canonIn.CUPSState.RawReasons)
 	}
+	c.acqMu.Unlock()
+
 	if repErr != nil || !resp.OK {
 		log.Printf("[CUPS-REPAIR] Retained CUPS media-jam-error repair failed/rejected on queue %q: %v", cupsQ, repErr)
 		return contracts.PrinterHealth{}, false
@@ -4898,8 +4856,8 @@ func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.Printe
 	log.Printf("[CUPS-REPAIR] Removed %s from CUPS queue %q (before=%v, after=%v); acquiring fresh canonical telemetry",
 		resp.RemovedReason, cupsQ, resp.BeforeReasons, resp.AfterReasons)
 
-	// A successful administrative repair alone never establishes health; re-acquire fresh
-	// canonical telemetry and pass through the existing 3-cycle recovery barrier.
+	// Acquire fresh canonical telemetry outside c.acqMu (no recursive lock) and pass through
+	// the existing 3-cycle recovery barrier.
 	repairedH, _, _ := c.refreshPrinterHealthTelemetry(ctx)
 	return repairedH, true
 }

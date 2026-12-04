@@ -671,6 +671,30 @@ else
     fail "Unexpected error on failed MainPID query: ${out:-}"
 fi
 
+# 18. Repair helper service is stopped during physical->emulator and emulator->physical switches, and interrupted switch leaves interlock active
+reset_env
+: > "$CALL_LOG"
+if run_ctl emulator >/dev/null 2>&1 && grep -q "systemctl stop xeroxgo-cups-repair.service" "$CALL_LOG"; then
+    pass "Physical->emulator switch stops xeroxgo-cups-repair.service before env update"
+else
+    fail "Physical->emulator switch did not stop xeroxgo-cups-repair.service"
+fi
+: > "$CALL_LOG"
+if run_ctl physical 100 >/dev/null 2>&1 && grep -q "systemctl stop xeroxgo-cups-repair.service" "$CALL_LOG"; then
+    pass "Emulator->physical switch stops xeroxgo-cups-repair.service before env update"
+else
+    fail "Emulator->physical switch did not stop xeroxgo-cups-repair.service"
+fi
+reset_env
+sed -i 's/^FAIL_REFILL=0/FAIL_REFILL=1/' "$MOCK_CFG"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Interrupted switch should fail"
+elif [[ -f "$INTERLOCK_FILE" ]]; then
+    pass "Interrupted switch leaves interlock file active to block daemon and repair helper"
+else
+    fail "Interrupted switch did not leave interlock file active"
+fi
+
 echo "============================================================"
 echo "  xeroxgo-printer Test Results: PASSED=${PASS}, FAILED=${FAIL}"
 echo "============================================================"
