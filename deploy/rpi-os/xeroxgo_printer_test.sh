@@ -755,6 +755,40 @@ else
     fail "Switch failed or touched repair units when not installed"
 fi
 
+# 20. Daemon startup failure with repair units installed stops repair socket/service and restores interlock
+reset_env
+sed -i 's/^FAIL_START=0/FAIL_START=1/' "$MOCK_CFG"
+: > "$CALL_LOG"
+echo "active" > "${TEST_TMP}/repair_sock_state"
+echo "active" > "${TEST_TMP}/repair_svc_state"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Daemon start failure should fail"
+elif [[ -f "$INTERLOCK_FILE" ]] &&
+     [[ "$(cat "${TEST_TMP}/repair_sock_state")" == "inactive" ]] &&
+     [[ "$(cat "${TEST_TMP}/svc_state")" == "inactive" ]] &&
+     [[ "$(tail -n1 "$CALL_LOG")" == "systemctl stop xeroxgo-cups-repair.socket" ]]; then
+    pass "Daemon start failure stops repair socket and restores interlock"
+else
+    fail "Daemon start failure did not stop repair socket and restore interlock"
+fi
+
+# 21. Post-start verification failure with repair units installed stops repair socket/service and restores interlock
+reset_env
+sed -i 's/^FORCE_BAD_DAEMON_ARGS=0/FORCE_BAD_DAEMON_ARGS=1/' "$MOCK_CFG"
+: > "$CALL_LOG"
+echo "active" > "${TEST_TMP}/repair_sock_state"
+echo "active" > "${TEST_TMP}/repair_svc_state"
+if run_ctl emulator >/dev/null 2>&1; then
+    fail "Post-start verification failure should fail"
+elif [[ -f "$INTERLOCK_FILE" ]] &&
+     [[ "$(cat "${TEST_TMP}/repair_sock_state")" == "inactive" ]] &&
+     [[ "$(cat "${TEST_TMP}/svc_state")" == "inactive" ]] &&
+     [[ "$(tail -n1 "$CALL_LOG")" == "systemctl stop xeroxgo-cups-repair.socket" ]]; then
+    pass "Post-start verification failure stops repair socket and restores interlock"
+else
+    fail "Post-start verification failure did not stop repair socket and restore interlock"
+fi
+
 echo "============================================================"
 echo "  xeroxgo-printer Test Results: PASSED=${PASS}, FAILED=${FAIL}"
 echo "============================================================"

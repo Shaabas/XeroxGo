@@ -1,5 +1,6 @@
 [Unit]
 Description=XeroxGo Restricted CUPS Jam Repair Socket
+ConditionPathExists=!/etc/xeroxgo-printer.switching
 
 [Socket]
 ListenStream=/run/xeroxgo-cups-repair/repair.sock

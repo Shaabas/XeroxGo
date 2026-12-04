@@ -581,16 +581,8 @@ switch_printer() {
     local repair_socket_installed=0
     if systemctl cat "$XEROXGO_REPAIR_SOCKET_NAME" >/dev/null 2>&1; then
         repair_socket_installed=1
-        if systemctl is-active --quiet "$XEROXGO_REPAIR_SOCKET_NAME"; then
-            systemctl stop "$XEROXGO_REPAIR_SOCKET_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SOCKET_NAME}."
-        fi
-        if systemctl is-active --quiet "$XEROXGO_REPAIR_SOCKET_NAME"; then
-            die "${XEROXGO_REPAIR_SOCKET_NAME} remained active after stop."
-        fi
     fi
-    if systemctl is-active --quiet "$XEROXGO_REPAIR_SERVICE_NAME"; then
-        systemctl stop "$XEROXGO_REPAIR_SERVICE_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SERVICE_NAME}."
-    fi
+    stop_repair_units strict
 
     # Post-shutdown recheck to close admission race (leave stopped on failure)
     check_sqlite_safe
@@ -631,6 +623,7 @@ switch_printer() {
     if [[ "$repair_socket_installed" -eq 1 ]]; then
         if ! systemctl start "$XEROXGO_REPAIR_SOCKET_NAME"; then
             set_interlock "$target_mode"
+            stop_repair_units best_effort
             die "Failed to start ${XEROXGO_REPAIR_SOCKET_NAME}; interlock restored and ${XEROXGO_SERVICE_NAME} left stopped. Rerun '${recovery_cmd}' to recover."
         fi
     fi
@@ -640,16 +633,41 @@ switch_printer() {
         set_interlock "$target_mode"
         systemctl stop "$XEROXGO_SERVICE_NAME" >/dev/null 2>&1 || true
         confirm_service_stopped
+        stop_repair_units best_effort
         die "Failed to start ${XEROXGO_SERVICE_NAME}; interlock restored and service stopped. Rerun '${recovery_cmd}' to recover."
     fi
     if ! verify_running_daemon_args "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port"; then
         set_interlock "$target_mode"
         systemctl stop "$XEROXGO_SERVICE_NAME" >/dev/null 2>&1 || true
         confirm_service_stopped
+        stop_repair_units best_effort
         die "Post-start verification failed; interlock restored and ${XEROXGO_SERVICE_NAME} stopped. Rerun '${recovery_cmd}' to recover."
     fi
 
     echo "Switched ${XEROXGO_SERVICE_NAME} to ${target_mode}: queue=${target_queue}, ipp=${target_ipp}, snmp=${target_snmp_host}:${target_snmp_port}, calibrated_sheets=${target_sheets}"
+}
+
+stop_repair_units() {
+    local mode="${1:-strict}"
+    if systemctl cat "$XEROXGO_REPAIR_SOCKET_NAME" >/dev/null 2>&1; then
+        if systemctl is-active --quiet "$XEROXGO_REPAIR_SOCKET_NAME"; then
+            if [[ "$mode" == "strict" ]]; then
+                systemctl stop "$XEROXGO_REPAIR_SOCKET_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SOCKET_NAME}."
+            else
+                systemctl stop "$XEROXGO_REPAIR_SOCKET_NAME" >/dev/null 2>&1 || true
+            fi
+        fi
+        if [[ "$mode" == "strict" ]] && systemctl is-active --quiet "$XEROXGO_REPAIR_SOCKET_NAME"; then
+            die "${XEROXGO_REPAIR_SOCKET_NAME} remained active after stop."
+        fi
+    fi
+    if systemctl is-active --quiet "$XEROXGO_REPAIR_SERVICE_NAME"; then
+        if [[ "$mode" == "strict" ]]; then
+            systemctl stop "$XEROXGO_REPAIR_SERVICE_NAME" || die "Failed to stop ${XEROXGO_REPAIR_SERVICE_NAME}."
+        else
+            systemctl stop "$XEROXGO_REPAIR_SERVICE_NAME" >/dev/null 2>&1 || true
+        fi
+    fi
 }
 
 main() {
