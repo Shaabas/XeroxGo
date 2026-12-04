@@ -171,6 +171,7 @@ type Client struct {
 	lastErrorMsg    string
 	lastErrorDetail string
 	lastErrorCode   string
+	lastErrorSource errorRenderSource
 	adSlideIndex    int
 
 	faultMu               sync.Mutex
@@ -3385,14 +3386,12 @@ func (c *Client) handleJobError(ctx context.Context, cmd contracts.PrintJobComma
 		return
 	}
 
-	snap := c.CurrentHealthSnapshot(persistCtx)
 	jobSubmitted := (err == nil && stored != nil && (stored.SubmittedToPrinter ||
 		strings.TrimSpace(stored.CUPSJobID) != "" ||
 		stored.SheetsPrinted > 0 ||
 		stored.Status == contracts.JobStatusPrinting)) || pagesPrinted > 0 || sheetsPrinted > 0
 	isDownloadFailure := strings.HasPrefix(strings.ToLower(strings.TrimSpace(reason)), "download failed:")
-	pres := resolveJobErrorPresentation(snap, c.isHardwareFaultActive(), jobSubmitted, isDownloadFailure)
-	_ = c.renderScreen(pres.screenState())
+	_ = c.renderJobErrorScreen(persistCtx, jobSubmitted, isDownloadFailure)
 
 	if err != nil || stored == nil {
 		// Fail closed: never transmit uncommitted outcomes or clear barriers when durable state cannot be read.
@@ -4890,7 +4889,14 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 		return
 	}
 
-	if hasActiveJobs {
+	c.currentModeMu.Lock()
+	currentMode := c.currentMode
+	lastErrMsg := c.lastErrorMsg
+	lastErrDetail := c.lastErrorDetail
+	lastErrCode := c.lastErrorCode
+	c.currentModeMu.Unlock()
+
+	if hasActiveJobs && (ready || currentMode != ui_ipc.ModeError) {
 		return
 	}
 
@@ -4898,13 +4904,6 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	if pinActive {
 		return
 	}
-
-	c.currentModeMu.Lock()
-	currentMode := c.currentMode
-	lastErrMsg := c.lastErrorMsg
-	lastErrDetail := c.lastErrorDetail
-	lastErrCode := c.lastErrorCode
-	c.currentModeMu.Unlock()
 
 	if ready {
 		if currentMode != ui_ipc.ModeIdle && !c.isIdleTimerActive() {
@@ -4926,11 +4925,11 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	if currentMode == ui_ipc.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail && lastErrCode == errState.ErrorCode {
 		return
 	}
-	_ = c.renderScreen(errState)
+	_ = c.renderMachineErrorScreen(ctx)
 }
 
 func (c *Client) syncIdleOrBlockedScreen(ctx context.Context) bool {
-	ready, _, snap := c.isServiceReadyForIdle(ctx)
+	ready, _, _ := c.isServiceReadyForIdle(ctx)
 	if ready {
 		_ = c.renderScreen(ui_ipc.ScreenState{
 			Mode:      ui_ipc.ModeIdle,
@@ -4939,12 +4938,7 @@ func (c *Client) syncIdleOrBlockedScreen(ctx context.Context) bool {
 		})
 		return true
 	}
-	c.connMu.Lock()
-	cloudDisconnected := c.runActive && c.conn == nil
-	c.connMu.Unlock()
-
-	pres := resolveServiceErrorPresentation(snap, cloudDisconnected, c.isHardwareFaultActive(), c.isPersistenceBlocked(), time.Now().UTC())
-	_ = c.renderScreen(pres.screenState())
+	_ = c.renderMachineErrorScreen(ctx)
 	return false
 }
 
@@ -5264,7 +5258,30 @@ func (c *Client) reconcileInterruptedCUPSJob(ctx context.Context) {
 	}
 }
 
+type errorRenderSource uint8
+
+const (
+	errorSourceDirect errorRenderSource = iota
+	errorSourceMachine
+	errorSourceJob
+)
+
+func (c *Client) renderMachineErrorScreen(ctx context.Context) error {
+	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceMachine, false, false)
+}
+
+func (c *Client) renderJobErrorScreen(ctx context.Context, jobSubmitted, isDownloadFailure bool) error {
+	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceJob, jobSubmitted, isDownloadFailure)
+}
+
 func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
+	return c.renderScreenWithSource(context.Background(), state, errorSourceDirect, false, false)
+}
+
+func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, jobSubmitted, isDownloadFailure bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if state.PrinterModel == "" && c.cfg.PrinterModel != "" {
 		state.PrinterModel = c.cfg.PrinterModel
 	}
@@ -5277,6 +5294,7 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 	lastErrMsg := c.lastErrorMsg
 	lastErrDetail := c.lastErrorDetail
 	lastErrCode := c.lastErrorCode
+	lastErrSource := c.lastErrorSource
 	c.currentModeMu.Unlock()
 
 	isFault := c.isHardwareFaultActive()
@@ -5287,12 +5305,44 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 		return nil
 	}
 
-	// Prevent redundant ModeError renders when an active hardware fault or identical unavailable screen is already shown
-	if state.Mode == ui_ipc.ModeError && currentMode == ui_ipc.ModeError && (isFault || (state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode)) {
-		if isFault {
-			log.Printf("[SPOOLER] Suppressing duplicate ModeError render: screen already in ModeError (%s)", c.getFaultReason())
+	if state.Mode == ui_ipc.ModeError {
+		switch source {
+		case errorSourceMachine:
+			ready, _, snap := c.effectiveCustomerServiceReadiness(ctx)
+			if ready {
+				return nil
+			}
+			c.connMu.Lock()
+			cloudDisconnected := c.runActive && c.conn == nil
+			c.connMu.Unlock()
+			state = resolveServiceErrorPresentation(snap, cloudDisconnected, c.isHardwareFaultActive(), c.isPersistenceBlocked(), time.Now().UTC()).screenState()
+			if state.PrinterModel == "" && c.cfg.PrinterModel != "" {
+				state.PrinterModel = c.cfg.PrinterModel
+			}
+			if currentMode == ui_ipc.ModeError && state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode {
+				return nil
+			}
+		case errorSourceJob:
+			if currentMode == ui_ipc.ModeError && (isFault || lastErrSource == errorSourceMachine) {
+				log.Printf("[SPOOLER] Suppressing stale job ModeError render: authoritative machine error active (%s)", c.getFaultReason())
+				return nil
+			}
+			snap := c.CurrentHealthSnapshot(ctx)
+			state = resolveJobErrorPresentation(snap, c.isHardwareFaultActive(), jobSubmitted, isDownloadFailure).screenState()
+			if state.PrinterModel == "" && c.cfg.PrinterModel != "" {
+				state.PrinterModel = c.cfg.PrinterModel
+			}
+			if currentMode == ui_ipc.ModeError && state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode {
+				return nil
+			}
+		default:
+			if currentMode == ui_ipc.ModeError && (isFault || (state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode)) {
+				if isFault {
+					log.Printf("[SPOOLER] Suppressing duplicate ModeError render: screen already in ModeError (%s)", c.getFaultReason())
+				}
+				return nil
+			}
 		}
-		return nil
 	}
 
 	// Prevent idle reset or idle frame from violating active fault, readiness, or execution safety barriers
@@ -5325,10 +5375,12 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 		c.lastErrorMsg = state.Message
 		c.lastErrorDetail = state.Detail
 		c.lastErrorCode = state.ErrorCode
+		c.lastErrorSource = source
 	} else {
 		c.lastErrorMsg = ""
 		c.lastErrorDetail = ""
 		c.lastErrorCode = ""
+		c.lastErrorSource = errorSourceDirect
 	}
 	c.currentModeMu.Unlock()
 
