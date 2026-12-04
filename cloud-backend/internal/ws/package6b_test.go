@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -199,6 +200,15 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 		t.Fatalf("original session failed to register cleanly on hub (origSess=%v, connected=%v)", origSess != nil, hub.IsConnected(kioskID))
 	}
 
+	// Buffer a known application frame on conn1 before session replacement.
+	const bufferedType = "ui_test_buffered_frame"
+	origSess.sendMu.Lock()
+	writeErr := wsjson.Write(ctx, origSess.conn, wireMessage{Type: bufferedType})
+	origSess.sendMu.Unlock()
+	if writeErr != nil {
+		t.Fatalf("buffer frame on origSess: %v", writeErr)
+	}
+
 	conn2, _, err := websocket.Dial(ctx, wsURL1, nil)
 	if err != nil {
 		t.Fatalf("Dial 2: %v", err)
@@ -231,8 +241,29 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 		t.Fatal("expected active-session guard to accept replacement session")
 	}
 
-	// Verify the expected supersession close reason on conn1
-	_, _, readErr := conn1.Read(ctx)
+	// Drain any pending application messages on conn1 within a bounded context, then verify
+	// the terminal supersession close reason (PolicyViolation: "replaced by new connection").
+	readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer readCancel()
+	consumedBufferedFrame := false
+	var readErr error
+	for {
+		var msg wireMessage
+		err := wsjson.Read(readCtx, conn1, &msg)
+		if err != nil {
+			readErr = err
+			break
+		}
+		if msg.Type == bufferedType {
+			consumedBufferedFrame = true
+		}
+	}
+	if !consumedBufferedFrame {
+		t.Fatalf("expected buffered frame %q to be consumed on conn1 before close (readErr=%v)", bufferedType, readErr)
+	}
+	if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+		t.Fatalf("expected supersession close on conn1 before context end, got %v", readErr)
+	}
 	if readErr == nil || websocket.CloseStatus(readErr) != websocket.StatusPolicyViolation || !strings.Contains(readErr.Error(), "replaced by new connection") {
 		t.Fatalf("expected PolicyViolation ('replaced by new connection') close on conn1, got status=%v err=%v", websocket.CloseStatus(readErr), readErr)
 	}
