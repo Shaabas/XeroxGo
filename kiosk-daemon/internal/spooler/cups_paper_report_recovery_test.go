@@ -2,6 +2,7 @@ package spooler
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"path/filepath"
 	"strings"
@@ -337,9 +338,13 @@ func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconcil
 	var faultActive atomic.Bool
 	faultActive.Store(true)
 	var cupsPrints atomic.Int32
+	var lpCalls atomic.Int32
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		switch name {
+		case "lp":
+			lpCalls.Add(1)
+			return nil, fmt.Errorf("unexpected lp invocation during recovery: %v", args)
 		case "lpstat":
 			// Empty active CUPS queue (-o / -W not-completed -o) and idle queue (-p)
 			for _, a := range args {
@@ -428,21 +433,20 @@ func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconcil
 		}
 	}
 
-	// Cycle 3 clears the recovery barrier -> HEALTHY, while ExecutionSafe remains false until the paused job is reconciled
+	// Cycle 3 clears the recovery barrier -> HEALTHY, and CheckPrinterHealth automatically reconciles
+	// the canceled paused job to FAILED_REFUNDABLE without physical reprint.
 	h3 := client.CheckPrinterHealth(ctx)
 	if !h3.Online || h3.EvaluatedHealth != contracts.EvaluatedHealthHealthy || h3.ExecutionSafe {
-		t.Fatalf("cycle 3: expected HEALTHY with ExecutionSafe=false while paused job remains unresolved, got online=%v health=%s execSafe=%v blocking=%+v",
+		t.Fatalf("cycle 3: expected HEALTHY with ExecutionSafe=false while paused job remains unresolved during health check, got online=%v health=%s execSafe=%v blocking=%+v",
 			h3.Online, h3.EvaluatedHealth, h3.ExecutionSafe, h3.BlockingReasons)
 	}
 
-	// Reconcile interrupted PAUSED_ERROR job -> transitions automatically to FAILED_REFUNDABLE without physical reprint
-	client.reconcileInterruptedCUPSJob(ctx)
 	jobAfter, err := st.GetJob(ctx, cmd.JobID)
 	if err != nil || jobAfter == nil || jobAfter.Status != contracts.JobStatusFailedRefundable {
-		t.Fatalf("expected PAUSED_ERROR job to transition to FAILED_REFUNDABLE, got %+v (err=%v)", jobAfter, err)
+		t.Fatalf("expected normal CheckPrinterHealth cycle 3 to transition PAUSED_ERROR job to FAILED_REFUNDABLE, got %+v (err=%v)", jobAfter, err)
 	}
-	if cupsPrints.Load() != 0 {
-		t.Fatalf("expected 0 physical print submissions during recovery, got %d", cupsPrints.Load())
+	if cupsPrints.Load() != 0 || lpCalls.Load() != 0 {
+		t.Fatalf("expected 0 physical print submissions and 0 lp invocations during recovery, got cupsPrints=%d lpCalls=%d", cupsPrints.Load(), lpCalls.Load())
 	}
 
 	// Customer service must remain unavailable while outcome sync is pending and inventory is uncalibrated

@@ -3,6 +3,7 @@ package printer
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -150,6 +151,31 @@ func pduToInt64(pdu gosnmp.SnmpPDU) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// pduToPrtInputCurrentLevel strictly extracts an RFC 3805 prtInputCurrentLevel value
+// from a signed SNMP Integer (Integer32) PDU. It accepts nonnegative Integer32 levels
+// and the defined RFC 3805 negative sentinels (-1=other, -2=unknown, -3=atLeastOneUnit),
+// rejecting non-Integer ASN.1 types, unsigned representations, overflow, and out-of-range values.
+func pduToPrtInputCurrentLevel(pdu gosnmp.SnmpPDU) (int64, bool) {
+	if pdu.Type != gosnmp.Integer {
+		return 0, false
+	}
+	var val int64
+	switch v := pdu.Value.(type) {
+	case int:
+		val = int64(v)
+	case int32:
+		val = int64(v)
+	case int64:
+		val = v
+	default:
+		return 0, false
+	}
+	if val > math.MaxInt32 || val < -3 {
+		return 0, false
+	}
+	return val, true
 }
 
 // DynamicSessionFactory constructs a DynamicSNMPSession for target inspection and polling.
@@ -454,7 +480,7 @@ func (m *SNMPHealthMonitor) pollTargetedWithPlan(
 			}
 		}
 		if pdu, ok := findPDU(packet, "1.3.6.1.2.1.43.8.2.1.10."+trayIdx, -1); ok && isValidPDU(pdu) {
-			if v, okV := pduToInt64(pdu); okV {
+			if v, okV := pduToPrtInputCurrentLevel(pdu); okV {
 				lvl = v
 				hasLvl = true
 			}
@@ -596,9 +622,11 @@ func EvaluateSNMPProbe(probe *SNMPProbeResult, estimatedSheets int, now time.Tim
 			obs.InputTrayCapacity = int(tray.MaxCapacity)
 			obs.InputTrayCapacityKnown = true
 		}
-		if tray.LevelKnown && !obs.InputTrayLevelKnown {
-			obs.InputTrayLevel = int(tray.CurrentLevel)
-			obs.InputTrayLevelKnown = true
+		if tray.LevelKnown && tray.CurrentLevel >= 0 && tray.CurrentLevel <= math.MaxInt32 {
+			if !obs.InputTrayLevelKnown {
+				obs.InputTrayLevel = int(tray.CurrentLevel)
+				obs.InputTrayLevelKnown = true
+			}
 			if tray.CurrentLevel > 0 {
 				hasPositiveKnown = true
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -546,6 +547,105 @@ func TestEvaluateSNMPProbe_PaperPresenceEvidence(t *testing.T) {
 		obs3 := mon.Poll(context.Background(), 150)
 		if obs3.InputTrayPaperPresence != SNMPPaperPresenceInsufficient || obs3.InputTrayLevelKnown {
 			t.Fatalf("malformed cached poll: expected INSUFFICIENT and known=false, got presence=%s known=%v", obs3.InputTrayPaperPresence, obs3.InputTrayLevelKnown)
+		}
+	})
+
+	t.Run("strict_tray_level_validation_discovery_and_cached_polling", func(t *testing.T) {
+		// Verify pduToPrtInputCurrentLevel rejects non-Integer ASN.1 types, unsigned representations,
+		// overflow, and out-of-range negatives while preserving valid Integer32 levels & sentinels.
+		wrappedMinusThree := uint64(math.MaxUint64 - 2) // int64(wrappedMinusThree) == -3
+		if v, ok := pduToInt64(gosnmp.SnmpPDU{Type: gosnmp.Counter64, Value: uint64(42)}); !ok || v != 42 {
+			t.Fatalf("expected generic pduToInt64 Counter64 behavior preserved, got v=%d ok=%v", v, ok)
+		}
+
+		badPDUs := []struct {
+			name string
+			pdu  gosnmp.SnmpPDU
+		}{
+			{"counter64_wrapping_to_minus3", gosnmp.SnmpPDU{Type: gosnmp.Counter64, Value: wrappedMinusThree}},
+			{"counter32_4294967293", gosnmp.SnmpPDU{Type: gosnmp.Counter32, Value: uint32(4294967293)}},
+			{"gauge32_150", gosnmp.SnmpPDU{Type: gosnmp.Gauge32, Value: uint32(150)}},
+			{"timeticks_100", gosnmp.SnmpPDU{Type: gosnmp.TimeTicks, Value: uint32(100)}},
+			{"octet_string", gosnmp.SnmpPDU{Type: gosnmp.OctetString, Value: []byte("-3")}},
+			{"integer_with_uint64_value", gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: wrappedMinusThree}},
+			{"integer_overflow_above_int32", gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int64(math.MaxInt32) + 1}},
+			{"integer_out_of_range_minus4", gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int(-4)}},
+			{"integer_underflow_min_int32", gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int64(math.MinInt32)}},
+		}
+		for _, tc := range badPDUs {
+			if v, ok := pduToPrtInputCurrentLevel(tc.pdu); ok {
+				t.Fatalf("%s: expected rejection, got v=%d ok=true", tc.name, v)
+			}
+		}
+
+		goodPDUs := []struct {
+			pdu  gosnmp.SnmpPDU
+			want int64
+		}{
+			{gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int(-3)}, -3},
+			{gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int32(-2)}, -2},
+			{gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int64(-1)}, -1},
+			{gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int(0)}, 0},
+			{gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int(150)}, 150},
+			{gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: int64(math.MaxInt32)}, math.MaxInt32},
+		}
+		for _, tc := range goodPDUs {
+			if v, ok := pduToPrtInputCurrentLevel(tc.pdu); !ok || v != tc.want {
+				t.Fatalf("expected valid level %d, got v=%d ok=%v", tc.want, v, ok)
+			}
+		}
+
+		// End-to-end discovery walk + cached polling with Counter64 wrapping to -3:
+		// must NEVER fabricate AT_LEAST_ONE in either path.
+		levelPDU := gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.10.1.1", Type: gosnmp.Counter64, Value: wrappedMinusThree}
+		sess := &fakeSnmpSession{
+			walkFunc: func(rootOid string, walkFn gosnmp.WalkFunc) error {
+				switch strings.TrimPrefix(rootOid, ".") {
+				case "1.3.6.1.2.1.25.3.2.1":
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.2.1.5.1", Type: gosnmp.Integer, Value: 2})
+				case "1.3.6.1.2.1.25.3.5.1":
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.1.1", Type: gosnmp.Integer, Value: 3})
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.2.1", Type: gosnmp.OctetString, Value: []byte{0x00}})
+				case "1.3.6.1.2.1.43.8.2.1":
+					_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.9.1.1", Type: gosnmp.Integer, Value: 150})
+					_ = walkFn(levelPDU)
+				}
+				return nil
+			},
+			getFunc: func(oids []string) (*gosnmp.SnmpPacket, error) {
+				vars := make([]gosnmp.SnmpPDU, 0, len(oids))
+				for _, oid := range oids {
+					norm := strings.TrimPrefix(oid, ".")
+					switch norm {
+					case "1.3.6.1.2.1.25.3.2.1.5.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 2})
+					case "1.3.6.1.2.1.25.3.5.1.1.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 3})
+					case "1.3.6.1.2.1.25.3.5.1.2.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.OctetString, Value: []byte{0x00}})
+					case "1.3.6.1.2.1.43.8.2.1.9.1.1":
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 150})
+					case "1.3.6.1.2.1.43.8.2.1.10.1.1":
+						vars = append(vars, levelPDU)
+					default:
+						vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.NoSuchObject})
+					}
+				}
+				return &gosnmp.SnmpPacket{Variables: vars}, nil
+			},
+		}
+		mon := NewSNMPMonitor(SNMPConfig{Target: "127.0.0.1", Port: 1161}, func(ctx context.Context, cfg SNMPConfig) (DynamicSNMPSession, error) {
+			return sess, nil
+		})
+		// 1st poll: discovery walk with Counter64(-3 wrap) -> INSUFFICIENT
+		obsDisc := mon.Poll(context.Background(), 150)
+		if obsDisc.InputTrayPaperPresence != SNMPPaperPresenceInsufficient || obsDisc.InputTrayLevelKnown {
+			t.Fatalf("discovery Counter64 wrap: expected INSUFFICIENT and known=false, got presence=%s known=%v", obsDisc.InputTrayPaperPresence, obsDisc.InputTrayLevelKnown)
+		}
+		// 2nd poll: cached Get with Counter64(-3 wrap) -> INSUFFICIENT
+		obsCached := mon.Poll(context.Background(), 150)
+		if obsCached.InputTrayPaperPresence != SNMPPaperPresenceInsufficient || obsCached.InputTrayLevelKnown {
+			t.Fatalf("cached Counter64 wrap: expected INSUFFICIENT and known=false, got presence=%s known=%v", obsCached.InputTrayPaperPresence, obsCached.InputTrayLevelKnown)
 		}
 	})
 }
