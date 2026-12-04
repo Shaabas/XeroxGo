@@ -272,7 +272,8 @@ func TestEvaluateKioskAvailability_ExpiryInvalidatesBothAdmissions(t *testing.T)
 }
 
 func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "ws_unack.db")
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -360,6 +361,10 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 
 	// Reader goroutine: intentionally drop job_ack so job_unack stays SENT without ack
 	readDone := make(chan struct{})
+	defer func() {
+		_ = conn.CloseNow()
+		<-readDone
+	}()
 	go func() {
 		defer close(readDone)
 		for {
@@ -375,16 +380,38 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 		}
 	}()
 
+	connDeadline := time.Now().Add(3 * time.Second)
+	for !hub.IsConnected(kioskID) && time.Now().Before(connDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !hub.IsConnected(kioskID) {
+		t.Fatalf("kiosk %s did not register on hub", kioskID)
+	}
+
+	waitForUnackCount := func(minCount int, label string) int {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			c := received["job-ord_unack"]
+			mu.Unlock()
+			if c >= minCount {
+				return c
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		c := received["job-ord_unack"]
+		mu.Unlock()
+		t.Fatalf("%s: timed out waiting for job-ord_unack >= %d (got %d)", label, minCount, c)
+		return c
+	}
+
 	// Initial healthy telemetry marks initialReconnectDone=true and dispatches job_unack (marked SENT, no ack sent)
 	h1 := makeAvailableHealth(time.Now().UTC())
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h1}); err != nil {
 		t.Fatalf("write h1: %v", err)
 	}
-	time.Sleep(60 * time.Millisecond)
-
-	mu.Lock()
-	firstCount := received["job-ord_unack"]
-	mu.Unlock()
+	firstCount := waitForUnackCount(1, "initial delivery")
 	if firstCount != 1 {
 		t.Fatalf("expected initial delivery count=1 for job-ord_unack, got %d", firstCount)
 	}
@@ -395,10 +422,9 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h2}); err != nil {
 		t.Fatalf("write h2: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	secondCount := waitForUnackCount(2, "stale unack retry")
 
 	mu.Lock()
-	secondCount := received["job-ord_unack"]
 	ackedCount := received["job-ord_acked"]
 	cancCount := received["job-ord_canc"]
 	mu.Unlock()
@@ -426,7 +452,10 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h3}); err != nil {
 		t.Fatalf("write h3: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	// Ping barrier guarantees hub's read loop has processed h3 and any resulting dispatches
+	if err := conn.Ping(ctx); err != nil {
+		t.Fatalf("ping barrier after h3: %v", err)
+	}
 
 	mu.Lock()
 	countAfterAck := received["job-ord_unack"]

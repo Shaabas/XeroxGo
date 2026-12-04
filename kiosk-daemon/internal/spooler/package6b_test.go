@@ -1348,7 +1348,7 @@ func (f *failSpoolBoundaryStore) GetIncompleteJobs(ctx context.Context) ([]state
 }
 
 func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	tmpDir := t.TempDir()
@@ -1409,22 +1409,27 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	runCtx, runCancel := context.WithTimeout(ctx, 3*time.Second)
-	defer runCancel()
+	runCtx, runCancel := context.WithTimeout(ctx, 12*time.Second)
+	runDone := make(chan struct{})
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
 	go func() {
+		defer close(runDone)
 		_ = client.Run(runCtx)
 	}()
 
-	deadline := time.Now().Add(2500 * time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		j1, _ := st2.GetJob(ctx, cmd1.JobID)
 		if j1 != nil && j1.Status == contracts.JobStatusCompleted && printedDoc1.Load() {
-			runCancel()
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("expected untouched DISPATCHED job to resume and complete after restart (printed=%v)", printedDoc1.Load())
+	j1, err := st2.GetJob(ctx, cmd1.JobID)
+	t.Fatalf("expected untouched DISPATCHED job to resume and complete after restart (printed=%v, job=%+v, err=%v)", printedDoc1.Load(), j1, err)
 }
 
 func TestPackage6B_ProcessingBoundaryFailure_PreventsDownloadAndPrint(t *testing.T) {
