@@ -12,6 +12,7 @@ import (
 	"github.com/gosnmp/gosnmp"
 
 	"xeroxgo/kiosk-daemon/internal/printer"
+	"xeroxgo/kiosk-daemon/internal/state"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -238,5 +239,233 @@ func TestSpoolerCanonical_HealthyProcessingWithRetainedCUPSPaperReportsDoesNotCa
 	hFault := client.CheckPrinterHealth(ctx)
 	if isFault, _, _ := isBlockingHardwareFault(hFault); !isFault || hFault.EvaluatedHealth != contracts.EvaluatedHealthFault {
 		t.Fatalf("expected genuine depletion during processing to trigger blocking fault, got isFault=%v health=%s", isFault, hFault.EvaluatedHealth)
+	}
+}
+
+type mockHPMinus3SNMPSession struct{}
+
+func (m *mockHPMinus3SNMPSession) Get(oids []string) (*gosnmp.SnmpPacket, error) {
+	vars := make([]gosnmp.SnmpPDU, 0, len(oids))
+	for _, oid := range oids {
+		norm := strings.TrimPrefix(oid, ".")
+		switch norm {
+		case "1.3.6.1.2.1.25.3.2.1.5.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 2})
+		case "1.3.6.1.2.1.25.3.5.1.1.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 3})
+		case "1.3.6.1.2.1.25.3.5.1.2.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.OctetString, Value: []byte{0x00}})
+		case "1.3.6.1.2.1.43.8.2.1.10.1.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: -3})
+		case "1.3.6.1.2.1.43.8.2.1.9.1.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.Integer, Value: 150})
+		default:
+			vars = append(vars, gosnmp.SnmpPDU{Name: "." + norm, Type: gosnmp.NoSuchObject})
+		}
+	}
+	return &gosnmp.SnmpPacket{Variables: vars}, nil
+}
+
+func (m *mockHPMinus3SNMPSession) Walk(rootOid string, walkFn gosnmp.WalkFunc) error {
+	norm := strings.TrimPrefix(rootOid, ".")
+	emit := func(oid string, t gosnmp.Asn1BER, val interface{}) error {
+		return walkFn(gosnmp.SnmpPDU{Name: "." + oid, Type: t, Value: val})
+	}
+	switch norm {
+	case "1.3.6.1.2.1.25.3.2.1":
+		_ = emit("1.3.6.1.2.1.25.3.2.1.5.1", gosnmp.Integer, 2)
+	case "1.3.6.1.2.1.25.3.5.1":
+		_ = emit("1.3.6.1.2.1.25.3.5.1.1.1", gosnmp.Integer, 3)
+		_ = emit("1.3.6.1.2.1.25.3.5.1.2.1", gosnmp.OctetString, []byte{0x00})
+	case "1.3.6.1.2.1.43.8.2.1":
+		_ = emit("1.3.6.1.2.1.43.8.2.1.9.1.1", gosnmp.Integer, 150)
+		_ = emit("1.3.6.1.2.1.43.8.2.1.10.1.1", gosnmp.Integer, -3)
+	}
+	return nil
+}
+
+func (m *mockHPMinus3SNMPSession) Close() error { return nil }
+
+func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconciliation(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := state.Open(filepath.Join(tmpDir, "hp_minus3_recovery.db"))
+	if err != nil {
+		t.Fatalf("state.Open failed: %v", err)
+	}
+	defer st.Close()
+
+	// Verify inventory starts uncalibrated and seed a canceled PAUSED_ERROR job
+	if _, cal, _ := st.GetPaperSupply(ctx); cal {
+		t.Fatal("expected fresh store to start uncalibrated")
+	}
+	cmd := contracts.PrintJobCommand{
+		JobID:          "job-hp-minus3-paused",
+		OrderID:        "ord-hp-minus3-paused",
+		TotalDocuments: 1,
+		KioskID:        "kiosk-hp-minus3",
+		TotalPages:     2,
+		TotalSheets:    2,
+		Copies:         1,
+		Duplex:         contracts.DuplexSimplex,
+		StartFromPage:  1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
+		t.Fatalf("SaveJob failed: %v", err)
+	}
+	if err := st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "SNMP", 0, time.Now().UTC()); err != nil {
+		t.Fatalf("MarkJobSubmittingWithBaseline failed: %v", err)
+	}
+	if err := st.RecordJobSubmission(ctx, cmd.JobID, "XeroxGoHP1020wEmu-77"); err != nil {
+		t.Fatalf("RecordJobSubmission failed: %v", err)
+	}
+	if _, err := st.FinalizeOrderFailure(ctx, cmd.OrderID, cmd.JobID, contracts.JobProgressEvent{
+		JobID:       cmd.JobID,
+		KioskID:     cmd.KioskID,
+		Status:      contracts.JobStatusPausedError,
+		ErrorReason: "paper feed jam detected in printer",
+		Timestamp:   time.Now().UTC(),
+	}, true); err != nil {
+		t.Fatalf("FinalizeOrderFailure(PAUSED_ERROR) failed: %v", err)
+	}
+
+	// Refill/calibration MUST be rejected while interrupted PAUSED_ERROR job exists
+	if err := st.CalibratePaperTray(ctx, 100); err == nil {
+		t.Fatal("expected CalibratePaperTray to be rejected while PAUSED_ERROR job is unresolved")
+	}
+
+	var faultActive atomic.Bool
+	faultActive.Store(true)
+	var cupsPrints atomic.Int32
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch name {
+		case "lpstat":
+			// Empty active CUPS queue (-o / -W not-completed -o) and idle queue (-p)
+			for _, a := range args {
+				if a == "-p" {
+					return []byte("printer XeroxGoHP1020wEmu is idle. enabled"), nil
+				}
+			}
+			return []byte(""), nil
+		case "ipptool":
+			return []byte("job-state (enum) = canceled\njob-impressions-completed (integer) = 0\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:               "ws://127.0.0.1:1/ws",
+		KioskID:                "kiosk-hp-minus3",
+		StateStore:             st,
+		CUPSQueue:              "XeroxGoHP1020wEmu",
+		DownloadDir:            tmpDir,
+		IdleQRContent:          "https://xeroxgo.vercel.app",
+		HealthPollInterval:     time.Hour,
+		ConfiguredTrayCapacity: 150,
+		SNMPTarget:             "127.0.0.1",
+		SNMPPort:               1161,
+		ScreenSink:             func(*image.RGBA) error { return nil },
+		CUPSRunner:             runner,
+		MockCUPSPrint: func(ctx context.Context, queue string, c contracts.PrintJobCommand, pdfPath string, onPage func(int)) error {
+			cupsPrints.Add(1)
+			return nil
+		},
+		SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
+			return &mockHPMinus3SNMPSession{}, nil
+		},
+		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			res := printer.ParseIPPPrinterStateWithSource(
+				[]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = toner-low-warning,wifi-not-configured-report,media-empty-report\n"),
+				printer.CapabilitySourceCUPSQueue,
+				queue,
+				"ipp://localhost:631/printers/"+queue,
+			)
+			res.EndpointReachable = true
+			res.QueueAccessible = true
+			res.ObservedAt = time.Now().UTC()
+			return res, nil
+		},
+		MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
+			raw := "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (1setOf keyword) = wifi-not-configured-report,toner-low-warning\n"
+			if faultActive.Load() {
+				raw = "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n"
+			}
+			res := printer.ParseIPPPrinterStateWithSource(
+				[]byte(raw),
+				printer.CapabilitySourceNativeIPP,
+				queue,
+				"ipp://localhost:18631/ipp/print",
+			)
+			res.EndpointReachable = true
+			res.QueueAccessible = true
+			res.ObservedAt = time.Now().UTC()
+			return res, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	// Fault active initially
+	h0 := client.CheckPrinterHealth(ctx)
+	if h0.Online || h0.EvaluatedHealth != contracts.EvaluatedHealthFault {
+		t.Fatalf("expected FAULT while native IPP reports media-empty-report, got %s", h0.EvaluatedHealth)
+	}
+
+	// Clear physical fault (native IPP now wifi-not-configured-report,toner-low-warning; SNMP=-3; CUPS retains media-empty-report)
+	faultActive.Store(false)
+
+	// Cycles 1 and 2 must remain blocked by 3-cycle recovery barrier
+	for cycle := 1; cycle < client.requiredRecoveryCount; cycle++ {
+		h := client.CheckPrinterHealth(ctx)
+		if h.Online || h.EvaluatedHealth != contracts.EvaluatedHealthFault || len(h.BlockingReasons) == 0 || h.BlockingReasons[0].Code != "recovery_barrier_active" {
+			t.Fatalf("cycle %d: expected recovery_barrier_active FAULT, got online=%v health=%s blocking=%+v",
+				cycle, h.Online, h.EvaluatedHealth, h.BlockingReasons)
+		}
+		if ready, _, _ := client.effectiveCustomerServiceReadiness(ctx); ready {
+			t.Fatalf("cycle %d: customer service must remain unavailable during recovery barrier", cycle)
+		}
+	}
+
+	// Cycle 3 clears the recovery barrier -> HEALTHY, while ExecutionSafe remains false until the paused job is reconciled
+	h3 := client.CheckPrinterHealth(ctx)
+	if !h3.Online || h3.EvaluatedHealth != contracts.EvaluatedHealthHealthy || h3.ExecutionSafe {
+		t.Fatalf("cycle 3: expected HEALTHY with ExecutionSafe=false while paused job remains unresolved, got online=%v health=%s execSafe=%v blocking=%+v",
+			h3.Online, h3.EvaluatedHealth, h3.ExecutionSafe, h3.BlockingReasons)
+	}
+
+	// Reconcile interrupted PAUSED_ERROR job -> transitions automatically to FAILED_REFUNDABLE without physical reprint
+	client.reconcileInterruptedCUPSJob(ctx)
+	jobAfter, err := st.GetJob(ctx, cmd.JobID)
+	if err != nil || jobAfter == nil || jobAfter.Status != contracts.JobStatusFailedRefundable {
+		t.Fatalf("expected PAUSED_ERROR job to transition to FAILED_REFUNDABLE, got %+v (err=%v)", jobAfter, err)
+	}
+	if cupsPrints.Load() != 0 {
+		t.Fatalf("expected 0 physical print submissions during recovery, got %d", cupsPrints.Load())
+	}
+
+	// Customer service must remain unavailable while outcome sync is pending and inventory is uncalibrated
+	if ready, _, _ := client.effectiveCustomerServiceReadiness(ctx); ready {
+		t.Fatal("customer service must remain unavailable while failure outcome sync is pending")
+	}
+	if err := st.MarkOutcomeSynced(ctx, cmd.JobID, jobAfter.OutcomeVersion); err != nil {
+		t.Fatalf("MarkOutcomeSynced failed: %v", err)
+	}
+	if ready, _, _ := client.effectiveCustomerServiceReadiness(ctx); ready {
+		t.Fatal("customer service must remain unavailable while inventory is uncalibrated")
+	}
+
+	// Refill/calibration now succeeds after job reconciliation
+	if err := st.CalibratePaperTray(ctx, 100); err != nil {
+		t.Fatalf("expected CalibratePaperTray to succeed after job reconciliation, got %v", err)
+	}
+	h4 := client.CheckPrinterHealth(ctx)
+	if !h4.Online || h4.EvaluatedHealth != contracts.EvaluatedHealthHealthy || !h4.ExecutionSafe || !h4.InventoryCalibrated {
+		t.Fatalf("expected healthy/ExecutionSafe/calibrated after calibration, got online=%v health=%s execSafe=%v cal=%v",
+			h4.Online, h4.EvaluatedHealth, h4.ExecutionSafe, h4.InventoryCalibrated)
+	}
+	if ready, reason, _ := client.effectiveCustomerServiceReadiness(ctx); !ready {
+		t.Fatalf("expected customer service ready after outcome sync + calibration, got %q", reason)
 	}
 }
