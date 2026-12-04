@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"strings"
 	"sync"
 
 	"golang.org/x/image/draw"
@@ -30,12 +31,16 @@ var lucideGlobePNGBytes []byte
 //go:embed assets/lucide_lock.png
 var lucideLockPNGBytes []byte
 
+//go:embed assets/warning_triangle.png
+var warningTrianglePNGBytes []byte
+
 var (
 	assetsOnce sync.Once
 
-	rawLogoImg  image.Image
-	rawGlobeImg image.Image
-	rawLockImg  image.Image
+	rawLogoImg            image.Image
+	rawGlobeImg           image.Image
+	rawLockImg            image.Image
+	rawWarningTriangleImg image.Image
 
 	parsedFontReg  *opentype.Font
 	parsedFontBold *opentype.Font
@@ -51,6 +56,7 @@ var (
 	faceReg24 font.Face
 	faceReg28 font.Face
 	faceReg32 font.Face
+	faceReg34 font.Face
 
 	faceBold18 font.Face
 	faceBold20 font.Face
@@ -62,6 +68,7 @@ var (
 	faceBold44 font.Face
 	faceBold48 font.Face
 	faceBold56 font.Face
+	faceBold76 font.Face
 )
 
 func initUIAssets() {
@@ -97,6 +104,7 @@ func initUIAssets() {
 		faceReg24 = makeFace(fReg, 24)
 		faceReg28 = makeFace(fReg, 28)
 		faceReg32 = makeFace(fReg, 32)
+		faceReg34 = makeFace(fReg, 34)
 
 		faceBold18 = makeFace(fBold, 18)
 		faceBold20 = makeFace(fBold, 20)
@@ -108,6 +116,7 @@ func initUIAssets() {
 		faceBold44 = makeFace(fBold, 44)
 		faceBold48 = makeFace(fBold, 48)
 		faceBold56 = makeFace(fBold, 56)
+		faceBold76 = makeFace(fBold, 76)
 
 		// 2. Decode Assets
 		if len(logoPNGBytes) > 0 {
@@ -123,6 +132,11 @@ func initUIAssets() {
 		if len(lucideLockPNGBytes) > 0 {
 			if img, err := png.Decode(bytes.NewReader(lucideLockPNGBytes)); err == nil {
 				rawLockImg = img
+			}
+		}
+		if len(warningTrianglePNGBytes) > 0 {
+			if img, err := png.Decode(bytes.NewReader(warningTrianglePNGBytes)); err == nil {
+				rawWarningTriangleImg = img
 			}
 		}
 
@@ -749,3 +763,90 @@ func drawLucideLock(dst *image.RGBA, targetRect image.Rectangle) {
 	}
 }
 
+// drawWarningTriangle renders the embedded warning triangle PNG scaled to targetRect.
+func drawWarningTriangle(dst *image.RGBA, targetRect image.Rectangle) {
+	if rawWarningTriangleImg != nil {
+		draw.BiLinear.Scale(dst, targetRect, rawWarningTriangleImg, rawWarningTriangleImg.Bounds(), draw.Over, nil)
+	}
+}
+
+// fillCircleAA draws an antialiased filled circle using signed-distance coverage.
+func fillCircleAA(dst *image.RGBA, cx, cy, radius float64, col color.RGBA) {
+	minX := int(math.Floor(cx - radius - 2))
+	maxX := int(math.Ceil(cx + radius + 2))
+	minY := int(math.Floor(cy - radius - 2))
+	maxY := int(math.Ceil(cy + radius + 2))
+	b := dst.Bounds()
+	if minX < b.Min.X {
+		minX = b.Min.X
+	}
+	if maxX > b.Max.X {
+		maxX = b.Max.X
+	}
+	if minY < b.Min.Y {
+		minY = b.Min.Y
+	}
+	if maxY > b.Max.Y {
+		maxY = b.Max.Y
+	}
+
+	for y := minY; y < maxY; y++ {
+		dy := float64(y) + 0.5 - cy
+		for x := minX; x < maxX; x++ {
+			dx := float64(x) + 0.5 - cx
+			dist := math.Hypot(dx, dy) - radius
+			if dist >= 0.5 {
+				continue
+			}
+			cov := 1.0
+			if dist > -0.5 {
+				cov = 0.5 - dist
+			}
+			if cov <= 0 {
+				continue
+			}
+			bg := dst.RGBAAt(x, y)
+			a := cov * (float64(col.A) / 255.0)
+			inv := 1.0 - a
+			dst.SetRGBA(x, y, color.RGBA{
+				R: uint8(math.Round(float64(col.R)*a + float64(bg.R)*inv)),
+				G: uint8(math.Round(float64(col.G)*a + float64(bg.G)*inv)),
+				B: uint8(math.Round(float64(col.B)*a + float64(bg.B)*inv)),
+				A: 255,
+			})
+		}
+	}
+}
+
+// drawTextBaselineCentered draws text horizontally centered around cx at the exact baselineY.
+func drawTextBaselineCentered(dst *image.RGBA, face font.Face, text string, cx, baselineY int, col color.RGBA) {
+	w := measureTextWidth(face, text)
+	d := &font.Drawer{
+		Dst:  dst,
+		Src:  image.NewUniform(col),
+		Face: face,
+		Dot:  fixed.P(cx-w/2, baselineY),
+	}
+	d.DrawString(text)
+}
+
+// wrapCenteredLines splits text into lines that fit within maxWidth for centered rendering.
+func wrapCenteredLines(face font.Face, text string, maxWidth int) []string {
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return nil
+	}
+	var lines []string
+	cur := words[0]
+	for _, w := range words[1:] {
+		candidate := cur + " " + w
+		if measureTextWidth(face, candidate) <= maxWidth {
+			cur = candidate
+		} else {
+			lines = append(lines, cur)
+			cur = w
+		}
+	}
+	lines = append(lines, cur)
+	return lines
+}

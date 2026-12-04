@@ -202,8 +202,8 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 	if !errorSeen {
 		t.Fatal("expected screen to transition to ModeError on paper jam")
 	}
-	if !strings.Contains(lastError.Message, "paper feed issue") {
-		t.Errorf("expected error message to contain 'paper feed issue', got %q", lastError.Message)
+	if lastError.ErrorTitle != "Paper Jam" {
+		t.Errorf("expected error title %q, got %q (detail=%q)", "Paper Jam", lastError.ErrorTitle, lastError.Detail)
 	}
 
 	// Verify job is recorded as PAUSED_ERROR in state store
@@ -1362,8 +1362,8 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 		t.Fatal("expected ModeError screen in render history")
 	}
 
-	if !strings.Contains(finalError.Detail, "ord_coord_456") {
-		t.Fatalf("expected error screen to retain Order Ref 'ord_coord_456', got detail: %q", finalError.Detail)
+	if finalError.ErrorTitle != "Paper Jam" || strings.Contains(finalError.Detail, "ord_coord_456") {
+		t.Fatalf("expected sanitized Paper Jam error screen without order ref, got title=%q detail=%q", finalError.ErrorTitle, finalError.Detail)
 	}
 }
 

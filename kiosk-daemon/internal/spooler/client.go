@@ -135,7 +135,7 @@ type Client struct {
 	runActive bool
 	sendMu    sync.Mutex
 
-	jobQueue   chan contracts.PrintJobCommand
+	jobQueue      chan contracts.PrintJobCommand
 	activeMu      sync.Mutex
 	activeJobs    map[string]bool
 	monitoredJobs map[string]bool
@@ -197,20 +197,20 @@ type Client struct {
 	ippStateMu sync.RWMutex
 	ippState   printer.IPPPrinterStateResult
 
-	snmpMonitor     *printer.SNMPHealthMonitor
-	nativeIPPMu     sync.Mutex
-	resolvedIPPURI  string
-	acqMu           sync.Mutex
-	acqSeq          uint64
-	calibrationSeq  uint64
-	lastRecoverySeq uint64
-	snapshotMu      sync.RWMutex
-	latestSnap      telemetrySnapshot
-	reconcileMu       sync.Mutex
-	reconciling       atomic.Bool
-	repairMu          sync.Mutex
-	lastRepairAttempt time.Time
-	persistenceMu     sync.Mutex
+	snmpMonitor           *printer.SNMPHealthMonitor
+	nativeIPPMu           sync.Mutex
+	resolvedIPPURI        string
+	acqMu                 sync.Mutex
+	acqSeq                uint64
+	calibrationSeq        uint64
+	lastRecoverySeq       uint64
+	snapshotMu            sync.RWMutex
+	latestSnap            telemetrySnapshot
+	reconcileMu           sync.Mutex
+	reconciling           atomic.Bool
+	repairMu              sync.Mutex
+	lastRepairAttempt     time.Time
+	persistenceMu         sync.Mutex
 	pendingFinalizations  map[string]pendingFinalizeOp
 	persistenceReadErr    string
 	startupRecoveryFailed bool
@@ -3425,12 +3425,14 @@ func (c *Client) handleJobError(ctx context.Context, cmd contracts.PrintJobComma
 		return
 	}
 
-	customerMsg, customerDetail := formatCustomerError(cmd, pagesPrinted, reason)
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
-		Message: customerMsg,
-		Detail:  customerDetail,
-	})
+	snap := c.CurrentHealthSnapshot(persistCtx)
+	jobSubmitted := (err == nil && stored != nil && (stored.SubmittedToPrinter ||
+		strings.TrimSpace(stored.CUPSJobID) != "" ||
+		stored.SheetsPrinted > 0 ||
+		stored.Status == contracts.JobStatusPrinting)) || pagesPrinted > 0 || sheetsPrinted > 0
+	isDownloadFailure := strings.HasPrefix(strings.ToLower(strings.TrimSpace(reason)), "download failed:")
+	pres := resolveJobErrorPresentation(snap, c.isHardwareFaultActive(), jobSubmitted, isDownloadFailure)
+	_ = c.renderScreen(pres.screenState())
 
 	if err != nil || stored == nil {
 		// Fail closed: never transmit uncommitted outcomes or clear barriers when durable state cannot be read.
@@ -4290,21 +4292,21 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		c.cfg.MockCUPSState == nil && c.cfg.MockSNMPHealth == nil && c.cfg.MockIPPState == nil:
 		// Missing production printer configuration must NEVER synthesize healthy/ready state
 		h = contracts.PrinterHealth{
-			Online:                false,
-			State:                 "UNKNOWN",
-			EvaluatedHealth:       contracts.EvaluatedHealthUnverified,
-			PaperTrayStatus:       "UNKNOWN",
+			Online:                 false,
+			State:                  "UNKNOWN",
+			EvaluatedHealth:        contracts.EvaluatedHealthUnverified,
+			PaperTrayStatus:        "UNKNOWN",
 			EstimatedSheets:        sheets,
 			ConfiguredTrayCapacity: c.configuredTrayCapacity(),
 			InventoryCalibrated:    calibrated,
-			ExecutionSafe:         execSafe,
-			ExecutionSafetyReason: execReason,
-			TonerLevelPercent:     -1,
-			DrumLifePercent:       -1,
-			InputTrayLevel:        -1,
-			InputTrayCapacity:     -1,
-			ErrorMessage:          "printer telemetry configuration missing: no CUPS queue or SNMP target configured",
-			UpdatedAt:             now,
+			ExecutionSafe:          execSafe,
+			ExecutionSafetyReason:  execReason,
+			TonerLevelPercent:      -1,
+			DrumLifePercent:        -1,
+			InputTrayLevel:         -1,
+			InputTrayCapacity:      -1,
+			ErrorMessage:           "printer telemetry configuration missing: no CUPS queue or SNMP target configured",
+			UpdatedAt:              now,
 		}
 
 	default:
@@ -4954,28 +4956,20 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 		return
 	}
 
-	msg := "Temporarily unavailable"
-	if c.isHardwareFaultActive() || snap.EvaluatedHealth == contracts.EvaluatedHealthFault {
-		c.faultMu.Lock()
-		cust := c.faultCustomerMsg
-		c.faultMu.Unlock()
-		msg = firstNonEmptyString(cust, "A printer hardware fault requires attention.")
-	} else if !snap.ExecutionSafe {
-		msg = "Manual check required before printing"
-	}
-	detail := firstNonEmptyString(snap.ExecutionSafetyReason, snap.ErrorMessage, reason, "Please try again shortly.")
-	if currentMode == ui_ipc.ModeError && lastErrMsg == msg && lastErrDetail == detail {
+	c.connMu.Lock()
+	cloudDisconnected := c.runActive && c.conn == nil
+	c.connMu.Unlock()
+
+	pres := resolveServiceErrorPresentation(snap, cloudDisconnected, c.isHardwareFaultActive(), c.isPersistenceBlocked(), time.Now().UTC())
+	errState := pres.screenState()
+	if currentMode == ui_ipc.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail {
 		return
 	}
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
-		Message: msg,
-		Detail:  detail,
-	})
+	_ = c.renderScreen(errState)
 }
 
 func (c *Client) syncIdleOrBlockedScreen(ctx context.Context) bool {
-	ready, reason, snap := c.isServiceReadyForIdle(ctx)
+	ready, _, snap := c.isServiceReadyForIdle(ctx)
 	if ready {
 		_ = c.renderScreen(ui_ipc.ScreenState{
 			Mode:      ui_ipc.ModeIdle,
@@ -4984,20 +4978,12 @@ func (c *Client) syncIdleOrBlockedScreen(ctx context.Context) bool {
 		})
 		return true
 	}
-	msg := "Printer verification required"
-	if c.isHardwareFaultActive() || snap.EvaluatedHealth == contracts.EvaluatedHealthFault {
-		c.faultMu.Lock()
-		cust := c.faultCustomerMsg
-		c.faultMu.Unlock()
-		msg = firstNonEmptyString(cust, "A printer hardware fault requires attention.")
-	} else if !snap.ExecutionSafe {
-		msg = "Manual check required before printing"
-	}
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
-		Message: msg,
-		Detail:  firstNonEmptyString(snap.ExecutionSafetyReason, snap.ErrorMessage, reason),
-	})
+	c.connMu.Lock()
+	cloudDisconnected := c.runActive && c.conn == nil
+	c.connMu.Unlock()
+
+	pres := resolveServiceErrorPresentation(snap, cloudDisconnected, c.isHardwareFaultActive(), c.isPersistenceBlocked(), time.Now().UTC())
+	_ = c.renderScreen(pres.screenState())
 	return false
 }
 

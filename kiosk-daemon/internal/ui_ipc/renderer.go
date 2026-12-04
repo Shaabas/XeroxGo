@@ -20,8 +20,8 @@ import (
 	"unsafe"
 
 	"github.com/skip2/go-qrcode"
-	"golang.org/x/image/font"
 	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/font"
 	_ "golang.org/x/image/webp"
 	"xeroxgo/pkg/contracts"
 )
@@ -76,33 +76,39 @@ type ScreenState struct {
 	OrderSummary       *OrderSummary // Authoritative order details when lookup succeeds
 	SessionID          string        // Active transaction session ID (Phase PIN-3)
 	TimeoutSeconds     int           // Countdown seconds before returning to idle screen
+
+	// Dedicated error screen presentation (UI-01)
+	ErrorTitle       string
+	ErrorDescription string
+	ErrorInstruction string
 }
 
 type Sink func(*image.RGBA) error
 
 var (
 	// Frontend portal.css aligned palette
-	colorBgSlate        = color.RGBA{R: 248, G: 250, B: 252, A: 255} // #F8FAFC
-	colorCardBg         = color.RGBA{R: 255, G: 255, B: 255, A: 255} // #FFFFFF
-	colorBorder         = color.RGBA{R: 226, G: 232, B: 240, A: 255} // #E2E8F0
-	colorBorderDark     = color.RGBA{R: 203, G: 213, B: 225, A: 255} // #CBD5E1
-	colorPrimaryBlue    = color.RGBA{R: 37, G: 99, B: 235, A: 255}   // #2563EB
-	colorAccentBlue     = colorPrimaryBlue                           // Alias for tests
-	colorSuccessGreen   = color.RGBA{R: 16, G: 185, B: 129, A: 255}  // #10B981
-	colorWarningAmber   = color.RGBA{R: 245, G: 158, B: 11, A: 255}  // #F59E0B
-	colorErrorRed       = color.RGBA{R: 239, G: 68, B: 68, A: 255}   // #EF4444
-	colorTextPrimary    = color.RGBA{R: 30, G: 41, B: 59, A: 255}    // #1E293B
-	colorTextMutedDark  = color.RGBA{R: 51, G: 65, B: 85, A: 255}    // #334155 (Slate-700, dark gray)
-	colorTextSecondary  = color.RGBA{R: 100, G: 116, B: 139, A: 255} // #64748B
-	colorTextWhite      = color.RGBA{R: 255, G: 255, B: 255, A: 255} // #FFFFFF
-	colorBarBg          = color.RGBA{R: 226, G: 232, B: 240, A: 255} // #E2E8F0
-	colorPillBlueBg     = color.RGBA{R: 239, G: 246, B: 255, A: 255} // #EFF6FF
-	colorPillBlueBorder = color.RGBA{R: 191, G: 219, B: 254, A: 255} // #BFDBFE
-	colorPillGreenBg    = color.RGBA{R: 236, G: 253, B: 245, A: 255} // #ECFDF5
-	colorPillGreenBorder= color.RGBA{R: 167, G: 243, B: 208, A: 255} // #A7F3D0
-	colorPillRedBg      = color.RGBA{R: 254, G: 242, B: 242, A: 255} // #FEF2F2
-	colorPillRedBorder  = color.RGBA{R: 254, G: 202, B: 202, A: 255} // #FECACA
-	colorBlack          = color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	colorBgSlate         = color.RGBA{R: 248, G: 250, B: 252, A: 255} // #F8FAFC
+	colorCardBg          = color.RGBA{R: 255, G: 255, B: 255, A: 255} // #FFFFFF
+	colorBorder          = color.RGBA{R: 226, G: 232, B: 240, A: 255} // #E2E8F0
+	colorBorderDark      = color.RGBA{R: 203, G: 213, B: 225, A: 255} // #CBD5E1
+	colorPrimaryBlue     = color.RGBA{R: 37, G: 99, B: 235, A: 255}   // #2563EB
+	colorAccentBlue      = colorPrimaryBlue                           // Alias for tests
+	colorSuccessGreen    = color.RGBA{R: 16, G: 185, B: 129, A: 255}  // #10B981
+	colorWarningAmber    = color.RGBA{R: 245, G: 158, B: 11, A: 255}  // #F59E0B
+	colorErrorRed        = color.RGBA{R: 239, G: 68, B: 68, A: 255}   // #EF4444
+	colorTextPrimary     = color.RGBA{R: 30, G: 41, B: 59, A: 255}    // #1E293B
+	colorTextMutedDark   = color.RGBA{R: 51, G: 65, B: 85, A: 255}    // #334155 (Slate-700, dark gray)
+	colorTextSecondary   = color.RGBA{R: 100, G: 116, B: 139, A: 255} // #64748B
+	colorTextWhite       = color.RGBA{R: 255, G: 255, B: 255, A: 255} // #FFFFFF
+	colorBarBg           = color.RGBA{R: 226, G: 232, B: 240, A: 255} // #E2E8F0
+	colorPillBlueBg      = color.RGBA{R: 239, G: 246, B: 255, A: 255} // #EFF6FF
+	colorPillBlueBorder  = color.RGBA{R: 191, G: 219, B: 254, A: 255} // #BFDBFE
+	colorPillGreenBg     = color.RGBA{R: 236, G: 253, B: 245, A: 255} // #ECFDF5
+	colorPillGreenBorder = color.RGBA{R: 167, G: 243, B: 208, A: 255} // #A7F3D0
+	colorPillRedBg       = color.RGBA{R: 254, G: 242, B: 242, A: 255} // #FEF2F2
+	colorPillRedBorder   = color.RGBA{R: 254, G: 202, B: 202, A: 255} // #FECACA
+	colorCircleRedBg     = color.RGBA{R: 254, G: 226, B: 226, A: 255} // #FEE2E2
+	colorBlack           = color.RGBA{R: 0, G: 0, B: 0, A: 255}
 )
 
 var (
@@ -1200,66 +1206,62 @@ func renderCompleted(dst *image.RGBA, state ScreenState) {
 }
 
 func renderError(dst *image.RGBA, state ScreenState) {
-	card := image.Rect(40, 110, 1880, 1040)
-	fillRoundedRect(dst, card, 24, colorCardBg)
-	strokeRoundedRect(dst, card, 24, 2, colorBorder)
+	// Circular warning badge (#FEE2E2, diameter 264 px) centered at (960, 390)
+	fillCircleAA(dst, 960, 390, 132, colorCircleRedBg)
 
-	// Clean Customer Title
-	drawText(dst, faceBold56, "Printing Interrupted", 100, 180, colorErrorRed)
-
-	msg := state.Message
-	if strings.TrimSpace(msg) == "" {
-		msg = "A hardware issue interrupted printing your document."
+	// Embedded warning triangle PNG centered inside circle with slight optical upward offset
+	triW := 152
+	triH := 130
+	if rawWarningTriangleImg != nil && !rawWarningTriangleImg.Bounds().Empty() {
+		wb := rawWarningTriangleImg.Bounds()
+		triH = (triW * wb.Dy()) / wb.Dx()
 	}
-	// Subtitle
-	drawText(dst, faceReg32, msg, 100, 255, colorTextPrimary)
+	triX := 960 - triW/2
+	triY := 390 - triH/2 - 4
+	drawWarningTriangle(dst, image.Rect(triX, triY, triX+triW, triY+triH))
 
-	if strings.TrimSpace(state.Detail) != "" {
-		detailPill := image.Rect(100, 315, 1200, 375)
-		drawPill(dst, detailPill, colorPillRedBg, colorPillRedBorder)
-		drawText(dst, faceBold22, state.Detail, 130, 335, colorErrorRed)
+	title := strings.TrimSpace(state.ErrorTitle)
+	if title == "" {
+		title = strings.TrimSpace(state.Message)
 	}
-
-	// Customer Reassurance & Resolution Box
-	boxRect := image.Rect(100, 410, 1780, 890)
-	fillRoundedRect(dst, boxRect, 20, color.RGBA{R: 248, G: 250, B: 252, A: 255})
-	strokeRoundedRect(dst, boxRect, 20, 2, colorBorder)
-
-	drawText(dst, faceBold28, "What happens now:", 150, 460, colorTextPrimary)
-
-	customerNotices := []struct {
-		title string
-		body  string
-	}{
-		{
-			"Automatic Refund",
-			"Any unprinted pages will be refunded automatically to your original payment method.",
-		},
-		{
-			"Exact Accounting",
-			"Only sheets that were physically delivered to the output tray are billed.",
-		},
-		{
-			"Attendant Dispatched",
-			"The kiosk has notified service personnel of this hardware interruption.",
-		},
-		{
-			"Need Immediate Assistance?",
-			"Please contact the kiosk attendant or customer support with the Order ID shown above.",
-		},
+	if title == "" {
+		title = "Temporarily Unavailable"
 	}
 
-	yR := 535
-	for _, notice := range customerNotices {
-		drawText(dst, faceBold24, "• "+notice.title+": ", 150, yR, colorPrimaryBlue)
-		tW := measureTextWidth(faceBold24, "• "+notice.title+": ")
-		drawText(dst, faceReg24, notice.body, 150+tW, yR, colorTextPrimary)
-		yR += 68
+	desc := strings.TrimSpace(state.ErrorDescription)
+	if desc == "" {
+		desc = strings.TrimSpace(state.Detail)
+	}
+	if desc == "" {
+		desc = "Printing is temporarily unavailable."
 	}
 
-	footerText := "This screen will return to the home screen shortly."
-	fW := measureTextWidth(faceReg22, footerText)
-	drawText(dst, faceReg22, footerText, (ScreenWidth-fW)/2, 930, colorTextSecondary)
+	instr := strings.TrimSpace(state.ErrorInstruction)
+	if instr == "" {
+		instr = "Please try again later."
+	}
+
+	// Title: Inter-Bold 76 px, #EF4444, baseline y = 630
+	drawTextBaselineCentered(dst, faceBold76, title, 960, 630, colorErrorRed)
+
+	// Description: Inter-Regular 34 px, #334155, baseline y = 700 (wrapped if long)
+	const maxTextWidth = 1600
+	descLines := wrapCenteredLines(faceReg34, desc, maxTextWidth)
+	descY := 700
+	for i, line := range descLines {
+		drawTextBaselineCentered(dst, faceReg34, line, 960, descY+i*46, colorTextMutedDark)
+	}
+
+	// Customer instruction: Inter-Regular 28 px, #64748B, baseline y = 768 (shifted if description wrapped)
+	extraDescLines := 0
+	if len(descLines) > 1 {
+		extraDescLines = len(descLines) - 1
+	}
+	instrLines := wrapCenteredLines(faceReg28, instr, maxTextWidth)
+	instrY := 768 + extraDescLines*46
+	for i, line := range instrLines {
+		drawTextBaselineCentered(dst, faceReg28, line, 960, instrY+i*38, colorTextSecondary)
+	}
 }
 
 func renderPINEntry(dst *image.RGBA, state ScreenState) {
@@ -1384,7 +1386,7 @@ func renderReviewOrderAndPayment(dst *image.RGBA, state ScreenState) {
 
 	// Matching Mint-Green Demo Checkout Pill below QR box
 	upiPill := image.Rect(1460, topY+365, 1800, topY+415)
-	pillBg := color.RGBA{R: 209, G: 250, B: 229, A: 255}    // Mint green accent #D1FAE5
+	pillBg := color.RGBA{R: 209, G: 250, B: 229, A: 255}     // Mint green accent #D1FAE5
 	pillBorder := color.RGBA{R: 167, G: 243, B: 208, A: 255} // Emerald border #A7F3D0
 	drawPill(dst, upiPill, pillBg, pillBorder)
 	upiText := "Demo Checkout"
