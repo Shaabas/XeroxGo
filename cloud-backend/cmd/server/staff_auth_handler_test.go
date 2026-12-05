@@ -498,3 +498,79 @@ func TestStaffAuthHTTP_TrustedIngressForwardingHeaders(t *testing.T) {
 		t.Fatalf("expected different trusted X-Forwarded-For IP2 to succeed (200), got %d", okIP2.Code)
 	}
 }
+
+func TestStaffAuthHTTP_RateLimiterCapacityExhaustionUnexpiredAndNoClearOnSuccess(t *testing.T) {
+	// 1. Capacity exhaustion with unexpired entries (even 1 attempt per key, not yet blocked):
+	//    unexpired entries must be retained and new keys must be rejected.
+	lim := newLoginRateLimiter()
+	for i := 0; i < maxRateLimitKeys; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", i/256, i%256)
+		if !lim.admit(ip, "") {
+			t.Fatalf("expected ip %s to be admitted", ip)
+		}
+	}
+	if lim.admit("203.0.113.251", "") {
+		t.Fatalf("expected new key to be rejected when capacity (%d) is full of unexpired entries", maxRateLimitKeys)
+	}
+	// Existing tracked key still within its per-IP limit should still be admitted
+	if !lim.admit("198.51.0.0", "") {
+		t.Fatalf("expected existing unexpired key 198.51.0.0 below limit to still be admitted")
+	}
+
+	// 2. Successful authentication concurrent with other attempts must NOT clear reservations
+	_, mux := setupStaffAuthTestServer(t, true, "")
+	const total = 8
+	var wg sync.WaitGroup
+	results := make(chan int, total)
+	start := make(chan struct{})
+
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			pwd := "wrongpassword123"
+			if idx == 0 {
+				pwd = "AdminStrongPass123!"
+			}
+			rec := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+				"username": "admin",
+				"password": pwd,
+			}, nil, nil)
+			results <- rec.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var admitted, limited int
+	for code := range results {
+		switch code {
+		case http.StatusOK, http.StatusUnauthorized:
+			admitted++
+		case http.StatusTooManyRequests:
+			limited++
+		default:
+			t.Fatalf("unexpected status code: %d", code)
+		}
+	}
+	if admitted != maxIPAttempts {
+		t.Fatalf("expected exactly %d admitted attempts in rolling window, got %d", maxIPAttempts, admitted)
+	}
+	if limited != total-maxIPAttempts {
+		t.Fatalf("expected %d rate-limited responses, got %d", total-maxIPAttempts, limited)
+	}
+
+	// Follow-up login from the same IP in the same rolling window must still be rate-limited
+	followUp := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+		"username": "admin",
+		"password": "AdminStrongPass123!",
+	}, nil, nil)
+	if followUp.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected follow-up login after %d attempts to be rate-limited (429), got %d", maxIPAttempts, followUp.Code)
+	}
+	if !strings.Contains(followUp.Body.String(), "too many login attempts") {
+		t.Fatalf("expected updated rate-limit wording, got %q", followUp.Body.String())
+	}
+}

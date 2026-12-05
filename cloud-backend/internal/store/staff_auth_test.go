@@ -413,3 +413,9 @@ func TestStaffAuth_CutoverConflictAbortsTransactionally(t *testing.T) {
 		t.Fatalf("expected admin_users to remain intact after rollback, cnt=%d err=%v", cnt, err)
 	}
 }
+
+func TestStaffAuth_RejectsLegacySHA256Hash(t *testing.T) {
+	if verifyPassword("anypassword", "$sha256$10000$somesalt$deadbeef") {
+		t.Fatalf("expected legacy $sha256$ hash to be rejected")
+	}
+}

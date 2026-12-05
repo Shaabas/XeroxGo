@@ -54,7 +54,7 @@ func pruneExpiredEntries(m map[string][]time.Time, cutoff time.Time) {
 	}
 }
 
-func ensureMapCapacity(m map[string][]time.Time, key string, limit int, cutoff time.Time) bool {
+func ensureMapCapacity(m map[string][]time.Time, key string, cutoff time.Time) bool {
 	if _, exists := m[key]; exists {
 		return true
 	}
@@ -62,18 +62,6 @@ func ensureMapCapacity(m map[string][]time.Time, key string, limit int, cutoff t
 		return true
 	}
 	pruneExpiredEntries(m, cutoff)
-	if len(m) < maxRateLimitKeys {
-		return true
-	}
-	// Evict only unblocked entries (below threshold); never evict actively blocked keys.
-	for k, times := range m {
-		if len(times) < limit {
-			delete(m, k)
-			if len(m) < maxRateLimitKeys {
-				return true
-			}
-		}
-	}
 	return len(m) < maxRateLimitKeys
 }
 
@@ -120,10 +108,10 @@ func (l *loginRateLimiter) admit(ip, username string) bool {
 		}
 	}
 
-	if !ensureMapCapacity(l.ipAttempts, ip, maxIPAttempts, cutoff) {
+	if !ensureMapCapacity(l.ipAttempts, ip, cutoff) {
 		return false
 	}
-	if normUser != "" && !ensureMapCapacity(l.userAttempts, normUser, maxUserAttempts, cutoff) {
+	if normUser != "" && !ensureMapCapacity(l.userAttempts, normUser, cutoff) {
 		return false
 	}
 
@@ -132,16 +120,6 @@ func (l *loginRateLimiter) admit(ip, username string) bool {
 		l.userAttempts[normUser] = append(recentUser, now)
 	}
 	return true
-}
-
-func (l *loginRateLimiter) clear(ip, username string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.ipAttempts, ip)
-	normUser := strings.ToLower(strings.TrimSpace(username))
-	if normUser != "" {
-		delete(l.userAttempts, normUser)
-	}
 }
 
 func (app *appServer) limiter() *loginRateLimiter {
@@ -350,7 +328,7 @@ func (app *appServer) handleStaffLogin(w http.ResponseWriter, r *http.Request) {
 	ip := app.getClientIP(r)
 	lim := app.limiter()
 	if !lim.admit(ip, username) {
-		writeJSONError(w, http.StatusTooManyRequests, "too many failed login attempts, please try again in 15 minutes")
+		writeJSONError(w, http.StatusTooManyRequests, "too many login attempts, please try again in 15 minutes")
 		return
 	}
 
@@ -365,7 +343,6 @@ func (app *appServer) handleStaffLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lim.clear(ip, username)
 	app.setStaffSessionCookie(w, r, token, expiresAt)
 
 	w.Header().Set("Content-Type", "application/json")

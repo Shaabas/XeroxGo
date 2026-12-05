@@ -79,39 +79,11 @@ func hashPassword(password string) (string, error) {
 	return string(bytes), nil
 }
 
-func computeIteratedHash(password, salt string, iterations int) string {
-	h := sha256.New()
-	h.Write([]byte(salt + ":" + password))
-	digest := h.Sum(nil)
-	for i := 1; i < iterations; i++ {
-		h.Reset()
-		h.Write(digest)
-		digest = h.Sum(nil)
-	}
-	return hex.EncodeToString(digest)
-}
-
 func verifyPassword(password, storedHash string) bool {
-	// Standard bcrypt hash verification ($2a$, $2b$, $2y$)
-	if strings.HasPrefix(storedHash, "$2") {
-		return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)) == nil
+	if !strings.HasPrefix(storedHash, "$2") {
+		return false
 	}
-
-	// Legacy $sha256$ hash support for existing migrated admin records.
-	// Retain until existing production administrator hash format is independently verified.
-	parts := strings.Split(storedHash, "$")
-	if len(parts) == 5 && parts[1] == "sha256" {
-		var iterations int
-		if _, err := fmt.Sscanf(parts[2], "%d", &iterations); err != nil || iterations < 1 {
-			return false
-		}
-		salt := parts[3]
-		expectedHash := parts[4]
-		actualHash := computeIteratedHash(password, salt, iterations)
-		return subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedHash)) == 1
-	}
-
-	return false
+	return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)) == nil
 }
 
 func hashToken(token string) string {
