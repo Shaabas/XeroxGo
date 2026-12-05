@@ -462,6 +462,38 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_provider_order ON payment_attempts (provider, provider_order_id);",
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts (kiosk_id, status);",
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (demo_token);",
+			`DO $$
+DECLARE
+    v_tbl TEXT;
+    v_role TEXT := current_user;
+    v_is_super BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role AND rolsuper);
+    v_has_anon BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
+    v_has_authenticated BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
+    v_tables CONSTANT TEXT[] := ARRAY[
+        'orders', 'order_documents', 'print_configs', 'pricing', 'payment_webhooks',
+        'job_progress', 'ads', 'admin_users', 'admin_sessions', 'conversions',
+        'pin_reservations', 'pin_rate_limits', 'kiosk_sessions', 'payments',
+        'dispatch_intents', 'payment_attempts'
+    ];
+BEGIN
+    FOREACH v_tbl IN ARRAY v_tables LOOP
+        IF EXISTS (
+            SELECT 1 FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema() AND c.relname = v_tbl AND c.relkind IN ('r', 'p')
+              AND (v_is_super OR pg_get_userbyid(c.relowner) = v_role)
+        ) THEN
+            EXECUTE format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', current_schema(), v_tbl);
+            EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM PUBLIC', current_schema(), v_tbl);
+            IF v_has_anon THEN
+                EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM anon', current_schema(), v_tbl);
+            END IF;
+            IF v_has_authenticated THEN
+                EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM authenticated', current_schema(), v_tbl);
+            END IF;
+        END IF;
+    END LOOP;
+END $$;`,
 		}
 
 		// Preflight check: detect existing duplicate active sessions before migrating.
