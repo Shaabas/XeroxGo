@@ -6,74 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"xeroxgo/pkg/contracts"
 )
-
-var (
-	loginLimiterMu sync.Mutex
-	loginAttempts  = make(map[string][]time.Time)
-)
-
-func isRateLimited(ip string) bool {
-	loginLimiterMu.Lock()
-	defer loginLimiterMu.Unlock()
-
-	now := time.Now()
-	cutoff := now.Add(-15 * time.Minute)
-
-	// Clean up old attempts for requesting IP
-	var recent []time.Time
-	for _, t := range loginAttempts[ip] {
-		if t.After(cutoff) {
-			recent = append(recent, t)
-		}
-	}
-	if len(recent) > 0 {
-		loginAttempts[ip] = recent
-	} else {
-		delete(loginAttempts, ip)
-	}
-
-	// Defensive memory safeguard: prevent unbounded map growth
-	if len(loginAttempts) > 2000 {
-		for k, times := range loginAttempts {
-			var valid []time.Time
-			for _, t := range times {
-				if t.After(cutoff) {
-					valid = append(valid, t)
-				}
-			}
-			if len(valid) == 0 {
-				delete(loginAttempts, k)
-			} else {
-				loginAttempts[k] = valid
-			}
-		}
-	}
-
-	// Allow max 5 failed attempts per 15 minutes
-	return len(recent) >= 5
-}
-
-func recordFailedLogin(ip string) {
-	loginLimiterMu.Lock()
-	defer loginLimiterMu.Unlock()
-	loginAttempts[ip] = append(loginAttempts[ip], time.Now())
-}
-
-func clearLoginAttempts(ip string) {
-	loginLimiterMu.Lock()
-	defer loginLimiterMu.Unlock()
-	delete(loginAttempts, ip)
-}
 
 func writeJSONError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -81,37 +20,6 @@ func writeJSONError(w http.ResponseWriter, status int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"error": message,
 	})
-}
-
-func getClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
-	}
-	return r.RemoteAddr
-}
-
-func (app *appServer) authenticateAdminRequest(r *http.Request) (string, bool) {
-	// 1. Try Bearer token
-	authHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		token := strings.TrimPrefix(authHeader, "Bearer ")
-		if user, ok := app.db.ValidateAdminSession(r.Context(), token); ok {
-			return user, true
-		}
-	}
-
-	// 2. Try Cookie
-	if cookie, err := r.Cookie("xeroxgo_admin_token"); err == nil && cookie.Value != "" {
-		if user, ok := app.db.ValidateAdminSession(r.Context(), cookie.Value); ok {
-			return user, true
-		}
-	}
-
-	return "", false
 }
 
 // handlePublicAds handles GET /api/ads (public endpoint for mobile portal & kiosk boot)
@@ -136,154 +44,9 @@ func (app *appServer) handlePublicAds(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(ads)
 }
 
-// handleAdminLogin handles POST /api/admin/login
-func (app *appServer) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	ip := getClientIP(r)
-	if isRateLimited(ip) {
-		writeJSONError(w, http.StatusTooManyRequests, "too many failed login attempts, please try again in 15 minutes")
-		return
-	}
-
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	ok, err := app.db.AuthenticateAdmin(r.Context(), req.Username, req.Password)
-	if err != nil {
-		log.Printf("[ERROR] AuthenticateAdmin failed for %s: %v", req.Username, err)
-		writeJSONError(w, http.StatusInternalServerError, "authentication database error")
-		return
-	}
-	if !ok {
-		recordFailedLogin(ip)
-		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
-		return
-	}
-
-	clearLoginAttempts(ip)
-
-	token, expiresAt, err := app.db.CreateAdminSession(r.Context(), req.Username)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create session: %v", err))
-		return
-	}
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "xeroxgo_admin_token",
-		Value:    token,
-		Path:     "/",
-		Expires:  expiresAt,
-		HttpOnly: true,
-		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
-		SameSite: http.SameSiteStrictMode,
-	})
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"ok":         true,
-		"token":      token,
-		"username":   req.Username,
-		"expires_at": expiresAt.Format(time.RFC3339),
-	})
-}
-
-// handleAdminLogout handles POST /api/admin/logout
-func (app *appServer) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	var token string
-	if cookie, err := r.Cookie("xeroxgo_admin_token"); err == nil {
-		token = cookie.Value
-	}
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		token = strings.TrimPrefix(auth, "Bearer ")
-	}
-
-	if token != "" {
-		_ = app.db.RevokeAdminSession(r.Context(), token)
-	}
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "xeroxgo_admin_token",
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-}
-
-// handleAdminMe handles GET /api/admin/me
-func (app *appServer) handleAdminMe(w http.ResponseWriter, r *http.Request) {
-	user, ok := app.authenticateAdminRequest(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	kiosksOnline := 0
-	if app.hub != nil {
-		kiosksOnline = app.hub.ConnectedKiosksCount()
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"username":      user,
-		"kiosks_online": kiosksOnline,
-	})
-}
-
-// handleAdminPassword handles POST /api/admin/password
-func (app *appServer) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	user, ok := app.authenticateAdminRequest(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	var req struct {
-		CurrentPassword string `json:"current_password"`
-		NewPassword     string `json:"new_password"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if err := app.db.UpdateAdminPassword(r.Context(), user, req.CurrentPassword, req.NewPassword); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-}
-
 // handleAdminAds handles CRUD for /api/admin/ads and /api/admin/ads/reorder
 func (app *appServer) handleAdminAds(w http.ResponseWriter, r *http.Request) {
-	_, ok := app.authenticateAdminRequest(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := app.requireAdmin(w, r); !ok {
 		return
 	}
 
@@ -421,9 +184,7 @@ func (app *appServer) handleAdminUploadImage(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_, ok := app.authenticateAdminRequest(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := app.requireAdmin(w, r); !ok {
 		return
 	}
 

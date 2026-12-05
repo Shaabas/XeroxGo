@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/bcrypt"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -92,12 +93,13 @@ CREATE TABLE IF NOT EXISTS sheet_tariff_versions (
 `
 	execMust(t, db, ctx, extraTablesSQL)
 
-	all20Tables := []string{
+	allCanonicalTables := []string{
 		"orders", "order_documents", "pin_reservations", "pin_rate_limits",
 		"print_configs", "pricing", "pricing_tiers", "payment_webhooks",
-		"job_progress", "ads", "admin_users", "admin_sessions",
-		"conversions", "kiosk_sessions", "payments", "dispatch_intents",
-		"payment_attempts", "recovery_records", "sheet_tariff_state", "sheet_tariff_versions",
+		"job_progress", "ads", "staff_users", "staff_sessions",
+		"kiosks", "attendant_kiosks", "conversions", "kiosk_sessions",
+		"payments", "dispatch_intents", "payment_attempts", "recovery_records",
+		"sheet_tariff_state", "sheet_tariff_versions",
 	}
 
 	// 1. Create representative anon and authenticated roles + realistic Supabase permissive defaults
@@ -118,7 +120,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 `
 	execMust(t, db, ctx, setupRolesSQL)
 
-	for _, tbl := range all20Tables {
+	for _, tbl := range allCanonicalTables {
 		execMust(t, db, ctx, fmt.Sprintf("ALTER TABLE public.%s DISABLE ROW LEVEL SECURITY", tbl))
 		execMust(t, db, ctx, fmt.Sprintf("GRANT ALL ON TABLE public.%s TO anon, authenticated", tbl))
 	}
@@ -182,7 +184,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 		t.Fatalf("existing order did not survive hardening: err=%v order=%+v", err, gotOrder)
 	}
 
-	// 6. Verify RLS enabled, zero policies, and zero effective privileges for anon/authenticated across all 20 tables
+	// 6. Verify RLS enabled, zero policies, and zero effective privileges for anon/authenticated across all canonical tables
 	var policyCount int
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM pg_policies WHERE schemaname = 'public'").Scan(&policyCount); err != nil {
 		t.Fatalf("query pg_policies: %v", err)
@@ -191,7 +193,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 		t.Fatalf("expected 0 RLS policies in public schema, got %d", policyCount)
 	}
 
-	for _, tbl := range all20Tables {
+	for _, tbl := range allCanonicalTables {
 		var rls bool
 		if err := db.QueryRowContext(ctx, "SELECT relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname='public' AND c.relname=$1", tbl).Scan(&rls); err != nil {
 			t.Fatalf("query RLS for %s: %v", tbl, err)
@@ -392,14 +394,25 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 		t.Fatalf("expected all freshly initialized tables to have RLS enabled, found %d without RLS", freshUnhardened)
 	}
 	for _, role := range []string{"anon", "authenticated", "public"} {
-		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
-			var hasPriv bool
-			if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, 'public.orders', $2)", role, priv).Scan(&hasPriv); err != nil {
-				t.Fatalf("check fresh privilege: %v", err)
+		for _, tbl := range []string{"orders", "staff_users", "staff_sessions", "kiosks", "attendant_kiosks"} {
+			for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+				var hasPriv bool
+				if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+tbl, priv).Scan(&hasPriv); err != nil {
+					t.Fatalf("check fresh privilege (%s, %s, %s): %v", role, tbl, priv, err)
+				}
+				if hasPriv {
+					t.Fatalf("expected fresh initialization to deny %s to %s on public.%s", priv, role, tbl)
+				}
 			}
-			if hasPriv {
-				t.Fatalf("expected fresh initialization to deny %s to %s on public.orders", priv, role)
-			}
+		}
+	}
+	for _, legacyTbl := range []string{"public.admin_users", "public.admin_sessions"} {
+		var reg sql.NullString
+		if err := freshStore.db.QueryRowContext(ctx, "SELECT to_regclass($1)", legacyTbl).Scan(&reg); err != nil {
+			t.Fatalf("check legacy table %s: %v", legacyTbl, err)
+		}
+		if reg.Valid {
+			t.Fatalf("expected legacy table %s NOT to be created on fresh startup, got %q", legacyTbl, reg.String)
 		}
 	}
 
@@ -409,5 +422,160 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 	}
 	if fp, err := freshStore.GetPricing(ctx); err != nil || fp.BWSimplexPricePaise != 300 {
 		t.Fatalf("fresh GetPricing: err=%v p=%+v", err, fp)
+	}
+}
+
+func TestPostgresSecurity_C1LegacyCutoverAndRollback(t *testing.T) {
+	base := getTestPostgresStore(t)
+	ctx := context.Background()
+	pgURI := os.Getenv("XEROXGO_TEST_POSTGRES_URL")
+	if pgURI == "" {
+		pgURI = os.Getenv("POSTGRES_TEST_URL")
+	}
+
+	suffix := time.Now().UnixNano()
+	legacyDBName := fmt.Sprintf("xeroxgo_c1_cutover_%d", suffix)
+	execMust(t, base.db, ctx, fmt.Sprintf("CREATE DATABASE %s", legacyDBName))
+	t.Cleanup(func() {
+		_, _ = base.db.ExecContext(context.Background(), fmt.Sprintf("DROP DATABASE IF EXISTS %s", legacyDBName))
+	})
+
+	legacyURI := replacePostgresDBName(t, pgURI, legacyDBName)
+	db, err := sql.Open("pgx", legacyURI)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	defer db.Close()
+
+	// Seed pre-cutover legacy schema (with admin_users and admin_sessions) + genuine bcrypt hash.
+	const adminPassword = "CutoverAdminPassword!2026"
+	bcryptBytes, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("generate bcrypt hash: %v", err)
+	}
+	expectedHash := string(bcryptBytes)
+
+	execMust(t, db, ctx, `
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+END $$;
+CREATE TABLE public.admin_users (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE TABLE public.admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES public.admin_users(username) ON DELETE CASCADE,
+    expires_at_ns BIGINT NOT NULL,
+    created_at_ns BIGINT NOT NULL
+);`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO public.admin_users (username, password_hash, created_at_ns, updated_at_ns) VALUES ('admin', $1, 100, 100);`, expectedHash); err != nil {
+		t.Fatalf("insert legacy admin_users: %v", err)
+	}
+	execMust(t, db, ctx, `INSERT INTO public.admin_sessions (token_hash, username, expires_at_ns, created_at_ns) VALUES ('legacy-session-token-hash', 'admin', 999999999999999999, 100);`)
+
+	// 1. Apply Package S hardening migration first.
+	sMigrationSQL := loadMigrationSQL(t, "deploy/supabase/migrations/20261205_supabase_security_hardening.sql")
+	execMust(t, db, ctx, sMigrationSQL)
+
+	// 2. Verify failed C1 cutover (conflicting row in staff_users) rolls back safely without dropping admin_users/admin_sessions
+	// or leaving any partially created target tables (staff_sessions, kiosks, attendant_kiosks).
+	execMust(t, db, ctx, `
+CREATE TABLE public.staff_users (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'ATTENDANT')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+INSERT INTO public.staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
+VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
+`)
+	c1MigrationSQL := loadMigrationSQL(t, "deploy/supabase/migrations/20261205_staff_auth_kiosk_registry.sql")
+	if _, err := db.ExecContext(ctx, c1MigrationSQL); err == nil {
+		t.Fatal("expected C1 cutover migration to fail and roll back on conflicting staff_users row")
+	}
+	for _, legacyTbl := range []string{"public.admin_users", "public.admin_sessions"} {
+		var reg sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT to_regclass($1)", legacyTbl).Scan(&reg); err != nil || !reg.Valid {
+			t.Fatalf("expected %s preserved after rolled-back cutover, got valid=%v err=%v", legacyTbl, reg.Valid, err)
+		}
+	}
+	var intactHash string
+	if err := db.QueryRowContext(ctx, "SELECT password_hash FROM public.admin_users WHERE username='admin'").Scan(&intactHash); err != nil || intactHash != expectedHash {
+		t.Fatalf("expected legacy admin_users row intact after rollback, got hash=%q err=%v", intactHash, err)
+	}
+	var intactSess string
+	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM public.admin_sessions WHERE username='admin'").Scan(&intactSess); err != nil || intactSess != "legacy-session-token-hash" {
+		t.Fatalf("expected legacy admin_sessions row intact after rollback, got token=%q err=%v", intactSess, err)
+	}
+	for _, partialTbl := range []string{"public.staff_sessions", "public.kiosks", "public.attendant_kiosks"} {
+		var reg sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT to_regclass($1)", partialTbl).Scan(&reg); err != nil || reg.Valid {
+			t.Fatalf("expected target table %s NOT to survive rolled-back cutover, got valid=%v err=%v", partialTbl, reg.Valid, err)
+		}
+	}
+
+	// Remove the artificial conflict and run the explicit S-then-C1 cutover cleanly.
+	execMust(t, db, ctx, "DROP TABLE public.staff_users;")
+	execMust(t, db, ctx, c1MigrationSQL)
+
+	// 3. Verify administrator credentials preserved, legacy tables dropped, and all 4 new tables secured.
+	var preservedHash, preservedRole string
+	var preservedEnabled int
+	if err := db.QueryRowContext(ctx, "SELECT password_hash, role, enabled FROM public.staff_users WHERE username='admin'").Scan(&preservedHash, &preservedRole, &preservedEnabled); err != nil {
+		t.Fatalf("query preserved admin: %v", err)
+	}
+	if preservedHash != expectedHash || preservedRole != "ADMIN" || preservedEnabled != 1 {
+		t.Fatalf("unexpected preserved admin row: hash=%q role=%q enabled=%d", preservedHash, preservedRole, preservedEnabled)
+	}
+	for _, legacyTbl := range []string{"public.admin_users", "public.admin_sessions"} {
+		var reg sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT to_regclass($1)", legacyTbl).Scan(&reg); err != nil || reg.Valid {
+			t.Fatalf("expected legacy table %s dropped after cutover, got valid=%v err=%v", legacyTbl, reg.Valid, err)
+		}
+	}
+	var sessCount int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM public.staff_sessions").Scan(&sessCount); err != nil || sessCount != 0 {
+		t.Fatalf("expected 0 sessions after cutover revocation, got count=%d err=%v", sessCount, err)
+	}
+	for _, tbl := range []string{"staff_users", "staff_sessions", "kiosks", "attendant_kiosks"} {
+		var rls bool
+		if err := db.QueryRowContext(ctx, "SELECT relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1", tbl).Scan(&rls); err != nil || !rls {
+			t.Fatalf("expected RLS enabled on %s after cutover, got rls=%v err=%v", tbl, rls, err)
+		}
+		for _, role := range []string{"anon", "authenticated", "public"} {
+			for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+				var hasPriv bool
+				if err := db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+tbl, priv).Scan(&hasPriv); err != nil || hasPriv {
+					t.Fatalf("expected %s denied %s on public.%s, got hasPriv=%v err=%v", role, priv, tbl, hasPriv, err)
+				}
+			}
+		}
+	}
+
+	// 4. Subsequent Open() startup does NOT recreate legacy admin tables, and canonical LoginStaff succeeds.
+	postStore, err := Open(legacyURI)
+	if err != nil {
+		t.Fatalf("subsequent Open() after C1 cutover failed: %v", err)
+	}
+	defer postStore.Close()
+	for _, legacyTbl := range []string{"public.admin_users", "public.admin_sessions"} {
+		var reg sql.NullString
+		if err := postStore.db.QueryRowContext(ctx, "SELECT to_regclass($1)", legacyTbl).Scan(&reg); err != nil || reg.Valid {
+			t.Fatalf("subsequent Open() must not recreate %s, got valid=%v err=%v", legacyTbl, reg.Valid, err)
+		}
+	}
+	staffUser, token, _, err := postStore.LoginStaff(ctx, "admin", adminPassword)
+	if err != nil || staffUser == nil {
+		t.Fatalf("expected canonical LoginStaff with migrated admin credentials to succeed, got user=%+v err=%v", staffUser, err)
+	}
+	if staffUser.Role != "ADMIN" || !staffUser.Enabled || token == "" {
+		t.Fatalf("expected enabled ADMIN user and non-empty token after cutover, got user=%+v tokenEmpty=%v", staffUser, token == "")
 	}
 }

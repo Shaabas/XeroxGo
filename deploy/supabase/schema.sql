@@ -128,19 +128,40 @@ CREATE TABLE IF NOT EXISTS ads (
     updated_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS admin_users (
+CREATE TABLE IF NOT EXISTS staff_users (
     username TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'ATTENDANT')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS admin_sessions (
+CREATE TABLE IF NOT EXISTS staff_sessions (
     token_hash TEXT PRIMARY KEY,
-    username TEXT NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE,
     expires_at_ns BIGINT NOT NULL,
     created_at_ns BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_staff_sessions_username ON staff_sessions (username);
+CREATE INDEX IF NOT EXISTS idx_staff_sessions_expires ON staff_sessions (expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS kiosks (
+    kiosk_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS attendant_kiosks (
+    username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE,
+    kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    created_at_ns BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, kiosk_id)
+);
+CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
@@ -247,8 +268,10 @@ DECLARE
         'payment_webhooks',
         'job_progress',
         'ads',
-        'admin_users',
-        'admin_sessions',
+        'staff_users',
+        'staff_sessions',
+        'kiosks',
+        'attendant_kiosks',
         'conversions',
         'kiosk_sessions',
         'payments',

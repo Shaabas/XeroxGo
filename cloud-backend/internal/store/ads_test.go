@@ -43,37 +43,32 @@ func TestAdsAndAdminAuth(t *testing.T) {
 		t.Errorf("expected first ad to be 'Quick & Easy', got %q", ads[0].Title)
 	}
 
-	// 2. Test BootstrapAdmin & AuthenticateAdmin
-	if err := s.BootstrapAdmin(ctx, "admin", "secret123"); err != nil {
-		t.Fatalf("BootstrapAdmin failed: %v", err)
+	// 2. Test BootstrapStaffAdmin & LoginStaff
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "secret123456"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin failed: %v", err)
 	}
-	ok, err := s.AuthenticateAdmin(ctx, "admin", "secret123")
-	if err != nil || !ok {
-		t.Fatalf("AuthenticateAdmin with correct password failed: ok=%v, err=%v", ok, err)
-	}
-	badOk, err := s.AuthenticateAdmin(ctx, "admin", "wrongpassword")
-	if err != nil || badOk {
-		t.Fatalf("AuthenticateAdmin with wrong password should fail: ok=%v, err=%v", badOk, err)
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "wrongpassword"); err == nil {
+		t.Fatalf("LoginStaff with wrong password should fail")
 	}
 
-	// 3. Test Sessions
-	token, expiresAt, err := s.CreateAdminSession(ctx, "admin")
-	if err != nil || token == "" {
-		t.Fatalf("CreateAdminSession failed: %v", err)
+	// 3. Test Sessions via LoginStaff
+	staffUser, token, expiresAt, err := s.LoginStaff(ctx, "admin", "secret123456")
+	if err != nil || token == "" || staffUser == nil || staffUser.Role != StaffRoleAdmin {
+		t.Fatalf("LoginStaff failed: err=%v, user=%+v", err, staffUser)
 	}
 	if expiresAt.Before(time.Now()) {
 		t.Fatalf("session already expired")
 	}
 
-	user, valid := s.ValidateAdminSession(ctx, token)
-	if !valid || user != "admin" {
-		t.Fatalf("ValidateAdminSession failed: valid=%v, user=%s", valid, user)
+	user, valid := s.ValidateStaffSession(ctx, token)
+	if !valid || user == nil || user.Username != "admin" {
+		t.Fatalf("ValidateStaffSession failed: valid=%v, user=%+v", valid, user)
 	}
 
-	if err := s.RevokeAdminSession(ctx, token); err != nil {
-		t.Fatalf("RevokeAdminSession failed: %v", err)
+	if err := s.RevokeStaffSession(ctx, token); err != nil {
+		t.Fatalf("RevokeStaffSession failed: %v", err)
 	}
-	_, afterRevoke := s.ValidateAdminSession(ctx, token)
+	_, afterRevoke := s.ValidateStaffSession(ctx, token)
 	if afterRevoke {
 		t.Fatalf("token should be invalid after revoke")
 	}
@@ -185,7 +180,7 @@ func TestAdsAndAdminAuth(t *testing.T) {
 	}
 }
 
-func TestUpdateAdminPasswordRevokesSessions(t *testing.T) {
+func TestUpdateStaffPasswordRevokesSessions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -198,44 +193,42 @@ func TestUpdateAdminPasswordRevokesSessions(t *testing.T) {
 	}
 	defer s.Close()
 
-	if err := s.BootstrapAdmin(ctx, "admin", "initialpwd1"); err != nil {
-		t.Fatalf("BootstrapAdmin failed: %v", err)
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "initialpwd12"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin failed: %v", err)
 	}
 
-	// Create session
-	token, _, err := s.CreateAdminSession(ctx, "admin")
+	// Create session via LoginStaff
+	_, token, _, err := s.LoginStaff(ctx, "admin", "initialpwd12")
 	if err != nil {
-		t.Fatalf("CreateAdminSession failed: %v", err)
+		t.Fatalf("LoginStaff failed: %v", err)
 	}
-	if user, ok := s.ValidateAdminSession(ctx, token); !ok || user != "admin" {
+	if user, ok := s.ValidateStaffSession(ctx, token); !ok || user.Username != "admin" {
 		t.Fatalf("session should be valid initially")
 	}
 
-	// Password < 8 characters should fail
-	if err := s.UpdateAdminPassword(ctx, "admin", "initialpwd1", "short"); err == nil {
-		t.Fatalf("expected error for password < 8 characters")
+	// Password < 12 characters should fail
+	if err := s.UpdateStaffPassword(ctx, "admin", "initialpwd12", "short"); err == nil {
+		t.Fatalf("expected error for password < 12 characters")
 	}
 
 	// Update password with valid length
-	if err := s.UpdateAdminPassword(ctx, "admin", "initialpwd1", "newstrongpwd123"); err != nil {
-		t.Fatalf("UpdateAdminPassword failed: %v", err)
+	if err := s.UpdateStaffPassword(ctx, "admin", "initialpwd12", "newstrongpwd123"); err != nil {
+		t.Fatalf("UpdateStaffPassword failed: %v", err)
 	}
 
 	// Session must now be revoked
-	if _, ok := s.ValidateAdminSession(ctx, token); ok {
+	if _, ok := s.ValidateStaffSession(ctx, token); ok {
 		t.Fatalf("session should be revoked after password update")
 	}
 
 	// Old password must fail
-	oldOk, err := s.AuthenticateAdmin(ctx, "admin", "initialpwd1")
-	if err != nil || oldOk {
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "initialpwd12"); err == nil {
 		t.Fatalf("old password should fail")
 	}
 
 	// New password must succeed
-	newOk, err := s.AuthenticateAdmin(ctx, "admin", "newstrongpwd123")
-	if err != nil || !newOk {
-		t.Fatalf("new password should succeed")
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "newstrongpwd123"); err != nil {
+		t.Fatalf("new password should succeed: %v", err)
 	}
 }
 

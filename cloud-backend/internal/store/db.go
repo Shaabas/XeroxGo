@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"xeroxgo/pkg/contracts"
@@ -50,6 +51,9 @@ type Store struct {
 	db                         *sql.DB
 	dialect                    string
 	FaultInjectCommitmentQuery error
+	staffMu                    sync.Mutex
+	beforeLoginLockFn          func()
+	beforeSelfPwdLockFn        func()
 }
 
 // DB returns the underlying *sql.DB handle.
@@ -349,19 +353,40 @@ CREATE TABLE IF NOT EXISTS ads (
     updated_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS admin_users (
+CREATE TABLE IF NOT EXISTS staff_users (
     username TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'ATTENDANT')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS admin_sessions (
+CREATE TABLE IF NOT EXISTS staff_sessions (
     token_hash TEXT PRIMARY KEY,
-    username TEXT NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE,
     expires_at_ns BIGINT NOT NULL,
     created_at_ns BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_staff_sessions_username ON staff_sessions (username);
+CREATE INDEX IF NOT EXISTS idx_staff_sessions_expires ON staff_sessions (expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS kiosks (
+    kiosk_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS attendant_kiosks (
+    username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE,
+    kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    created_at_ns BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, kiosk_id)
+);
+CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
@@ -514,6 +539,13 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_provider_order ON payment_attempts (provider, provider_order_id);",
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts (kiosk_id, status);",
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (demo_token);",
+			"CREATE TABLE IF NOT EXISTS staff_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('ADMIN', 'ATTENDANT')), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
+			"CREATE TABLE IF NOT EXISTS staff_sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, expires_at_ns BIGINT NOT NULL, created_at_ns BIGINT NOT NULL);",
+			"CREATE INDEX IF NOT EXISTS idx_staff_sessions_username ON staff_sessions (username);",
+			"CREATE INDEX IF NOT EXISTS idx_staff_sessions_expires ON staff_sessions (expires_at_ns);",
+			"CREATE TABLE IF NOT EXISTS kiosks (kiosk_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
+			"CREATE TABLE IF NOT EXISTS attendant_kiosks (username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, created_at_ns BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (username, kiosk_id));",
+			"CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);",
 		}
 
 		// Preflight check: detect existing duplicate active sessions before migrating.
@@ -545,9 +577,9 @@ SELECT COUNT(1) FROM (
 		// Protect only tables newly created during this Open() transaction.
 		canonicalTables := []string{
 			"orders", "order_documents", "print_configs", "pricing", "payment_webhooks",
-			"job_progress", "ads", "admin_users", "admin_sessions", "conversions",
-			"pin_reservations", "pin_rate_limits", "kiosk_sessions", "payments",
-			"dispatch_intents", "payment_attempts",
+			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
+			"attendant_kiosks", "conversions", "pin_reservations", "pin_rate_limits",
+			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
 		}
 		var newlyCreated []string
 		for _, tbl := range canonicalTables {
@@ -761,19 +793,40 @@ CREATE TABLE IF NOT EXISTS ads (
     updated_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS admin_users (
+CREATE TABLE IF NOT EXISTS staff_users (
     username TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'ATTENDANT')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS admin_sessions (
+CREATE TABLE IF NOT EXISTS staff_sessions (
     token_hash TEXT PRIMARY KEY,
-    username TEXT NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE,
     expires_at_ns BIGINT NOT NULL,
     created_at_ns BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_staff_sessions_username ON staff_sessions (username);
+CREATE INDEX IF NOT EXISTS idx_staff_sessions_expires ON staff_sessions (expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS kiosks (
+    kiosk_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS attendant_kiosks (
+    username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE,
+    kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    created_at_ns BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, kiosk_id)
+);
+CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
@@ -1040,6 +1093,10 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_provider_order ON payment_attemp
 CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts (kiosk_id, status);
 CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (demo_token);
 `)
+
+	if err := cutoverSQLiteStaffAuth(db); err != nil {
+		return fmt.Errorf("open store: sqlite staff auth cutover: %w", err)
+	}
 
 	colsDispatch := make(map[string]bool)
 	jobIdIsPK := false
@@ -2566,10 +2623,10 @@ WHERE job_id = ?;
 }
 
 // GetExpiredOrderIDs returns order IDs whose stored PDF artifacts have exceeded retention.
-// - completedThreshold applies only to orders in COMPLETED status.
-//   Unresolved PAUSED_ERROR orders and FAILED_REFUNDABLE orders (needed for Package 7 refund
-//   reconciliation) are strictly excluded.
-// - pendingThreshold applies to unpaid orders still in PENDING_PAYMENT.
+//   - completedThreshold applies only to orders in COMPLETED status.
+//     Unresolved PAUSED_ERROR orders and FAILED_REFUNDABLE orders (needed for Package 7 refund
+//     reconciliation) are strictly excluded.
+//   - pendingThreshold applies to unpaid orders still in PENDING_PAYMENT.
 func (s *Store) GetExpiredOrderIDs(ctx context.Context, completedThreshold, pendingThreshold time.Time) ([]string, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("get expired orders: store is closed or nil")

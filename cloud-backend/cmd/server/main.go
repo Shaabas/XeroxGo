@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,6 +41,7 @@ type serverConfig struct {
 	policy         *contracts.ProductCapabilityPolicy
 	downloadSecret []byte
 	kioskSecret    []byte
+	proxySecret    string
 }
 
 type appServer struct {
@@ -48,6 +50,8 @@ type appServer struct {
 	hub                   *ws.Hub
 	convWake              chan struct{}
 	pinLimiter            *PINRateLimiter
+	loginLimiter          *loginRateLimiter
+	loginLimiterOnce      sync.Once
 	beforeReserveCommitFn func()
 }
 
@@ -1080,7 +1084,7 @@ func main() {
 
 	storeDB, err := store.Open(dbPath)
 	if err != nil {
-		log.Fatalf("failed to open cloud database at %s: %v", dbPath, err)
+		log.Fatalf("failed to open cloud database: %v", err)
 	}
 	defer storeDB.Close()
 
@@ -1095,16 +1099,22 @@ func main() {
 	if err := storeDB.SeedDefaultAds(bootstrapCtx); err != nil {
 		log.Printf("[WARN] Failed to seed default ads: %v", err)
 	}
-	adminUser := os.Getenv("XEROXGO_ADMIN_USER")
-	if adminUser == "" {
-		adminUser = "admin"
+	hasAdmin, err := storeDB.HasAnyAdmin(bootstrapCtx)
+	if err != nil {
+		log.Fatalf("Fatal: failed to check administrator accounts: %v", err)
 	}
-	adminPass := os.Getenv("XEROXGO_ADMIN_PASSWORD")
-	if adminPass == "" {
-		adminPass = "xeroxgo2026"
-	}
-	if err := storeDB.BootstrapAdmin(bootstrapCtx, adminUser, adminPass); err != nil {
-		log.Printf("[WARN] Failed to bootstrap admin: %v", err)
+	if !hasAdmin {
+		adminUser := strings.TrimSpace(os.Getenv("XEROXGO_ADMIN_USER"))
+		if adminUser == "" {
+			adminUser = "admin"
+		}
+		adminPass := os.Getenv("XEROXGO_ADMIN_PASSWORD")
+		if adminPass == "" {
+			log.Fatalf("Fatal: no administrator exists and XEROXGO_ADMIN_PASSWORD is not set")
+		}
+		if err := storeDB.BootstrapStaffAdmin(bootstrapCtx, adminUser, adminPass); err != nil {
+			log.Fatalf("Fatal: failed to bootstrap administrator: %v", err)
+		}
 	}
 
 	hub := ws.NewHub(storeDB)
@@ -1116,6 +1126,8 @@ func main() {
 		hub.SetKioskSecret(kioskSecretBytes)
 	}
 
+	proxySecret := strings.TrimSpace(os.Getenv("XEROXGO_PROXY_SECRET"))
+
 	cfg := &serverConfig{
 		addr:           addr,
 		dbPath:         dbPath,
@@ -1123,21 +1135,22 @@ func main() {
 		devMode:        devMode,
 		downloadSecret: dlSecretBytes,
 		kioskSecret:    kioskSecretBytes,
+		proxySecret:    proxySecret,
 	}
 
 	pinLimiter := NewPINRateLimiter(storeDB, 5, 2*time.Minute, 2*time.Minute)
 	app := &appServer{
-		cfg:        cfg,
-		db:         storeDB,
-		hub:        hub,
-		convWake:   make(chan struct{}, 1),
-		pinLimiter: pinLimiter,
+		cfg:          cfg,
+		db:           storeDB,
+		hub:          hub,
+		convWake:     make(chan struct{}, 1),
+		pinLimiter:   pinLimiter,
+		loginLimiter: newLoginRateLimiter(),
 	}
 	hub.SetProductPolicy(app.policy())
 
 	mux := app.routes()
 
-	proxySecret := strings.TrimSpace(os.Getenv("XEROXGO_PROXY_SECRET"))
 	handler := createIngressHandler(mux, proxySecret, devMode)
 
 	srv := &http.Server{
@@ -1236,11 +1249,17 @@ func (app *appServer) routes() *http.ServeMux {
 	// Public Pricing API
 	mux.HandleFunc("/api/pricing", app.handlePublicPricing)
 
-	// Protected Admin Dashboard API
-	mux.HandleFunc("/api/admin/login", app.handleAdminLogin)
-	mux.HandleFunc("/api/admin/logout", app.handleAdminLogout)
-	mux.HandleFunc("/api/admin/me", app.handleAdminMe)
-	mux.HandleFunc("/api/admin/password", app.handleAdminPassword)
+	// Unified Staff Authentication API
+	mux.HandleFunc("/api/staff/login", app.handleStaffLogin)
+	mux.HandleFunc("/api/staff/logout", app.handleStaffLogout)
+	mux.HandleFunc("/api/staff/me", app.handleStaffMe)
+	mux.HandleFunc("/api/staff/password", app.handleStaffPassword)
+
+	// Protected Admin Dashboard API (requires ADMIN role)
+	mux.HandleFunc("/api/admin/staff", app.handleAdminStaff)
+	mux.HandleFunc("/api/admin/staff/", app.handleAdminStaff)
+	mux.HandleFunc("/api/admin/kiosks", app.handleAdminKiosks)
+	mux.HandleFunc("/api/admin/kiosks/", app.handleAdminKiosks)
 	mux.HandleFunc("/api/admin/upload-image", app.handleAdminUploadImage)
 	mux.HandleFunc("/api/admin/ads", app.handleAdminAds)
 	mux.HandleFunc("/api/admin/ads/", app.handleAdminAds)

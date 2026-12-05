@@ -2,16 +2,6 @@
 (function () {
   'use strict';
 
-  // --- Session & Auth State ---
-  let authToken = '';
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      authToken = window.localStorage.getItem('xeroxgo_admin_token') || '';
-    } catch (_) {
-      authToken = '';
-    }
-  }
-
   // --- Estimator Math & Parsing Helpers ---
   function parsePositiveInteger(val) {
     if (val === null || val === undefined) return null;
@@ -153,15 +143,15 @@
   // --- API Request Helper ---
   async function apiRequest(endpoint, options = {}) {
     const headers = {
-      'Content-Type': 'application/json',
       ...(options.headers || {})
     };
 
-    if (authToken) {
-      headers['Authorization'] = `Bearer ${authToken}`;
+    if (!(options.body instanceof FormData) && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
     }
 
     const config = {
+      credentials: 'same-origin',
       ...options,
       headers
     };
@@ -462,21 +452,18 @@
 
   // --- Session Validation (Standard Initialization Gate: No FOUC / Login Flash) ---
   async function checkSession() {
-    if (!authToken) {
-      removeAppLoader();
-      showAuthPage();
-      return;
-    }
-
     try {
-      const res = await apiRequest('/api/admin/me');
+      const res = await apiRequest('/api/staff/me');
       if (res.ok) {
         const userData = await parseResponseJSON(res);
+        if (userData.role !== 'ADMIN') {
+          removeAppLoader();
+          showAuthPage('Administrator access required for this dashboard.');
+          return;
+        }
         removeAppLoader();
         mountDashboard(userData);
       } else {
-        localStorage.removeItem('xeroxgo_admin_token');
-        authToken = '';
         removeAppLoader();
         showAuthPage();
       }
@@ -486,7 +473,7 @@
     }
   }
 
-  function showAuthPage() {
+  function showAuthPage(initialError) {
     removeAppLoader();
     const authPage = document.getElementById('auth-page');
     if (authPage) authPage.classList.remove('hidden');
@@ -496,6 +483,11 @@
     const pwdInput = document.getElementById('login-password');
     const userInput = document.getElementById('login-username');
     const submitBtn = document.getElementById('login-submit-btn');
+
+    if (initialError && errBox) {
+      errBox.textContent = initialError;
+      errBox.classList.remove('hidden');
+    }
 
     if (!form || form._hasListener) return;
     form._hasListener = true;
@@ -511,16 +503,20 @@
       const password = pwdInput.value;
 
       try {
-        const res = await apiRequest('/api/admin/login', {
+        const res = await apiRequest('/api/staff/login', {
           method: 'POST',
           body: { username, password }
         });
 
         const data = await parseResponseJSON(res);
-        if (res.ok && data.token) {
-          authToken = data.token;
-          localStorage.setItem('xeroxgo_admin_token', authToken);
+        if (res.ok && data.ok) {
           pwdInput.value = '';
+          if (data.role !== 'ADMIN') {
+            try { await apiRequest('/api/staff/logout', { method: 'POST' }); } catch (_) {}
+            errBox.textContent = 'Administrator access required for this dashboard.';
+            errBox.classList.remove('hidden');
+            return;
+          }
           authPage.classList.add('hidden');
           mountDashboard(data);
         } else {
@@ -577,11 +573,13 @@
     const tabNavOrders = document.getElementById('tab-nav-orders');
     const tabNavPricing = document.getElementById('tab-nav-pricing');
     const tabNavAds = document.getElementById('tab-nav-ads');
+    const tabNavStaff = document.getElementById('tab-nav-staff');
 
     const viewOverview = document.getElementById('view-overview');
     const viewOrders = document.getElementById('view-orders');
     const viewPricing = document.getElementById('view-pricing');
     const viewAds = document.getElementById('view-ads');
+    const viewStaff = document.getElementById('view-staff');
 
     // Toast element
     const toastEl = document.getElementById('toast');
@@ -600,9 +598,8 @@
     // Sign out handler
     logoutBtn.addEventListener('click', async () => {
       try {
-        await apiRequest('/api/admin/logout', { method: 'POST' });
+        await apiRequest('/api/staff/logout', { method: 'POST' });
       } catch (_) {}
-      localStorage.removeItem('xeroxgo_admin_token');
       window.location.reload();
     });
 
@@ -612,10 +609,10 @@
     // --- Tab Navigation ---
     function switchNavTab(tabName) {
       activeNavTab = tabName;
-      [tabNavOverview, tabNavOrders, tabNavPricing, tabNavAds].forEach(btn => {
+      [tabNavOverview, tabNavOrders, tabNavPricing, tabNavAds, tabNavStaff].forEach(btn => {
         if (btn) btn.classList.remove('active');
       });
-      [viewOverview, viewOrders, viewPricing, viewAds].forEach(view => {
+      [viewOverview, viewOrders, viewPricing, viewAds, viewStaff].forEach(view => {
         if (view) view.classList.add('hidden');
       });
 
@@ -635,6 +632,10 @@
         if (tabNavAds) tabNavAds.classList.add('active');
         if (viewAds) viewAds.classList.remove('hidden');
         loadAds();
+      } else if (tabName === 'staff') {
+        if (tabNavStaff) tabNavStaff.classList.add('active');
+        if (viewStaff) viewStaff.classList.remove('hidden');
+        loadStaffAndKiosks();
       }
     }
 
@@ -642,6 +643,7 @@
     if (tabNavOrders) tabNavOrders.addEventListener('click', () => switchNavTab('orders'));
     if (tabNavPricing) tabNavPricing.addEventListener('click', () => switchNavTab('pricing'));
     if (tabNavAds) tabNavAds.addEventListener('click', () => switchNavTab('ads'));
+    if (tabNavStaff) tabNavStaff.addEventListener('click', () => switchNavTab('staff'));
 
     // ==========================================
     // 1. OVERVIEW & ANALYTICS
@@ -1561,6 +1563,301 @@
             saveBtn.textContent = 'Save';
           }
         }
+      });
+    }
+
+    // ==========================================
+    // 5. STAFF & KIOSK REGISTRY
+    // ==========================================
+    let registeredKiosks = [];
+    let staffUsersList = [];
+    let editingKioskId = null;
+
+    const kioskForm = document.getElementById('kiosk-form');
+    const kioskFormHeading = document.getElementById('kiosk-form-heading');
+    const kioskIdInput = document.getElementById('kiosk-id-input');
+    const kioskNameInput = document.getElementById('kiosk-name-input');
+    const kioskLocationInput = document.getElementById('kiosk-location-input');
+    const kioskEnabledToggle = document.getElementById('kiosk-enabled-toggle');
+    const kioskSaveBtn = document.getElementById('kiosk-save-btn');
+    const kioskCancelEditBtn = document.getElementById('kiosk-cancel-edit-btn');
+    const kiosksTableBody = document.getElementById('kiosks-table-body');
+
+    const staffCreateForm = document.getElementById('staff-create-form');
+    const staffUsernameInput = document.getElementById('staff-username-input');
+    const staffPasswordInput = document.getElementById('staff-password-input');
+    const staffRoleSelect = document.getElementById('staff-role-select');
+    const staffTableBody = document.getElementById('staff-table-body');
+
+    const staffResetModal = document.getElementById('staff-reset-modal');
+    const staffResetForm = document.getElementById('staff-reset-form');
+    const staffResetUsernameInput = document.getElementById('staff-reset-username');
+    const staffResetUsernameLabel = document.getElementById('staff-reset-username-label');
+    const staffResetPasswordInput = document.getElementById('staff-reset-password-input');
+    const staffResetCloseBtn = document.getElementById('staff-reset-close-btn');
+    const staffResetCancelBtn = document.getElementById('staff-reset-cancel-btn');
+
+    const staffKiosksModal = document.getElementById('staff-kiosks-modal');
+    const staffKiosksForm = document.getElementById('staff-kiosks-form');
+    const staffKiosksUsernameInput = document.getElementById('staff-kiosks-username');
+    const staffKiosksUsernameLabel = document.getElementById('staff-kiosks-username-label');
+    const staffKiosksChecklist = document.getElementById('staff-kiosks-checklist');
+    const staffKiosksCloseBtn = document.getElementById('staff-kiosks-close-btn');
+    const staffKiosksCancelBtn = document.getElementById('staff-kiosks-cancel-btn');
+
+    function resetKioskForm() {
+      editingKioskId = null;
+      if (kioskFormHeading) kioskFormHeading.textContent = 'Register Kiosk';
+      if (kioskIdInput) {
+        kioskIdInput.value = '';
+        kioskIdInput.disabled = false;
+      }
+      if (kioskNameInput) kioskNameInput.value = '';
+      if (kioskLocationInput) kioskLocationInput.value = '';
+      if (kioskEnabledToggle) kioskEnabledToggle.checked = true;
+      if (kioskSaveBtn) kioskSaveBtn.textContent = 'Register Kiosk';
+      if (kioskCancelEditBtn) kioskCancelEditBtn.classList.add('hidden');
+    }
+
+    if (kioskCancelEditBtn) {
+      kioskCancelEditBtn.addEventListener('click', resetKioskForm);
+    }
+
+    async function loadStaffAndKiosks() {
+      try {
+        const [kiosksRes, staffRes] = await Promise.all([
+          apiRequest('/api/admin/kiosks'),
+          apiRequest('/api/admin/staff')
+        ]);
+        if (kiosksRes.ok) {
+          const kData = await parseResponseJSON(kiosksRes);
+          registeredKiosks = kData.kiosks || [];
+          renderKiosksTable();
+        }
+        if (staffRes.ok) {
+          const sData = await parseResponseJSON(staffRes);
+          staffUsersList = sData.staff || [];
+          renderStaffTable();
+        }
+      } catch (err) {
+        showToast('Failed to load staff & kiosks');
+      }
+    }
+
+    function renderKiosksTable() {
+      if (!kiosksTableBody) return;
+      if (registeredKiosks.length === 0) {
+        kiosksTableBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No kiosks registered yet.</td></tr>';
+        return;
+      }
+      kiosksTableBody.innerHTML = registeredKiosks.map(k => `
+        <tr>
+          <td style="font-family:monospace; font-weight:600;">${escapeHTML(k.kiosk_id)}</td>
+          <td>${escapeHTML(k.display_name)}</td>
+          <td>${escapeHTML(k.location || '—')}</td>
+          <td><span class="badge ${k.enabled ? 'badge-success' : 'badge-neutral'}">${k.enabled ? 'Enabled' : 'Disabled'}</span></td>
+          <td>
+            <button type="button" class="btn-secondary btn-edit-kiosk" data-kiosk-id="${escapeHTML(k.kiosk_id)}" style="font-size:0.75rem; padding:0.3rem 0.65rem;">Edit</button>
+          </td>
+        </tr>
+      `).join('');
+
+      kiosksTableBody.querySelectorAll('.btn-edit-kiosk').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const kid = btn.getAttribute('data-kiosk-id');
+          const k = registeredKiosks.find(item => item.kiosk_id === kid);
+          if (!k) return;
+          editingKioskId = k.kiosk_id;
+          if (kioskFormHeading) kioskFormHeading.textContent = 'Edit Kiosk';
+          if (kioskIdInput) {
+            kioskIdInput.value = k.kiosk_id;
+            kioskIdInput.disabled = true;
+          }
+          if (kioskNameInput) kioskNameInput.value = k.display_name;
+          if (kioskLocationInput) kioskLocationInput.value = k.location || '';
+          if (kioskEnabledToggle) kioskEnabledToggle.checked = !!k.enabled;
+          if (kioskSaveBtn) kioskSaveBtn.textContent = 'Save Kiosk';
+          if (kioskCancelEditBtn) kioskCancelEditBtn.classList.remove('hidden');
+        });
+      });
+    }
+
+    function renderStaffTable() {
+      if (!staffTableBody) return;
+      if (staffUsersList.length === 0) {
+        staffTableBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No staff accounts found.</td></tr>';
+        return;
+      }
+      staffTableBody.innerHTML = staffUsersList.map(u => {
+        const assigned = (u.assigned_kiosks && u.assigned_kiosks.length > 0)
+          ? u.assigned_kiosks.map(id => `<span class="badge badge-neutral" style="margin-right:0.25rem;">${escapeHTML(id)}</span>`).join('')
+          : '<span style="color:var(--text-muted); font-size:0.8rem;">None</span>';
+        return `
+          <tr>
+            <td style="font-weight:600;">${escapeHTML(u.username)}</td>
+            <td><span class="badge ${u.role === 'ADMIN' ? 'badge-primary' : 'badge-neutral'}">${escapeHTML(u.role)}</span></td>
+            <td><span class="badge ${u.enabled ? 'badge-success' : 'badge-danger'}">${u.enabled ? 'Enabled' : 'Disabled'}</span></td>
+            <td>${assigned}</td>
+            <td style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+              <button type="button" class="btn-secondary btn-toggle-staff" data-username="${escapeHTML(u.username)}" data-enabled="${u.enabled ? '1' : '0'}" style="font-size:0.75rem; padding:0.3rem 0.6rem;">
+                ${u.enabled ? 'Disable' : 'Enable'}
+              </button>
+              <button type="button" class="btn-secondary btn-reset-staff-pw" data-username="${escapeHTML(u.username)}" style="font-size:0.75rem; padding:0.3rem 0.6rem;">
+                Reset Password
+              </button>
+              <button type="button" class="btn-secondary btn-assign-kiosks" data-username="${escapeHTML(u.username)}" style="font-size:0.75rem; padding:0.3rem 0.6rem;">
+                Assign Kiosks
+              </button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      staffTableBody.querySelectorAll('.btn-toggle-staff').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const uname = btn.getAttribute('data-username');
+          const currentlyEnabled = btn.getAttribute('data-enabled') === '1';
+          const res = await apiRequest(`/api/admin/staff/${encodeURIComponent(uname)}/status`, {
+            method: 'PUT',
+            body: { enabled: !currentlyEnabled }
+          });
+          const data = await parseResponseJSON(res);
+          if (!res.ok) {
+            alert(data.error || 'Failed to update status');
+            return;
+          }
+          showToast(`Account ${!currentlyEnabled ? 'enabled' : 'disabled'}`);
+          loadStaffAndKiosks();
+        });
+      });
+
+      staffTableBody.querySelectorAll('.btn-reset-staff-pw').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const uname = btn.getAttribute('data-username');
+          if (staffResetUsernameInput) staffResetUsernameInput.value = uname;
+          if (staffResetUsernameLabel) staffResetUsernameLabel.textContent = uname;
+          if (staffResetPasswordInput) staffResetPasswordInput.value = '';
+          if (staffResetModal) staffResetModal.classList.remove('hidden');
+        });
+      });
+
+      staffTableBody.querySelectorAll('.btn-assign-kiosks').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const uname = btn.getAttribute('data-username');
+          const u = staffUsersList.find(item => item.username === uname);
+          const currentSet = new Set((u && u.assigned_kiosks) || []);
+          if (staffKiosksUsernameInput) staffKiosksUsernameInput.value = uname;
+          if (staffKiosksUsernameLabel) staffKiosksUsernameLabel.textContent = uname;
+          if (staffKiosksChecklist) {
+            if (registeredKiosks.length === 0) {
+              staffKiosksChecklist.innerHTML = '<div style="color:var(--text-muted); font-size:0.85rem;">Register at least one kiosk first.</div>';
+            } else {
+              staffKiosksChecklist.innerHTML = registeredKiosks.map(k => `
+                <label style="display:flex; align-items:center; gap:0.5rem; padding:0.45rem 0.6rem; border:1px solid var(--border); border-radius:var(--radius-sm); cursor:pointer;">
+                  <input type="checkbox" value="${escapeHTML(k.kiosk_id)}" ${currentSet.has(k.kiosk_id) ? 'checked' : ''} />
+                  <span style="font-weight:600; font-family:monospace;">${escapeHTML(k.kiosk_id)}</span>
+                  <span style="color:var(--text-muted); font-size:0.8rem;">— ${escapeHTML(k.display_name)}</span>
+                </label>
+              `).join('');
+            }
+          }
+          if (staffKiosksModal) staffKiosksModal.classList.remove('hidden');
+        });
+      });
+    }
+
+    if (kioskForm) {
+      kioskForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const kioskId = kioskIdInput.value.trim();
+        const displayName = kioskNameInput.value.trim();
+        const location = kioskLocationInput.value.trim();
+        const enabled = !!kioskEnabledToggle.checked;
+
+        let res;
+        if (editingKioskId) {
+          res = await apiRequest(`/api/admin/kiosks/${encodeURIComponent(editingKioskId)}`, {
+            method: 'PUT',
+            body: { display_name: displayName, location, enabled }
+          });
+        } else {
+          res = await apiRequest('/api/admin/kiosks', {
+            method: 'POST',
+            body: { kiosk_id: kioskId, display_name: displayName, location, enabled }
+          });
+        }
+        const data = await parseResponseJSON(res);
+        if (!res.ok) {
+          alert(data.error || 'Failed to save kiosk');
+          return;
+        }
+        showToast(editingKioskId ? 'Kiosk updated' : 'Kiosk registered');
+        resetKioskForm();
+        loadStaffAndKiosks();
+      });
+    }
+
+    if (staffCreateForm) {
+      staffCreateForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const username = staffUsernameInput.value.trim();
+        const password = staffPasswordInput.value;
+        const role = staffRoleSelect.value;
+        const res = await apiRequest('/api/admin/staff', {
+          method: 'POST',
+          body: { username, password, role }
+        });
+        const data = await parseResponseJSON(res);
+        if (!res.ok) {
+          alert(data.error || 'Failed to create staff account');
+          return;
+        }
+        staffCreateForm.reset();
+        showToast('Staff account created');
+        loadStaffAndKiosks();
+      });
+    }
+
+    if (staffResetCloseBtn) staffResetCloseBtn.addEventListener('click', () => staffResetModal.classList.add('hidden'));
+    if (staffResetCancelBtn) staffResetCancelBtn.addEventListener('click', () => staffResetModal.classList.add('hidden'));
+    if (staffResetForm) {
+      staffResetForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const uname = staffResetUsernameInput.value;
+        const newPassword = staffResetPasswordInput.value;
+        const res = await apiRequest(`/api/admin/staff/${encodeURIComponent(uname)}/reset-password`, {
+          method: 'POST',
+          body: { new_password: newPassword }
+        });
+        const data = await parseResponseJSON(res);
+        if (!res.ok) {
+          alert(data.error || 'Failed to reset password');
+          return;
+        }
+        staffResetModal.classList.add('hidden');
+        showToast('Password reset & sessions revoked');
+      });
+    }
+
+    if (staffKiosksCloseBtn) staffKiosksCloseBtn.addEventListener('click', () => staffKiosksModal.classList.add('hidden'));
+    if (staffKiosksCancelBtn) staffKiosksCancelBtn.addEventListener('click', () => staffKiosksModal.classList.add('hidden'));
+    if (staffKiosksForm) {
+      staffKiosksForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const uname = staffKiosksUsernameInput.value;
+        const checked = Array.from(staffKiosksChecklist.querySelectorAll('input[type="checkbox"]:checked')).map(el => el.value);
+        const res = await apiRequest(`/api/admin/staff/${encodeURIComponent(uname)}/kiosks`, {
+          method: 'PUT',
+          body: { kiosk_ids: checked }
+        });
+        const data = await parseResponseJSON(res);
+        if (!res.ok) {
+          alert(data.error || 'Failed to update assignments');
+          return;
+        }
+        staffKiosksModal.classList.add('hidden');
+        showToast('Kiosk assignments updated');
+        loadStaffAndKiosks();
       });
     }
 
