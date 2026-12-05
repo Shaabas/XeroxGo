@@ -546,3 +546,77 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 		t.Fatalf("expected ModeError XG-101 to remain displayed after completion timer expiry, got %+v", h3)
 	}
 }
+
+func TestLiveMonitoredReadinessEvaluation_DoesNotBlockOnActiveMu(t *testing.T) {
+	client, ctx, cancel := newErrorRefreshTestClient(t, func(ctx context.Context, _ int) contracts.PrinterHealth {
+		return healthyBaseSnapshot(time.Now().UTC())
+	})
+	defer cancel()
+
+	client.refreshPrinterHealthTelemetry(ctx)
+
+	cmd := contracts.PrintJobCommand{
+		JobID:          "job-live-mon-lock-free",
+		OrderID:        "ord-live-mon-lock-free",
+		KioskID:        "kiosk-err-refresh-1",
+		DownloadURL:    "http://127.0.0.1:1/a.pdf",
+		SHA256Checksum: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		TotalPages:     2,
+		TotalSheets:    2,
+		Copies:         1,
+		Duplex:         contracts.DuplexSimplex,
+		StartFromPage:  1,
+	}
+	if err := client.cfg.StateStore.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	if err := client.cfg.StateStore.MarkJobSubmitting(ctx, cmd.JobID); err != nil {
+		t.Fatalf("MarkJobSubmitting: %v", err)
+	}
+	if err := client.cfg.StateStore.RecordJobSubmission(ctx, cmd.JobID, "HPTank-101"); err != nil {
+		t.Fatalf("RecordJobSubmission: %v", err)
+	}
+
+	client.setMonitoredJob(cmd.JobID, true)
+	defer client.setMonitoredJob(cmd.JobID, false)
+
+	// Hold activeMu while readiness evaluation and ModeIdle render execute in another goroutine.
+	// With monitoredMu decoupled from activeMu, neither effectiveCustomerServiceReadiness nor
+	// renderScreen(ModeIdle) -> CurrentHealthSnapshot -> computeExecutionSafety -> isLiveMonitoredJob blocks.
+	client.activeMu.Lock()
+
+	type evalResult struct {
+		ready     bool
+		reason    string
+		execSafe  bool
+		renderErr error
+	}
+	done := make(chan evalResult, 1)
+	go func() {
+		ready, reason, snap := client.effectiveCustomerServiceReadiness(ctx)
+		renderErr := client.renderScreen(ui_ipc.ScreenState{
+			Mode:      ui_ipc.ModeIdle,
+			QRContent: "https://xeroxgo.test/kiosk",
+			Message:   "Ready to print",
+		})
+		done <- evalResult{
+			ready:     ready,
+			reason:    reason,
+			execSafe:  snap.ExecutionSafe,
+			renderErr: renderErr,
+		}
+	}()
+
+	var res evalResult
+	select {
+	case res = <-done:
+	case <-time.After(500 * time.Millisecond):
+		client.activeMu.Unlock()
+		t.Fatal("readiness evaluation / ModeIdle render deadlocked or blocked while activeMu was held")
+	}
+	client.activeMu.Unlock()
+
+	if !res.ready || !res.execSafe || res.reason != "" || res.renderErr != nil {
+		t.Fatalf("expected ready=true, execSafe=true, reason=\"\", renderErr=nil while activeMu held; got %+v", res)
+	}
+}

@@ -138,6 +138,7 @@ type Client struct {
 	jobQueue      chan contracts.PrintJobCommand
 	activeMu      sync.Mutex
 	activeJobs    map[string]bool
+	monitoredMu   sync.Mutex
 	monitoredJobs map[string]bool
 	calibrationMu sync.Mutex
 
@@ -172,8 +173,10 @@ type Client struct {
 	lastErrorDetail string
 	lastErrorCode   string
 	lastErrorSource errorRenderSource
-	activeJobCount  atomic.Int32
-	adSlideIndex    int
+	// activeJobCount mirrors len(activeJobs) for lock-free ownership checks under renderMu
+	// without acquiring activeMu (which would recreate activeMu -> pin.Controller.mu -> renderMu -> activeMu).
+	activeJobCount atomic.Int32
+	adSlideIndex   int
 
 	faultMu               sync.Mutex
 	hardwareFault         bool
@@ -4582,7 +4585,9 @@ func (c *Client) handleRefillMessage(ctx context.Context, conn *websocket.Conn, 
 
 	c.activeMu.Lock()
 	activeCount := len(c.activeJobs)
+	c.monitoredMu.Lock()
 	monitoredCount := len(c.monitoredJobs)
+	c.monitoredMu.Unlock()
 	c.activeMu.Unlock()
 	if activeCount > 0 || monitoredCount > 0 {
 		errMsg := "cannot calibrate paper tray while active print job is in progress"
@@ -4738,7 +4743,7 @@ func (c *Client) setMonitoredJob(jobID string, active bool) {
 	if strings.TrimSpace(jobID) == "" {
 		return
 	}
-	c.activeMu.Lock()
+	c.monitoredMu.Lock()
 	if c.monitoredJobs == nil {
 		c.monitoredJobs = make(map[string]bool)
 	}
@@ -4747,7 +4752,7 @@ func (c *Client) setMonitoredJob(jobID string, active bool) {
 	} else {
 		delete(c.monitoredJobs, jobID)
 	}
-	c.activeMu.Unlock()
+	c.monitoredMu.Unlock()
 }
 
 func (c *Client) isJobActive(jobID string) bool {
@@ -4763,7 +4768,13 @@ func (c *Client) isJobActive(jobID string) bool {
 func (c *Client) hasActiveJobOrLiveMonitor() bool {
 	c.activeMu.Lock()
 	defer c.activeMu.Unlock()
-	return len(c.activeJobs) > 0 || len(c.monitoredJobs) > 0
+	if len(c.activeJobs) > 0 {
+		return true
+	}
+	c.monitoredMu.Lock()
+	hasMonitored := len(c.monitoredJobs) > 0
+	c.monitoredMu.Unlock()
+	return hasMonitored
 }
 
 func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.PrinterHealth, bool) {
@@ -4834,9 +4845,9 @@ func (c *Client) isLiveMonitoredJob(jobID string) bool {
 	if strings.TrimSpace(jobID) == "" {
 		return false
 	}
-	c.activeMu.Lock()
+	c.monitoredMu.Lock()
 	active := c.monitoredJobs[jobID]
-	c.activeMu.Unlock()
+	c.monitoredMu.Unlock()
 	return active
 }
 
