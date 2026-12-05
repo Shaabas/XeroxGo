@@ -545,5 +545,100 @@ func TestPackageB_Cloud_MalformedMatchingRefillAckInvalidatesSession(t *testing.
 	}
 }
 
+func TestPackageB_Cloud_InvalidatedEstimateExceedingEffectiveCapacity_AllowsTerminalProgress_BlocksAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "pb_cap_term.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.CreateOrder(ctx, store.Order{
+		OrderID: "ord-cap-term",
+		Command: contracts.PrintJobCommand{
+			JobID: "job-cap-term", OrderID: "ord-cap-term", KioskID: "kiosk-cap-term", DisplayCode: "9004",
+			DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("d", 64),
+			TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		},
+		Status: contracts.JobStatusDispatched, TotalPages: 2, TotalSheets: 2, PricePaise: 1000,
+		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	kioskID := "kiosk-cap-term"
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Kiosk reports ConfiguredTrayCapacity=150, InputTrayCapacityKnown=true, InputTrayCapacity=40 (effective cap 40),
+	// and EstimatedSheets=90 (calibrated=true -> customer-admissible stock must be capped at 40).
+	h := healthyKioskFrame(time.Now().UTC(), 90, 1)
+	h.InputTrayCapacityKnown = true
+	h.InputTrayCapacity = 40
+	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h}); err != nil {
+		t.Fatalf("write health: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	_, _, hasH, decision := hub.EvaluateKioskAvailability(kioskID)
+	if !hasH || !decision.Available || decision.EffectiveStock != 40 {
+		t.Fatalf("expected EffectiveStock capped at 40 (not 90), got hasH=%v decision=%+v", hasH, decision)
+	}
+
+	// Now job completes with invalidated estimate=90 (> effective capacity 40): terminal outcome MUST succeed!
+	acks := make(chan wireMessage, 4)
+	go func() {
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil && m.Type == "progress_ack" {
+				acks <- m
+			}
+		}
+	}()
+
+	if err := wsjson.Write(ctx, conn, wireMessage{
+		Type:           "progress",
+		OutcomeVersion: 1,
+		Progress: &contracts.JobProgressEvent{
+			JobID: "job-cap-term", KioskID: kioskID, Status: contracts.JobStatusCompleted,
+			PagesPrinted: 2, SheetsPrinted: 2, Timestamp: time.Now().UTC(),
+			Inventory: &contracts.InventorySnapshot{EstimatedSheets: 90, InventoryCalibrated: false, InventorySeq: 2},
+		},
+	}); err != nil {
+		t.Fatalf("write terminal progress: %v", err)
+	}
+
+	select {
+	case ack := <-acks:
+		if !ack.OK || ack.OutcomeVersion != 1 {
+			t.Fatalf("expected positive progress_ack for invalidated estimate exceeding effective capacity, got %+v", ack)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for progress_ack")
+	}
+
+	order, err := st.GetOrder(ctx, "ord-cap-term")
+	if err != nil || order.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected order COMPLETED, got status=%s err=%v", order.Status, err)
+	}
+	_, _, _, afterDecision := hub.EvaluateKioskAvailability(kioskID)
+	if afterDecision.Available || afterDecision.Code != "PAPER_UNKNOWN" {
+		t.Fatalf("expected invalidated inventory to remain unavailable (PAPER_UNKNOWN), got %+v", afterDecision)
+	}
+}
+
 func ptrHealth(h contracts.PrinterHealth) *contracts.PrinterHealth { return &h }
 func ptrInt(v int) *int                                            { return &v }

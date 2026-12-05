@@ -3,6 +3,7 @@ package spooler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -739,3 +740,247 @@ func TestPackageB_DepletionConcurrentWithConsumption_StillInvalidates(t *testing
 }
 
 func ptrIntSpooler(v int) *int { return &v }
+
+type failingInventoryGuardStore struct {
+	StateStore
+	failBegin   atomic.Bool
+	failHas     atomic.Bool
+	failResolve atomic.Bool
+}
+
+func (f *failingInventoryGuardStore) BeginInventoryObservation(ctx context.Context) error {
+	if f.failBegin.Load() {
+		return errors.New("injected begin inventory observation failure")
+	}
+	return f.StateStore.BeginInventoryObservation(ctx)
+}
+
+func (f *failingInventoryGuardStore) HasPendingInventoryObservation(ctx context.Context) (bool, error) {
+	if f.failHas.Load() {
+		return false, errors.New("injected has pending inventory observation failure")
+	}
+	return f.StateStore.HasPendingInventoryObservation(ctx)
+}
+
+func (f *failingInventoryGuardStore) ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
+	if f.failResolve.Load() {
+		return state.PaperSupplySnapshot{}, false, errors.New("injected resolve inventory observation failure")
+	}
+	return f.StateStore.ResolveInventoryObservationWithInvalidation(ctx)
+}
+
+func TestPackageB_DurableObservationGuard_FailedInvalidation_AndRestartWithPhysicalRefill(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pkgb_guard_restart.db")
+
+	st1, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	calSnap, err := st1.CalibratePaperTraySnapshot(ctx, 40)
+	if err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+
+	wrapped1 := &failingInventoryGuardStore{StateStore: st1}
+	wrapped1.failResolve.Store(true)
+
+	client1, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-guard", StateStore: wrapped1, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(1): %v", err)
+	}
+	client1.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "EMPTY", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	// 1. Confirmed depletion followed by failed invalidation: guard stays 1 in SQLite and blocks persistence.
+	client1.refreshPrinterHealthTelemetry(ctx)
+	if !client1.isPersistenceBlocked() {
+		t.Fatal("expected persistence blocked after failed depletion invalidation")
+	}
+	if pending, err := st1.HasPendingInventoryObservation(ctx); err != nil || !pending {
+		t.Fatalf("expected unresolved durable guard=true in SQLite after failed invalidation, got pending=%v err=%v", pending, err)
+	}
+	_ = st1.Close()
+
+	// 2. Daemon restart before invalidation succeeds + physical paper replenishment ("OK") before restart.
+	st2, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen state.Open: %v", err)
+	}
+	defer st2.Close()
+
+	client2, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-guard", StateStore: st2, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(2): %v", err)
+	}
+	if pending, err := st2.HasPendingInventoryObservation(ctx); err != nil || pending {
+		t.Fatalf("expected startup reconciliation to resolve durable guard, got pending=%v err=%v", pending, err)
+	}
+	snapAfterRestart, err := st2.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snapAfterRestart.Calibrated || snapAfterRestart.EstimatedSheets != 40 || snapAfterRestart.InventorySeq <= calSnap.InventorySeq {
+		t.Fatalf("expected startup guard resolution to invalidate calibration while preserving estimate=40 and bumping seq, got %+v (prevSeq=%d)", snapAfterRestart, calSnap.InventorySeq)
+	}
+
+	// Physical replenishment ("OK") after restart must not restore calibration.
+	client2.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+	client2.refreshPrinterHealthTelemetry(ctx)
+	h := client2.CurrentHealthSnapshot(ctx)
+	if h.InventoryCalibrated || h.PaperTrayStatus != "UNKNOWN" {
+		t.Fatalf("physical replenishment alone must not restore calibration, got cal=%v tray=%q", h.InventoryCalibrated, h.PaperTrayStatus)
+	}
+}
+
+func TestPackageB_DurableObservationGuard_StartupPersistenceFailure_AndCleanRestart(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pkgb_guard_startup.db")
+
+	st, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	calSnap, err := st.CalibratePaperTraySnapshot(ctx, 42)
+	if err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+	_ = st.Close()
+
+	// 1. Clean restart with no unresolved guard preserves valid calibration and revision.
+	stClean, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen clean: %v", err)
+	}
+	clientClean, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-clean", StateStore: stClean, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(clean): %v", err)
+	}
+	if clientClean.isPersistenceBlocked() {
+		t.Fatal("clean restart with no unresolved guard must not block persistence")
+	}
+	snapClean, err := stClean.GetPaperSupplySnapshot(ctx)
+	if err != nil || !snapClean.Calibrated || snapClean.EstimatedSheets != 42 || snapClean.InventorySeq != calSnap.InventorySeq {
+		t.Fatalf("clean restart must preserve valid calibration, got %+v (want %+v) err=%v", snapClean, calSnap, err)
+	}
+
+	// 2. Startup persistence failure with unresolved guard fails closed.
+	if err := stClean.BeginInventoryObservation(ctx); err != nil {
+		t.Fatalf("BeginInventoryObservation: %v", err)
+	}
+	wrappedFail := &failingInventoryGuardStore{StateStore: stClean}
+	wrappedFail.failResolve.Store(true)
+	clientFail, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-failstart", StateStore: wrappedFail, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(fail): %v", err)
+	}
+	if !clientFail.isPersistenceBlocked() {
+		t.Fatal("startup persistence failure with unresolved guard must fail closed (isPersistenceBlocked=true)")
+	}
+	clientFail.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-fail-start", Sheets: ptrIntSpooler(10)})
+	if snapAfterRefill, _ := stClean.GetPaperSupplySnapshot(ctx); snapAfterRefill.EstimatedSheets != 42 {
+		t.Fatalf("calibration must be blocked after startup guard failure, got %+v", snapAfterRefill)
+	}
+	_ = stClean.Close()
+}
+
+func TestPackageB_DurableObservationGuard_InterruptedBeginAndRecovery_AndCapacityPreserve(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_guard_rec.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.CalibratePaperTraySnapshot(ctx, 90); err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+
+	wrapped := &failingInventoryGuardStore{StateStore: st}
+	wrapped.failBegin.Store(true)
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-rec", StateStore: wrapped, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	pollerCalled := atomic.Bool{}
+	var inputTrayCap atomic.Int64
+	inputTrayCap.Store(150)
+	client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		pollerCalled.Store(true)
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+			InputTrayCapacityKnown: true, InputTrayCapacity: int(inputTrayCap.Load()),
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	// 1. Guard establishment failure fails closed without acquiring hardware observation.
+	blockedH, _, _ := client.refreshPrinterHealthTelemetry(ctx)
+	if pollerCalled.Load() {
+		t.Fatal("hardware observation must not be acquired when guard establishment fails")
+	}
+	if blockedH.EvaluatedHealth != contracts.EvaluatedHealthUnverified || blockedH.InventoryCalibrated || !client.isPersistenceBlocked() {
+		t.Fatalf("expected fail-closed unverified/uncalibrated state on guard failure, got %+v blocked=%v", blockedH, client.isPersistenceBlocked())
+	}
+
+	// 2. Recovery on next cycle resolves guard & pending invalidation conservatively (Calibrated=false).
+	wrapped.failBegin.Store(false)
+	client.refreshPrinterHealthTelemetry(ctx)
+	if client.isPersistenceBlocked() {
+		t.Fatal("expected persistence block cleared after successful recovery cycle")
+	}
+	hInvalidated := client.CurrentHealthSnapshot(ctx)
+	if hInvalidated.InventoryCalibrated || hInvalidated.EstimatedSheets != 90 {
+		t.Fatalf("expected recovery to conservatively invalidate calibration while preserving estimate=90, got cal=%v sheets=%d", hInvalidated.InventoryCalibrated, hInvalidated.EstimatedSheets)
+	}
+
+	// 3. After authorized refill to 90 sheets (while cap=150) followed by capacity shrinking to 40,
+	// CurrentHealthSnapshot preserves authoritative EstimatedSheets=90 while EvaluateHealthAvailability caps EffectiveStock=40.
+	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-cap-90", Sheets: ptrIntSpooler(90)})
+	inputTrayCap.Store(40)
+	client.refreshPrinterHealthTelemetry(ctx)
+	h := client.CurrentHealthSnapshot(ctx)
+	if !h.InventoryCalibrated || h.EstimatedSheets != 90 {
+		t.Fatalf("expected CurrentHealthSnapshot to preserve authoritative durable EstimatedSheets=90, got cal=%v sheets=%d", h.InventoryCalibrated, h.EstimatedSheets)
+	}
+	decision := contracts.EvaluateHealthAvailability(h, time.Now().UTC(), DefaultTelemetryMaxAge)
+	if !decision.Available || decision.EffectiveStock != 40 {
+		t.Fatalf("expected EvaluateHealthAvailability to cap customer-admissible EffectiveStock=40, got %+v", decision)
+	}
+}

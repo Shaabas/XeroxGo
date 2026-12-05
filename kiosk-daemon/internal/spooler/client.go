@@ -78,6 +78,10 @@ type StateStore interface {
 	CalibratePaperTray(ctx context.Context, sheets int) error
 	CalibratePaperTraySnapshot(ctx context.Context, sheets int) (state.PaperSupplySnapshot, error)
 	InvalidatePaperCalibration(ctx context.Context) (state.PaperSupplySnapshot, bool, error)
+	BeginInventoryObservation(ctx context.Context) error
+	EndInventoryObservation(ctx context.Context) error
+	HasPendingInventoryObservation(ctx context.Context) (bool, error)
+	ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error)
 	TrayCapacity() int
 }
 
@@ -516,6 +520,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 
 	go client.fetchInitialAds()
+	client.reconcileStartupInventoryGuard(context.Background())
 
 	return client, nil
 }
@@ -713,6 +718,7 @@ func (c *Client) Run(ctx context.Context) error {
 	c.DiscoverStartupPrinterState(ctx)
 
 	// 2. Startup recovery check
+	c.reconcileStartupInventoryGuard(ctx)
 	incompleteJobs, err := c.cfg.StateStore.GetIncompleteJobs(ctx)
 	if err != nil {
 		log.Printf("[SPOOLER] Startup recovery failed to read incomplete jobs: %v; failing closed", err)
@@ -3753,7 +3759,7 @@ func (c *Client) hasPendingInventoryInvalidation() bool {
 	return c.pendingInventoryInvalidation
 }
 
-func (c *Client) retryPendingInventoryInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool) {
+func (c *Client) retryPendingInventoryInvalidationLocked(ctx context.Context) (state.PaperSupplySnapshot, bool) {
 	if !c.hasPendingInventoryInvalidation() || c.cfg.StateStore == nil {
 		return state.PaperSupplySnapshot{}, false
 	}
@@ -3763,13 +3769,54 @@ func (c *Client) retryPendingInventoryInvalidation(ctx context.Context) (state.P
 		pCtx, pCancel = context.WithTimeout(context.Background(), 3*time.Second)
 		defer pCancel()
 	}
-	invSnap, _, err := c.cfg.StateStore.InvalidatePaperCalibration(pCtx)
+	invSnap, _, err := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(pCtx)
 	if err != nil {
 		c.setPendingInventoryInvalidation(true, err.Error())
 		return state.PaperSupplySnapshot{}, false
 	}
 	c.setPendingInventoryInvalidation(false, "")
 	return invSnap, true
+}
+
+func (c *Client) retryPendingInventoryInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool) {
+	c.calibrationMu.Lock()
+	defer c.calibrationMu.Unlock()
+	return c.retryPendingInventoryInvalidationLocked(ctx)
+}
+
+func (c *Client) reconcileStartupInventoryGuard(ctx context.Context) {
+	if c.cfg.StateStore == nil {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+	}
+	c.calibrationMu.Lock()
+	defer c.calibrationMu.Unlock()
+	pending, err := c.cfg.StateStore.HasPendingInventoryObservation(ctx)
+	if err != nil {
+		log.Printf("[SPOOLER] Startup inventory guard check failed: %v; failing closed", err)
+		c.persistenceMu.Lock()
+		c.startupRecoveryFailed = true
+		c.persistenceMu.Unlock()
+		c.setPendingInventoryInvalidation(true, fmt.Sprintf("startup inventory guard check failed: %v", err))
+		return
+	}
+	if !pending {
+		return
+	}
+	log.Printf("[SPOOLER] Detected unresolved durable inventory observation guard on startup; conservatively invalidating calibration")
+	if _, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx); invErr != nil {
+		log.Printf("[SPOOLER] Failed to resolve startup inventory guard: %v; failing closed", invErr)
+		c.persistenceMu.Lock()
+		c.startupRecoveryFailed = true
+		c.persistenceMu.Unlock()
+		c.setPendingInventoryInvalidation(true, fmt.Sprintf("startup inventory guard invalidation failed: %v", invErr))
+		return
+	}
+	c.setPendingInventoryInvalidation(false, "")
 }
 
 func (c *Client) recordPendingAttributionInvalidation(jobID string, reason string) {
@@ -4531,7 +4578,36 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	}
 
 	c.acqMu.Lock()
-	rawH, rec, rawTrayStatus, seq, acqTime, _, preCalEpoch := c.acquireTelemetryCycleLocked(ctx)
+	rawH, rec, rawTrayStatus, seq, acqTime, _, preCalEpoch, guardEstablished := c.acquireTelemetryCycleLocked(ctx, true)
+
+	if !guardEstablished {
+		c.calibrationMu.Lock()
+		curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+		if supplyErr != nil {
+			est, _ := c.cfg.StateStore.GetEstimatedSheets(ctx)
+			curSnap = state.PaperSupplySnapshot{EstimatedSheets: est, Calibrated: false}
+		}
+		curSnap.Calibrated = false
+		blockedH := clonePrinterHealth(rawH)
+		blockedH.ConfiguredTrayCapacity = c.configuredTrayCapacity()
+		blockedH.EstimatedSheets = curSnap.EstimatedSheets
+		blockedH.InventoryCalibrated = false
+		blockedH.InventorySeq = curSnap.InventorySeq
+		blockedH.PaperTrayStatus = "UNKNOWN"
+		c.snapshotMu.Lock()
+		c.latestSnap = telemetrySnapshot{
+			HasSample:     true,
+			Seq:           seq,
+			AcquiredAt:    acqTime,
+			Health:        clonePrinterHealth(blockedH),
+			Reconciled:    rec,
+			rawTrayStatus: "UNKNOWN",
+		}
+		c.snapshotMu.Unlock()
+		c.calibrationMu.Unlock()
+		c.acqMu.Unlock()
+		return blockedH, false, false
+	}
 
 	isRawFault, reason, custMsg := isBlockingHardwareFault(rawH)
 	evalNow := time.Now().UTC()
@@ -4597,18 +4673,27 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	}
 
 	c.calibrationMu.Lock()
-	// Retry any pending durable depletion invalidation before reading supply state.
-	if invSnap, ok := c.retryPendingInventoryInvalidation(ctx); ok {
-		_ = invSnap
-	}
 	// Re-read durable paper supply after hardware acquisition so a calibration completed
 	// while telemetry was in-flight is never overwritten by an obsolete count or observation.
+	staleAcquisition := c.calibrationEpoch.Load() != preCalEpoch
+	if staleAcquisition {
+		if !c.hasPendingInventoryInvalidation() {
+			if endErr := c.cfg.StateStore.EndInventoryObservation(ctx); endErr != nil {
+				log.Printf("[SPOOLER] Failed to clear inventory observation guard after concurrent calibration: %v", endErr)
+			}
+		}
+	} else if c.hasPendingInventoryInvalidation() {
+		if invSnap, ok := c.retryPendingInventoryInvalidationLocked(ctx); ok {
+			_ = invSnap
+		}
+	}
+
 	curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
 	if supplyErr != nil {
 		est, _ := c.cfg.StateStore.GetEstimatedSheets(ctx)
 		curSnap = state.PaperSupplySnapshot{EstimatedSheets: est, Calibrated: false}
-		if freshOK && rawH.PaperTrayStatus == "EMPTY" && c.calibrationEpoch.Load() == preCalEpoch {
-			if invSnap, _, invErr := c.cfg.StateStore.InvalidatePaperCalibration(ctx); invErr != nil {
+		if !staleAcquisition && freshOK && rawH.PaperTrayStatus == "EMPTY" {
+			if invSnap, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx); invErr != nil {
 				c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to persist paper depletion invalidation: %v", invErr))
 			} else {
 				c.setPendingInventoryInvalidation(false, "")
@@ -4617,16 +4702,23 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 		}
 	} else if c.hasPendingInventoryInvalidation() {
 		curSnap.Calibrated = false
-	} else if freshOK && rawH.PaperTrayStatus == "EMPTY" && curSnap.Calibrated && c.calibrationEpoch.Load() == preCalEpoch {
+	} else if staleAcquisition {
+		// Stale acquisition must never invalidate a newer authorized calibration.
+	} else if freshOK && rawH.PaperTrayStatus == "EMPTY" {
 		// Fresh canonical evidence of actual physical paper depletion: durably invalidate calibration
-		// before advertising availability, retaining estimated_sheets for outstanding job reconciliation.
-		invSnap, _, invErr := c.cfg.StateStore.InvalidatePaperCalibration(ctx)
+		// and resolve the observation guard atomically before advertising availability.
+		invSnap, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx)
 		if invErr != nil {
 			curSnap.Calibrated = false
 			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to persist paper depletion invalidation: %v", invErr))
 		} else {
 			c.setPendingInventoryInvalidation(false, "")
 			curSnap = invSnap
+		}
+	} else {
+		if endErr := c.cfg.StateStore.EndInventoryObservation(ctx); endErr != nil {
+			curSnap.Calibrated = false
+			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to clear inventory observation guard: %v", endErr))
 		}
 	}
 	latestSheets := curSnap.EstimatedSheets
@@ -4635,12 +4727,7 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	effectiveH.ConfiguredTrayCapacity = trayCap
 	effectiveH.InventoryCalibrated = latestCalibrated
 	effectiveH.InventorySeq = curSnap.InventorySeq
-	effectiveH.EstimatedSheets = contracts.EffectiveInventorySheets(
-		latestSheets,
-		trayCap,
-		effectiveH.InputTrayCapacity,
-		effectiveH.InputTrayCapacityKnown,
-	)
+	effectiveH.EstimatedSheets = latestSheets
 	if !latestCalibrated && effectiveH.PaperTrayStatus != "EMPTY" {
 		effectiveH.PaperTrayStatus = "UNKNOWN"
 	} else if latestCalibrated &&
@@ -4670,11 +4757,37 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	return effectiveH, wasFault, isNowFault
 }
 
-func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.PrinterHealth, printer.ReconciledHealthResult, string, uint64, time.Time, *printer.CanonicalHealthInput, uint64) {
+func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryGuard bool) (contracts.PrinterHealth, printer.ReconciledHealthResult, string, uint64, time.Time, *printer.CanonicalHealthInput, uint64, bool) {
 	c.acqSeq++
 	seq := c.acqSeq
 	now := time.Now().UTC()
 	preCalEpoch := c.calibrationEpoch.Load()
+
+	if withInventoryGuard && c.cfg.StateStore != nil {
+		if guardErr := c.cfg.StateStore.BeginInventoryObservation(ctx); guardErr != nil {
+			errMsg := fmt.Sprintf("failed to persist inventory observation guard: %v", guardErr)
+			c.setPendingInventoryInvalidation(true, errMsg)
+			execSafe, execReason := c.computeExecutionSafety(ctx, "")
+			return contracts.PrinterHealth{
+				Online:                 false,
+				State:                  "UNKNOWN",
+				EvaluatedHealth:        contracts.EvaluatedHealthUnverified,
+				NativeIPPAdmission:     contracts.AcceptingJobsUnknown,
+				LocalCUPSAdmission:     contracts.AcceptingJobsUnknown,
+				PaperTrayStatus:        "UNKNOWN",
+				ConfiguredTrayCapacity: c.configuredTrayCapacity(),
+				InventoryCalibrated:    false,
+				ExecutionSafe:          execSafe,
+				ExecutionSafetyReason:  execReason,
+				TonerLevelPercent:      -1,
+				DrumLifePercent:        -1,
+				InputTrayLevel:         -1,
+				InputTrayCapacity:      -1,
+				ErrorMessage:           errMsg,
+				UpdatedAt:              now,
+			}, printer.ReconciledHealthResult{}, "UNKNOWN", seq, now, nil, preCalEpoch, false
+		}
+	}
 
 	preSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
 	if supplyErr != nil {
@@ -4957,7 +5070,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		h.ConfiguredTrayCapacity = c.configuredTrayCapacity()
 	}
 	h.InventorySeq = preSnap.InventorySeq
-	return h, rec, rawTrayStatus, seq, time.Now().UTC(), canonOut, preCalEpoch
+	return h, rec, rawTrayStatus, seq, time.Now().UTC(), canonOut, preCalEpoch, true
 }
 
 func (c *Client) capabilityPolicy() printer.PrinterCapabilityPolicy {
@@ -5186,12 +5299,7 @@ func (c *Client) CurrentHealthSnapshot(ctx context.Context) contracts.PrinterHea
 	}
 	trayCap := c.configuredTrayCapacity()
 	h.ConfiguredTrayCapacity = trayCap
-	h.EstimatedSheets = contracts.EffectiveInventorySheets(
-		invSnap.EstimatedSheets,
-		trayCap,
-		h.InputTrayCapacity,
-		h.InputTrayCapacityKnown,
-	)
+	h.EstimatedSheets = invSnap.EstimatedSheets
 	h.InventoryCalibrated = invSnap.Calibrated
 	h.InventorySeq = invSnap.InventorySeq
 	h.ExecutionSafe = execSafe
@@ -5342,7 +5450,7 @@ func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.Printe
 		c.acqMu.Unlock()
 		return contracts.PrinterHealth{}, false
 	}
-	_, _, _, _, _, canonIn, _ := c.acquireTelemetryCycleLocked(opCtx)
+	_, _, _, _, _, canonIn, _, _ := c.acquireTelemetryCycleLocked(opCtx, false)
 	if canonIn == nil || !printer.HasRetainedCUPSJamReason(canonIn.CUPSState) {
 		c.acqMu.Unlock()
 		return contracts.PrinterHealth{}, false

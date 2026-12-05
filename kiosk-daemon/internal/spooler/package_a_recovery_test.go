@@ -147,6 +147,18 @@ func (f *failingEvidenceStore) CalibratePaperTraySnapshot(ctx context.Context, s
 func (f *failingEvidenceStore) InvalidatePaperCalibration(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
 	return f.real.InvalidatePaperCalibration(ctx)
 }
+func (f *failingEvidenceStore) BeginInventoryObservation(ctx context.Context) error {
+	return f.real.BeginInventoryObservation(ctx)
+}
+func (f *failingEvidenceStore) EndInventoryObservation(ctx context.Context) error {
+	return f.real.EndInventoryObservation(ctx)
+}
+func (f *failingEvidenceStore) HasPendingInventoryObservation(ctx context.Context) (bool, error) {
+	return f.real.HasPendingInventoryObservation(ctx)
+}
+func (f *failingEvidenceStore) ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
+	return f.real.ResolveInventoryObservationWithInvalidation(ctx)
+}
 func (f *failingEvidenceStore) TrayCapacity() int {
 	return f.real.TrayCapacity()
 }

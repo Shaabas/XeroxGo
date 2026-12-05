@@ -1165,14 +1165,9 @@ func (h *Hub) validateProgressInventoryLocked(sess *kioskSession, inv *contracts
 	if inv.EstimatedSheets < 0 {
 		return fmt.Errorf("negative estimated_sheets %d", inv.EstimatedSheets)
 	}
-	if sess != nil && sess.latestHealth != nil && sess.latestHealth.health.ConfiguredTrayCapacity > 0 {
-		maxCap := contracts.EffectiveTrayCapacity(
-			sess.latestHealth.health.ConfiguredTrayCapacity,
-			sess.latestHealth.health.InputTrayCapacity,
-			sess.latestHealth.health.InputTrayCapacityKnown,
-		)
-		if maxCap > 0 && inv.EstimatedSheets > maxCap {
-			return fmt.Errorf("estimated_sheets %d exceeds effective tray capacity %d", inv.EstimatedSheets, maxCap)
+	if inv.InventoryCalibrated && sess != nil && sess.latestHealth != nil && sess.latestHealth.health.ConfiguredTrayCapacity > 0 {
+		if inv.EstimatedSheets > sess.latestHealth.health.ConfiguredTrayCapacity {
+			return fmt.Errorf("estimated_sheets %d exceeds configured tray capacity %d", inv.EstimatedSheets, sess.latestHealth.health.ConfiguredTrayCapacity)
 		}
 	}
 	return nil

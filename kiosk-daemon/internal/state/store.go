@@ -206,7 +206,8 @@ CREATE TABLE IF NOT EXISTS printer_state (
     estimated_sheets INTEGER NOT NULL
         CHECK (estimated_sheets >= 0),
     is_calibrated INTEGER NOT NULL DEFAULT 0,
-    inventory_seq INTEGER NOT NULL DEFAULT 0
+    inventory_seq INTEGER NOT NULL DEFAULT 0,
+    inventory_observation_pending INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS job_evidence (
@@ -423,6 +424,12 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE printer_state ADD COLUMN inventory_seq INTEGER NOT NULL DEFAULT 0;"); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("migrate printer_state add inventory_seq: %w", err)
+		}
+	}
+	if !printerCols["inventory_observation_pending"] {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE printer_state ADD COLUMN inventory_observation_pending INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("migrate printer_state add inventory_observation_pending: %w", err)
 		}
 	}
 	if !evidenceCols["evidence_verification_pending"] {
@@ -1968,6 +1975,123 @@ func (s *Store) InvalidatePaperCalibration(ctx context.Context) (PaperSupplySnap
 		return PaperSupplySnapshot{}, false, fmt.Errorf("commit invalidate calibration tx: %w", err)
 	}
 	return updated, true, nil
+}
+
+// BeginInventoryObservation durably sets inventory_observation_pending = 1 on printer_state
+// before acquiring depletion-sensitive hardware observations.
+func (s *Store) BeginInventoryObservation(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is not open")
+	}
+	if ctx == nil {
+		return errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE printer_state SET inventory_observation_pending = 1 WHERE id = 1;`)
+	if err != nil {
+		return fmt.Errorf("begin inventory observation guard: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("begin inventory observation guard rows: %w", err)
+	}
+	if rows == 0 {
+		return errors.New("begin inventory observation guard: printer_state row missing")
+	}
+	return nil
+}
+
+// EndInventoryObservation clears inventory_observation_pending = 0 on printer_state
+// after an inventory observation is safely processed without requiring calibration invalidation.
+func (s *Store) EndInventoryObservation(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is not open")
+	}
+	if ctx == nil {
+		return errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE printer_state SET inventory_observation_pending = 0 WHERE id = 1;`)
+	if err != nil {
+		return fmt.Errorf("end inventory observation guard: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("end inventory observation guard rows: %w", err)
+	}
+	if rows == 0 {
+		return errors.New("end inventory observation guard: printer_state row missing")
+	}
+	return nil
+}
+
+// HasPendingInventoryObservation reports whether printer_state has an unresolved
+// inventory_observation_pending guard (e.g., from an interrupted observation or crash).
+func (s *Store) HasPendingInventoryObservation(ctx context.Context) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return false, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var pending int
+	if err := s.db.QueryRowContext(ctx, `SELECT inventory_observation_pending FROM printer_state WHERE id = 1;`).Scan(&pending); err != nil {
+		return false, fmt.Errorf("query inventory observation guard: %w", err)
+	}
+	return pending != 0, nil
+}
+
+// ResolveInventoryObservationWithInvalidation atomically invalidates paper calibration (if calibrated)
+// and clears inventory_observation_pending = 0 in a single transaction, retaining estimated_sheets.
+func (s *Store) ResolveInventoryObservationWithInvalidation(ctx context.Context) (PaperSupplySnapshot, bool, error) {
+	if s == nil || s.db == nil {
+		return PaperSupplySnapshot{}, false, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return PaperSupplySnapshot{}, false, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return PaperSupplySnapshot{}, false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PaperSupplySnapshot{}, false, fmt.Errorf("begin resolve inventory observation tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	cap := s.TrayCapacity()
+	snap, err := getPaperSupplyTx(ctx, tx, cap)
+	if err != nil {
+		return PaperSupplySnapshot{}, false, err
+	}
+
+	changed := false
+	if snap.Calibrated {
+		if _, err := tx.ExecContext(ctx, `UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1, inventory_observation_pending = 0 WHERE id = 1 AND is_calibrated = 1;`); err != nil {
+			return PaperSupplySnapshot{}, false, fmt.Errorf("invalidate paper calibration and resolve guard: %w", err)
+		}
+		changed = true
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE printer_state SET inventory_observation_pending = 0 WHERE id = 1;`); err != nil {
+			return PaperSupplySnapshot{}, false, fmt.Errorf("clear inventory observation guard: %w", err)
+		}
+	}
+	updated, err := getPaperSupplyTx(ctx, tx, cap)
+	if err != nil {
+		return PaperSupplySnapshot{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PaperSupplySnapshot{}, false, fmt.Errorf("commit resolve inventory observation tx: %w", err)
+	}
+	return updated, changed, nil
 }
 
 // FinalizeOrderFailure atomically persists a job's failure outcome (PAUSED_ERROR or FAILED_REFUNDABLE),
