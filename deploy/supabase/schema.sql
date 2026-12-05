@@ -1,6 +1,8 @@
 -- XeroxGo Supabase PostgreSQL Schema
 -- Canonical idempotent table definitions for orders, print configs, pricing tiers, ads, conversions, and job progress.
 
+BEGIN;
+
 CREATE TABLE IF NOT EXISTS orders (
     order_id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL,
@@ -286,3 +288,5 @@ BEGIN
         EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM authenticated', v_role);
     END IF;
 END $$;
+
+COMMIT;

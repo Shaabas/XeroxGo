@@ -167,6 +167,10 @@ type KioskSession struct {
 // it connects to a PostgreSQL instance (e.g. Supabase). Otherwise it connects to SQLite,
 // verifies durability pragmas, initializes schema tables, and returns a Store.
 func Open(dbPath string) (*Store, error) {
+	return openStore(dbPath, nil)
+}
+
+func openStore(dbPath string, beforePgInitCommit func(*sql.Tx) error) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("open store: dbPath cannot be empty")
 	}
@@ -185,42 +189,60 @@ func Open(dbPath string) (*Store, error) {
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(5 * time.Minute)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := db.PingContext(ctx); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("open store: postgres ping failed: %w", err)
 		}
 
-		// Track which canonical tables do not yet exist so only newly created tables
-		// receive transactional RLS and privilege hardening at creation time.
-		// Existing production tables are never modified during normal startup.
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open store: begin postgres init tx: %w", err)
+		}
+		rollbackAndClose := func() {
+			_ = tx.Rollback()
+			_ = db.Close()
+		}
+
+		// Serialize concurrent application schema initialization across instances/goroutines.
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(72839105)"); err != nil {
+			rollbackAndClose()
+			return nil, fmt.Errorf("open store: acquire postgres init advisory lock: %w", err)
+		}
+
+		// Inspect existing tables inside the serialized transaction so only newly created tables
+		// receive RLS and privilege hardening at creation time. Existing production tables are never modified.
 		existingTables := make(map[string]bool)
-		tblRows, err := db.QueryContext(ctx, `
+		tblRows, err := tx.QueryContext(ctx, `
 			SELECT c.relname
 			FROM pg_class c
 			JOIN pg_namespace n ON n.oid = c.relnamespace
 			WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
 		`)
 		if err != nil {
-			_ = db.Close()
+			rollbackAndClose()
 			return nil, fmt.Errorf("open store: inspect existing postgres tables: %w", err)
 		}
 		for tblRows.Next() {
 			var name string
 			if err := tblRows.Scan(&name); err != nil {
 				_ = tblRows.Close()
-				_ = db.Close()
+				rollbackAndClose()
 				return nil, fmt.Errorf("open store: scan existing postgres table: %w", err)
 			}
 			existingTables[name] = true
 		}
 		if err := tblRows.Err(); err != nil {
 			_ = tblRows.Close()
-			_ = db.Close()
+			rollbackAndClose()
 			return nil, fmt.Errorf("open store: iterate existing postgres tables: %w", err)
 		}
-		_ = tblRows.Close()
+		if err := tblRows.Close(); err != nil {
+			rollbackAndClose()
+			return nil, fmt.Errorf("open store: close existing postgres tables rows: %w", err)
+		}
 
 		schema := `
 CREATE TABLE IF NOT EXISTS orders (
@@ -444,8 +466,8 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_provider_order ON payment_attemp
 CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts (kiosk_id, status);
 CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (demo_token);
 `
-		if _, err := db.Exec(schema); err != nil {
-			_ = db.Close()
+		if _, err := tx.ExecContext(ctx, schema); err != nil {
+			rollbackAndClose()
 			return nil, fmt.Errorf("open store: postgres schema init: %w", err)
 		}
 
@@ -497,7 +519,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 		// Preflight check: detect existing duplicate active sessions before migrating.
 		// Fail closed on any database query error or if duplicate active sessions exist.
 		var dupActiveSessions int
-		if err := db.QueryRowContext(ctx, `
+		if err := tx.QueryRowContext(ctx, `
 SELECT COUNT(1) FROM (
     SELECT order_id FROM kiosk_sessions 
     WHERE status = 'PAYMENT_PENDING' 
@@ -505,22 +527,22 @@ SELECT COUNT(1) FROM (
     HAVING COUNT(1) > 1
 ) dups;
 `).Scan(&dupActiveSessions); err != nil {
-			_ = db.Close()
+			rollbackAndClose()
 			return nil, fmt.Errorf("open store: postgres migration preflight query failed: %w", err)
 		}
 		if dupActiveSessions > 0 {
-			_ = db.Close()
+			rollbackAndClose()
 			return nil, fmt.Errorf("open store: postgres migration preflight failed: found %d orders with duplicate active PAYMENT_PENDING sessions; manual operator resolution required", dupActiveSessions)
 		}
 
 		for _, mig := range pgMigrations {
-			if _, err := db.Exec(mig); err != nil {
-				_ = db.Close()
+			if _, err := tx.ExecContext(ctx, mig); err != nil {
+				rollbackAndClose()
 				return nil, fmt.Errorf("open store: postgres migration: %w", err)
 			}
 		}
 
-		// Protect only tables newly created during this Open() call inside a single transaction.
+		// Protect only tables newly created during this Open() transaction.
 		canonicalTables := []string{
 			"orders", "order_documents", "print_configs", "pricing", "payment_webhooks",
 			"job_progress", "ads", "admin_users", "admin_sessions", "conversions",
@@ -534,44 +556,49 @@ SELECT COUNT(1) FROM (
 			}
 		}
 		if len(newlyCreated) > 0 {
-			tx, err := db.BeginTx(ctx, nil)
-			if err != nil {
-				_ = db.Close()
-				return nil, fmt.Errorf("open store: begin new-table hardening tx: %w", err)
-			}
 			var hasAnon, hasAuthenticated bool
-			_ = tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')").Scan(&hasAnon)
-			_ = tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')").Scan(&hasAuthenticated)
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')").Scan(&hasAnon); err != nil {
+				rollbackAndClose()
+				return nil, fmt.Errorf("open store: check anon role: %w", err)
+			}
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')").Scan(&hasAuthenticated); err != nil {
+				rollbackAndClose()
+				return nil, fmt.Errorf("open store: check authenticated role: %w", err)
+			}
 			for _, tbl := range newlyCreated {
 				if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ENABLE ROW LEVEL SECURITY", tbl)); err != nil {
-					_ = tx.Rollback()
-					_ = db.Close()
+					rollbackAndClose()
 					return nil, fmt.Errorf("open store: enable RLS on new table %s: %w", tbl, err)
 				}
 				if _, err := tx.ExecContext(ctx, fmt.Sprintf("REVOKE ALL ON TABLE %s FROM PUBLIC", tbl)); err != nil {
-					_ = tx.Rollback()
-					_ = db.Close()
+					rollbackAndClose()
 					return nil, fmt.Errorf("open store: revoke PUBLIC on new table %s: %w", tbl, err)
 				}
 				if hasAnon {
 					if _, err := tx.ExecContext(ctx, fmt.Sprintf("REVOKE ALL ON TABLE %s FROM anon", tbl)); err != nil {
-						_ = tx.Rollback()
-						_ = db.Close()
+						rollbackAndClose()
 						return nil, fmt.Errorf("open store: revoke anon on new table %s: %w", tbl, err)
 					}
 				}
 				if hasAuthenticated {
 					if _, err := tx.ExecContext(ctx, fmt.Sprintf("REVOKE ALL ON TABLE %s FROM authenticated", tbl)); err != nil {
-						_ = tx.Rollback()
-						_ = db.Close()
+						rollbackAndClose()
 						return nil, fmt.Errorf("open store: revoke authenticated on new table %s: %w", tbl, err)
 					}
 				}
 			}
-			if err := tx.Commit(); err != nil {
-				_ = db.Close()
-				return nil, fmt.Errorf("open store: commit new-table hardening tx: %w", err)
+		}
+
+		if beforePgInitCommit != nil {
+			if err := beforePgInitCommit(tx); err != nil {
+				rollbackAndClose()
+				return nil, fmt.Errorf("open store: pre-commit check failed: %w", err)
 			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open store: commit postgres init tx: %w", err)
 		}
 
 		return &Store{db: db, dialect: "postgres"}, nil

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,6 +50,16 @@ func assertInsufficientPrivilege(t *testing.T, err error, contextMsg string) {
 	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
 		t.Fatalf("%s: expected PostgreSQL SQLSTATE 42501 (insufficient_privilege), got %T: %v", contextMsg, err, err)
 	}
+}
+
+func replacePostgresDBName(t *testing.T, rawURI, dbName string) string {
+	t.Helper()
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		t.Fatalf("parse postgres URI: %v", err)
+	}
+	u.Path = "/" + dbName
+	return u.String()
 }
 
 func TestPostgresSecurity_HardeningMigrationAndFutureObjects(t *testing.T) {
@@ -274,19 +286,96 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 	execMust(t, db, ctx, fmt.Sprintf("DROP TABLE public.%s", unreviewedTbl))
 	execMust(t, db, ctx, migrationSQL)
 
-	// 11. Fresh initialization in an isolated clean database retains RLS and denies anon/authenticated
+	// 11. Failed initialization/hardening transaction leaves zero partially created exposed tables
+	rollbackDBName := fmt.Sprintf("xeroxgo_rollback_sec_%d", suffix)
+	execMust(t, db, ctx, fmt.Sprintf("CREATE DATABASE %s", rollbackDBName))
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), fmt.Sprintf("DROP DATABASE IF EXISTS %s", rollbackDBName))
+	})
+	rollbackURI := replacePostgresDBName(t, pgURI, rollbackDBName)
+	if _, err := openStore(rollbackURI, func(tx *sql.Tx) error {
+		return errors.New("injected hardening failure")
+	}); err == nil {
+		t.Fatalf("expected openStore with injected pre-commit failure to fail")
+	}
+
+	rbVerifyStore, err := sql.Open("pgx", rollbackURI)
+	if err != nil {
+		t.Fatalf("open rollback verify db: %v", err)
+	}
+	defer rbVerifyStore.Close()
+	var partialTables int
+	if err := rbVerifyStore.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+	`).Scan(&partialTables); err != nil {
+		t.Fatalf("check rollback partial tables: %v", err)
+	}
+	if partialTables != 0 {
+		t.Fatalf("expected 0 tables after rolled-back Open(), found %d", partialTables)
+	}
+	_ = rbVerifyStore.Close()
+
+	// 12. Fresh initialization with permissive Supabase-style default ACLs & concurrent Open() calls
 	freshDBName := fmt.Sprintf("xeroxgo_fresh_sec_%d", suffix)
 	execMust(t, db, ctx, fmt.Sprintf("CREATE DATABASE %s", freshDBName))
 	t.Cleanup(func() {
 		_, _ = db.ExecContext(context.Background(), fmt.Sprintf("DROP DATABASE IF EXISTS %s", freshDBName))
 	})
-	freshURI := strings.Replace(pgURI, "/xeroxgo_test", "/"+freshDBName, 1)
-	if !strings.Contains(freshURI, freshDBName) {
-		t.Fatalf("could not construct fresh database URI from test URI")
-	}
-	freshStore, err := Open(freshURI)
+	freshURI := replacePostgresDBName(t, pgURI, freshDBName)
+
+	// Seed permissive Supabase-style default ACLs inside the fresh database BEFORE calling Open()
+	freshRawDB, err := sql.Open("pgx", freshURI)
 	if err != nil {
-		t.Fatalf("fresh Open(%s) failed: %v", freshDBName, err)
+		t.Fatalf("open fresh raw db: %v", err)
+	}
+	execMust(t, freshRawDB, ctx, `
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated;
+`)
+	_ = freshRawDB.Close()
+
+	// Run repeated and concurrent Open() calls
+	const concurrentOpens = 4
+	var wg sync.WaitGroup
+	openErrs := make(chan error, concurrentOpens)
+	stores := make(chan *Store, concurrentOpens)
+	start := make(chan struct{})
+	for i := 0; i < concurrentOpens; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			st, err := Open(freshURI)
+			if err != nil {
+				openErrs <- err
+				return
+			}
+			stores <- st
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(openErrs)
+	close(stores)
+
+	for err := range openErrs {
+		t.Fatalf("concurrent Open(%s) failed: %v", freshDBName, err)
+	}
+	var freshStore *Store
+	for st := range stores {
+		if freshStore == nil {
+			freshStore = st
+		} else {
+			_ = st.Close()
+		}
+	}
+	if freshStore == nil {
+		t.Fatalf("expected at least one opened Store")
 	}
 	defer freshStore.Close()
 
@@ -302,13 +391,23 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 	if freshUnhardened != 0 {
 		t.Fatalf("expected all freshly initialized tables to have RLS enabled, found %d without RLS", freshUnhardened)
 	}
-	for _, role := range []string{"anon", "authenticated"} {
-		var hasSelect bool
-		if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, 'public.orders', 'SELECT')", role).Scan(&hasSelect); err != nil {
-			t.Fatalf("check fresh privilege: %v", err)
+	for _, role := range []string{"anon", "authenticated", "public"} {
+		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+			var hasPriv bool
+			if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, 'public.orders', $2)", role, priv).Scan(&hasPriv); err != nil {
+				t.Fatalf("check fresh privilege: %v", err)
+			}
+			if hasPriv {
+				t.Fatalf("expected fresh initialization to deny %s to %s on public.orders", priv, role)
+			}
 		}
-		if hasSelect {
-			t.Fatalf("expected fresh initialization to deny SELECT to %s on public.orders", role)
-		}
+	}
+
+	// Verify normal backend operations remain functional on the fresh hardened store
+	if err := freshStore.SetDetailedPricing(ctx, 300, 500, 800, 1000, false); err != nil {
+		t.Fatalf("fresh SetDetailedPricing: %v", err)
+	}
+	if fp, err := freshStore.GetPricing(ctx); err != nil || fp.BWSimplexPricePaise != 300 {
+		t.Fatalf("fresh GetPricing: err=%v p=%+v", err, fp)
 	}
 }

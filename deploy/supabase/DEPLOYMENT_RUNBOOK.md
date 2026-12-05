@@ -8,8 +8,9 @@ Before executing any production change, the project owner must verify:
 
 ---
 
-## Stage 1: Read-Only Preflight
-1. Run `deploy/supabase/preflight_and_postflight_checks.sql` in Supabase SQL Editor.
+## Stage 1: Read-Only Preflight & Merge Authorization
+1. Require explicit project-owner merge authorization and green CI checks on the actual reviewed revisions (PR #54 and PR #53) before executing any production migration.
+2. Run `deploy/supabase/preflight_and_postflight_checks.sql` in Supabase SQL Editor.
 2. Confirm:
    - Exactly the 20 reviewed `public` tables exist and are owned by `postgres`.
    - Zero unreviewed views, sequences, or routines exist in `public`.
@@ -19,8 +20,8 @@ Before executing any production change, the project owner must verify:
 1. Verify Supabase Point-in-Time Recovery (PITR) is active and/or take a manual backup snapshot before any DDL.
 2. **Customer admission & transaction quiescence**:
    - Pause new customer uploads/checkouts (maintenance window) and wait for in-flight `PAYMENT_PENDING` kiosk sessions and active print dispatches to settle before beginning the C1 cutover.
-3. **Pause Render Auto-Deploy**:
-   - Temporarily disable Render auto-deploy on `main` (or suspend the old backend service during the C1 cutover window) so the **old** backend cannot run against the post-cutover schema and recreate `admin_users` / `admin_sessions`.
+3. **Disable Automatic Backend and Frontend Deployments**:
+   - Explicitly disable **both** Render backend auto-deploy and automatic Vercel frontend deployment (e.g., Vercel Git integration / `deploy-frontend` trigger) before merging/cutting over so neither service deploys out of sequence during the C1 cutover window.
 
 ## Stage 3: Apply Package S Security Hardening
 1. Execute `deploy/supabase/migrations/20261205_supabase_security_hardening.sql` in Supabase SQL Editor (`BEGIN ... COMMIT`).
@@ -39,11 +40,12 @@ Before executing any production change, the project owner must verify:
 
 ## Stage 5: Post-Deployment Verification
 1. Run `deploy/supabase/preflight_and_postflight_checks.sql` and confirm all tables have `rls_enabled = true`, zero client DML privileges, and zero unexpected policies.
-2. Smoke test:
+2. Keep customer admission **closed** until backend/frontend compatibility and all smoke tests below are verified:
    - Sign in at `/admin` using the preserved administrator credentials; verify `xeroxgo_staff_session` cookie (`HttpOnly`, `SameSite=Strict`, `Secure` when `XEROXGO_DEV_MODE=0`).
    - Verify `GET /api/staff/me`, pricing, ads, analytics, orders, and Staff & Kiosks management.
    - Register existing kiosk(s) in the Kiosk Registry.
    - Verify customer portal (`/`) pricing, preview, and upload flow.
+3. Re-open customer admission only after all smoke tests pass.
 
 ## Recovery Procedure
 - **Failure during Stage 3 (Package S)**: The migration is transactional and rolls back automatically on preflight failure. Existing backend continues operating unaffected.
