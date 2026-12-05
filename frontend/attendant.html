@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XeroxGO - Attendant Portal</title>
+  <meta name="description" content="XeroxGO Attendant Portal - Kiosk maintenance and exact paper calibration." />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png" />
+  <link rel="stylesheet" href="/css/attendant.css?v=1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <div id="app-loader" class="loader-wrap">
+    <div class="loader-card">
+      <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" class="brand-logo" />
+      <div class="spinner"></div>
+    </div>
+  </div>
+
+  <main id="auth-view" class="auth-wrap hidden">
+    <div class="card auth-card">
+      <div class="auth-head">
+        <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" class="brand-logo" />
+        <h1>Attendant Portal</h1>
+        <p class="muted">Sign in with your staff credentials to service assigned kiosks.</p>
+      </div>
+      <form id="login-form" class="stack" autocomplete="on">
+        <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+        <label class="field">
+          <span>Username</span>
+          <input id="login-username" type="text" required autocomplete="username" placeholder="Enter username" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" type="password" required autocomplete="current-password" placeholder="Enter password" />
+        </label>
+        <button id="login-submit" type="submit" class="btn btn-primary">Sign In</button>
+      </form>
+    </div>
+  </main>
+
+  <div id="portal-view" class="portal-wrap hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-brand">
+          <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" class="topbar-logo" />
+          <span class="badge badge-role" id="staff-role-badge">ATTENDANT</span>
+        </div>
+        <div class="topbar-actions">
+          <span id="staff-username" class="staff-name"></span>
+          <a id="admin-link" href="/admin" class="btn btn-ghost btn-sm hidden">Admin</a>
+          <button id="open-password-btn" type="button" class="btn btn-ghost btn-sm">Password</button>
+          <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">Sign Out</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="global-banner" class="alert hidden" role="status"></div>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>Assigned Kiosks</h2>
+            <p class="muted small">Live status refreshes every 3s while visible.</p>
+          </div>
+          <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+        <div id="kiosk-list" class="kiosk-grid"></div>
+      </section>
+
+      <section id="detail-section" class="card hidden">
+        <div class="section-head">
+          <div>
+            <h2 id="detail-title">Kiosk</h2>
+            <p id="detail-subtitle" class="muted small"></p>
+          </div>
+          <span id="detail-status-badge" class="badge">OFFLINE</span>
+        </div>
+
+        <div id="detail-guidance" class="alert alert-warn hidden"></div>
+        <div id="detail-maint-banner" class="alert alert-info hidden"></div>
+        <div id="detail-action-feedback" class="alert hidden" role="alert"></div>
+
+        <div class="metrics-grid">
+          <div class="metric">
+            <span class="metric-label">Connectivity</span>
+            <strong id="m-connectivity">-</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Paper Inventory</span>
+            <strong id="m-inventory">-</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Tray Status</span>
+            <strong id="m-tray">-</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Maintenance State</span>
+            <strong id="m-maint">-</strong>
+          </div>
+        </div>
+
+        <div class="actions-grid">
+          <div class="action-box">
+            <h3>1. Maintenance Interlock</h3>
+            <p id="start-reason" class="muted small"></p>
+            <button id="start-maint-btn" type="button" class="btn btn-warn">Start Maintenance</button>
+          </div>
+
+          <div class="action-box">
+            <h3>2. Exact Paper Calibration</h3>
+            <p id="refill-reason" class="muted small"></p>
+            <form id="refill-form" class="inline-form">
+              <label class="field">
+                <span>Exact Loaded Sheets (0 - <span id="refill-cap">0</span>)</span>
+                <input id="refill-sheets" type="number" min="0" step="1" required placeholder="Exact sheet count" />
+              </label>
+              <button id="refill-btn" type="submit" class="btn btn-primary">Calibrate Sheets</button>
+            </form>
+          </div>
+
+          <div class="action-box">
+            <h3>3. End Maintenance</h3>
+            <p id="end-reason" class="muted small"></p>
+            <button id="end-maint-btn" type="button" class="btn btn-success">End Maintenance</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="password-section" class="card hidden">
+        <div class="section-head">
+          <h2>Change Password</h2>
+          <button id="close-password-btn" type="button" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <form id="password-form" class="stack">
+          <div id="password-feedback" class="alert hidden" role="alert"></div>
+          <label class="field">
+            <span>Current Password</span>
+            <input id="cur-password" type="password" required autocomplete="current-password" />
+          </label>
+          <label class="field">
+            <span>New Password (min 12 chars)</span>
+            <input id="new-password" type="password" required minlength="12" autocomplete="new-password" />
+          </label>
+          <button id="password-submit" type="submit" class="btn btn-primary">Update Password</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="card modal-card">
+      <h3 id="confirm-title">Confirm Action</h3>
+      <p id="confirm-body" class="muted"></p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="confirm-ok" type="button" class="btn btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/attendant.js?v=1"></script>
+</body>
+</html>

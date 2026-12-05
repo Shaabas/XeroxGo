@@ -47,7 +47,8 @@ DECLARE
         'staff_users',
         'staff_sessions',
         'kiosks',
-        'attendant_kiosks'
+        'attendant_kiosks',
+        'kiosk_maintenance'
     ];
 BEGIN
     -- 1. Preflight assertions (fail closed)

@@ -27,18 +27,21 @@ const (
 )
 
 type wireMessage struct {
-	Type           string                      `json:"type"`
-	Job            *contracts.PrintJobCommand  `json:"job,omitempty"`
-	Progress       *contracts.JobProgressEvent `json:"progress,omitempty"`
-	Health         *contracts.PrinterHealth    `json:"health,omitempty"`
-	Ads            []contracts.AdItem          `json:"ads,omitempty"`
-	Sheets         *int                        `json:"sheets,omitempty"`
-	RequestID      string                      `json:"request_id,omitempty"`
-	OK             bool                        `json:"ok,omitempty"`
-	Calibrated     bool                        `json:"calibrated,omitempty"`
-	InventorySeq   uint64                      `json:"inventory_seq,omitempty"`
-	OutcomeVersion int64                       `json:"outcome_version,omitempty"`
-	Error          string                      `json:"error,omitempty"`
+	Type                 string                      `json:"type"`
+	Job                  *contracts.PrintJobCommand  `json:"job,omitempty"`
+	Progress             *contracts.JobProgressEvent `json:"progress,omitempty"`
+	Health               *contracts.PrinterHealth    `json:"health,omitempty"`
+	Ads                  []contracts.AdItem          `json:"ads,omitempty"`
+	Sheets               *int                        `json:"sheets,omitempty"`
+	RequestID            string                      `json:"request_id,omitempty"`
+	MaintenanceSessionID string                      `json:"maintenance_session_id,omitempty"`
+	MaintenanceState     string                      `json:"maintenance_state,omitempty"`
+	StartedBy            string                      `json:"started_by,omitempty"`
+	OK                   bool                        `json:"ok,omitempty"`
+	Calibrated           bool                        `json:"calibrated,omitempty"`
+	InventorySeq         uint64                      `json:"inventory_seq,omitempty"`
+	OutcomeVersion       int64                       `json:"outcome_version,omitempty"`
+	Error                string                      `json:"error,omitempty"`
 }
 
 type pendingRefillOp struct {
@@ -46,6 +49,23 @@ type pendingRefillOp struct {
 	requestedSheets int
 	initialSeq      uint64
 	ch              chan error
+}
+
+type pendingMaintenanceAck struct {
+	opType    string
+	reqID     string
+	sessionID string
+	state     string
+	seq       uint64
+	ok        bool
+	errMsg    string
+}
+
+type pendingMaintenanceOp struct {
+	opType    string
+	reqID     string
+	sessionID string
+	ch        chan pendingMaintenanceAck
 }
 
 type sessionHealthEntry struct {
@@ -62,6 +82,7 @@ type kioskSession struct {
 	healthMu        sync.Mutex
 	latestHealth    *sessionHealthEntry
 	pendingRefill   *pendingRefillOp
+	pendingMaint    *pendingMaintenanceOp
 	hasInventory    bool
 	inventory       contracts.InventorySnapshot
 	expiryTimer     *time.Timer
@@ -100,6 +121,9 @@ type Hub struct {
 	invalidations  map[string]*invalidationState
 	closed         atomic.Bool
 	refillSeq      atomic.Uint64
+	maintSeq       atomic.Uint64
+	maintMu        sync.RWMutex
+	maintStates    map[string]string
 	staleSentGrace time.Duration
 }
 
@@ -409,6 +433,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleHealthMessage(ctx, kioskID, sess, msg.Health)
 		case "refill_ack":
 			h.handleRefillAck(kioskID, sess, msg)
+		case "maintenance_start_ack", "maintenance_end_ack":
+			h.handleMaintenanceAck(kioskID, sess, msg)
 		case "error":
 			// Operational error
 		default:
@@ -484,6 +510,14 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		h.triggerUnpaidInvalidation(kioskID)
 	} else {
 		h.retryPendingInvalidationIfIdle(kioskID)
+	}
+
+	if h.db != nil && snapshot.MaintenanceState != "" {
+		if m, recErr := h.db.ReconcileMaintenanceFromPi(ctx, kioskID, snapshot.MaintenanceState, snapshot.MaintenanceSessionID, snapshot.InventorySeq); recErr != nil {
+			log.Printf("[HUB] Failed reconciling maintenance state from Pi %s: %v", kioskID, recErr)
+		} else if m != nil {
+			h.setKioskMaintenanceMem(kioskID, m.State)
+		}
 	}
 
 	if !ready || !h.isActiveSession(kioskID, sess) {
@@ -668,6 +702,7 @@ func (h *Hub) isSessionReadyForDispatch(sess *kioskSession, now time.Time) (bool
 	sess.healthMu.Lock()
 	entry := sess.latestHealth
 	calUncertain := sess.pendingRefill != nil
+	maintPending := sess.pendingMaint != nil
 	var copied *sessionHealthEntry
 	if entry != nil {
 		c := cloneHealth(entry.health)
@@ -679,6 +714,12 @@ func (h *Hub) isSessionReadyForDispatch(sess *kioskSession, now time.Time) (bool
 	sess.healthMu.Unlock()
 	if calUncertain {
 		return false, "paper inventory calibration is pending"
+	}
+	if maintPending {
+		return false, "kiosk maintenance transition is pending"
+	}
+	if sess.kioskID != "" && h.isKioskInMaintenanceMem(sess.kioskID) {
+		return false, "kiosk is in preventative maintenance mode"
 	}
 	return isHealthEntryReady(copied, now)
 }
@@ -840,6 +881,22 @@ func (h *Hub) EvaluateKioskAvailability(kioskID string) (connected bool, health 
 	var reason string
 	var pendingInvalidation bool
 	connected, health, hasHealth, _, reason, pendingInvalidation = h.evaluateKioskReadinessAt(kioskID, now)
+	if h.db != nil {
+		if m, err := h.db.GetKioskMaintenance(context.Background(), kioskID); err != nil {
+			return connected, health, hasHealth, contracts.AvailabilityDecision{
+				Code:   "PRINTER_ERROR",
+				Reason: "failed to verify durable maintenance state",
+			}
+		} else if m != nil {
+			h.setKioskMaintenanceMem(kioskID, m.State)
+			if m.State != contracts.MaintenanceNone {
+				return connected, health, hasHealth, contracts.AvailabilityDecision{
+					Code:   "MAINTENANCE_ACTIVE",
+					Reason: "kiosk is in preventative maintenance mode",
+				}
+			}
+		}
+	}
 	if !connected {
 		return false, contracts.PrinterHealth{}, false, contracts.AvailabilityDecision{
 			Code:   "PRINTER_OFFLINE",
@@ -1298,6 +1355,11 @@ func (h *Hub) handleRefillAck(kioskID string, sess *kioskSession, msg wireMessag
 	} else {
 		h.retryPendingInvalidationIfIdle(kioskID)
 	}
+	if h.db != nil {
+		if m, err := h.db.GetKioskMaintenance(context.Background(), kioskID); err == nil && m != nil && m.State == contracts.MaintenanceActive {
+			_ = h.db.UpdateMaintenanceCalibratedSeq(context.Background(), kioskID, m.SessionID, msg.InventorySeq)
+		}
+	}
 	notify(nil)
 }
 
@@ -1335,6 +1397,11 @@ func (h *Hub) invalidateSessionOnAmbiguousRefill(kioskID string, sess *kioskSess
 // SendRefill sends an authenticated operator paper refill command to the connected kiosk
 // and waits for confirmed durable application from the Pi.
 func (h *Hub) SendRefill(ctx context.Context, kioskID string, sheets int) error {
+	return h.SendRefillForMaintenance(ctx, kioskID, sheets, "")
+}
+
+// SendRefillForMaintenance sends an authenticated refill command optionally bound to an active maintenance session.
+func (h *Hub) SendRefillForMaintenance(ctx context.Context, kioskID string, sheets int, maintSessionID string) error {
 	if h == nil {
 		return errors.New("hub is nil")
 	}
@@ -1359,9 +1426,10 @@ func (h *Hub) SendRefill(ctx context.Context, kioskID string, sheets int) error 
 
 	s := sheets
 	msg := wireMessage{
-		Type:      "refill",
-		Sheets:    &s,
-		RequestID: reqID,
+		Type:                 "refill",
+		Sheets:               &s,
+		RequestID:            reqID,
+		MaintenanceSessionID: strings.TrimSpace(maintSessionID),
 	}
 
 	// Lock order: reserveMu -> sess.sendMu -> h.mu/sess.healthMu.

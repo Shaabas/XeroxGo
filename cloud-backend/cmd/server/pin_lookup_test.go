@@ -226,8 +226,8 @@ func TestPINLookup_SuccessPayloadAndPrivacy(t *testing.T) {
 	}
 }
 
-// 5. Test Uniform Failure: unknown, expired, completed, or cross-kiosk PINs ALL return identical 404
-//    and NEVER leak order_id or whether the order existed
+//  5. Test Uniform Failure: unknown, expired, completed, or cross-kiosk PINs ALL return identical 404
+//     and NEVER leak order_id or whether the order existed
 func TestPINLookup_UniformFailureNoExistenceLeak(t *testing.T) {
 	app, db, _ := newTestPINServer(t, "")
 

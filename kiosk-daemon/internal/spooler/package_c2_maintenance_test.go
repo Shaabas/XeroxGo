@@ -1,0 +1,198 @@
+package spooler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"xeroxgo/kiosk-daemon/internal/state"
+	"xeroxgo/pkg/contracts"
+)
+
+func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "c2_pi.db")
+
+	st, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+
+	var ackMu sync.Mutex
+	var acks []wireMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil {
+				ackMu.Lock()
+				acks = append(acks, m)
+				ackMu.Unlock()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-c2-pi", StateStore: st, CUPSQueue: "HPTank",
+		CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://192.168.1.50/ipp/print\n"), nil
+			}
+			return []byte(""), nil
+		}),
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.connMu.Lock()
+	client.conn = conn
+	client.connMu.Unlock()
+
+	waitAck := func(wantLen int) wireMessage {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			ackMu.Lock()
+			if len(acks) >= wantLen {
+				m := acks[wantLen-1]
+				ackMu.Unlock()
+				return m
+			}
+			ackMu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+		}
+		ackMu.Lock()
+		defer ackMu.Unlock()
+		t.Fatalf("timed out waiting for %d ack(s), got %+v", wantLen, acks)
+		return wireMessage{}
+	}
+
+	// 1. Stale telemetry must reject maintenance_start.
+	setHealthySnapshot(client, time.Now().UTC().Add(-20*time.Second))
+	client.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-stale", MaintenanceSessionID: "maint-1", StartedBy: "attendant1",
+	})
+	if m := waitAck(1); m.OK {
+		t.Fatalf("expected maintenance_start rejected on stale telemetry, got %+v", m)
+	}
+
+	// 2. Fresh telemetry + empty queues -> maintenance_start succeeds, invalidates calibration, renders maintenance screen.
+	setHealthySnapshot(client, time.Now().UTC())
+	client.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-start-1", MaintenanceSessionID: "maint-1", StartedBy: "attendant1",
+	})
+	if m := waitAck(2); !m.OK || m.MaintenanceState != contracts.MaintenanceActive {
+		t.Fatalf("expected maintenance_start ack OK/ACTIVE, got %+v", m)
+	}
+	// Duplicate start for same session is idempotent.
+	client.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-start-dup", MaintenanceSessionID: "maint-1", StartedBy: "attendant1",
+	})
+	if m := waitAck(3); !m.OK || m.MaintenanceState != contracts.MaintenanceActive {
+		t.Fatalf("expected duplicate maintenance_start ack OK/ACTIVE, got %+v", m)
+	}
+
+	maint, err := st.GetMaintenanceState(ctx)
+	if err != nil || maint.State != contracts.MaintenanceActive || maint.SessionID != "maint-1" {
+		t.Fatalf("expected durable ACTIVE maintenance maint-1, got %+v err=%v", maint, err)
+	}
+	sup, _ := st.GetPaperSupplySnapshot(ctx)
+	if sup.Calibrated {
+		t.Fatalf("expected calibration invalidated on maintenance start, got %+v", sup)
+	}
+
+	// Verify incoming job is blocked during maintenance.
+	client.handleIncomingJob(contracts.PrintJobCommand{
+		JobID: "job-blocked-c2", KioskID: "kiosk-c2-pi", DisplayCode: "5555",
+		DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("a", 64),
+		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	})
+	if j, _ := st.GetJob(ctx, "job-blocked-c2"); j != nil {
+		t.Fatalf("expected job admission blocked during maintenance, got %+v", j)
+	}
+
+	// 3. Restart persistence: reopen SQLite and verify maintenance remains ACTIVE and unavailable.
+	_ = st.Close()
+	st2, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen state.Open: %v", err)
+	}
+	defer st2.Close()
+
+	client2, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-c2-pi", StateStore: st2, CUPSQueue: "HPTank",
+		CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://192.168.1.50/ipp/print\n"), nil
+			}
+			return []byte(""), nil
+		}),
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(2): %v", err)
+	}
+	client2.connMu.Lock()
+	client2.conn = conn
+	client2.connMu.Unlock()
+	setHealthySnapshot(client2, time.Now().UTC())
+	snap2 := client2.CurrentHealthSnapshot(ctx)
+	if !snap2.MaintenanceActive || snap2.MaintenanceSessionID != "maint-1" {
+		t.Fatalf("expected maintenance preserved across restart, got %+v", snap2)
+	}
+	if dec := contracts.EvaluateHealthAvailability(snap2, time.Now().UTC(), DefaultTelemetryMaxAge); dec.Available || dec.Code != "MAINTENANCE_ACTIVE" {
+		t.Fatalf("expected kiosk unavailable (MAINTENANCE_ACTIVE) after restart, got %+v", dec)
+	}
+
+	// 4. End without calibration or with wrong session ID must fail.
+	client2.handleMaintenanceEndMessage(ctx, conn, wireMessage{
+		Type: "maintenance_end", RequestID: "req-end-bad", MaintenanceSessionID: "maint-1",
+	})
+	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceActive {
+		t.Fatalf("expected maintenance_end rejected without post-start calibration, got %+v", m)
+	}
+
+	// 5. Bound calibration succeeds, wrong session end still rejected, matching session end succeeds.
+	sheets := 45
+	client2.handleRefillMessage(ctx, conn, wireMessage{
+		Type: "refill", RequestID: "req-refill-c2", MaintenanceSessionID: "maint-1", Sheets: &sheets,
+	})
+	client2.handleMaintenanceEndMessage(ctx, conn, wireMessage{
+		Type: "maintenance_end", RequestID: "req-end-wrong", MaintenanceSessionID: "wrong-sess",
+	})
+	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceActive {
+		t.Fatalf("wrong session ID must not clear maintenance, got %+v", m)
+	}
+
+	client2.handleMaintenanceEndMessage(ctx, conn, wireMessage{
+		Type: "maintenance_end", RequestID: "req-end-ok", MaintenanceSessionID: "maint-1",
+	})
+	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone {
+		t.Fatalf("expected maintenance cleared after calibrated end, got %+v", m)
+	}
+}

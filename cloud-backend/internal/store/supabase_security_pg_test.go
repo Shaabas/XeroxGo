@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS sheet_tariff_versions (
 		"orders", "order_documents", "pin_reservations", "pin_rate_limits",
 		"print_configs", "pricing", "pricing_tiers", "payment_webhooks",
 		"job_progress", "ads", "staff_users", "staff_sessions",
-		"kiosks", "attendant_kiosks", "conversions", "kiosk_sessions",
+		"kiosks", "attendant_kiosks", "kiosk_maintenance", "conversions", "kiosk_sessions",
 		"payments", "dispatch_intents", "payment_attempts", "recovery_records",
 		"sheet_tariff_state", "sheet_tariff_versions",
 	}
@@ -394,7 +394,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 		t.Fatalf("expected all freshly initialized tables to have RLS enabled, found %d without RLS", freshUnhardened)
 	}
 	for _, role := range []string{"anon", "authenticated", "public"} {
-		for _, tbl := range []string{"orders", "staff_users", "staff_sessions", "kiosks", "attendant_kiosks"} {
+		for _, tbl := range []string{"orders", "staff_users", "staff_sessions", "kiosks", "attendant_kiosks", "kiosk_maintenance"} {
 			for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
 				var hasPriv bool
 				if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+tbl, priv).Scan(&hasPriv); err != nil {
@@ -521,9 +521,11 @@ VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
 		}
 	}
 
-	// Remove the artificial conflict and run the explicit S-then-C1 cutover cleanly.
+	// Remove the artificial conflict and run the explicit S-then-C1-then-C2 cutover cleanly.
 	execMust(t, db, ctx, "DROP TABLE public.staff_users;")
 	execMust(t, db, ctx, c1MigrationSQL)
+	c2MigrationSQL := loadMigrationSQL(t, "deploy/supabase/migrations/20261205_attendant_maintenance.sql")
+	execMust(t, db, ctx, c2MigrationSQL)
 
 	// 3. Verify administrator credentials preserved, legacy tables dropped, and all 4 new tables secured.
 	var preservedHash, preservedRole string
@@ -544,7 +546,7 @@ VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM public.staff_sessions").Scan(&sessCount); err != nil || sessCount != 0 {
 		t.Fatalf("expected 0 sessions after cutover revocation, got count=%d err=%v", sessCount, err)
 	}
-	for _, tbl := range []string{"staff_users", "staff_sessions", "kiosks", "attendant_kiosks"} {
+	for _, tbl := range []string{"staff_users", "staff_sessions", "kiosks", "attendant_kiosks", "kiosk_maintenance"} {
 		var rls bool
 		if err := db.QueryRowContext(ctx, "SELECT relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1", tbl).Scan(&rls); err != nil || !rls {
 			t.Fatalf("expected RLS enabled on %s after cutover, got rls=%v err=%v", tbl, rls, err)
