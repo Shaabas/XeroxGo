@@ -34,13 +34,17 @@ var lucideLockPNGBytes []byte
 //go:embed assets/warning_triangle.png
 var warningTrianglePNGBytes []byte
 
+//go:embed assets/success_checkmark.png
+var successCheckmarkPNGBytes []byte
+
 var (
 	assetsOnce sync.Once
 
-	rawLogoImg            image.Image
-	rawGlobeImg           image.Image
-	rawLockImg            image.Image
-	rawWarningTriangleImg image.Image
+	rawLogoImg             image.Image
+	rawGlobeImg            image.Image
+	rawLockImg             image.Image
+	rawWarningTriangleImg  image.Image
+	rawSuccessCheckmarkImg image.Image
 
 	parsedFontReg  *opentype.Font
 	parsedFontBold *opentype.Font
@@ -137,6 +141,11 @@ func initUIAssets() {
 		if len(warningTrianglePNGBytes) > 0 {
 			if img, err := png.Decode(bytes.NewReader(warningTrianglePNGBytes)); err == nil {
 				rawWarningTriangleImg = img
+			}
+		}
+		if len(successCheckmarkPNGBytes) > 0 {
+			if img, err := png.Decode(bytes.NewReader(successCheckmarkPNGBytes)); err == nil {
+				rawSuccessCheckmarkImg = img
 			}
 		}
 
@@ -767,6 +776,13 @@ func drawLucideLock(dst *image.RGBA, targetRect image.Rectangle) {
 func drawWarningTriangle(dst *image.RGBA, targetRect image.Rectangle) {
 	if rawWarningTriangleImg != nil {
 		draw.BiLinear.Scale(dst, targetRect, rawWarningTriangleImg, rawWarningTriangleImg.Bounds(), draw.Over, nil)
+	}
+}
+
+// drawSuccessCheckmark renders the embedded success checkmark PNG scaled to targetRect.
+func drawSuccessCheckmark(dst *image.RGBA, targetRect image.Rectangle) {
+	if rawSuccessCheckmarkImg != nil {
+		draw.BiLinear.Scale(dst, targetRect, rawSuccessCheckmarkImg, rawSuccessCheckmarkImg.Bounds(), draw.Over, nil)
 	}
 }
 

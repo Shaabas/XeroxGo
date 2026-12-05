@@ -109,6 +109,7 @@ var (
 	colorPillRedBg       = color.RGBA{R: 254, G: 242, B: 242, A: 255} // #FEF2F2
 	colorPillRedBorder   = color.RGBA{R: 254, G: 202, B: 202, A: 255} // #FECACA
 	colorCircleRedBg     = color.RGBA{R: 254, G: 226, B: 226, A: 255} // #FEE2E2
+	colorCircleGreenBg   = color.RGBA{R: 209, G: 250, B: 229, A: 255} // #D1FAE5
 	colorBlack           = color.RGBA{R: 0, G: 0, B: 0, A: 255}
 )
 
@@ -1168,42 +1169,51 @@ func renderPrinting(dst *image.RGBA, state ScreenState) {
 	drawText(dst, faceBold32, subProgress, 100, 575, colorTextPrimary)
 }
 
-func renderCompleted(dst *image.RGBA, state ScreenState) {
-	card := image.Rect(40, 110, 1880, 1040)
-	fillRoundedRect(dst, card, 24, colorCardBg)
-	strokeRoundedRect(dst, card, 24, 2, colorBorder)
+func renderCompleted(dst *image.RGBA, _ ScreenState) {
+	// Circular success badge (#D1FAE5, diameter 264 px) centered at (960, 390)
+	fillCircleAA(dst, 960, 390, 132, colorCircleGreenBg)
 
-	// Bigger Title (56px) - Layman's terms
-	drawText(dst, faceBold56, "All Done! Printing Finished", 100, 185, colorSuccessGreen)
-
-	msg := state.Message
-	if strings.TrimSpace(msg) == "" {
-		msg = "Your document has finished printing successfully."
+	// Embedded success checkmark PNG centered inside circle
+	checkW := 152
+	checkH := 112
+	if rawSuccessCheckmarkImg != nil && !rawSuccessCheckmarkImg.Bounds().Empty() {
+		cb := rawSuccessCheckmarkImg.Bounds()
+		checkH = (checkW * cb.Dy()) / cb.Dx()
 	}
-	// Bigger Subtitle (32px)
-	drawText(dst, faceReg32, msg, 100, 260, colorTextPrimary)
+	checkX := 960 - checkW/2
+	checkY := 390 - checkH/2
+	drawSuccessCheckmark(dst, image.Rect(checkX, checkY, checkX+checkW, checkY+checkH))
 
-	if strings.TrimSpace(state.Detail) != "" {
-		detailPill := image.Rect(100, 325, 750, 385)
-		drawPill(dst, detailPill, colorPillGreenBg, colorPillGreenBorder)
-		drawText(dst, faceBold22, state.Detail, 130, 345, color.RGBA{R: 4, G: 120, B: 87, A: 255})
+	// Title: Inter-Bold 76 px, #10B981, baseline y = 630
+	drawTextBaselineCentered(dst, faceBold76, "Printing Finished", 960, 630, colorSuccessGreen)
+
+	// Description: Inter-Regular 34 px, #334155, baseline y = 700
+	const maxTextWidth = 1600
+	descLines := wrapCenteredLines(faceReg34, "Please collect all your printed pages from the output tray.", maxTextWidth)
+	descY := 700
+	for i, line := range descLines {
+		drawTextBaselineCentered(dst, faceReg34, line, 960, descY+i*46, colorTextMutedDark)
 	}
 
-	// Bigger Collection Hero Callout Banner
-	calloutBox := image.Rect(100, 340, 1780, 445)
-	drawPill(dst, calloutBox, colorPillGreenBg, colorPillGreenBorder)
-	calloutText := "Please take all your printed pages from the tray below"
-	cW := measureTextWidth(faceBold32, calloutText)
-	drawText(dst, faceBold32, calloutText, calloutBox.Min.X+(calloutBox.Dx()-cW)/2, 370, color.RGBA{R: 4, G: 120, B: 87, A: 255})
+	// Secondary instruction: Inter-Regular 28 px, #64748B, baseline y = 768
+	extraDescLines := 0
+	if len(descLines) > 1 {
+		extraDescLines = len(descLines) - 1
+	}
+	instrLines := wrapCenteredLines(faceReg28, "This screen will return to the home page automatically.", maxTextWidth)
+	instrY := 768 + extraDescLines*46
+	for i, line := range instrLines {
+		drawTextBaselineCentered(dst, faceReg28, line, 960, instrY+i*38, colorTextSecondary)
+	}
 
-	// Instructions box with larger fonts (28px Bold / 24px)
-	instBox := image.Rect(100, 490, 1780, 770)
-	fillRoundedRect(dst, instBox, 20, colorBgSlate)
-	strokeRoundedRect(dst, instBox, 20, 2, colorBorder)
+	extraInstrLines := 0
+	if len(instrLines) > 1 {
+		extraInstrLines = len(instrLines) - 1
+	}
+	extraY := extraDescLines*46 + extraInstrLines*38
 
-	drawText(dst, faceBold28, "1. Double check that you've collected all your pages.", 150, 545, colorTextPrimary)
-	drawText(dst, faceBold28, "2. This screen will reset automatically for the next user.", 150, 615, colorTextPrimary)
-	drawText(dst, faceReg24, "Thank you for using XeroxGo!", 150, 685, colorTextSecondary)
+	// Closing message: Inter-Regular 28 px, #64748B, baseline y = 898
+	drawTextBaselineCentered(dst, faceReg28, "Thank you for using XeroxGo.", 960, 898+extraY, colorTextSecondary)
 }
 
 func renderError(dst *image.RGBA, state ScreenState) {

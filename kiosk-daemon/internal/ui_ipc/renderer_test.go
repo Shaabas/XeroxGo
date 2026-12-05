@@ -1251,7 +1251,7 @@ func TestDisplayRendering_1080pBaselinePixelEquivalence(t *testing.T) {
 		{"ad_transition", "704f3851a0d1926c4d0fc5beb854356bb68be53a842731dd2c21b3a75d02fc85", ScreenState{Mode: ModeIdle, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", AdSlideIndex: 1, TransitionFrom: 0, TransitionProg: 0.5}},
 		{"checkout_with_qr", "fb95f5e06de1f264f8e01aeffdd562e5fc06c328e4cf3f28eea7d9b8b100016a", ScreenState{Mode: ModePaymentPending, QRContent: "https://xeroxgo.vercel.app/kiosk/ui01-det", OrderSummary: &OrderSummary{OrderID: "ord-ui01-det", TotalPricePaise: 1500, TotalPages: 4, TotalSheets: 4, Copies: 1, Duplex: "simplex", ColorMode: "mono"}, TimeoutSeconds: 45}},
 		{"printing", "5c5586dd0fda2b473b25688bdcb02021520b3c2235d0455bd2e7ed948171685a", ScreenState{Mode: ModePrinting, CurrentPage: 2, TotalPages: 4, Message: "Printing your document..."}},
-		{"completion", "4bcd968e85851fa615d336dc37c3294deb0388876f5932dc171ed7db209329db", ScreenState{Mode: ModeCompleted, Message: "Printing Complete!", Detail: "Please collect your pages."}},
+		{"completion", "560142e490e7aacb96a81b4d9ebbc289a94a06375072b69e3837bf1e5b8e9548", ScreenState{Mode: ModeCompleted, Message: "Printing Complete!", Detail: "Please collect your pages."}},
 		{"unavailable", "4f8dc3a20a1db07f809979f6266e7df9fec9998e5ea602b7ffd73eecfc42ef61", ScreenState{Mode: ModeError, Message: "Printer Unavailable", Detail: "Paper tray is empty."}},
 	}
 
@@ -1380,6 +1380,76 @@ func TestRenderErrorScreen_ApprovedDesign(t *testing.T) {
 	}
 	if wrappedCodePixels < 80 {
 		t.Fatalf("expected shifted XG-201 code pixels below wrapped description, got %d", wrappedCodePixels)
+	}
+}
+
+func TestRenderCompletedScreen_ApprovedDesign(t *testing.T) {
+	origNow := nowFunc
+	nowFunc = func() time.Time { return time.Date(2026, 12, 4, 14, 35, 0, 0, time.UTC) }
+	defer func() { nowFunc = origNow }()
+
+	buf := image.NewRGBA(image.Rect(0, 0, ScreenWidth, ScreenHeight))
+	state := ScreenState{
+		Mode:    ModeCompleted,
+		Message: "Printing Complete!",
+		Detail:  "Order #1234",
+	}
+	if err := RenderTo(buf, state); err != nil {
+		t.Fatalf("RenderTo failed: %v", err)
+	}
+
+	// Verify #D1FAE5 circle at (960, 390), diameter 264 (radius 132)
+	inside := buf.RGBAAt(960, 280)
+	if inside != colorCircleGreenBg {
+		t.Fatalf("expected #D1FAE5 inside success circle at (960,280), got %+v", inside)
+	}
+	outside := buf.RGBAAt(960, 240)
+	if outside != colorBgSlate {
+		t.Fatalf("expected #F8FAFC outside success circle at (960,240), got %+v", outside)
+	}
+
+	// Verify solid #10B981 checkmark pixels inside the circle
+	checkPixels := 0
+	for y := 320; y <= 460; y++ {
+		for x := 870; x <= 1050; x++ {
+			if buf.RGBAAt(x, y) == colorSuccessGreen {
+				checkPixels++
+			}
+		}
+	}
+	if checkPixels < 500 {
+		t.Fatalf("expected substantial solid green (#10B981) checkmark pixels, got %d", checkPixels)
+	}
+
+	// Verify green (#10B981) title pixels exist in the title band (y=565..635)
+	greenTitlePixels := 0
+	for y := 565; y <= 635; y++ {
+		for x := 550; x <= 1370; x++ {
+			if buf.RGBAAt(x, y) == colorSuccessGreen {
+				greenTitlePixels++
+			}
+		}
+	}
+	if greenTitlePixels < 200 {
+		t.Fatalf("expected substantial green (#10B981) title pixels, got %d", greenTitlePixels)
+	}
+
+	// Verify closing message (#64748B) around baseline y=898
+	closingPixels := 0
+	for y := 870; y <= 908; y++ {
+		for x := 700; x <= 1220; x++ {
+			if buf.RGBAAt(x, y) == colorTextSecondary {
+				closingPixels++
+			}
+		}
+	}
+	if closingPixels < 80 {
+		t.Fatalf("expected centered closing message pixels in #64748B around y=898, got %d", closingPixels)
+	}
+
+	// Verify no residual old card border at x=40, y=500
+	if got := buf.RGBAAt(40, 500); got != colorBgSlate {
+		t.Fatalf("expected #F8FAFC background without legacy card border at (40,500), got %+v", got)
 	}
 }
 
