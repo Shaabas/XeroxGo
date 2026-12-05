@@ -1,6 +1,7 @@
 package contracts
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -147,6 +148,32 @@ type InventorySnapshot struct {
 	EstimatedSheets     int    `json:"estimated_sheets"`
 	InventoryCalibrated bool   `json:"inventory_calibrated"`
 	InventorySeq        uint64 `json:"inventory_seq"`
+}
+
+// UnmarshalJSON enforces that all required inventory fields are explicitly present and non-null,
+// distinguishing missing fields from legitimate zero values (0 sheets, false, seq 0).
+func (s *InventorySnapshot) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		EstimatedSheets     *int    `json:"estimated_sheets"`
+		InventoryCalibrated *bool   `json:"inventory_calibrated"`
+		InventorySeq        *uint64 `json:"inventory_seq"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.EstimatedSheets == nil {
+		return fmt.Errorf("inventory snapshot missing required field estimated_sheets")
+	}
+	if raw.InventoryCalibrated == nil {
+		return fmt.Errorf("inventory snapshot missing required field inventory_calibrated")
+	}
+	if raw.InventorySeq == nil {
+		return fmt.Errorf("inventory snapshot missing required field inventory_seq")
+	}
+	s.EstimatedSheets = *raw.EstimatedSheets
+	s.InventoryCalibrated = *raw.InventoryCalibrated
+	s.InventorySeq = *raw.InventorySeq
+	return nil
 }
 
 type JobProgressEvent struct {

@@ -241,9 +241,7 @@ func TestPackageB_ConcurrentCalibrationAndDepletion_AndSafeCalibrationGuards(t *
 		_, _, _ = client.refreshPrinterHealthTelemetry(ctx)
 	}()
 	<-startedPoller
-	if _, err := st.CalibratePaperTraySnapshot(ctx, 50); err != nil {
-		t.Fatalf("concurrent CalibratePaperTraySnapshot: %v", err)
-	}
+	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-conc", Sheets: ptrIntSpooler(50)})
 	close(releasePoller)
 	<-done
 
@@ -444,3 +442,300 @@ func TestPackageB_ProgressOutcomeReplayAndAck_AttachAuthoritativeInventoryWithou
 		t.Fatalf("unexpected final inventory snapshot: %+v (initSeq=%d)", lastInv, initSnap.InventorySeq)
 	}
 }
+
+func TestPackageB_ProgressFailsClosedOnInventoryReadFailure(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_fail_closed.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+
+	var msgMu sync.Mutex
+	var msgs []wireMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil {
+				msgMu.Lock()
+				msgs = append(msgs, m)
+				msgMu.Unlock()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-pb-fc", StateStore: st, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.connMu.Lock()
+	client.conn = conn
+	client.connMu.Unlock()
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pb-fc", OrderID: "ord-pb-fc", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pb-fc", DisplayCode: "7002", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	if err := st.BeginJobSpooling(ctx, cmd.JobID); err != nil {
+		t.Fatalf("BeginJobSpooling: %v", err)
+	}
+	client.completeJob(ctx, cmd)
+
+	// Close store so GetPaperSupplySnapshot fails, and reset recorded messages from setup.
+	_ = st.Close()
+	time.Sleep(30 * time.Millisecond)
+	msgMu.Lock()
+	msgs = nil
+	msgMu.Unlock()
+
+	client.sendJobAck(ctx, contracts.JobProgressEvent{
+		JobID: cmd.JobID, KioskID: cmd.KioskID, Status: contracts.JobStatusSpooling, Timestamp: time.Now().UTC(),
+	})
+	client.sendProgressWithVersion(ctx, contracts.JobProgressEvent{
+		JobID: cmd.JobID, KioskID: cmd.KioskID, Status: contracts.JobStatusPrinting, Timestamp: time.Now().UTC(),
+	}, 0)
+	if synced := client.syncPendingOutcomes(ctx, conn); synced {
+		t.Fatal("expected syncPendingOutcomes to fail closed when inventory snapshot read fails")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	msgMu.Lock()
+	defer msgMu.Unlock()
+	if len(msgs) != 0 {
+		t.Fatalf("expected zero wire messages when inventory read fails, got %d (%+v)", len(msgs), msgs)
+	}
+}
+
+func TestPackageB_CurrentHealthSnapshot_ConsistentInventoryTriple(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_triple.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	calSnap, err := st.CalibratePaperTraySnapshot(ctx, 30)
+	if err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pb-triple", OrderID: "ord-pb-triple", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pb-triple", DisplayCode: "7003", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	if err := st.RecordSheetProgress(ctx, contracts.JobProgressEvent{
+		JobID: cmd.JobID, KioskID: cmd.KioskID, Status: contracts.JobStatusPrinting,
+		PagesPrinted: 1, SheetsPrinted: 1, Timestamp: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("RecordSheetProgress: %v", err)
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-triple", StateStore: st, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	setHealthySnapshot(client, time.Now().UTC())
+
+	snap := client.CurrentHealthSnapshot(ctx)
+	if snap.EstimatedSheets != 29 || !snap.InventoryCalibrated || snap.InventorySeq != calSnap.InventorySeq+1 {
+		t.Fatalf("inconsistent inventory triple in CurrentHealthSnapshot: sheets=%d cal=%v seq=%d (want 29, true, %d)",
+			snap.EstimatedSheets, snap.InventoryCalibrated, snap.InventorySeq, calSnap.InventorySeq+1)
+	}
+}
+
+func TestPackageB_PendingInventoryInvalidation_PersistsAcrossReadsAndBlocksCalibration(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	stFail, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_inv_fail.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore(fail): %v", err)
+	}
+	stGood, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_inv_good.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore(good): %v", err)
+	}
+	defer stGood.Close()
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-inv", StateStore: stFail, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "EMPTY", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	// Close stFail so InvalidatePaperCalibration fails during refreshPrinterHealthTelemetry.
+	_ = stFail.Close()
+	client.refreshPrinterHealthTelemetry(ctx)
+
+	if !client.isPersistenceBlocked() {
+		t.Fatal("expected persistence to be blocked after failed depletion invalidation")
+	}
+	// Unrelated persistence read barrier clear must NOT clear pendingInventoryInvalidation.
+	client.setPersistenceReadBarrier(nil)
+	if !client.isPersistenceBlocked() {
+		t.Fatal("setPersistenceReadBarrier(nil) must not clear pendingInventoryInvalidation")
+	}
+
+	// Swap in healthy store and verify calibration is still blocked while invalidation obligation is pending.
+	client.cfg.StateStore = stGood
+	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-blocked", Sheets: ptrIntSpooler(20)})
+	if snap, err := stGood.GetPaperSupplySnapshot(ctx); err != nil || !snap.Calibrated || snap.EstimatedSheets != 150 {
+		t.Fatalf("expected calibration blocked while pendingInventoryInvalidation active, got %+v err=%v", snap, err)
+	}
+
+	// Retry obligation succeeds and clears block, persisting Calibrated=false.
+	if _, ok := client.retryPendingInventoryInvalidation(ctx); !ok {
+		t.Fatal("expected retryPendingInventoryInvalidation to succeed with healthy store")
+	}
+	if client.isPersistenceBlocked() {
+		t.Fatal("expected persistence block cleared after successful invalidation retry")
+	}
+	if snap, err := stGood.GetPaperSupplySnapshot(ctx); err != nil || snap.Calibrated {
+		t.Fatalf("expected Calibrated=false persisted after retry, got %+v err=%v", snap, err)
+	}
+}
+
+func TestPackageB_RestartAfterCommittedDepletionInvalidation_RemainsUncalibrated(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pkgb_restart_inv.db")
+
+	st1, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	if _, _, err := st1.InvalidatePaperCalibration(ctx); err != nil {
+		t.Fatalf("InvalidatePaperCalibration: %v", err)
+	}
+	_ = st1.Close()
+
+	st2, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen state.Open: %v", err)
+	}
+	defer st2.Close()
+
+	client2, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-restart", StateStore: st2, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client2.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	client2.refreshPrinterHealthTelemetry(ctx)
+	snap := client2.CurrentHealthSnapshot(ctx)
+	if snap.InventoryCalibrated || snap.PaperTrayStatus != "UNKNOWN" {
+		t.Fatalf("expected uncalibrated UNKNOWN after restart + physical OK refill, got cal=%v tray=%q",
+			snap.InventoryCalibrated, snap.PaperTrayStatus)
+	}
+}
+
+func TestPackageB_DepletionConcurrentWithConsumption_StillInvalidates(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_conc_dep.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pb-conc", OrderID: "ord-pb-conc", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pb-conc", DisplayCode: "7004", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-conc", StateStore: st, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Simulate RecordSheetProgress advancing InventorySeq concurrently while healthPoller observes EMPTY
+	// within the same calibrationEpoch.
+	client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		if err := st.RecordSheetProgress(ctx, contracts.JobProgressEvent{
+			JobID: cmd.JobID, KioskID: cmd.KioskID, Status: contracts.JobStatusPrinting,
+			PagesPrinted: 1, SheetsPrinted: 1, Timestamp: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("RecordSheetProgress: %v", err)
+		}
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "EMPTY", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	client.refreshPrinterHealthTelemetry(ctx)
+	snap, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snap.Calibrated {
+		t.Fatalf("expected EMPTY depletion concurrent with sheet consumption to invalidate calibration, got %+v", snap)
+	}
+}
+
+func ptrIntSpooler(v int) *int { return &v }

@@ -384,35 +384,38 @@ func TestPackage5B_RefillConfirmationDetailedBinding(t *testing.T) {
 	}
 	ackCh := make(chan ackResponse, 10)
 
-	go func() {
-		for {
-			var msg struct {
-				Type      string `json:"type"`
-				RequestID string `json:"request_id"`
-				Sheets    *int   `json:"sheets"`
-			}
-			if err := wsjson.Read(ctx, conn, &msg); err != nil {
-				return
-			}
-			if msg.Type == "refill" {
-				resp, open := <-ackCh
-				if !open {
+	startAckLoop := func(c *websocket.Conn) {
+		go func() {
+			for {
+				var msg struct {
+					Type      string `json:"type"`
+					RequestID string `json:"request_id"`
+					Sheets    *int   `json:"sheets"`
+				}
+				if err := wsjson.Read(ctx, c, &msg); err != nil {
 					return
 				}
-				ack := map[string]interface{}{
-					"type":          "refill_ack",
-					"request_id":    msg.RequestID,
-					"ok":            resp.ok,
-					"calibrated":    resp.calibrated,
-					"inventory_seq": resp.inventorySeq,
+				if msg.Type == "refill" {
+					resp, open := <-ackCh
+					if !open {
+						return
+					}
+					ack := map[string]interface{}{
+						"type":          "refill_ack",
+						"request_id":    msg.RequestID,
+						"ok":            resp.ok,
+						"calibrated":    resp.calibrated,
+						"inventory_seq": resp.inventorySeq,
+					}
+					if resp.sheets != nil {
+						ack["sheets"] = *resp.sheets
+					}
+					_ = wsjson.Write(ctx, c, ack)
 				}
-				if resp.sheets != nil {
-					ack["sheets"] = *resp.sheets
-				}
-				_ = wsjson.Write(ctx, conn, ack)
 			}
-		}
-	}()
+		}()
+	}
+	startAckLoop(conn)
 
 	ptr := func(i int) *int { return &i }
 
@@ -426,22 +429,44 @@ func TestPackage5B_RefillConfirmationDetailedBinding(t *testing.T) {
 		t.Fatalf("expected cached health sheets=0 after zero-sheet refill, got sheets=%d ok=%v", h.EstimatedSheets, ok)
 	}
 
-	// 2. Wrong count returns error and retains pending calibration until resolved
+	// 2. Wrong count returns error and invalidates ambiguous session until fresh reconnect telemetry resolves it
 	ackCh <- ackResponse{ok: true, calibrated: true, sheets: ptr(40), inventorySeq: 2}
 	if err := app.hub.SendRefill(ctx, kioskID, 80); err == nil {
 		t.Fatal("expected error when returned sheet count (40) differs from requested count (80)")
 	}
+	time.Sleep(40 * time.Millisecond)
+	if app.hub.IsConnected(kioskID) {
+		t.Fatal("expected session to be invalidated after mismatched refill_ack")
+	}
+	connStep3, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws redial after step 2 failed: %v", err)
+	}
+	defer connStep3.CloseNow()
+	conn = connStep3
+	startAckLoop(conn)
 	now = now.Add(time.Second)
 	hResolve2 := makeHealthyHealth(40, 150, now)
 	hResolve2.InventorySeq = 2
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hResolve2})
 	time.Sleep(40 * time.Millisecond)
 
-	// 3. Missing calibration flag returns error and retains pending calibration until resolved
+	// 3. Missing calibration flag returns error and invalidates ambiguous session until fresh reconnect telemetry resolves it
 	ackCh <- ackResponse{ok: true, calibrated: false, sheets: ptr(80), inventorySeq: 3}
 	if err := app.hub.SendRefill(ctx, kioskID, 80); err == nil {
 		t.Fatal("expected error when calibrated flag is false")
 	}
+	time.Sleep(40 * time.Millisecond)
+	if app.hub.IsConnected(kioskID) {
+		t.Fatal("expected session to be invalidated after uncalibrated refill_ack")
+	}
+	connStep4, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws redial after step 3 failed: %v", err)
+	}
+	defer connStep4.CloseNow()
+	conn = connStep4
+	startAckLoop(conn)
 	now = now.Add(time.Second)
 	hResolve3 := makeHealthyHealth(40, 150, now)
 	hResolve3.InventorySeq = 3
@@ -1052,18 +1077,26 @@ func TestPackage5B_AuthoritativeInventorySequenceAndUncertaintyRecovery(t *testi
 		hSeq2.InventorySeq = 2
 		_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hSeq2})
 		time.Sleep(30 * time.Millisecond)
-		// Delayed ack carrying older seq=1 and requested 45 sheets
+		// Delayed/superseded ack carrying older seq=1 and requested 45 sheets
 		_ = wsjson.Write(ctx, conn, map[string]interface{}{
 			"type":          "refill_ack",
-			"request_id":    req.RequestID,
+			"request_id":    "superseded-req-seq1",
 			"ok":            true,
 			"calibrated":    true,
 			"sheets":        45,
 			"inventory_seq": 1,
 		})
+		time.Sleep(20 * time.Millisecond)
+		// Reject current in-flight refill cleanly so session remains intact for step 4
+		_ = wsjson.Write(ctx, conn, map[string]interface{}{
+			"type":       "refill_ack",
+			"request_id": req.RequestID,
+			"ok":         false,
+			"error":      "superseded by newer calibration",
+		})
 	}()
 	if err := app.hub.SendRefill(ctx, kioskID, 45); err == nil {
-		// Note: SendRefill receives telemetry error (reported 12 != 45) because seq=2 resolved pendingRefill
+		t.Fatal("expected SendRefill(45) to fail when rejected")
 	}
 	if got, ok := app.hub.LatestHealth(kioskID); !ok || got.EstimatedSheets != 12 || got.InventorySeq != 2 {
 		t.Fatalf("expected older ack (seq=1) not to overwrite newer inventory (sheets=12, seq=2), got sheets=%d seq=%d", got.EstimatedSheets, got.InventorySeq)

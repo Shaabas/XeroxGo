@@ -285,5 +285,265 @@ func TestPackageB_ProgressUpdatesInventoryBeforeCommitments_RejectsMalformedAndP
 	}
 }
 
+func TestPackageB_Cloud_RejectsMissingInventoryJSONFields(t *testing.T) {
+	// Zero-value fields explicitly present must succeed; missing keys must fail.
+	var validZero contracts.InventorySnapshot
+	if err := json.Unmarshal([]byte(`{"estimated_sheets":0,"inventory_calibrated":false,"inventory_seq":0}`), &validZero); err != nil {
+		t.Fatalf("expected explicit zero InventorySnapshot to unmarshal, got %v", err)
+	}
+	for _, raw := range []string{
+		`{"inventory_calibrated":true,"inventory_seq":1}`,
+		`{"estimated_sheets":5,"inventory_seq":1}`,
+		`{"estimated_sheets":5,"inventory_calibrated":true}`,
+		`{"estimated_sheets":null,"inventory_calibrated":true,"inventory_seq":1}`,
+	} {
+		var bad contracts.InventorySnapshot
+		if err := json.Unmarshal([]byte(raw), &bad); err == nil {
+			t.Fatalf("expected InventorySnapshot unmarshal failure for %s", raw)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "pb_missing_inv.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.CreateOrder(ctx, store.Order{
+		OrderID: "ord-miss-inv",
+		Command: contracts.PrintJobCommand{
+			JobID: "job-miss-inv", OrderID: "ord-miss-inv", KioskID: "kiosk-miss-inv", DisplayCode: "9001",
+			DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("a", 64),
+			TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		},
+		Status: contracts.JobStatusDispatched, TotalPages: 2, TotalSheets: 2, PricePaise: 1000,
+		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=kiosk-miss-inv&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Send progress missing inventory_seq.
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"progress","progress":{"job_id":"job-miss-inv","kiosk_id":"kiosk-miss-inv","status":"PRINTING","pages_printed":1,"sheets_printed":1,"inventory":{"estimated_sheets":9,"inventory_calibrated":true}}}`)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	order, err := st.GetOrder(ctx, "ord-miss-inv")
+	if err != nil {
+		t.Fatalf("GetOrder: %v", err)
+	}
+	if order.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected malformed inventory progress to be rejected before updating job, got status=%s", order.Status)
+	}
+}
+
+func TestPackageB_Cloud_ProgressBeforeInitialHealth_RetainedAcrossOlderHealth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "pb_prog_first.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.CreateOrder(ctx, store.Order{
+		OrderID: "ord-pf",
+		Command: contracts.PrintJobCommand{
+			JobID: "job-pf", OrderID: "ord-pf", KioskID: "kiosk-pf", DisplayCode: "9002",
+			DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("b", 64),
+			TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		},
+		Status: contracts.JobStatusDispatched, TotalPages: 2, TotalSheets: 2, PricePaise: 1000,
+		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=kiosk-pf&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	if err := wsjson.Write(ctx, conn, wireMessage{
+		Type: "progress",
+		Progress: &contracts.JobProgressEvent{
+			JobID: "job-pf", KioskID: "kiosk-pf", Status: contracts.JobStatusPrinting,
+			PagesPrinted: 1, SheetsPrinted: 1, Timestamp: time.Now().UTC(),
+			Inventory: &contracts.InventorySnapshot{EstimatedSheets: 9, InventoryCalibrated: true, InventorySeq: 2},
+		},
+	}); err != nil {
+		t.Fatalf("write progress: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	if _, _, hasHealth, decision := hub.EvaluateKioskAvailability("kiosk-pf"); hasHealth || decision.Available {
+		t.Fatalf("progress before initial health must not create synthetic readiness: hasHealth=%v avail=%v", hasHealth, decision.Available)
+	}
+
+	// Older initial health (seq=1, sheets=10) arrives after progress (seq=2, sheets=9): progress inventory must win.
+	if err := wsjson.Write(ctx, conn, wireMessage{
+		Type: "health", Health: ptrHealth(healthyKioskFrame(time.Now().UTC(), 10, 1)),
+	}); err != nil {
+		t.Fatalf("write health: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	h, ok := hub.LatestHealth("kiosk-pf")
+	if !ok || h.EstimatedSheets != 9 || h.InventorySeq != 2 {
+		t.Fatalf("expected progress inventory (sheets=9, seq=2) retained across older health, got %+v ok=%v", h, ok)
+	}
+}
+
+func TestPackageB_Cloud_SameRevisionStockIncreaseRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "pb_same_rev.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=kiosk-sr&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	t0 := time.Now().UTC()
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(t0, 10, 1))})
+	time.Sleep(30 * time.Millisecond)
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(t0.Add(time.Second), 15, 1))})
+	time.Sleep(30 * time.Millisecond)
+
+	h, ok := hub.LatestHealth("kiosk-sr")
+	if !ok || h.EstimatedSheets != 10 || h.InventorySeq != 1 {
+		t.Fatalf("same-revision stock increase must be rejected, got sheets=%d seq=%d ok=%v", h.EstimatedSheets, h.InventorySeq, ok)
+	}
+}
+
+func TestPackageB_Cloud_SendRefillVsSendJobSerialization(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "pb_serial.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	kioskID := "kiosk-serial"
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(time.Now().UTC(), 20, 1))})
+	time.Sleep(40 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rCtx, rCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+		defer rCancel()
+		_ = hub.SendRefill(rCtx, kioskID, 30)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = hub.SendJob(ctx, contracts.PrintJobCommand{
+			JobID: "job-serial", KioskID: kioskID, DisplayCode: "9003",
+			DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("c", 64),
+			TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		})
+	}()
+	wg.Wait()
+}
+
+func TestPackageB_Cloud_MalformedMatchingRefillAckInvalidatesSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "pb_malformed_ack.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	kioskID := "kiosk-mal-ack"
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(time.Now().UTC(), 20, 1))})
+	time.Sleep(40 * time.Millisecond)
+
+	go func() {
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil && m.Type == "refill" {
+				_ = wsjson.Write(ctx, conn, map[string]interface{}{
+					"type":          "refill_ack",
+					"request_id":    m.RequestID,
+					"ok":            true,
+					"calibrated":    false,
+					"sheets":        30,
+					"inventory_seq": 2,
+				})
+				return
+			}
+		}
+	}()
+
+	if err := hub.SendRefill(ctx, kioskID, 30); err == nil {
+		t.Fatal("expected SendRefill to fail on malformed ok:true refill_ack with calibrated:false")
+	}
+	time.Sleep(40 * time.Millisecond)
+	if hub.IsConnected(kioskID) {
+		t.Fatal("expected ambiguous matching refill_ack to invalidate live session")
+	}
+}
+
 func ptrHealth(h contracts.PrinterHealth) *contracts.PrinterHealth { return &h }
 func ptrInt(v int) *int                                            { return &v }

@@ -62,7 +62,8 @@ type kioskSession struct {
 	healthMu        sync.Mutex
 	latestHealth    *sessionHealthEntry
 	pendingRefill   *pendingRefillOp
-	inventorySeq    uint64
+	hasInventory    bool
+	inventory       contracts.InventorySnapshot
 	expiryTimer     *time.Timer
 	expiryTimerGen  uint64
 	lastSentSweepAt time.Time
@@ -334,9 +335,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				jobID = msg.Job.JobID
 			}
 			if jobID != "" && h.db != nil {
-				if msg.Progress != nil && msg.Progress.Inventory != nil {
+				if msg.Progress != nil {
 					if invErr := h.validateProgressInventory(sess, msg.Progress.Inventory); invErr != nil {
-						log.Printf("[HUB] Rejecting malformed job_ack inventory for kiosk %s job %s: %v", kioskID, jobID, invErr)
+						log.Printf("[HUB] Rejecting job_ack with missing/malformed inventory for kiosk %s job %s: %v", kioskID, jobID, invErr)
 						continue
 					}
 				}
@@ -349,8 +350,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					unlockReserve := h.LockKioskReservation(kioskID)
-					if msg.Progress.Inventory != nil {
-						h.applySessionInventorySnapshot(kioskID, sess, msg.Progress.Inventory)
+					if invErr := h.applySessionInventorySnapshot(sess, msg.Progress.Inventory); invErr != nil {
+						unlockReserve()
+						log.Printf("[HUB] Rejecting job_ack progress inventory for kiosk %s job %s: %v", kioskID, jobID, invErr)
+						continue
 					}
 					upErr := h.db.UpdateJobProgress(ctx, *msg.Progress)
 					unlockReserve()
@@ -369,16 +372,16 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(msg.Progress.JobID) == "" || !isValidJobStatus(msg.Progress.Status) || msg.Progress.Timestamp.IsZero() {
 				continue
 			}
-			if msg.Progress.Inventory != nil {
-				if invErr := h.validateProgressInventory(sess, msg.Progress.Inventory); invErr != nil {
-					log.Printf("[HUB] Rejecting malformed progress inventory for kiosk %s job %s: %v", kioskID, msg.Progress.JobID, invErr)
-					continue
-				}
+			if invErr := h.validateProgressInventory(sess, msg.Progress.Inventory); invErr != nil {
+				log.Printf("[HUB] Rejecting progress with missing/malformed inventory for kiosk %s job %s: %v", kioskID, msg.Progress.JobID, invErr)
+				continue
 			}
 			if h.db != nil {
 				unlockReserve := h.LockKioskReservation(kioskID)
-				if msg.Progress.Inventory != nil {
-					h.applySessionInventorySnapshot(kioskID, sess, msg.Progress.Inventory)
+				if invErr := h.applySessionInventorySnapshot(sess, msg.Progress.Inventory); invErr != nil {
+					unlockReserve()
+					log.Printf("[HUB] Rejecting progress inventory for kiosk %s job %s: %v", kioskID, msg.Progress.JobID, invErr)
+					continue
 				}
 				upErr := h.db.UpdateJobProgress(ctx, *msg.Progress)
 				unlockReserve()
@@ -454,17 +457,19 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 			recvAt = prev.receivedAt
 		}
 	}
-	// Pi alone owns and advances InventorySeq. Sequence 0 is treated consistently as the initial sequence.
-	// Older revisions (< sess.inventorySeq) cannot overwrite newer inventory.
-	// Ordinary telemetry never resolves pendingRefill; correlated refill_ack is required.
-	if snapshot.InventorySeq < sess.inventorySeq {
-		if sess.latestHealth != nil {
-			snapshot.EstimatedSheets = sess.latestHealth.health.EstimatedSheets
-			snapshot.InventoryCalibrated = sess.latestHealth.health.InventoryCalibrated
-			snapshot.InventorySeq = sess.latestHealth.health.InventorySeq
-		}
-	} else if snapshot.InventorySeq > sess.inventorySeq {
-		sess.inventorySeq = snapshot.InventorySeq
+	// Canonical inventory reconciliation: retain authoritative count, calibration, and revision
+	// independently of latestHealth; older frames never restore stale stock and same-revision
+	// frames never increase stock or restore previously revoked calibration.
+	h.reconcileSessionInventoryLocked(sess, contracts.InventorySnapshot{
+		EstimatedSheets:     snapshot.EstimatedSheets,
+		InventoryCalibrated: snapshot.InventoryCalibrated,
+		InventorySeq:        snapshot.InventorySeq,
+	})
+	snapshot.EstimatedSheets = sess.inventory.EstimatedSheets
+	snapshot.InventoryCalibrated = sess.inventory.InventoryCalibrated
+	snapshot.InventorySeq = sess.inventory.InventorySeq
+	if !snapshot.InventoryCalibrated && strings.ToUpper(strings.TrimSpace(snapshot.PaperTrayStatus)) != "EMPTY" {
+		snapshot.PaperTrayStatus = "UNKNOWN"
 	}
 	entry := &sessionHealthEntry{
 		health:     snapshot,
@@ -1153,24 +1158,19 @@ func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
 	}
 }
 
-func (h *Hub) validateProgressInventory(sess *kioskSession, inv *contracts.InventorySnapshot) error {
+func (h *Hub) validateProgressInventoryLocked(sess *kioskSession, inv *contracts.InventorySnapshot) error {
 	if inv == nil {
-		return nil
+		return errors.New("missing required inventory snapshot")
 	}
 	if inv.EstimatedSheets < 0 {
 		return fmt.Errorf("negative estimated_sheets %d", inv.EstimatedSheets)
 	}
-	if sess != nil {
-		sess.healthMu.Lock()
-		var maxCap int
-		if sess.latestHealth != nil && sess.latestHealth.health.ConfiguredTrayCapacity > 0 {
-			maxCap = contracts.EffectiveTrayCapacity(
-				sess.latestHealth.health.ConfiguredTrayCapacity,
-				sess.latestHealth.health.InputTrayCapacity,
-				sess.latestHealth.health.InputTrayCapacityKnown,
-			)
-		}
-		sess.healthMu.Unlock()
+	if sess != nil && sess.latestHealth != nil && sess.latestHealth.health.ConfiguredTrayCapacity > 0 {
+		maxCap := contracts.EffectiveTrayCapacity(
+			sess.latestHealth.health.ConfiguredTrayCapacity,
+			sess.latestHealth.health.InputTrayCapacity,
+			sess.latestHealth.health.InputTrayCapacityKnown,
+		)
 		if maxCap > 0 && inv.EstimatedSheets > maxCap {
 			return fmt.Errorf("estimated_sheets %d exceeds effective tray capacity %d", inv.EstimatedSheets, maxCap)
 		}
@@ -1178,42 +1178,63 @@ func (h *Hub) validateProgressInventory(sess *kioskSession, inv *contracts.Inven
 	return nil
 }
 
-func (h *Hub) applySessionInventorySnapshot(kioskID string, sess *kioskSession, inv *contracts.InventorySnapshot) {
-	if sess == nil || inv == nil {
+func (h *Hub) validateProgressInventory(sess *kioskSession, inv *contracts.InventorySnapshot) error {
+	if sess == nil {
+		return h.validateProgressInventoryLocked(nil, inv)
+	}
+	sess.healthMu.Lock()
+	defer sess.healthMu.Unlock()
+	return h.validateProgressInventoryLocked(sess, inv)
+}
+
+// reconcileSessionInventoryLocked is the single canonical inventory reconciliation mechanism across
+// health telemetry, progress/job_ack snapshots, and correlated refill acknowledgements.
+// Caller must hold sess.healthMu.
+func (h *Hub) reconcileSessionInventoryLocked(sess *kioskSession, incoming contracts.InventorySnapshot) {
+	if sess == nil {
 		return
+	}
+	if !sess.hasInventory {
+		sess.hasInventory = true
+		sess.inventory = incoming
+	} else if incoming.InventorySeq > sess.inventory.InventorySeq {
+		sess.inventory = incoming
+	} else if incoming.InventorySeq == sess.inventory.InventorySeq {
+		if incoming.EstimatedSheets < sess.inventory.EstimatedSheets {
+			sess.inventory.EstimatedSheets = incoming.EstimatedSheets
+		}
+		if !incoming.InventoryCalibrated {
+			sess.inventory.InventoryCalibrated = false
+		}
+	}
+
+	if sess.latestHealth == nil {
+		// Never create synthetic readiness or renew freshness before initial verified hardware health arrives.
+		return
+	}
+	cur := &sess.latestHealth.health
+	cur.EstimatedSheets = sess.inventory.EstimatedSheets
+	cur.InventoryCalibrated = sess.inventory.InventoryCalibrated
+	cur.InventorySeq = sess.inventory.InventorySeq
+	if !sess.inventory.InventoryCalibrated && strings.ToUpper(strings.TrimSpace(cur.PaperTrayStatus)) != "EMPTY" {
+		cur.PaperTrayStatus = "UNKNOWN"
+	}
+}
+
+func (h *Hub) applySessionInventorySnapshot(sess *kioskSession, inv *contracts.InventorySnapshot) error {
+	if sess == nil {
+		return errors.New("kiosk session is nil")
 	}
 	sess.healthMu.Lock()
 	defer sess.healthMu.Unlock()
 	if sess.inactive.Load() {
-		return
+		return errors.New("kiosk session is inactive")
 	}
-	if inv.InventorySeq < sess.inventorySeq {
-		return
+	if err := h.validateProgressInventoryLocked(sess, inv); err != nil {
+		return err
 	}
-	if inv.InventorySeq > sess.inventorySeq {
-		sess.inventorySeq = inv.InventorySeq
-	}
-	if sess.latestHealth == nil {
-		// Never create synthetic readiness before initial verified hardware health arrives.
-		return
-	}
-	cur := &sess.latestHealth.health
-	shouldApply := inv.InventorySeq > cur.InventorySeq ||
-		(inv.InventorySeq == cur.InventorySeq &&
-			(inv.EstimatedSheets < cur.EstimatedSheets || (cur.InventoryCalibrated && !inv.InventoryCalibrated)))
-	if !shouldApply {
-		return
-	}
-	est := inv.EstimatedSheets
-	if cur.ConfiguredTrayCapacity > 0 {
-		est = contracts.EffectiveInventorySheets(est, cur.ConfiguredTrayCapacity, cur.InputTrayCapacity, cur.InputTrayCapacityKnown)
-	}
-	cur.EstimatedSheets = est
-	cur.InventoryCalibrated = inv.InventoryCalibrated
-	cur.InventorySeq = inv.InventorySeq
-	if !inv.InventoryCalibrated && strings.ToUpper(strings.TrimSpace(cur.PaperTrayStatus)) != "EMPTY" {
-		cur.PaperTrayStatus = "UNKNOWN"
-	}
+	h.reconcileSessionInventoryLocked(sess, *inv)
+	return nil
 }
 
 func (h *Hub) handleRefillAck(kioskID string, sess *kioskSession, msg wireMessage) {
@@ -1248,41 +1269,33 @@ func (h *Hub) handleRefillAck(kioskID string, sess *kioskSession, msg wireMessag
 		notify(errors.New(errMsg))
 		return
 	}
-	if !msg.Calibrated {
-		sess.pendingRefill = nil
-		sess.healthMu.Unlock()
-		notify(errors.New("kiosk did not confirm durable calibration flag"))
-		return
-	}
-	if msg.Sheets == nil || *msg.Sheets != op.requestedSheets {
-		got := 0
-		if msg.Sheets != nil {
-			got = *msg.Sheets
+	if !msg.Calibrated || msg.Sheets == nil || *msg.Sheets != op.requestedSheets || msg.InventorySeq == 0 || msg.InventorySeq <= op.initialSeq {
+		var ambErr error
+		if !msg.Calibrated {
+			ambErr = errors.New("kiosk did not confirm durable calibration flag")
+		} else if msg.Sheets == nil || *msg.Sheets != op.requestedSheets {
+			got := 0
+			if msg.Sheets != nil {
+				got = *msg.Sheets
+			}
+			ambErr = fmt.Errorf("returned sheet count %d does not match requested count %d", got, op.requestedSheets)
+		} else {
+			ambErr = fmt.Errorf("refill acknowledgement sequence %d did not advance past initial sequence %d", msg.InventorySeq, op.initialSeq)
 		}
-		sess.pendingRefill = nil
 		sess.healthMu.Unlock()
-		notify(fmt.Errorf("returned sheet count %d does not match requested count %d", got, op.requestedSheets))
-		return
-	}
-	if msg.InventorySeq == 0 || msg.InventorySeq <= op.initialSeq {
-		sess.pendingRefill = nil
-		sess.healthMu.Unlock()
-		notify(fmt.Errorf("refill acknowledgement sequence %d did not advance past initial sequence %d", msg.InventorySeq, op.initialSeq))
+		h.invalidateSessionOnAmbiguousRefill(kioskID, sess, "ambiguous refill acknowledgement")
+		notify(ambErr)
 		return
 	}
 
-	// Validated calibration outcome: resolve pending operation and update inventory only if
-	// this sequence has not already been observed via telemetry (never overwrite same-sequence consumption).
+	// Validated calibration outcome: resolve pending operation and reconcile inventory canonically.
 	// Never renew observation or receipt timestamps through calibration.
 	sess.pendingRefill = nil
-	if msg.InventorySeq > sess.inventorySeq {
-		sess.inventorySeq = msg.InventorySeq
-		if sess.latestHealth != nil {
-			sess.latestHealth.health.EstimatedSheets = *msg.Sheets
-			sess.latestHealth.health.InventoryCalibrated = true
-			sess.latestHealth.health.InventorySeq = msg.InventorySeq
-		}
-	}
+	h.reconcileSessionInventoryLocked(sess, contracts.InventorySnapshot{
+		EstimatedSheets:     *msg.Sheets,
+		InventoryCalibrated: true,
+		InventorySeq:        msg.InventorySeq,
+	})
 	availOK := h.resyncSessionExpiryLocked(kioskID, sess, time.Now().UTC())
 	sess.healthMu.Unlock()
 	if !availOK {
@@ -1349,22 +1362,35 @@ func (h *Hub) SendRefill(ctx context.Context, kioskID string, sheets int) error 
 	reqID := fmt.Sprintf("refill-%d-%d", time.Now().UnixNano(), h.refillSeq.Add(1))
 	ackCh := make(chan error, 1)
 
+	s := sheets
+	msg := wireMessage{
+		Type:      "refill",
+		Sheets:    &s,
+		RequestID: reqID,
+	}
+
+	// Lock order: reserveMu -> sess.sendMu -> h.mu/sess.healthMu.
+	// Holding sendMu across pendingRefill establishment and refill write serializes against
+	// sendJobToSessionWithAuth's final readiness check and job write.
 	unlockReserve := h.LockKioskReservation(kioskID)
+	sess.sendMu.Lock()
 	sess.healthMu.Lock()
 	if !h.isActiveSession(kioskID, sess) {
 		sess.healthMu.Unlock()
+		sess.sendMu.Unlock()
 		unlockReserve()
 		return errors.New("kiosk not connected")
 	}
 	if sess.pendingRefill != nil {
 		sess.healthMu.Unlock()
+		sess.sendMu.Unlock()
 		unlockReserve()
 		return errors.New("previous refill calibration is still unresolved; cannot start another calibration")
 	}
 	sess.pendingRefill = &pendingRefillOp{
 		reqID:           reqID,
 		requestedSheets: sheets,
-		initialSeq:      sess.inventorySeq,
+		initialSeq:      sess.inventory.InventorySeq,
 		ch:              ackCh,
 	}
 	sess.expiryTimerGen++
@@ -1373,20 +1399,13 @@ func (h *Hub) SendRefill(ctx context.Context, kioskID string, sheets int) error 
 		sess.expiryTimer = nil
 	}
 	sess.healthMu.Unlock()
+	writeErr := wsjson.Write(ctx, sess.conn, msg)
+	sess.sendMu.Unlock()
 	unlockReserve()
 
 	// Unresolved calibration makes kiosk unavailable; invalidate any active unpaid checkouts.
 	h.triggerUnpaidInvalidation(kioskID)
 
-	s := sheets
-	msg := wireMessage{
-		Type:      "refill",
-		Sheets:    &s,
-		RequestID: reqID,
-	}
-	sess.sendMu.Lock()
-	writeErr := wsjson.Write(ctx, sess.conn, msg)
-	sess.sendMu.Unlock()
 	if writeErr != nil {
 		h.invalidateSessionOnAmbiguousRefill(kioskID, sess, "refill transmission failed")
 		return fmt.Errorf("failed to transmit refill command: %w", writeErr)

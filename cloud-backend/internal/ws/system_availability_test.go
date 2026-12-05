@@ -114,7 +114,7 @@ func TestEqualTimestampTelemetry_MonotonicAndNonRestoring(t *testing.T) {
 	hDowngradeAndRestore := makeAvailableHealth(ts)
 	hDowngradeAndRestore.InventorySeq = 2
 	hDowngradeAndRestore.LocalCUPSAdmission = contracts.AcceptingJobsAccepting // attempted restore
-	hDowngradeAndRestore.ExecutionSafe = false                                // downgrade in another dimension
+	hDowngradeAndRestore.ExecutionSafe = false                                 // downgrade in another dimension
 	hDowngradeAndRestore.ExecutionSafetyReason = "barrier active"
 	hub.handleHealthMessage(ctx, kioskID, sess, &hDowngradeAndRestore)
 
@@ -559,7 +559,7 @@ func TestUnacknowledgedDispatchRecovery_AckRacingWithRetry(t *testing.T) {
 			}
 			if msg.Type == "job" && msg.Job != nil && msg.Job.JobID == jobID {
 				deliveries.Add(1)
-				_ = wsjson.Write(ctx, conn, wireMessage{Type: "job_ack", Progress: &contracts.JobProgressEvent{JobID: jobID, KioskID: kioskID}})
+				_ = wsjson.Write(ctx, conn, wireMessage{Type: "job_ack", Progress: &contracts.JobProgressEvent{JobID: jobID, KioskID: kioskID, Inventory: &contracts.InventorySnapshot{EstimatedSheets: 50, InventoryCalibrated: true, InventorySeq: 1}}})
 			}
 		}
 	}()
