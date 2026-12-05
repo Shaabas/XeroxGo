@@ -326,12 +326,43 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 }
 
 // TestMultiDoc_E2E_CrashAndReconnectionRecovery tests that when the kiosk daemon is killed
-// after completing an earlier document, the cloud order remains incomplete, and upon daemon
-// restart with the same state DB, the kiosk resumes unfinished documents without duplicate physical printing.
+// after completing an earlier document and while the next document is interrupted during
+// pre-submission preparation (SPOOLING), the completed prefix is preserved without duplicate
+// physical printing and the interrupted document transitions deterministically to FAILED_REFUNDABLE.
 func TestMultiDoc_E2E_CrashAndReconnectionRecovery(t *testing.T) {
 	binPath := getE2EKioskDaemonBinary(t)
 
-	app, ts, st, kSec, _ := setupMultiDocCloudTestServer(t)
+	var targetJob1ID string
+	var barrierMu sync.Mutex
+	doc1DownloadStarted := make(chan struct{}, 1)
+	allowDoc1Download := make(chan struct{})
+	interceptEnabled := true
+
+	app, ts, st, kSec, _ := setupMultiDocCloudTestServerCustom(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			barrierMu.Lock()
+			j1 := targetJob1ID
+			shouldIntercept := interceptEnabled && j1 != "" &&
+				strings.HasSuffix(r.URL.Path, "/jobs/"+j1+"/pdf")
+			barrierMu.Unlock()
+			if shouldIntercept {
+				select {
+				case doc1DownloadStarted <- struct{}{}:
+				default:
+				}
+				<-allowDoc1Download
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	defer func() {
+		barrierMu.Lock()
+		if interceptEnabled {
+			interceptEnabled = false
+			close(allowDoc1Download)
+		}
+		barrierMu.Unlock()
+	}()
 	kioskID := "kiosk-e2e-recon-1"
 
 	kioskTmpDir := t.TempDir()
@@ -393,6 +424,9 @@ func TestMultiDoc_E2E_CrashAndReconnectionRecovery(t *testing.T) {
 	}
 	job0ID := cloudDocs[0].JobID
 	job1ID := cloudDocs[1].JobID
+	barrierMu.Lock()
+	targetJob1ID = job1ID
+	barrierMu.Unlock()
 
 	// 3. Start first daemon instance
 	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/ws"
@@ -418,7 +452,8 @@ func TestMultiDoc_E2E_CrashAndReconnectionRecovery(t *testing.T) {
 		t.Fatalf("failed to start first daemon: %v", err)
 	}
 
-	// 4. Wait until Document 0 is completed in cloud SQLite
+	// 4. Wait until Document 0 is completed in cloud SQLite AND Document 1 hits the
+	//    pre-submission PDF download barrier (establishing SPOOLING before SIGKILL).
 	doc0Deadline := time.Now().Add(10 * time.Second)
 	var doc0Done bool
 	for time.Now().Before(doc0Deadline) {
@@ -434,27 +469,88 @@ func TestMultiDoc_E2E_CrashAndReconnectionRecovery(t *testing.T) {
 		t.Fatalf("document 0 did not complete within deadline.\nLogs:\n%s", logs1.String())
 	}
 
-	// 5. Terminate the first daemon abruptly via SIGKILL (simulating crash/power-loss after Doc 0 completed)
+	select {
+	case <-doc1DownloadStarted:
+	case <-time.After(10 * time.Second):
+		_ = cmd1.Process.Signal(syscall.SIGKILL)
+		t.Fatalf("document 1 did not reach PDF download barrier before SIGKILL.\nLogs:\n%s", logs1.String())
+	}
+
+	// 5. Terminate the first daemon abruptly via SIGKILL while Doc 1 is in pre-submission SPOOLING
 	_ = cmd1.Process.Signal(syscall.SIGKILL)
 	_ = cmd1.Wait()
 
-	// 6. Assert cloud order is NOT completed yet
+	barrierMu.Lock()
+	if interceptEnabled {
+		interceptEnabled = false
+		close(allowDoc1Download)
+	}
+	barrierMu.Unlock()
+
+	// 6. Verify persisted kiosk SQLite crash state BEFORE restart
+	kioskDB, err := sql.Open("sqlite", stateDB)
+	if err != nil {
+		t.Fatalf("failed to open kiosk state DB: %v", err)
+	}
+	var doc0KioskStatus string
+	var doc0KioskSubmitted, doc0KioskSheets int
+	if err := kioskDB.QueryRowContext(ctx,
+		"SELECT status, submitted_to_printer, sheets_printed FROM jobs WHERE job_id = ?",
+		job0ID,
+	).Scan(&doc0KioskStatus, &doc0KioskSubmitted, &doc0KioskSheets); err != nil {
+		_ = kioskDB.Close()
+		t.Fatalf("query doc 0 in kiosk DB: %v", err)
+	}
+	if doc0KioskStatus != "COMPLETED" || doc0KioskSubmitted != 1 || doc0KioskSheets != 1 {
+		_ = kioskDB.Close()
+		t.Fatalf("unexpected doc 0 persisted state: status=%q submitted=%d sheets=%d", doc0KioskStatus, doc0KioskSubmitted, doc0KioskSheets)
+	}
+
+	var doc1KioskStatus, doc1KioskErr string
+	var doc1KioskSubmitted, doc1KioskSheets, doc1KioskPages int
+	var doc1KioskCupsID sql.NullString
+	if err := kioskDB.QueryRowContext(ctx,
+		"SELECT status, submitted_to_printer, cups_job_id, sheets_printed, pages_printed, error_reason FROM jobs WHERE job_id = ?",
+		job1ID,
+	).Scan(&doc1KioskStatus, &doc1KioskSubmitted, &doc1KioskCupsID, &doc1KioskSheets, &doc1KioskPages, &doc1KioskErr); err != nil {
+		_ = kioskDB.Close()
+		t.Fatalf("query doc 1 in kiosk DB: %v", err)
+	}
+	_ = kioskDB.Close()
+
+	if doc1KioskStatus != "SPOOLING" {
+		t.Fatalf("expected doc 1 persisted status SPOOLING, got %q", doc1KioskStatus)
+	}
+	if doc1KioskSubmitted != 0 {
+		t.Fatalf("expected doc 1 submitted_to_printer == 0, got %d", doc1KioskSubmitted)
+	}
+	if doc1KioskCupsID.Valid && doc1KioskCupsID.String != "" {
+		t.Fatalf("expected doc 1 cups_job_id empty, got %q", doc1KioskCupsID.String)
+	}
+	if doc1KioskSheets != 0 || doc1KioskPages != 0 {
+		t.Fatalf("expected doc 1 physical counters == 0, got sheets=%d pages=%d", doc1KioskSheets, doc1KioskPages)
+	}
+	if doc1KioskErr != "" {
+		t.Fatalf("expected doc 1 error_reason empty before restart, got %q", doc1KioskErr)
+	}
+
+	// Assert cloud order is NOT completed yet
 	ord, err := st.GetOrder(ctx, orderID)
 	if err != nil {
 		t.Fatalf("GetOrder failed: %v", err)
 	}
 	if ord.Status == "COMPLETED" {
-		t.Fatalf("order prematurely reached COMPLETED before doc 1 was printed!")
+		t.Fatalf("order prematurely reached COMPLETED before doc 1 was resolved!")
 	}
 
-	// Verify Doc 0 is COMPLETED but Doc 1 is not COMPLETED in cloud dispatch intents
+	// Verify Doc 0 is COMPLETED but Doc 1 is not terminal in cloud dispatch intents
 	st0, _, _ := st.GetJobDispatchIntentStatus(ctx, job0ID)
 	st1, _, _ := st.GetJobDispatchIntentStatus(ctx, job1ID)
 	if st0 != "COMPLETED" {
 		t.Fatalf("expected doc 0 status COMPLETED, got %s", st0)
 	}
-	if st1 == "COMPLETED" {
-		t.Fatalf("doc 1 should not be COMPLETED before restart!")
+	if st1 == "COMPLETED" || st1 == "FAILED_REFUNDABLE" {
+		t.Fatalf("doc 1 should not be terminal before restart, got %s", st1)
 	}
 
 	// 7. Restart kiosk-daemon with the SAME state DB
@@ -485,41 +581,50 @@ func TestMultiDoc_E2E_CrashAndReconnectionRecovery(t *testing.T) {
 		}
 	}()
 
-	// 8. Wait for order to become COMPLETED in cloud
+	// 8. Wait for cloud order and Doc 1 to settle deterministically as FAILED_REFUNDABLE
 	orderDeadline := time.Now().Add(15 * time.Second)
-	var finalDone bool
+	var finalSettled bool
 	for time.Now().Before(orderDeadline) {
 		ord, getErr := st.GetOrder(ctx, orderID)
-		if getErr == nil && ord.Status == "COMPLETED" {
-			finalDone = true
+		if getErr == nil && ord.Status == "FAILED_REFUNDABLE" &&
+			len(ord.Documents) == 2 &&
+			ord.Documents[0].Status == "COMPLETED" &&
+			ord.Documents[1].Status == "FAILED_REFUNDABLE" {
+			finalSettled = true
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 
-	if !finalDone {
-		t.Fatalf("order did not reach COMPLETED after restart.\nLogs2:\n%s", logs2.String())
+	if !finalSettled {
+		ordNow, _ := st.GetOrder(ctx, orderID)
+		t.Fatalf("expected order and doc 1 to reach FAILED_REFUNDABLE with doc 0 COMPLETED after restart (order=%+v).\nLogs2:\n%s", ordNow, logs2.String())
 	}
 
 	// 9. Stop second daemon
 	_ = cmd2.Process.Signal(syscall.SIGTERM)
 	_ = cmd2.Wait()
 
-	// 10. Verify no duplicate printing of Doc 0 occurred
+	// 10. Verify completed-prefix preservation, no duplicate printing of Doc 0, and no physical submission of Doc 1
 	logsRestart := logs2.String()
 	if strings.Contains(logsRestart, fmt.Sprintf("Processing job %s", job0ID)) {
 		t.Errorf("detected duplicate processing of doc 0 (%s) on restart!\nLogs:\n%s", job0ID, logsRestart)
 	}
-	if !strings.Contains(logsRestart, fmt.Sprintf("Job %s is already completed; skipping redundant processing", job0ID)) &&
-		!strings.Contains(logsRestart, fmt.Sprintf("ignoring already completed job %s", job0ID)) {
-		// Log note if skip log occurred
-		t.Logf("Restarted daemon safely skipped doc 0")
+	if strings.Contains(logsRestart, fmt.Sprintf("Streaming job %s to PJL printer", job1ID)) {
+		t.Errorf("detected unexpected printer submission of interrupted doc 1 (%s) on restart!\nLogs:\n%s", job1ID, logsRestart)
+	}
+	if !strings.Contains(logsRestart, "startup recovery: interrupted during document preparation before printer submission") {
+		t.Errorf("expected startup recovery failure log for interrupted doc 1.\nLogs:\n%s", logsRestart)
 	}
 
-	// Verify both dispatch intents are now COMPLETED
+	// Verify Doc 0 stayed COMPLETED and Doc 1 dispatch intent is CANCELED (order finalized FAILED_REFUNDABLE)
+	st0After, _, _ := st.GetJobDispatchIntentStatus(ctx, job0ID)
+	if st0After != "COMPLETED" {
+		t.Fatalf("expected doc 0 completed prefix to remain COMPLETED, got %s", st0After)
+	}
 	st1After, _, _ := st.GetJobDispatchIntentStatus(ctx, job1ID)
-	if st1After != "COMPLETED" {
-		t.Fatalf("expected doc 1 status COMPLETED after restart, got %s", st1After)
+	if st1After != "CANCELED" {
+		t.Fatalf("expected doc 1 dispatch intent status CANCELED after order failed, got %s", st1After)
 	}
 }
 
