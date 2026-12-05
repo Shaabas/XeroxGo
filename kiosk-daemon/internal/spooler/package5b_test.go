@@ -384,22 +384,43 @@ func TestPackage5B_OldTelemetryAcquisitionOverlappingDownwardCalibration(t *test
 	}()
 
 	<-pollerStarted
-	// Perform downward calibration while the older telemetry acquisition is in-flight
+	// Run downward calibration concurrently while telemetry acquisition is active;
+	// calibration must wait for acqMu before completing.
 	downSheets := 10
-	client.handleRefillMessage(ctx, nil, wireMessage{
-		Type:      "refill",
-		RequestID: "req-overlap-1",
-		Sheets:    &downSheets,
-	})
+	refillDone := make(chan struct{})
+	go func() {
+		defer close(refillDone)
+		client.handleRefillMessage(ctx, nil, wireMessage{
+			Type:      "refill",
+			RequestID: "req-overlap-1",
+			Sheets:    &downSheets,
+		})
+	}()
+	select {
+	case <-refillDone:
+		t.Fatal("handleRefillMessage completed while telemetry acquisition held acqMu")
+	case <-time.After(40 * time.Millisecond):
+	}
 	close(releasePoller)
 
-	published := <-healthDone
-	if published.EstimatedSheets != 10 {
-		t.Fatalf("expected CheckPrinterHealth to publish post-calibration 10 sheets, got %d", published.EstimatedSheets)
+	select {
+	case <-healthDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CheckPrinterHealth")
+	}
+	select {
+	case <-refillDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for handleRefillMessage")
+	}
+
+	durableSnap, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil || !durableSnap.Calibrated || durableSnap.EstimatedSheets != 10 {
+		t.Fatalf("expected final durable inventory calibrated=true sheets=10, got %+v err=%v", durableSnap, err)
 	}
 	snap := client.CurrentHealthSnapshot(ctx)
-	if snap.EstimatedSheets != 10 {
-		t.Fatalf("expected CurrentHealthSnapshot to reflect 10 sheets, got %d", snap.EstimatedSheets)
+	if !snap.InventoryCalibrated || snap.EstimatedSheets != 10 {
+		t.Fatalf("expected published CurrentHealthSnapshot to reflect 10 calibrated sheets, got cal=%v sheets=%d", snap.InventoryCalibrated, snap.EstimatedSheets)
 	}
 }
 
