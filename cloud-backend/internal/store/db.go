@@ -192,6 +192,36 @@ func Open(dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("open store: postgres ping failed: %w", err)
 		}
 
+		// Track which canonical tables do not yet exist so only newly created tables
+		// receive transactional RLS and privilege hardening at creation time.
+		// Existing production tables are never modified during normal startup.
+		existingTables := make(map[string]bool)
+		tblRows, err := db.QueryContext(ctx, `
+			SELECT c.relname
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
+		`)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open store: inspect existing postgres tables: %w", err)
+		}
+		for tblRows.Next() {
+			var name string
+			if err := tblRows.Scan(&name); err != nil {
+				_ = tblRows.Close()
+				_ = db.Close()
+				return nil, fmt.Errorf("open store: scan existing postgres table: %w", err)
+			}
+			existingTables[name] = true
+		}
+		if err := tblRows.Err(); err != nil {
+			_ = tblRows.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("open store: iterate existing postgres tables: %w", err)
+		}
+		_ = tblRows.Close()
+
 		schema := `
 CREATE TABLE IF NOT EXISTS orders (
     order_id TEXT PRIMARY KEY,
@@ -462,38 +492,6 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_provider_order ON payment_attempts (provider, provider_order_id);",
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts (kiosk_id, status);",
 			"CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (demo_token);",
-			`DO $$
-DECLARE
-    v_tbl TEXT;
-    v_role TEXT := current_user;
-    v_is_super BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role AND rolsuper);
-    v_has_anon BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
-    v_has_authenticated BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
-    v_tables CONSTANT TEXT[] := ARRAY[
-        'orders', 'order_documents', 'print_configs', 'pricing', 'payment_webhooks',
-        'job_progress', 'ads', 'admin_users', 'admin_sessions', 'conversions',
-        'pin_reservations', 'pin_rate_limits', 'kiosk_sessions', 'payments',
-        'dispatch_intents', 'payment_attempts'
-    ];
-BEGIN
-    FOREACH v_tbl IN ARRAY v_tables LOOP
-        IF EXISTS (
-            SELECT 1 FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = current_schema() AND c.relname = v_tbl AND c.relkind IN ('r', 'p')
-              AND (v_is_super OR pg_get_userbyid(c.relowner) = v_role)
-        ) THEN
-            EXECUTE format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', current_schema(), v_tbl);
-            EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM PUBLIC', current_schema(), v_tbl);
-            IF v_has_anon THEN
-                EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM anon', current_schema(), v_tbl);
-            END IF;
-            IF v_has_authenticated THEN
-                EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM authenticated', current_schema(), v_tbl);
-            END IF;
-        END IF;
-    END LOOP;
-END $$;`,
 		}
 
 		// Preflight check: detect existing duplicate active sessions before migrating.
@@ -519,6 +517,60 @@ SELECT COUNT(1) FROM (
 			if _, err := db.Exec(mig); err != nil {
 				_ = db.Close()
 				return nil, fmt.Errorf("open store: postgres migration: %w", err)
+			}
+		}
+
+		// Protect only tables newly created during this Open() call inside a single transaction.
+		canonicalTables := []string{
+			"orders", "order_documents", "print_configs", "pricing", "payment_webhooks",
+			"job_progress", "ads", "admin_users", "admin_sessions", "conversions",
+			"pin_reservations", "pin_rate_limits", "kiosk_sessions", "payments",
+			"dispatch_intents", "payment_attempts",
+		}
+		var newlyCreated []string
+		for _, tbl := range canonicalTables {
+			if !existingTables[tbl] {
+				newlyCreated = append(newlyCreated, tbl)
+			}
+		}
+		if len(newlyCreated) > 0 {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("open store: begin new-table hardening tx: %w", err)
+			}
+			var hasAnon, hasAuthenticated bool
+			_ = tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')").Scan(&hasAnon)
+			_ = tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')").Scan(&hasAuthenticated)
+			for _, tbl := range newlyCreated {
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ENABLE ROW LEVEL SECURITY", tbl)); err != nil {
+					_ = tx.Rollback()
+					_ = db.Close()
+					return nil, fmt.Errorf("open store: enable RLS on new table %s: %w", tbl, err)
+				}
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf("REVOKE ALL ON TABLE %s FROM PUBLIC", tbl)); err != nil {
+					_ = tx.Rollback()
+					_ = db.Close()
+					return nil, fmt.Errorf("open store: revoke PUBLIC on new table %s: %w", tbl, err)
+				}
+				if hasAnon {
+					if _, err := tx.ExecContext(ctx, fmt.Sprintf("REVOKE ALL ON TABLE %s FROM anon", tbl)); err != nil {
+						_ = tx.Rollback()
+						_ = db.Close()
+						return nil, fmt.Errorf("open store: revoke anon on new table %s: %w", tbl, err)
+					}
+				}
+				if hasAuthenticated {
+					if _, err := tx.ExecContext(ctx, fmt.Sprintf("REVOKE ALL ON TABLE %s FROM authenticated", tbl)); err != nil {
+						_ = tx.Rollback()
+						_ = db.Close()
+						return nil, fmt.Errorf("open store: revoke authenticated on new table %s: %w", tbl, err)
+					}
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("open store: commit new-table hardening tx: %w", err)
 			}
 		}
 

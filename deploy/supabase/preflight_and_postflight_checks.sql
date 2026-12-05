@@ -26,17 +26,40 @@ WHERE n.nspname = 'public'
   )
 ORDER BY c.relname;
 
--- 3. Any remaining privileges granted to PUBLIC, anon, or authenticated on public tables
+-- 3. Effective table privileges for PUBLIC, anon, authenticated, and current_user
+--    (accounts for direct grants, inherited role memberships, and PUBLIC grants)
 SELECT
-    table_schema,
-    table_name,
-    grantee,
-    string_agg(privilege_type, ', ' ORDER BY privilege_type) AS privileges
-FROM information_schema.role_table_grants
-WHERE table_schema = 'public'
-  AND grantee IN ('PUBLIC', 'anon', 'authenticated')
-GROUP BY table_schema, table_name, grantee
-ORDER BY table_name, grantee;
+    c.relname AS table_name,
+    has_table_privilege('public', format('public.%I', c.relname), 'SELECT') AS public_select,
+    CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+        THEN has_table_privilege('anon', format('public.%I', c.relname), 'SELECT')
+             OR has_table_privilege('anon', format('public.%I', c.relname), 'INSERT')
+             OR has_table_privilege('anon', format('public.%I', c.relname), 'UPDATE')
+             OR has_table_privilege('anon', format('public.%I', c.relname), 'DELETE')
+             OR has_table_privilege('anon', format('public.%I', c.relname), 'TRUNCATE')
+        ELSE NULL
+    END AS anon_has_any_dml,
+    CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')
+        THEN has_table_privilege('authenticated', format('public.%I', c.relname), 'SELECT')
+             OR has_table_privilege('authenticated', format('public.%I', c.relname), 'INSERT')
+             OR has_table_privilege('authenticated', format('public.%I', c.relname), 'UPDATE')
+             OR has_table_privilege('authenticated', format('public.%I', c.relname), 'DELETE')
+             OR has_table_privilege('authenticated', format('public.%I', c.relname), 'TRUNCATE')
+        ELSE NULL
+    END AS authenticated_has_any_dml,
+    has_table_privilege(current_user, format('public.%I', c.relname), 'SELECT')
+        AND has_table_privilege(current_user, format('public.%I', c.relname), 'INSERT')
+        AND has_table_privilege(current_user, format('public.%I', c.relname), 'UPDATE')
+        AND has_table_privilege(current_user, format('public.%I', c.relname), 'DELETE') AS backend_has_crud
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relkind IN ('r', 'p')
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_depend d
+      WHERE d.objid = c.oid AND d.deptype = 'e'
+  )
+ORDER BY c.relname;
 
 -- 4. Any RLS policies on public tables (expected: 0 rows for backend-only access)
 SELECT

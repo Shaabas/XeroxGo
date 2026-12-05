@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -29,12 +32,63 @@ func loadMigrationSQL(t *testing.T, relPath string) string {
 	return ""
 }
 
+func execMust(t *testing.T, db *sql.DB, ctx context.Context, query string, args ...any) {
+	t.Helper()
+	if _, err := db.ExecContext(ctx, query, args...); err != nil {
+		t.Fatalf("exec %q failed: %v", query, err)
+	}
+}
+
+func assertInsufficientPrivilege(t *testing.T, err error, contextMsg string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected insufficient_privilege (42501), got nil", contextMsg)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("%s: expected PostgreSQL SQLSTATE 42501 (insufficient_privilege), got %T: %v", contextMsg, err, err)
+	}
+}
+
 func TestPostgresSecurity_HardeningMigrationAndFutureObjects(t *testing.T) {
 	s := getTestPostgresStore(t)
 	ctx := context.Background()
 	db := s.db
 
-	// 1. Create representative anon and authenticated roles + Supabase-like permissive defaults
+	// Ensure all 20 production application tables exist in this fixture.
+	extraTablesSQL := `
+CREATE TABLE IF NOT EXISTS pricing_tiers (
+    id TEXT PRIMARY KEY,
+    min_pages INTEGER NOT NULL CHECK (min_pages > 0),
+    max_pages INTEGER NOT NULL CHECK (max_pages >= min_pages),
+    bw_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0.0,
+    color_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0.0,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_records (
+    recovery_id TEXT PRIMARY KEY,
+    created_at_ns BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sheet_tariff_state (
+    id INTEGER PRIMARY KEY,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sheet_tariff_versions (
+    version_id TEXT PRIMARY KEY,
+    created_at_ns BIGINT NOT NULL DEFAULT 0
+);
+`
+	execMust(t, db, ctx, extraTablesSQL)
+
+	all20Tables := []string{
+		"orders", "order_documents", "pin_reservations", "pin_rate_limits",
+		"print_configs", "pricing", "pricing_tiers", "payment_webhooks",
+		"job_progress", "ads", "admin_users", "admin_sessions",
+		"conversions", "kiosk_sessions", "payments", "dispatch_intents",
+		"payment_attempts", "recovery_records", "sheet_tariff_state", "sheet_tariff_versions",
+	}
+
+	// 1. Create representative anon and authenticated roles + realistic Supabase permissive defaults
 	setupRolesSQL := `
 DO $$
 BEGIN
@@ -46,24 +100,37 @@ BEGIN
     END IF;
 END $$;
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated;
 `
-	if _, err := db.ExecContext(ctx, setupRolesSQL); err != nil {
-		t.Fatalf("setup anon/authenticated roles: %v", err)
+	execMust(t, db, ctx, setupRolesSQL)
+
+	for _, tbl := range all20Tables {
+		execMust(t, db, ctx, fmt.Sprintf("ALTER TABLE public.%s DISABLE ROW LEVEL SECURITY", tbl))
+		execMust(t, db, ctx, fmt.Sprintf("GRANT ALL ON TABLE public.%s TO anon, authenticated", tbl))
 	}
 
-	// Simulate pre-hardening Supabase state: disable RLS and grant broad privileges to anon/authenticated
-	preHardeningTables := []string{
-		"orders", "order_documents", "pin_reservations", "pin_rate_limits",
-		"print_configs", "pricing", "payment_webhooks", "job_progress",
-		"ads", "admin_users", "admin_sessions", "conversions",
-		"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
+	// 2. Verify normal Open() does NOT automatically harden existing production-style tables
+	pgURI := os.Getenv("XEROXGO_TEST_POSTGRES_URL")
+	if pgURI == "" {
+		pgURI = os.Getenv("POSTGRES_TEST_URL")
 	}
-	for _, tbl := range preHardeningTables {
-		_, _ = db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE public.%s DISABLE ROW LEVEL SECURITY", tbl))
-		_, _ = db.ExecContext(ctx, fmt.Sprintf("GRANT ALL ON TABLE public.%s TO anon, authenticated", tbl))
+	sExisting, err := Open(pgURI)
+	if err != nil {
+		t.Fatalf("Open against existing unhardened database failed: %v", err)
+	}
+	_ = sExisting.Close()
+
+	var preMigRLS bool
+	if err := db.QueryRowContext(ctx, "SELECT relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname='public' AND c.relname='orders'").Scan(&preMigRLS); err != nil {
+		t.Fatalf("check pre-migration RLS: %v", err)
+	}
+	if preMigRLS {
+		t.Fatalf("normal Open() must NOT automatically enable RLS on existing production tables")
 	}
 
-	// 2. Seed existing application records before hardening
+	// 3. Seed existing application records before hardening
 	if err := s.SetDetailedPricing(ctx, 300, 500, 800, 1000, true); err != nil {
 		t.Fatalf("seed pricing: %v", err)
 	}
@@ -89,13 +156,11 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated;
 		t.Fatalf("seed order: %v", err)
 	}
 
-	// 3. Apply the reviewed security hardening migration
+	// 4. Apply the reviewed security hardening migration
 	migrationSQL := loadMigrationSQL(t, "deploy/supabase/migrations/20261205_supabase_security_hardening.sql")
-	if _, err := db.ExecContext(ctx, migrationSQL); err != nil {
-		t.Fatalf("apply security hardening migration: %v", err)
-	}
+	execMust(t, db, ctx, migrationSQL)
 
-	// 4. Verify existing application records survive hardening
+	// 5. Verify existing application records survive hardening
 	p, err := s.GetPricing(ctx)
 	if err != nil || p.BWSimplexPricePaise != 300 {
 		t.Fatalf("existing pricing did not survive hardening: err=%v p=%+v", err, p)
@@ -105,129 +170,145 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated;
 		t.Fatalf("existing order did not survive hardening: err=%v order=%+v", err, gotOrder)
 	}
 
-	// 5. Verify RLS is enabled on every public application table and zero policies exist
-	rows, err := db.QueryContext(ctx, `
-		SELECT c.relname, c.relrowsecurity
-		FROM pg_class c
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-		  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')
-	`)
-	if err != nil {
-		t.Fatalf("query RLS state: %v", err)
+	// 6. Verify RLS enabled, zero policies, and zero effective privileges for anon/authenticated across all 20 tables
+	var policyCount int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM pg_policies WHERE schemaname = 'public'").Scan(&policyCount); err != nil {
+		t.Fatalf("query pg_policies: %v", err)
 	}
-	defer rows.Close()
-	tableCount := 0
-	for rows.Next() {
-		var name string
+	if policyCount != 0 {
+		t.Fatalf("expected 0 RLS policies in public schema, got %d", policyCount)
+	}
+
+	for _, tbl := range all20Tables {
 		var rls bool
-		if err := rows.Scan(&name, &rls); err != nil {
-			t.Fatalf("scan RLS state: %v", err)
+		if err := db.QueryRowContext(ctx, "SELECT relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname='public' AND c.relname=$1", tbl).Scan(&rls); err != nil {
+			t.Fatalf("query RLS for %s: %v", tbl, err)
 		}
-		tableCount++
 		if !rls {
-			t.Fatalf("expected RLS enabled on table %s", name)
+			t.Fatalf("expected RLS enabled on %s", tbl)
+		}
+
+		for _, role := range []string{"anon", "authenticated"} {
+			for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+				var hasPriv bool
+				if err := db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+tbl, priv).Scan(&hasPriv); err != nil {
+					t.Fatalf("has_table_privilege(%s, %s, %s): %v", role, tbl, priv, err)
+				}
+				if hasPriv {
+					t.Fatalf("role %s unexpectedly has effective %s privilege on public.%s", role, priv, tbl)
+				}
+			}
 		}
 	}
-	if tableCount == 0 {
-		t.Fatalf("expected application tables in public schema")
-	}
 
-	// 6. Verify anon & authenticated cannot SELECT, INSERT, UPDATE, DELETE, or TRUNCATE
+	// 7. Execute explicit SELECT, INSERT, UPDATE, DELETE, TRUNCATE denial tests asserting SQLSTATE 42501
+	denialStmts := []struct {
+		op   string
+		stmt string
+	}{
+		{"SELECT", "SELECT COUNT(*) FROM public.orders"},
+		{"INSERT", "INSERT INTO public.payment_webhooks (webhook_id, received_at_ns) VALUES ('evil', 1)"},
+		{"UPDATE", "UPDATE public.pricing SET bw_simplex_price_paise = 1"},
+		{"DELETE", "DELETE FROM public.orders"},
+		{"TRUNCATE", "TRUNCATE TABLE public.orders"},
+	}
 	for _, role := range []string{"anon", "authenticated"} {
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatalf("begin tx for role %s: %v", role, err)
-		}
-		if _, err := tx.ExecContext(ctx, "SET LOCAL ROLE "+role); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("SET LOCAL ROLE %s: %v", role, err)
-		}
-		for _, tbl := range []string{"orders", "pricing", "admin_users", "admin_sessions", "payments", "kiosk_sessions"} {
-			var cnt int
-			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM public."+tbl).Scan(&cnt); err == nil {
-				_ = tx.Rollback()
-				t.Fatalf("role %s unexpectedly allowed to SELECT from %s", role, tbl)
-			}
-			// Use savepoint? Error aborts subtransaction in Postgres, so roll back and test next in fresh tx
-			_ = tx.Rollback()
-			tx, err = db.BeginTx(ctx, nil)
+		for _, tc := range denialStmts {
+			tx, err := db.BeginTx(ctx, nil)
 			if err != nil {
-				t.Fatalf("re-begin tx: %v", err)
+				t.Fatalf("begin tx: %v", err)
 			}
-			_, _ = tx.ExecContext(ctx, "SET LOCAL ROLE "+role)
-			if _, err := tx.ExecContext(ctx, "DELETE FROM public."+tbl); err == nil {
+			if _, err := tx.ExecContext(ctx, "SET LOCAL ROLE "+role); err != nil {
 				_ = tx.Rollback()
-				t.Fatalf("role %s unexpectedly allowed to DELETE from %s", role, tbl)
+				t.Fatalf("SET LOCAL ROLE %s: %v", role, err)
 			}
+			_, execErr := tx.ExecContext(ctx, tc.stmt)
+			assertInsufficientPrivilege(t, execErr, fmt.Sprintf("role %s %s", role, tc.op))
 			_ = tx.Rollback()
-			tx, err = db.BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatalf("re-begin tx: %v", err)
-			}
-			_, _ = tx.ExecContext(ctx, "SET LOCAL ROLE "+role)
-			if _, err := tx.ExecContext(ctx, "TRUNCATE TABLE public."+tbl); err == nil {
-				_ = tx.Rollback()
-				t.Fatalf("role %s unexpectedly allowed to TRUNCATE %s", role, tbl)
-			}
-			_ = tx.Rollback()
-			tx, err = db.BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatalf("re-begin tx: %v", err)
-			}
-			_, _ = tx.ExecContext(ctx, "SET LOCAL ROLE "+role)
 		}
-		_ = tx.Rollback()
 	}
 
-	// 7. Reapplying the security migration is idempotent and safe
-	if _, err := db.ExecContext(ctx, migrationSQL); err != nil {
-		t.Fatalf("reapplying security migration failed: %v", err)
-	}
+	// 8. Reapplying the security migration is idempotent and safe
+	execMust(t, db, ctx, migrationSQL)
 
-	// 8. Future application object creation does NOT restore unintended access
-	futureTable := fmt.Sprintf("future_audit_test_%d", time.Now().UnixNano())
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE public.%s (id TEXT PRIMARY KEY)", futureTable)); err != nil {
-		t.Fatalf("create future table: %v", err)
-	}
+	// 9. Future table and sequence creation does NOT restore unintended access
+	suffix := time.Now().UnixNano()
+	futureTable := fmt.Sprintf("future_audit_tbl_%d", suffix)
+	futureSeq := fmt.Sprintf("future_audit_seq_%d", suffix)
+	execMust(t, db, ctx, fmt.Sprintf("CREATE TABLE public.%s (id TEXT PRIMARY KEY)", futureTable))
+	execMust(t, db, ctx, fmt.Sprintf("CREATE SEQUENCE public.%s", futureSeq))
 	t.Cleanup(func() {
 		_, _ = db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS public.%s", futureTable))
+		_, _ = db.ExecContext(context.Background(), fmt.Sprintf("DROP SEQUENCE IF EXISTS public.%s", futureSeq))
 	})
 
-	var futureGrants int
-	if err := db.QueryRowContext(ctx, `
-		SELECT COUNT(*)
-		FROM information_schema.role_table_grants
-		WHERE table_schema = 'public' AND table_name = $1
-		  AND grantee IN ('PUBLIC', 'anon', 'authenticated')
-	`, futureTable).Scan(&futureGrants); err != nil {
-		t.Fatalf("check future table grants: %v", err)
+	for _, role := range []string{"anon", "authenticated"} {
+		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE"} {
+			var hasPriv bool
+			if err := db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+futureTable, priv).Scan(&hasPriv); err != nil {
+				t.Fatalf("has_table_privilege on future table: %v", err)
+			}
+			if hasPriv {
+				t.Fatalf("role %s unexpectedly has %s on future table %s", role, priv, futureTable)
+			}
+		}
+		var hasSeqUsage bool
+		if err := db.QueryRowContext(ctx, "SELECT has_sequence_privilege($1, $2, 'USAGE')", role, "public."+futureSeq).Scan(&hasSeqUsage); err != nil {
+			t.Fatalf("has_sequence_privilege on future seq: %v", err)
+		}
+		if hasSeqUsage {
+			t.Fatalf("role %s unexpectedly has USAGE on future sequence %s", role, futureSeq)
+		}
 	}
-	if futureGrants != 0 {
-		t.Fatalf("expected 0 grants to PUBLIC/anon/authenticated on future table %s, got %d", futureTable, futureGrants)
-	}
+	// Clean up future objects before testing unexpected-object preflight
+	execMust(t, db, ctx, fmt.Sprintf("DROP TABLE public.%s", futureTable))
+	execMust(t, db, ctx, fmt.Sprintf("DROP SEQUENCE public.%s", futureSeq))
 
-	// 9. Fail-closed preflight test: an unreviewed table in public causes the migration to abort
-	unreviewedTbl := fmt.Sprintf("unreviewed_rogue_%d", time.Now().UnixNano())
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE public.%s (id TEXT PRIMARY KEY)", unreviewedTbl)); err != nil {
-		t.Fatalf("create unreviewed table: %v", err)
-	}
-	defer func() {
-		_, _ = db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS public.%s", unreviewedTbl))
-	}()
+	// 10. Unexpected-object regression: only the deliberately introduced unreviewed table causes failure
+	unreviewedTbl := fmt.Sprintf("unreviewed_rogue_%d", suffix)
+	execMust(t, db, ctx, fmt.Sprintf("CREATE TABLE public.%s (id TEXT PRIMARY KEY)", unreviewedTbl))
 	if _, err := db.ExecContext(ctx, migrationSQL); err == nil {
+		_, _ = db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS public.%s", unreviewedTbl))
 		t.Fatalf("expected security migration to fail closed when unreviewed table %s exists", unreviewedTbl)
 	}
-	_, _ = db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS public.%s", unreviewedTbl))
+	execMust(t, db, ctx, fmt.Sprintf("DROP TABLE public.%s", unreviewedTbl))
+	execMust(t, db, ctx, migrationSQL)
 
-	// 10. Backend startup (store.Open) against hardened database succeeds
-	pgURI := os.Getenv("XEROXGO_TEST_POSTGRES_URL")
-	if pgURI == "" {
-		pgURI = os.Getenv("POSTGRES_TEST_URL")
+	// 11. Fresh initialization in an isolated clean database retains RLS and denies anon/authenticated
+	freshDBName := fmt.Sprintf("xeroxgo_fresh_sec_%d", suffix)
+	execMust(t, db, ctx, fmt.Sprintf("CREATE DATABASE %s", freshDBName))
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), fmt.Sprintf("DROP DATABASE IF EXISTS %s", freshDBName))
+	})
+	freshURI := strings.Replace(pgURI, "/xeroxgo_test", "/"+freshDBName, 1)
+	if !strings.Contains(freshURI, freshDBName) {
+		t.Fatalf("could not construct fresh database URI from test URI")
 	}
-	s2, err := Open(pgURI)
+	freshStore, err := Open(freshURI)
 	if err != nil {
-		t.Fatalf("backend startup against hardened PostgreSQL failed: %v", err)
+		t.Fatalf("fresh Open(%s) failed: %v", freshDBName, err)
 	}
-	_ = s2.Close()
+	defer freshStore.Close()
+
+	var freshUnhardened int
+	if err := freshStore.db.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relrowsecurity = false
+	`).Scan(&freshUnhardened); err != nil {
+		t.Fatalf("check fresh RLS: %v", err)
+	}
+	if freshUnhardened != 0 {
+		t.Fatalf("expected all freshly initialized tables to have RLS enabled, found %d without RLS", freshUnhardened)
+	}
+	for _, role := range []string{"anon", "authenticated"} {
+		var hasSelect bool
+		if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, 'public.orders', 'SELECT')", role).Scan(&hasSelect); err != nil {
+			t.Fatalf("check fresh privilege: %v", err)
+		}
+		if hasSelect {
+			t.Fatalf("expected fresh initialization to deny SELECT to %s on public.orders", role)
+		}
+	}
 }
