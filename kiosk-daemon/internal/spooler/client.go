@@ -4925,7 +4925,7 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	if currentMode == ui_ipc.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail && lastErrCode == errState.ErrorCode {
 		return
 	}
-	_ = c.renderMachineErrorScreen(ctx)
+	_ = c.renderMachineErrorScreenWithExpectedMode(ctx, currentMode)
 }
 
 func (c *Client) syncIdleOrBlockedScreen(ctx context.Context) bool {
@@ -5267,18 +5267,22 @@ const (
 )
 
 func (c *Client) renderMachineErrorScreen(ctx context.Context) error {
-	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceMachine, false, false)
+	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceMachine, "", false, false, false)
+}
+
+func (c *Client) renderMachineErrorScreenWithExpectedMode(ctx context.Context, expectedMode ui_ipc.ScreenMode) error {
+	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceMachine, expectedMode, true, false, false)
 }
 
 func (c *Client) renderJobErrorScreen(ctx context.Context, jobSubmitted, isDownloadFailure bool) error {
-	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceJob, jobSubmitted, isDownloadFailure)
+	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceJob, "", false, jobSubmitted, isDownloadFailure)
 }
 
 func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
-	return c.renderScreenWithSource(context.Background(), state, errorSourceDirect, false, false)
+	return c.renderScreenWithSource(context.Background(), state, errorSourceDirect, "", false, false, false)
 }
 
-func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, jobSubmitted, isDownloadFailure bool) error {
+func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, expectedMode ui_ipc.ScreenMode, checkExpectedMode, jobSubmitted, isDownloadFailure bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -5308,6 +5312,16 @@ func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.Screen
 	if state.Mode == ui_ipc.ModeError {
 		switch source {
 		case errorSourceMachine:
+			// Revalidate presentation ownership under renderMu without acquiring activeMu or pinController.mu.
+			if currentMode == ui_ipc.ModePINEntry || currentMode == ui_ipc.ModePaymentPending ||
+				currentMode == ui_ipc.ModeDownloading || currentMode == ui_ipc.ModePrinting || currentMode == ui_ipc.ModeCompleted {
+				log.Printf("[SPOOLER] Suppressing machine ModeError render: screen owned by %s", currentMode)
+				return nil
+			}
+			if checkExpectedMode && currentMode != expectedMode {
+				log.Printf("[SPOOLER] Suppressing delayed machine ModeError render: screen mode changed from %s to %s", expectedMode, currentMode)
+				return nil
+			}
 			ready, _, snap := c.effectiveCustomerServiceReadiness(ctx)
 			if ready {
 				return nil

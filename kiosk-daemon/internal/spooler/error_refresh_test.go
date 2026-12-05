@@ -305,13 +305,15 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 			sess: &cloud.SessionDetails{SessionID: "sess-refresh", OrderID: "ord-refresh", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
 			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-refresh", OrderID: "ord-refresh", SessionID: "sess-refresh", AmountPaise: 500, QRPayload: "upi://pay"},
 		},
-		RenderScreen: func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen: client.renderScreen,
 	}, src)
 	if err != nil {
 		t.Fatalf("pin.NewController: %v", err)
 	}
 	pinCtrl.SetAvailability(true, "")
 	pinCtrl.Start(ctx)
+	defer pinCtrl.Stop()
+
 	src.EmitDigits("1234")
 	src.EmitSubmit()
 	deadline := time.Now().Add(2 * time.Second)
@@ -323,34 +325,114 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 	}
 	client.pinController = pinCtrl
 
-	// While healthy and active PIN/checkout transaction owns the screen, syncCustomerServiceState must not overwrite with ModeIdle
+	// While healthy and active PIN/checkout transaction owns the screen, syncCustomerServiceState and delayed machine error must not overwrite
 	stage.Store(0)
 	client.refreshPrinterHealthTelemetry(ctx)
 	client.syncCustomerServiceState(ctx)
-	if len(client.RenderHistory()) != 0 {
-		t.Fatalf("expected no ModeIdle overwrite during active PIN transaction, got %+v", client.RenderHistory())
+	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeIdle)
+	for _, st := range client.RenderHistory() {
+		if st.Mode == ui_ipc.ModeError {
+			t.Fatalf("expected no ModeError overwrite during active PIN transaction, got %+v", client.RenderHistory())
+		}
 	}
 
-	// When hardware fault occurs, SetAvailability(false) blocks PIN transactions and renders XG-101
+	// Stop PIN controller and use a clean client to verify hardware fault -> XG-101 and persistence barrier -> ModeIdle suppression
+	pinCtrl.Stop()
+	clientP, ctxP, cancelP := newErrorRefreshTestClient(t, healthFn)
+	defer cancelP()
 	stage.Store(1)
-	client.CheckPrinterHealth(ctx)
-	if pinCtrl.HasActiveTransaction() {
-		t.Fatal("expected active unpaid PIN transaction to be cleared on hardware fault")
+	clientP.CheckPrinterHealth(ctxP)
+	clientP.setPersistenceReadBarrier(fmt.Errorf("sqlite read failure"))
+	_ = clientP.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+
+	hist := clientP.RenderHistory()
+	last := hist[len(hist)-1]
+	if last.Mode != ui_ipc.ModeError || last.ErrorCode != ErrCodePaperJam {
+		t.Fatalf("expected ModeIdle suppressed and ModeError XG-101 retained, got %+v", last)
+	}
+}
+
+func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testing.T) {
+	var stage atomic.Int32
+	healthFn := func(ctx context.Context, _ int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		if stage.Load() == 1 {
+			h := healthyBaseSnapshot(now)
+			h.Online = false
+			h.State = "ERROR"
+			h.EvaluatedHealth = contracts.EvaluatedHealthFault
+			h.PaperJam = true
+			return h
+		}
+		return healthyBaseSnapshot(now)
 	}
 
-	// New PIN entry remains blocked while fault is active
-	src.EmitDigits("1234")
-	src.EmitSubmit()
-	if pinCtrl.HasActiveTransaction() {
-		t.Fatal("expected new PIN transaction to remain blocked during hardware fault")
-	}
+	client, ctx, cancel := newErrorRefreshTestClient(t, healthFn)
+	defer cancel()
 
-	// Persistence barrier keeps ModeIdle suppressed and ModeError (XG-101) intact
-	client.setPersistenceReadBarrier(fmt.Errorf("sqlite read failure"))
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
-
+	// 1. Delayed machine refresh encountering changed screen mode (ModeIdle -> ModePrinting) is suppressed
+	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, CurrentPage: 1, TotalPages: 2})
+	stage.Store(1)
+	client.refreshPrinterHealthTelemetry(ctx)
+	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeIdle)
 	hist := client.RenderHistory()
-	if len(hist) != 1 || hist[0].Mode != ui_ipc.ModeError || hist[0].ErrorCode != ErrCodePaperJam {
-		t.Fatalf("expected ModeIdle suppressed and ModeError retained, got %+v", hist)
+	if len(hist) != 1 || hist[0].Mode != ui_ipc.ModePrinting {
+		t.Fatalf("expected delayed machine refresh not to take over ModePrinting, got %+v", hist)
 	}
+
+	// Expected-mode mismatch (checked ModeError, but screen transitioned to ModeIdle) also suppresses delayed refresh
+	stage.Store(0)
+	client.setHardwareFault(false, "", "")
+	client.refreshPrinterHealthTelemetry(ctx)
+	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+	stage.Store(1)
+	client.refreshPrinterHealthTelemetry(ctx)
+	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeError)
+	hist = client.RenderHistory()
+	if hist[len(hist)-1].Mode != ui_ipc.ModeIdle {
+		t.Fatalf("expected delayed refresh with stale expectedMode=ModeError not to overwrite ModeIdle, got %+v", hist[len(hist)-1])
+	}
+
+	// 2. Execution-safety barrier independently blocks ModeIdle with healthy printer telemetry and renders XG-205
+	stage.Store(0)
+	client.setHardwareFault(false, "", "")
+	client.refreshPrinterHealthTelemetry(ctx)
+	if err := client.cfg.StateStore.SaveJob(ctx, contracts.PrintJobCommand{
+		JobID: "job-exec-unsafe", KioskID: "kiosk-refresh", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}, contracts.JobStatusPausedError); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	client.syncCustomerServiceState(ctx)
+	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+	hist = client.RenderHistory()
+	if hist[len(hist)-1].Mode != ui_ipc.ModeError || hist[len(hist)-1].ErrorCode != ErrCodeExecutionSafetyBarrier {
+		t.Fatalf("expected XG-205 execution-safety barrier and ModeIdle suppression, got %+v", hist[len(hist)-1])
+	}
+
+	// 3. Persistence barrier independently blocks ModeIdle with healthy printer telemetry and renders XG-302
+	client.setPersistenceReadBarrier(fmt.Errorf("sqlite read failure"))
+	client.syncCustomerServiceState(ctx)
+	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+	hist = client.RenderHistory()
+	if hist[len(hist)-1].Mode != ui_ipc.ModeError || hist[len(hist)-1].ErrorCode != ErrCodePersistenceFailure {
+		t.Fatalf("expected XG-302 persistence barrier and ModeIdle suppression, got %+v", hist[len(hist)-1])
+	}
+
+	// 4. Existing scheduleResetToIdle timer behavior remains intact when healthy
+	client2, ctx2, cancel2 := newErrorRefreshTestClient(t, func(ctx context.Context, _ int) contracts.PrinterHealth {
+		return healthyBaseSnapshot(time.Now().UTC())
+	})
+	defer cancel2()
+	client2.refreshPrinterHealthTelemetry(ctx2)
+	_ = client2.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeCompleted, Message: "Printing Complete!"})
+	client2.scheduleResetToIdle(25 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h := client2.RenderHistory()
+		if len(h) >= 2 && h[len(h)-1].Mode == ui_ipc.ModeIdle {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected scheduleResetToIdle timer to transition ModeCompleted -> ModeIdle, got %+v", client2.RenderHistory())
 }

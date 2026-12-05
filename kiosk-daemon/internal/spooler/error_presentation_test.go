@@ -237,17 +237,21 @@ func TestResolveServiceErrorPresentation_ApprovedCatalogue(t *testing.T) {
 		}
 	})
 
-	t.Run("XG-301 cloud connection lost", func(t *testing.T) {
+	t.Run("XG-301 cloud connection lost takes precedence over persistence and printer faults", func(t *testing.T) {
 		snap := healthyBaseSnapshot(now)
-		p := resolveServiceErrorPresentation(snap, true, false, false, now)
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.PaperJam = true
+		p := resolveServiceErrorPresentation(snap, true, true, true, now)
 		if p != errPresCloudDisconnected {
 			t.Fatalf("got %+v, want %+v", p, errPresCloudDisconnected)
 		}
 	})
 
-	t.Run("XG-302 persistence blocked", func(t *testing.T) {
+	t.Run("XG-302 persistence blocked takes precedence over printer faults when cloud connected", func(t *testing.T) {
 		snap := healthyBaseSnapshot(now)
-		p := resolveServiceErrorPresentation(snap, false, false, true, now)
+		snap.EvaluatedHealth = contracts.EvaluatedHealthFault
+		snap.PaperJam = true
+		p := resolveServiceErrorPresentation(snap, false, true, true, now)
 		if p != errPresPersistenceFailure {
 			t.Fatalf("got %+v, want %+v", p, errPresPersistenceFailure)
 		}

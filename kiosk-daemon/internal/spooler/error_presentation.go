@@ -216,6 +216,13 @@ func resolveServiceErrorPresentation(
 	persistenceBlocked bool,
 	now time.Time,
 ) errorPresentation {
+	if cloudDisconnected {
+		return errPresCloudDisconnected
+	}
+	if persistenceBlocked {
+		return errPresPersistenceFailure
+	}
+
 	faults, recoveryActive := collectConfirmedFaultKinds(snap)
 	if len(faults) > 1 {
 		return errPresMultiplePrinterFaults
@@ -224,12 +231,6 @@ func resolveServiceErrorPresentation(
 		for k := range faults {
 			return mapSingleFaultKind(k)
 		}
-	}
-	if cloudDisconnected {
-		return errPresCloudDisconnected
-	}
-	if persistenceBlocked {
-		return errPresPersistenceFailure
 	}
 	if recoveryActive {
 		return errPresRecoveryBarrier
