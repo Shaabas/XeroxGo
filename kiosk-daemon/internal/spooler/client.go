@@ -172,6 +172,7 @@ type Client struct {
 	lastErrorDetail string
 	lastErrorCode   string
 	lastErrorSource errorRenderSource
+	activeJobCount  atomic.Int32
 	adSlideIndex    int
 
 	faultMu               sync.Mutex
@@ -842,6 +843,7 @@ func (c *Client) Run(ctx context.Context) error {
 							log.Printf("[SPOOLER] Startup reconciliation: job %s (CUPS ID %s) is %s in CUPS; verifying via resumed monitoring", incomplete.Command.JobID, incomplete.CUPSJobID, cupsInfo.State)
 							c.activeMu.Lock()
 							c.activeJobs[incomplete.Command.JobID] = true
+							c.activeJobCount.Store(int32(len(c.activeJobs)))
 							c.activeMu.Unlock()
 							incCopy := incomplete
 							go c.resumeCUPSMonitoring(ctx, &incCopy)
@@ -910,6 +912,7 @@ func (c *Client) Run(ctx context.Context) error {
 					for _, j := range jobsToResume {
 						c.activeJobs[j.JobID] = true
 					}
+					c.activeJobCount.Store(int32(len(c.activeJobs)))
 					c.activeMu.Unlock()
 
 					c.enqueueJobs(jobsToResume)
@@ -1642,6 +1645,7 @@ func (c *Client) checkAndAdmitOrder(orderID string, totalDocs int) {
 	for _, cmd := range toQueue {
 		c.activeJobs[cmd.JobID] = true
 	}
+	c.activeJobCount.Store(int32(len(c.activeJobs)))
 	c.activeMu.Unlock()
 
 	// Queue uncompleted documents in strict DocumentIndex order via single ordered producer
@@ -1838,6 +1842,7 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 		c.setMonitoredJob(job.Command.JobID, false)
 		c.activeMu.Lock()
 		delete(c.activeJobs, job.Command.JobID)
+		c.activeJobCount.Store(int32(len(c.activeJobs)))
 		c.activeMu.Unlock()
 	}()
 
@@ -2100,6 +2105,7 @@ func (c *Client) jobWorker(ctx context.Context) {
 			c.processJob(ctx, cmd)
 			c.activeMu.Lock()
 			delete(c.activeJobs, cmd.JobID)
+			c.activeJobCount.Store(int32(len(c.activeJobs)))
 			c.activeMu.Unlock()
 			c.syncCustomerServiceState(ctx)
 			c.drainDeferredJobsIfSafe(ctx)
@@ -2455,6 +2461,7 @@ func (c *Client) drainDeferredJobsIfSafe(ctx context.Context) {
 	for _, j := range orderJobs {
 		c.activeJobs[j.JobID] = true
 	}
+	c.activeJobCount.Store(int32(len(c.activeJobs)))
 	c.deferredMu.Unlock()
 	c.activeMu.Unlock()
 
@@ -5312,10 +5319,15 @@ func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.Screen
 	if state.Mode == ui_ipc.ModeError {
 		switch source {
 		case errorSourceMachine:
-			// Revalidate presentation ownership under renderMu without acquiring activeMu or pinController.mu.
-			if currentMode == ui_ipc.ModePINEntry || currentMode == ui_ipc.ModePaymentPending ||
-				currentMode == ui_ipc.ModeDownloading || currentMode == ui_ipc.ModePrinting || currentMode == ui_ipc.ModeCompleted {
-				log.Printf("[SPOOLER] Suppressing machine ModeError render: screen owned by %s", currentMode)
+			// Preserve active printing/downloading when a job actually owns execution, and preserve ModeCompleted
+			// while the completion display timer is still active. Abandoned PIN/checkout/execution screens or
+			// expired completion screens are allowed to transition to the authoritative machine error when !ready.
+			if c.activeJobCount.Load() > 0 && (currentMode == ui_ipc.ModeDownloading || currentMode == ui_ipc.ModePrinting) {
+				log.Printf("[SPOOLER] Suppressing machine ModeError render: active job owns %s", currentMode)
+				return nil
+			}
+			if currentMode == ui_ipc.ModeCompleted && c.isIdleTimerActive() {
+				log.Printf("[SPOOLER] Suppressing machine ModeError render: completion timer active")
 				return nil
 			}
 			if checkExpectedMode && currentMode != expectedMode {

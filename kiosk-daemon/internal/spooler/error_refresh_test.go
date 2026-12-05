@@ -191,6 +191,7 @@ func TestAuthoritativeErrorRefresh_ActiveJobOwnershipAndPrintingProtection(t *te
 	// Active job in ModePrinting must NOT be overwritten by background syncCustomerServiceState
 	client.activeMu.Lock()
 	client.activeJobs["job-active"] = true
+	client.activeJobCount.Store(int32(len(client.activeJobs)))
 	client.activeMu.Unlock()
 	if err := client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, CurrentPage: 1, TotalPages: 3}); err != nil {
 		t.Fatalf("render ModePrinting: %v", err)
@@ -294,61 +295,121 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 		return healthyBaseSnapshot(now)
 	}
 
-	client, ctx, cancel := newErrorRefreshTestClient(t, healthFn)
-	defer cancel()
+	// 1. Active PIN entry -> printer fault -> transaction cleared, keypad blocked, XG-101 displayed, new input blocked
+	client1, ctx1, cancel1 := newErrorRefreshTestClient(t, healthFn)
+	defer cancel1()
+	client1.refreshPrinterHealthTelemetry(ctx1)
 
-	src := input.NewSimulatedSource(16)
-	pinCtrl, err := pin.NewController(pin.Config{
+	src1 := input.NewSimulatedSource(16)
+	pinCtrl1, err := pin.NewController(pin.Config{
 		KioskID: "kiosk-refresh",
 		LookupClient: &stubPINLookupWithOrder{
-			ord:  &cloud.OrderDetails{OrderID: "ord-refresh", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: "SIMPLEX", TotalPricePaise: 500},
-			sess: &cloud.SessionDetails{SessionID: "sess-refresh", OrderID: "ord-refresh", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
-			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-refresh", OrderID: "ord-refresh", SessionID: "sess-refresh", AmountPaise: 500, QRPayload: "upi://pay"},
+			ord:  &cloud.OrderDetails{OrderID: "ord-pin", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: "SIMPLEX", TotalPricePaise: 500},
+			sess: &cloud.SessionDetails{SessionID: "sess-pin", OrderID: "ord-pin", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
+			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-pin", OrderID: "ord-pin", SessionID: "sess-pin", AmountPaise: 500, QRPayload: "upi://pay"},
 		},
-		RenderScreen: client.renderScreen,
-	}, src)
+		RenderScreen: client1.renderScreen,
+	}, src1)
 	if err != nil {
 		t.Fatalf("pin.NewController: %v", err)
 	}
-	pinCtrl.SetAvailability(true, "")
-	pinCtrl.Start(ctx)
-	defer pinCtrl.Stop()
+	pinCtrl1.SetAvailability(true, "")
+	pinCtrl1.Start(ctx1)
+	defer pinCtrl1.Stop()
+	client1.pinController = pinCtrl1
 
-	src.EmitDigits("1234")
-	src.EmitSubmit()
+	src1.EmitDigits("12")
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !pinCtrl.HasActiveTransaction() {
+	for time.Now().Before(deadline) {
+		h := client1.RenderHistory()
+		if len(h) > 0 && h[len(h)-1].Mode == ui_ipc.ModePINEntry && h[len(h)-1].PINDigits == "12" {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !pinCtrl.HasActiveTransaction() {
-		t.Fatal("expected pinCtrl to have active transaction")
+	h1 := client1.RenderHistory()
+	if len(h1) == 0 || h1[len(h1)-1].Mode != ui_ipc.ModePINEntry {
+		t.Fatalf("expected ModePINEntry before fault, got %+v", h1)
 	}
-	client.pinController = pinCtrl
 
-	// While healthy and active PIN/checkout transaction owns the screen, syncCustomerServiceState and delayed machine error must not overwrite
+	// Fault arrives during PIN entry -> controller blocked, transaction cleared, abandoned ModePINEntry replaced by XG-101
+	stage.Store(1)
+	client1.CheckPrinterHealth(ctx1)
+	if !pinCtrl1.IsBlocked() || pinCtrl1.HasActiveTransaction() {
+		t.Fatalf("expected pinCtrl1 blocked and cleared on fault (blocked=%v activeTx=%v)", pinCtrl1.IsBlocked(), pinCtrl1.HasActiveTransaction())
+	}
+	h1 = client1.RenderHistory()
+	if h1[len(h1)-1].Mode != ui_ipc.ModeError || h1[len(h1)-1].ErrorCode != ErrCodePaperJam {
+		t.Fatalf("expected XG-101 Paper Jam after fault during PIN entry, got %+v", h1[len(h1)-1])
+	}
+
+	// New keypad input remains blocked while unavailable
+	preInputLen := len(h1)
+	src1.EmitDigits("34")
+	src1.EmitSubmit()
+	time.Sleep(30 * time.Millisecond)
+	if pinCtrl1.HasActiveTransaction() || len(client1.RenderHistory()) != preInputLen {
+		t.Fatalf("expected keypad input blocked while unavailable, history=%+v", client1.RenderHistory()[preInputLen:])
+	}
+
+	// 2. Actual payment-pending screen -> delayed healthy refresh protected, then printer fault cancels & displays XG-101
+	client2, ctx2, cancel2 := newErrorRefreshTestClient(t, healthFn)
+	defer cancel2()
 	stage.Store(0)
-	client.refreshPrinterHealthTelemetry(ctx)
-	client.syncCustomerServiceState(ctx)
-	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeIdle)
-	for _, st := range client.RenderHistory() {
+	client2.refreshPrinterHealthTelemetry(ctx2)
+
+	src2 := input.NewSimulatedSource(16)
+	pinCtrl2, err := pin.NewController(pin.Config{
+		KioskID: "kiosk-refresh",
+		LookupClient: &stubPINLookupWithOrder{
+			ord:  &cloud.OrderDetails{OrderID: "ord-pay", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: "SIMPLEX", TotalPricePaise: 500},
+			sess: &cloud.SessionDetails{SessionID: "sess-pay", OrderID: "ord-pay", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
+			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-pay", OrderID: "ord-pay", SessionID: "sess-pay", AmountPaise: 500, QRPayload: "upi://pay"},
+		},
+		RenderScreen: client2.renderScreen,
+	}, src2)
+	if err != nil {
+		t.Fatalf("pin.NewController: %v", err)
+	}
+	pinCtrl2.SetAvailability(true, "")
+	pinCtrl2.Start(ctx2)
+	defer pinCtrl2.Stop()
+	client2.pinController = pinCtrl2
+
+	src2.EmitDigits("1234")
+	src2.EmitSubmit()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h := client2.RenderHistory()
+		if len(h) > 0 && h[len(h)-1].Mode == ui_ipc.ModePaymentPending && pinCtrl2.HasActiveTransaction() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h2 := client2.RenderHistory()
+	if len(h2) == 0 || h2[len(h2)-1].Mode != ui_ipc.ModePaymentPending {
+		t.Fatalf("expected ModePaymentPending before fault, got %+v", h2)
+	}
+
+	// Delayed background refresh while healthy cannot overwrite legitimately owned ModePaymentPending
+	preDelayedLen := len(h2)
+	client2.syncCustomerServiceState(ctx2)
+	_ = client2.renderMachineErrorScreenWithExpectedMode(ctx2, ui_ipc.ModeIdle)
+	for _, st := range client2.RenderHistory()[preDelayedLen:] {
 		if st.Mode == ui_ipc.ModeError {
-			t.Fatalf("expected no ModeError overwrite during active PIN transaction, got %+v", client.RenderHistory())
+			t.Fatalf("expected delayed background refresh not to overwrite healthy ModePaymentPending, got %+v", client2.RenderHistory()[preDelayedLen:])
 		}
 	}
 
-	// Stop PIN controller and use a clean client to verify hardware fault -> XG-101 and persistence barrier -> ModeIdle suppression
-	pinCtrl.Stop()
-	clientP, ctxP, cancelP := newErrorRefreshTestClient(t, healthFn)
-	defer cancelP()
+	// Now printer fault occurs -> transaction cleared and abandoned ModePaymentPending replaced by XG-101
 	stage.Store(1)
-	clientP.CheckPrinterHealth(ctxP)
-	clientP.setPersistenceReadBarrier(fmt.Errorf("sqlite read failure"))
-	_ = clientP.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
-
-	hist := clientP.RenderHistory()
-	last := hist[len(hist)-1]
-	if last.Mode != ui_ipc.ModeError || last.ErrorCode != ErrCodePaperJam {
-		t.Fatalf("expected ModeIdle suppressed and ModeError XG-101 retained, got %+v", last)
+	client2.CheckPrinterHealth(ctx2)
+	if !pinCtrl2.IsBlocked() || pinCtrl2.HasActiveTransaction() {
+		t.Fatalf("expected payment-pending transaction cleared and blocked on fault (blocked=%v activeTx=%v)", pinCtrl2.IsBlocked(), pinCtrl2.HasActiveTransaction())
+	}
+	h2 = client2.RenderHistory()
+	if h2[len(h2)-1].Mode != ui_ipc.ModeError || h2[len(h2)-1].ErrorCode != ErrCodePaperJam {
+		t.Fatalf("expected XG-101 Paper Jam after fault on ModePaymentPending, got %+v", h2[len(h2)-1])
 	}
 }
 
@@ -370,14 +431,29 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	client, ctx, cancel := newErrorRefreshTestClient(t, healthFn)
 	defer cancel()
 
-	// 1. Delayed machine refresh encountering changed screen mode (ModeIdle -> ModePrinting) is suppressed
+	// 1. Delayed machine refresh cannot overwrite ModePrinting when an active job owns execution
+	client.activeMu.Lock()
+	client.activeJobs["job-exec-owner"] = true
+	client.activeJobCount.Store(int32(len(client.activeJobs)))
+	client.activeMu.Unlock()
 	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, CurrentPage: 1, TotalPages: 2})
 	stage.Store(1)
 	client.refreshPrinterHealthTelemetry(ctx)
 	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeIdle)
 	hist := client.RenderHistory()
 	if len(hist) != 1 || hist[0].Mode != ui_ipc.ModePrinting {
-		t.Fatalf("expected delayed machine refresh not to take over ModePrinting, got %+v", hist)
+		t.Fatalf("expected delayed machine refresh not to take over active ModePrinting, got %+v", hist)
+	}
+
+	// When execution ownership is released (abandoned ModePrinting), CheckPrinterHealth transitions to XG-101
+	client.activeMu.Lock()
+	delete(client.activeJobs, "job-exec-owner")
+	client.activeJobCount.Store(int32(len(client.activeJobs)))
+	client.activeMu.Unlock()
+	client.CheckPrinterHealth(ctx)
+	hist = client.RenderHistory()
+	if hist[len(hist)-1].Mode != ui_ipc.ModeError || hist[len(hist)-1].ErrorCode != ErrCodePaperJam {
+		t.Fatalf("expected abandoned ModePrinting to transition to XG-101, got %+v", hist[len(hist)-1])
 	}
 
 	// Expected-mode mismatch (checked ModeError, but screen transitioned to ModeIdle) also suppresses delayed refresh
@@ -418,7 +494,7 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 		t.Fatalf("expected XG-302 persistence barrier and ModeIdle suppression, got %+v", hist[len(hist)-1])
 	}
 
-	// 4. Existing scheduleResetToIdle timer behavior remains intact when healthy
+	// 4. Completion timer expires while healthy -> transitions ModeCompleted -> ModeIdle
 	client2, ctx2, cancel2 := newErrorRefreshTestClient(t, func(ctx context.Context, _ int) contracts.PrinterHealth {
 		return healthyBaseSnapshot(time.Now().UTC())
 	})
@@ -430,9 +506,45 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	for time.Now().Before(deadline) {
 		h := client2.RenderHistory()
 		if len(h) >= 2 && h[len(h)-1].Mode == ui_ipc.ModeIdle {
-			return
+			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected scheduleResetToIdle timer to transition ModeCompleted -> ModeIdle, got %+v", client2.RenderHistory())
+	h2 := client2.RenderHistory()
+	if len(h2) < 2 || h2[len(h2)-1].Mode != ui_ipc.ModeIdle {
+		t.Fatalf("expected scheduleResetToIdle timer when healthy to transition ModeCompleted -> ModeIdle, got %+v", h2)
+	}
+
+	// 5. Completion timer expires while unavailable -> transitions ModeCompleted -> authoritative ModeError (XG-101)
+	var unavailStage atomic.Int32
+	client3, ctx3, cancel3 := newErrorRefreshTestClient(t, func(ctx context.Context, _ int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		if unavailStage.Load() == 1 {
+			h := healthyBaseSnapshot(now)
+			h.Online = false
+			h.State = "ERROR"
+			h.EvaluatedHealth = contracts.EvaluatedHealthFault
+			h.PaperJam = true
+			return h
+		}
+		return healthyBaseSnapshot(now)
+	})
+	defer cancel3()
+	client3.refreshPrinterHealthTelemetry(ctx3)
+	_ = client3.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeCompleted, Message: "Printing Complete!"})
+	client3.scheduleResetToIdle(25 * time.Millisecond)
+	unavailStage.Store(1)
+	client3.refreshPrinterHealthTelemetry(ctx3)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h := client3.RenderHistory()
+		if len(h) >= 2 && h[len(h)-1].Mode == ui_ipc.ModeError {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h3 := client3.RenderHistory()
+	if len(h3) < 2 || h3[len(h3)-1].Mode != ui_ipc.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
+		t.Fatalf("expected scheduleResetToIdle timer while unavailable to transition ModeCompleted -> XG-101, got %+v", h3)
+	}
 }
