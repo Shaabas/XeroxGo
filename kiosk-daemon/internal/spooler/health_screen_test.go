@@ -882,14 +882,33 @@ func TestHealthScreen_DuplicateErrorHandling_ExactlyOnce(t *testing.T) {
 		t.Fatal("expected job to be in PAUSED_ERROR state")
 	}
 
-	errorRenderCount := 0
+	var errorRenders []ui_ipc.ScreenState
 	for _, st := range client.RenderHistory() {
 		if st.Mode == ui_ipc.ModeError {
-			errorRenderCount++
+			errorRenders = append(errorRenders, st)
 		}
 	}
-	if errorRenderCount != 1 {
-		t.Fatalf("expected ModeError to be rendered exactly once, rendered %d times", errorRenderCount)
+	if len(errorRenders) == 0 || len(errorRenders) > 2 {
+		t.Fatalf("expected 1..2 distinct ModeError transitions (optional startup XG-301 -> XG-101), got %d: %+v", len(errorRenders), errorRenders)
+	}
+	for i := 1; i < len(errorRenders); i++ {
+		prev, cur := errorRenders[i-1], errorRenders[i]
+		if prev.Message == cur.Message && prev.Detail == cur.Detail && prev.ErrorCode == cur.ErrorCode {
+			t.Fatalf("unexpected duplicate consecutive ModeError render at index %d: %+v", i, cur)
+		}
+	}
+	lastErr := errorRenders[len(errorRenders)-1]
+	if lastErr.ErrorCode != ErrCodePaperJam || lastErr.ErrorTitle != "Paper Jam" {
+		t.Fatalf("expected final authoritative error XG-101 Paper Jam, got %+v", lastErr)
+	}
+	jamCount := 0
+	for _, st := range errorRenders {
+		if st.ErrorCode == ErrCodePaperJam {
+			jamCount++
+		}
+	}
+	if jamCount != 1 {
+		t.Fatalf("expected XG-101 Paper Jam to be rendered exactly once, rendered %d times", jamCount)
 	}
 }
 
