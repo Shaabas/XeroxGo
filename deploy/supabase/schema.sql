@@ -1,6 +1,8 @@
 -- XeroxGo Supabase PostgreSQL Schema
 -- Canonical idempotent table definitions for orders, print configs, pricing tiers, ads, conversions, and job progress.
 
+BEGIN;
+
 CREATE TABLE IF NOT EXISTS orders (
     order_id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL,
@@ -161,23 +163,6 @@ CREATE TABLE IF NOT EXISTS attendant_kiosks (
 );
 CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
--- Restrict direct browser client role access on staff and kiosk registry tables
-ALTER TABLE staff_users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE staff_sessions ENABLE ROW LEVEL SECURITY;
-ALTER TABLE kiosks ENABLE ROW LEVEL SECURITY;
-ALTER TABLE attendant_kiosks ENABLE ROW LEVEL SECURITY;
-
-DO $$
-BEGIN
-    REVOKE ALL ON TABLE staff_users, staff_sessions, kiosks, attendant_kiosks FROM PUBLIC;
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
-        REVOKE ALL ON TABLE staff_users, staff_sessions, kiosks, attendant_kiosks FROM anon;
-    END IF;
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
-        REVOKE ALL ON TABLE staff_users, staff_sessions, kiosks, attendant_kiosks FROM authenticated;
-    END IF;
-END $$;
-
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
     token TEXT NOT NULL,
@@ -263,3 +248,68 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts
 
 
 
+-- -----------------------------------------------------------------------------
+-- Security Hardening: Backend-Only Database Access (RLS + Privilege Revocation)
+-- -----------------------------------------------------------------------------
+DO $$
+DECLARE
+    v_tbl TEXT;
+    v_role TEXT := current_user;
+    v_has_anon BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
+    v_has_authenticated BOOLEAN := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
+    v_tables CONSTANT TEXT[] := ARRAY[
+        'orders',
+        'order_documents',
+        'pin_reservations',
+        'pin_rate_limits',
+        'print_configs',
+        'pricing',
+        'pricing_tiers',
+        'payment_webhooks',
+        'job_progress',
+        'ads',
+        'staff_users',
+        'staff_sessions',
+        'kiosks',
+        'attendant_kiosks',
+        'conversions',
+        'kiosk_sessions',
+        'payments',
+        'dispatch_intents',
+        'payment_attempts'
+    ];
+BEGIN
+    FOREACH v_tbl IN ARRAY v_tables LOOP
+        IF EXISTS (
+            SELECT 1 FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = v_tbl AND c.relkind IN ('r', 'p')
+        ) THEN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', v_tbl);
+            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC', v_tbl);
+            IF v_has_anon THEN
+                EXECUTE format('REVOKE ALL ON TABLE public.%I FROM anon', v_tbl);
+            END IF;
+            IF v_has_authenticated THEN
+                EXECUTE format('REVOKE ALL ON TABLE public.%I FROM authenticated', v_tbl);
+            END IF;
+        END IF;
+    END LOOP;
+
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC', v_role);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC', v_role);
+
+    IF v_has_anon THEN
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON TABLES FROM anon', v_role);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon', v_role);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon', v_role);
+    END IF;
+
+    IF v_has_authenticated THEN
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON TABLES FROM authenticated', v_role);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON SEQUENCES FROM authenticated', v_role);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM authenticated', v_role);
+    END IF;
+END $$;
+
+COMMIT;

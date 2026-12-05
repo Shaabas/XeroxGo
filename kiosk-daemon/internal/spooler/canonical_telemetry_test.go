@@ -392,16 +392,18 @@ func TestSpoolerCanonical_RefillPreservesPhysicalEmptyFault_AndHeartbeatPassive(
 	var pollerCalls atomic.Int32
 	poller := func(ctx context.Context, sheets int) contracts.PrinterHealth {
 		pollerCalls.Add(1)
+		now := time.Now().UTC()
 		return contracts.PrinterHealth{
-			Online:          true,
-			State:           "ERROR",
-			EvaluatedHealth: contracts.EvaluatedHealthFault,
-			PaperTrayStatus: "EMPTY",
-			EstimatedSheets: sheets,
-			ExecutionSafe:   true,
-			BlockingReasons: []contracts.HealthReason{{Code: "MEDIA_EMPTY", Message: "paper tray is empty", Source: "SNMP"}},
-			ErrorMessage:    "paper tray is empty",
-			UpdatedAt:       time.Now().UTC(),
+			Online:            true,
+			State:             "ERROR",
+			EvaluatedHealth:   contracts.EvaluatedHealthFault,
+			PaperTrayStatus:   "EMPTY",
+			EstimatedSheets:   sheets,
+			ExecutionSafe:     true,
+			BlockingReasons:   []contracts.HealthReason{{Code: "MEDIA_EMPTY", Message: "paper tray is empty", Source: "SNMP"}},
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, DefaultTelemetryMaxAge),
+			ErrorMessage:      "paper tray is empty",
+			UpdatedAt:         now,
 		}
 	}
 
@@ -417,9 +419,11 @@ func TestSpoolerCanonical_RefillPreservesPhysicalEmptyFault_AndHeartbeatPassive(
 		}
 		defer c.CloseNow()
 
-		// Send refill command
+		// Send positive refill (rejected against EMPTY) and zero-sheet refill (accepted, preserves EMPTY/FAULT)
 		s200 := 120
-		_ = wsjson.Write(r.Context(), c, wireMessage{Type: "refill", Sheets: &s200})
+		_ = wsjson.Write(r.Context(), c, wireMessage{Type: "refill", RequestID: "req-pos-empty", Sheets: &s200})
+		s0 := 0
+		_ = wsjson.Write(r.Context(), c, wireMessage{Type: "refill", RequestID: "req-zero-empty", Sheets: &s0})
 
 		for {
 			var msg wireMessage
@@ -429,7 +433,7 @@ func TestSpoolerCanonical_RefillPreservesPhysicalEmptyFault_AndHeartbeatPassive(
 			if msg.Type == "heartbeat" {
 				heartbeats.Add(1)
 			}
-			if msg.Type == "health" && msg.Health != nil && msg.Health.EstimatedSheets == 120 {
+			if msg.Type == "health" && msg.Health != nil && msg.Health.EstimatedSheets == 0 && msg.Health.InventoryCalibrated {
 				wsMu.Lock()
 				// Physical EMPTY fault MUST NOT be overwritten with PaperTrayStatus="OK"
 				refillOK = msg.Health.PaperTrayStatus == "EMPTY" &&

@@ -75,8 +75,14 @@ func (f *failingEvidenceStore) UpdateProgress(ctx context.Context, event contrac
 func (f *failingEvidenceStore) RecordSheetProgress(ctx context.Context, event contracts.JobProgressEvent) error {
 	return f.real.RecordSheetProgress(ctx, event)
 }
+func (f *failingEvidenceStore) RecordSheetProgressWithInventory(ctx context.Context, event contracts.JobProgressEvent) (state.PaperSupplySnapshot, error) {
+	return f.real.RecordSheetProgressWithInventory(ctx, event)
+}
 func (f *failingEvidenceStore) FinalizeOrderFailure(ctx context.Context, orderID string, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, error) {
 	return f.real.FinalizeOrderFailure(ctx, orderID, jobID, event, invalidateInventory)
+}
+func (f *failingEvidenceStore) FinalizeOrderFailureWithInventory(ctx context.Context, orderID string, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, state.PaperSupplySnapshot, error) {
+	return f.real.FinalizeOrderFailureWithInventory(ctx, orderID, jobID, event, invalidateInventory)
 }
 func (f *failingEvidenceStore) GetPendingOutcomeSyncJobs(ctx context.Context) ([]state.StoredJob, error) {
 	return f.real.GetPendingOutcomeSyncJobs(ctx)
@@ -126,11 +132,32 @@ func (f *failingEvidenceStore) GetEstimatedSheets(ctx context.Context) (int, err
 func (f *failingEvidenceStore) GetPaperSupply(ctx context.Context) (int, bool, error) {
 	return f.real.GetPaperSupply(ctx)
 }
+func (f *failingEvidenceStore) GetPaperSupplySnapshot(ctx context.Context) (state.PaperSupplySnapshot, error) {
+	return f.real.GetPaperSupplySnapshot(ctx)
+}
 func (f *failingEvidenceStore) ResetPaperTray(ctx context.Context, sheets int) error {
 	return f.real.ResetPaperTray(ctx, sheets)
 }
 func (f *failingEvidenceStore) CalibratePaperTray(ctx context.Context, sheets int) error {
 	return f.real.CalibratePaperTray(ctx, sheets)
+}
+func (f *failingEvidenceStore) CalibratePaperTraySnapshot(ctx context.Context, sheets int) (state.PaperSupplySnapshot, error) {
+	return f.real.CalibratePaperTraySnapshot(ctx, sheets)
+}
+func (f *failingEvidenceStore) InvalidatePaperCalibration(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
+	return f.real.InvalidatePaperCalibration(ctx)
+}
+func (f *failingEvidenceStore) BeginInventoryObservation(ctx context.Context) error {
+	return f.real.BeginInventoryObservation(ctx)
+}
+func (f *failingEvidenceStore) EndInventoryObservation(ctx context.Context) error {
+	return f.real.EndInventoryObservation(ctx)
+}
+func (f *failingEvidenceStore) HasPendingInventoryObservation(ctx context.Context) (bool, error) {
+	return f.real.HasPendingInventoryObservation(ctx)
+}
+func (f *failingEvidenceStore) ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
+	return f.real.ResolveInventoryObservationWithInvalidation(ctx)
 }
 func (f *failingEvidenceStore) TrayCapacity() int {
 	return f.real.TrayCapacity()
@@ -1109,15 +1136,39 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		if err := st.RecordJobSubmission(ctx, cmd0.JobID, "HPTank-98"); err != nil {
 			t.Fatalf("RecordJobSubmission: %v", err)
 		}
-		_ = st.UpdateProgress(ctx, contracts.JobProgressEvent{
+		if err := st.UpdateProgress(ctx, contracts.JobProgressEvent{
 			JobID: cmd0.JobID, KioskID: cmd0.KioskID, Status: contracts.JobStatusPausedError,
 			Timestamp: time.Now().UTC(), ErrorReason: "interrupted",
-		})
-		stored0, _ := st.GetJob(ctx, cmd0.JobID)
+		}); err != nil {
+			t.Fatalf("UpdateProgress cmd0: %v", err)
+		}
+		stored0, err := st.GetJob(ctx, cmd0.JobID)
+		if err != nil || stored0 == nil {
+			t.Fatalf("GetJob cmd0: job=%+v err=%v", stored0, err)
+		}
 
+		testDeadline, _ := ctx.Deadline()
 		var client *Client
+		var injectedUncertainty atomic.Bool
+		wrappedStore := &postSettleUnverifiedStore{
+			StateStore:   st,
+			testDeadline: testDeadline,
+			onResolved: func() {
+				injectedUncertainty.Store(true)
+				client.snapshotMu.Lock()
+				client.latestSnap = telemetrySnapshot{
+					HasSample: true, AcquiredAt: time.Now().UTC(),
+					Health: contracts.PrinterHealth{
+						EvaluatedHealth: contracts.EvaluatedHealthUnverified,
+						ErrorMessage:    "post-settling stale",
+						UpdatedAt:       time.Now().UTC(),
+					},
+				}
+				client.snapshotMu.Unlock()
+			},
+		}
 		client, err = NewClient(ClientConfig{
-			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: wrappedStore,
 			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
 			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "lpstat" {
@@ -1143,36 +1194,52 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			t.Fatalf("NewClient: %v", err)
 		}
 		setHealthySnapshot(client, time.Now().UTC())
-		// Flip shared snapshot to UNVERIFIED right after settling's VerifyQueuesEmpty/VerifyFinalHealth
-		// by making it expire shortly after settling succeeds, before resumeInterruptedCUPSJob finishes.
-		origRunner := client.cfg.CUPSRunner
-		client.cfg.CUPSRunner = func(qCtx context.Context, name string, args ...string) ([]byte, error) {
-			out, rErr := origRunner(qCtx, name, args...)
-			if name == "ipptool" {
-				// Flip snapshot to unverified after VerifyFinalHealth/settling would observe healthy,
-				// or simulate a post-settling transient UNVERIFIED snapshot.
-				go func() {
-					time.Sleep(5 * time.Millisecond)
-					client.snapshotMu.Lock()
-					client.latestSnap = telemetrySnapshot{
-						HasSample: true, AcquiredAt: time.Now().UTC(),
-						Health: contracts.PrinterHealth{EvaluatedHealth: contracts.EvaluatedHealthUnverified, ErrorMessage: "post-settling stale"},
-					}
-					client.snapshotMu.Unlock()
-				}()
-			}
-			return out, rErr
-		}
 
 		client.resumeCUPSMonitoring(ctx, stored0)
 
-		j0, _ := st.GetJob(ctx, cmd0.JobID)
-		if j0 == nil || j0.Status != contracts.JobStatusCompleted {
-			t.Fatalf("expected doc 0 to complete after canonical settling, got %+v", j0)
+		if !injectedUncertainty.Load() {
+			t.Fatal("expected canonical settling to resolve evidence guard and trigger post-settling uncertainty injection")
 		}
-		j1, _ := st.GetJob(ctx, cmd1.JobID)
-		if j1 == nil || j1.Status != contracts.JobStatusDispatched {
-			t.Fatalf("expected later sibling doc 1 to remain DISPATCHED, got %+v", j1)
+		j0, err := st.GetJob(ctx, cmd0.JobID)
+		if err != nil || j0 == nil || j0.Status != contracts.JobStatusCompleted {
+			t.Fatalf("expected doc 0 to complete after canonical settling, got %+v err=%v", j0, err)
+		}
+		j1, err := st.GetJob(ctx, cmd1.JobID)
+		if err != nil || j1 == nil || j1.Status != contracts.JobStatusDispatched {
+			t.Fatalf("expected later sibling doc 1 to remain DISPATCHED, got %+v err=%v", j1, err)
 		}
 	})
+}
+
+type postSettleUnverifiedStore struct {
+	StateStore
+	testDeadline       time.Time
+	evidenceAccepted   atomic.Bool
+	finalHealthChecked atomic.Bool
+	onResolved         func()
+}
+
+func (p *postSettleUnverifiedStore) RecordAcceptedCounterEvidence(ctx context.Context, jobID string, value int64, index string, unit int64, observedAt time.Time) error {
+	err := p.StateStore.RecordAcceptedCounterEvidence(ctx, jobID, value, index, unit, observedAt)
+	if err == nil {
+		p.evidenceAccepted.Store(true)
+	}
+	return err
+}
+
+func (p *postSettleUnverifiedStore) GetPaperSupplySnapshot(ctx context.Context) (state.PaperSupplySnapshot, error) {
+	if p.evidenceAccepted.Load() {
+		if d, ok := ctx.Deadline(); ok && d.Before(p.testDeadline) {
+			p.finalHealthChecked.Store(true)
+		}
+	}
+	return p.StateStore.GetPaperSupplySnapshot(ctx)
+}
+
+func (p *postSettleUnverifiedStore) SetJobEvidenceVerificationPending(ctx context.Context, jobID string, pending bool) error {
+	err := p.StateStore.SetJobEvidenceVerificationPending(ctx, jobID, pending)
+	if err == nil && !pending && p.evidenceAccepted.Load() && p.finalHealthChecked.Load() && p.onResolved != nil {
+		p.onResolved()
+	}
+	return err
 }
