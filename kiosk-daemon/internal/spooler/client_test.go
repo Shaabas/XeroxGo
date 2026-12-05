@@ -1986,14 +1986,10 @@ func TestJobPDFCleanup(t *testing.T) {
 			StartFromPage: 1,
 			Duplex:        contracts.DuplexSimplex,
 		}
-		// Arrange for persistence failure by exhausting paper inventory to 0 while job requires 2 sheets
-		if err := store.ResetPaperTray(ctx, 0); err != nil {
-			t.Fatalf("ResetPaperTray failed: %v", err)
-		}
-
 		if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 			t.Fatalf("SaveJob failed: %v", err)
 		}
+		wrappedStore := &failAllFailurePersistenceStore{StateStore: store, failJobID: cmd.JobID}
 
 		pdfPath := jobPDFPath(tmpDir, cmd.JobID)
 		if err := os.WriteFile(pdfPath, []byte("%PDF-1.4 fail-test"), 0644); err != nil {
@@ -2004,7 +2000,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
 			KioskID:       "kiosk-cleanup",
-			StateStore:    store,
+			StateStore:    wrappedStore,
 			PrinterAddr:   "127.0.0.1:9100",
 			DownloadDir:   tmpDir,
 			IdleQRContent: "https://kiosk-cleanup",

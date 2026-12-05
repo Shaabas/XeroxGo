@@ -376,6 +376,11 @@ func TestMultiDoc_Cloud_FullFlowAndPricing(t *testing.T) {
 				"job_id":   cmd.JobID,
 				"kiosk_id": kioskID,
 				"status":   string(contracts.JobStatusSpooling),
+				"inventory": map[string]interface{}{
+					"estimated_sheets":     150,
+					"inventory_calibrated": true,
+					"inventory_seq":        1,
+				},
 			},
 		}
 		if err := wsjson.Write(ctx, wsConn, ackMsg); err != nil {
@@ -410,6 +415,11 @@ func TestMultiDoc_Cloud_FullFlowAndPricing(t *testing.T) {
 			"pages_printed":  cmd0.TotalPages,
 			"sheets_printed": cmd0.TotalSheets,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     148,
+				"inventory_calibrated": true,
+				"inventory_seq":        2,
+			},
 		},
 	}
 	_ = wsjson.Write(ctx, wsConn, prog0)
@@ -431,6 +441,11 @@ func TestMultiDoc_Cloud_FullFlowAndPricing(t *testing.T) {
 			"pages_printed":  cmd1.TotalPages,
 			"sheets_printed": cmd1.TotalSheets,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     146,
+				"inventory_calibrated": true,
+				"inventory_seq":        3,
+			},
 		},
 	}
 	_ = wsjson.Write(ctx, wsConn, prog1)
@@ -452,6 +467,11 @@ func TestMultiDoc_Cloud_FullFlowAndPricing(t *testing.T) {
 			"pages_printed":  cmd2.TotalPages,
 			"sheets_printed": cmd2.TotalSheets,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     144,
+				"inventory_calibrated": true,
+				"inventory_seq":        4,
+			},
 		},
 	}
 	_ = wsjson.Write(ctx, wsConn, prog2)
@@ -664,6 +684,11 @@ func TestMultiDoc_Cloud_WebSocketReconnectReplay(t *testing.T) {
 			"pages_printed":  1,
 			"sheets_printed": 1,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     149,
+				"inventory_calibrated": true,
+				"inventory_seq":        1,
+			},
 		},
 	})
 	time.Sleep(100 * time.Millisecond)

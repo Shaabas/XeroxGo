@@ -938,25 +938,26 @@ func TestCUPS_RestartWithCompletedJob_InsufficientStock_PausesForReconciliation(
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
-	paused := false
+	completed := false
 	for time.Now().Before(deadline) {
 		job, err := store.GetJob(ctx, cmd.JobID)
-		if err == nil && job != nil && (job.Status == contracts.JobStatusPausedError || job.Status == contracts.JobStatusFailedRefundable) {
-			if strings.Contains(job.ErrorReason, "insufficient") {
-				paused = true
-				break
-			}
+		if err == nil && job != nil && job.Status == contracts.JobStatusCompleted && job.SheetsPrinted == 5 {
+			completed = true
+			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 
-	if !paused {
-		t.Fatal("expected job to be stopped in PAUSED_ERROR or FAILED_REFUNDABLE when tray is empty on completion")
+	if !completed {
+		t.Fatal("expected job to preserve truthful COMPLETED progress when verified physical consumption exceeds estimate")
 	}
 
-	stk, _ := store.GetEstimatedSheets(ctx)
-	if stk != 0 {
-		t.Fatalf("expected stock 0, got %d", stk)
+	snap, err := store.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snap.EstimatedSheets != 0 || snap.Calibrated {
+		t.Fatalf("expected stock clamped to 0 and calibration invalidated on underflow, got %+v", snap)
 	}
 }
 
