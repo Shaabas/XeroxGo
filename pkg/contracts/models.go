@@ -73,16 +73,16 @@ type HealthEvidenceFreshness struct {
 
 type PrinterHealth struct {
 	Online                 bool                     `json:"online"`
-	State                  string                   `json:"state"`                     // Operational state: "IDLE", "PRINTING", "WARMING_UP", "ERROR", "OFFLINE", "UNKNOWN"
-	EvaluatedHealth        EvaluatedHealthStatus    `json:"evaluated_health"`          // Canonical readiness: "HEALTHY", "FAULT", "UNVERIFIED"
-	NativeIPPAdmission   AcceptingJobsStatus      `json:"native_ipp_admission,omitempty"` // Native IPP printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
-	LocalCUPSAdmission   AcceptingJobsStatus      `json:"local_cups_admission,omitempty"` // Local CUPS queue printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
-	PaperTrayStatus        string                   `json:"paper_tray_status"`         // "OK", "LOW", "EMPTY", "UNKNOWN"
-	EstimatedSheets        int                      `json:"estimated_sheets"`          // Tracked remaining sheets in tray
+	State                  string                   `json:"state"`                              // Operational state: "IDLE", "PRINTING", "WARMING_UP", "ERROR", "OFFLINE", "UNKNOWN"
+	EvaluatedHealth        EvaluatedHealthStatus    `json:"evaluated_health"`                   // Canonical readiness: "HEALTHY", "FAULT", "UNVERIFIED"
+	NativeIPPAdmission     AcceptingJobsStatus      `json:"native_ipp_admission,omitempty"`     // Native IPP printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
+	LocalCUPSAdmission     AcceptingJobsStatus      `json:"local_cups_admission,omitempty"`     // Local CUPS queue printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
+	PaperTrayStatus        string                   `json:"paper_tray_status"`                  // "OK", "LOW", "EMPTY", "UNKNOWN"
+	EstimatedSheets        int                      `json:"estimated_sheets"`                   // Tracked remaining sheets in tray
 	ConfiguredTrayCapacity int                      `json:"configured_tray_capacity,omitempty"` // Configured physical tray capacity on the kiosk
-	InventoryCalibrated    bool                     `json:"inventory_calibrated"`      // Existing SQLite inventory calibration validity
-	InventorySeq           uint64                   `json:"inventory_seq,omitempty"`   // Monotonic calibration sequence from kiosk
-	ExecutionSafe          bool                     `json:"execution_safe"`            // Local durable execution-safety readiness
+	InventoryCalibrated    bool                     `json:"inventory_calibrated"`               // Existing SQLite inventory calibration validity
+	InventorySeq           uint64                   `json:"inventory_seq,omitempty"`            // Monotonic calibration sequence from kiosk
+	ExecutionSafe          bool                     `json:"execution_safe"`                     // Local durable execution-safety readiness
 	ExecutionSafetyReason  string                   `json:"execution_safety_reason,omitempty"`
 	TonerLevelPercent      int                      `json:"toner_level_percent"` // 0 - 100 when TonerLevelKnown is true; -1 when unknown
 	TonerLevelKnown        bool                     `json:"toner_level_known"`
@@ -125,31 +125,40 @@ func (h PrinterHealth) EffectiveLocalCUPSAdmission() AcceptingJobsStatus {
 
 type PrintJobCommand struct {
 	JobID            string     `json:"job_id"`
-	OrderID          string     `json:"order_id,omitempty"`           // Parent order ID for multi-document correlation
-	DocumentIndex    int        `json:"document_index"`               // 0-indexed position within parent order
-	TotalDocuments   int        `json:"total_documents"`              // Total document jobs belonging to parent order
-	OriginalFilename string     `json:"original_filename,omitempty"`  // Document display name
-	ColorMode        string     `json:"color_mode,omitempty"`         // "BW" or "COLOR"
+	OrderID          string     `json:"order_id,omitempty"`          // Parent order ID for multi-document correlation
+	DocumentIndex    int        `json:"document_index"`              // 0-indexed position within parent order
+	TotalDocuments   int        `json:"total_documents"`             // Total document jobs belonging to parent order
+	OriginalFilename string     `json:"original_filename,omitempty"` // Document display name
+	ColorMode        string     `json:"color_mode,omitempty"`        // "BW" or "COLOR"
 	KioskID          string     `json:"kiosk_id"`
-	DisplayCode      string     `json:"display_code"`                 // 4-char code shown on HDMI screen (e.g. "A74X")
-	DownloadURL      string     `json:"download_url"`                 // Signed URL to download normalized PDF
-	SHA256Checksum   string     `json:"sha256_checksum"`              // Verified by Pi before printing
-	TotalPages       int        `json:"total_pages"`                  // Logical PDF pages per copy after normalization
-	TotalSheets      int        `json:"total_sheets"`                 // Physical A4 sheets required (sheetsPerCopy * copies)
+	DisplayCode      string     `json:"display_code"`    // 4-char code shown on HDMI screen (e.g. "A74X")
+	DownloadURL      string     `json:"download_url"`    // Signed URL to download normalized PDF
+	SHA256Checksum   string     `json:"sha256_checksum"` // Verified by Pi before printing
+	TotalPages       int        `json:"total_pages"`     // Logical PDF pages per copy after normalization
+	TotalSheets      int        `json:"total_sheets"`    // Physical A4 sheets required (sheetsPerCopy * copies)
 	Copies           int        `json:"copies"`
 	Duplex           DuplexMode `json:"duplex"`
-	StartFromPage    int        `json:"start_from_page"`              // 1 normally; >1 when resuming after crash/paper out
+	StartFromPage    int        `json:"start_from_page"` // 1 normally; >1 when resuming after crash/paper out
+}
+
+// InventorySnapshot captures an authoritative durable paper inventory snapshot
+// read at or after a committed job progress or outcome mutation.
+type InventorySnapshot struct {
+	EstimatedSheets     int    `json:"estimated_sheets"`
+	InventoryCalibrated bool   `json:"inventory_calibrated"`
+	InventorySeq        uint64 `json:"inventory_seq"`
 }
 
 type JobProgressEvent struct {
-	JobID         string    `json:"job_id"`
-	OrderID       string    `json:"order_id,omitempty"`
-	KioskID       string    `json:"kiosk_id"`
-	Status        JobStatus `json:"status"`
-	PagesPrinted  int       `json:"pages_printed"`
-	SheetsPrinted int       `json:"sheets_printed"`
-	ErrorReason   string    `json:"error_reason,omitempty"`
-	Timestamp     time.Time `json:"timestamp"`
+	JobID         string             `json:"job_id"`
+	OrderID       string             `json:"order_id,omitempty"`
+	KioskID       string             `json:"kiosk_id"`
+	Status        JobStatus          `json:"status"`
+	PagesPrinted  int                `json:"pages_printed"`
+	SheetsPrinted int                `json:"sheets_printed"`
+	ErrorReason   string             `json:"error_reason,omitempty"`
+	Inventory     *InventorySnapshot `json:"inventory,omitempty"`
+	Timestamp     time.Time          `json:"timestamp"`
 }
 
 // ProductCapabilityPolicy defines the configured product policy for supported print options.

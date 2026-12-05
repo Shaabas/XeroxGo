@@ -655,6 +655,10 @@ func (f *failingFinalizeStore) FinalizeOrderFailure(ctx context.Context, orderID
 	return nil, f.failErr
 }
 
+func (f *failingFinalizeStore) FinalizeOrderFailureWithInventory(ctx context.Context, orderID, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, state.PaperSupplySnapshot, error) {
+	return nil, state.PaperSupplySnapshot{}, f.failErr
+}
+
 func TestPackage6B_FailedSQLiteTx_RetainsFailClosedBarrier(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -947,6 +951,16 @@ func (s *selectiveFailFinalizeStore) FinalizeOrderFailure(ctx context.Context, o
 	return s.StateStore.FinalizeOrderFailure(ctx, orderID, jobID, event, invalidateInventory)
 }
 
+func (s *selectiveFailFinalizeStore) FinalizeOrderFailureWithInventory(ctx context.Context, orderID, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, state.PaperSupplySnapshot, error) {
+	s.mu.Lock()
+	err := s.failJob[jobID]
+	s.mu.Unlock()
+	if err != nil {
+		return nil, state.PaperSupplySnapshot{}, err
+	}
+	return s.StateStore.FinalizeOrderFailureWithInventory(ctx, orderID, jobID, event, invalidateInventory)
+}
+
 func TestPackage6B_ThreeHealthyHealthCheckCycles_DoNotClearUnresolvedPersistenceBarrier(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -1197,6 +1211,14 @@ func (f *failAllFailurePersistenceStore) FinalizeOrderFailure(ctx context.Contex
 	return f.StateStore.FinalizeOrderFailure(ctx, orderID, jobID, event, invalidateInventory)
 }
 
+func (f *failAllFailurePersistenceStore) FinalizeOrderFailureWithInventory(ctx context.Context, orderID, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, state.PaperSupplySnapshot, error) {
+	if jobID == f.failJobID {
+		f.finalizeCalls.Add(1)
+		return nil, state.PaperSupplySnapshot{}, errors.New("forced FinalizeOrderFailure error before restart")
+	}
+	return f.StateStore.FinalizeOrderFailureWithInventory(ctx, orderID, jobID, event, invalidateInventory)
+}
+
 func (f *failAllFailurePersistenceStore) UpdateProgress(ctx context.Context, event contracts.JobProgressEvent) error {
 	if event.JobID == f.failJobID {
 		return errors.New("forced UpdateProgress failure")
@@ -1209,6 +1231,13 @@ func (f *failAllFailurePersistenceStore) RecordSheetProgress(ctx context.Context
 		return errors.New("forced RecordSheetProgress failure")
 	}
 	return f.StateStore.RecordSheetProgress(ctx, event)
+}
+
+func (f *failAllFailurePersistenceStore) RecordSheetProgressWithInventory(ctx context.Context, event contracts.JobProgressEvent) (state.PaperSupplySnapshot, error) {
+	if event.JobID == f.failJobID {
+		return state.PaperSupplySnapshot{}, errors.New("forced RecordSheetProgress failure")
+	}
+	return f.StateStore.RecordSheetProgressWithInventory(ctx, event)
 }
 
 func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *testing.T) {
@@ -1781,6 +1810,13 @@ func (f *failGetJobsOrderStore) FinalizeOrderFailure(ctx context.Context, orderI
 		return nil, f.failFinalizeErr
 	}
 	return f.StateStore.FinalizeOrderFailure(ctx, orderID, jobID, event, invalidateInventory)
+}
+
+func (f *failGetJobsOrderStore) FinalizeOrderFailureWithInventory(ctx context.Context, orderID, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, state.PaperSupplySnapshot, error) {
+	if f.failFinalizeErr != nil {
+		return nil, state.PaperSupplySnapshot{}, f.failFinalizeErr
+	}
+	return f.StateStore.FinalizeOrderFailureWithInventory(ctx, orderID, jobID, event, invalidateInventory)
 }
 
 func TestPackage6B_StartupGetJobsByOrderIDFailure_RetainsBarrierAndNeverEmitsUncommitted(t *testing.T) {

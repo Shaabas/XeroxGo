@@ -75,8 +75,14 @@ func (f *failingEvidenceStore) UpdateProgress(ctx context.Context, event contrac
 func (f *failingEvidenceStore) RecordSheetProgress(ctx context.Context, event contracts.JobProgressEvent) error {
 	return f.real.RecordSheetProgress(ctx, event)
 }
+func (f *failingEvidenceStore) RecordSheetProgressWithInventory(ctx context.Context, event contracts.JobProgressEvent) (state.PaperSupplySnapshot, error) {
+	return f.real.RecordSheetProgressWithInventory(ctx, event)
+}
 func (f *failingEvidenceStore) FinalizeOrderFailure(ctx context.Context, orderID string, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, error) {
 	return f.real.FinalizeOrderFailure(ctx, orderID, jobID, event, invalidateInventory)
+}
+func (f *failingEvidenceStore) FinalizeOrderFailureWithInventory(ctx context.Context, orderID string, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, state.PaperSupplySnapshot, error) {
+	return f.real.FinalizeOrderFailureWithInventory(ctx, orderID, jobID, event, invalidateInventory)
 }
 func (f *failingEvidenceStore) GetPendingOutcomeSyncJobs(ctx context.Context) ([]state.StoredJob, error) {
 	return f.real.GetPendingOutcomeSyncJobs(ctx)
@@ -126,11 +132,20 @@ func (f *failingEvidenceStore) GetEstimatedSheets(ctx context.Context) (int, err
 func (f *failingEvidenceStore) GetPaperSupply(ctx context.Context) (int, bool, error) {
 	return f.real.GetPaperSupply(ctx)
 }
+func (f *failingEvidenceStore) GetPaperSupplySnapshot(ctx context.Context) (state.PaperSupplySnapshot, error) {
+	return f.real.GetPaperSupplySnapshot(ctx)
+}
 func (f *failingEvidenceStore) ResetPaperTray(ctx context.Context, sheets int) error {
 	return f.real.ResetPaperTray(ctx, sheets)
 }
 func (f *failingEvidenceStore) CalibratePaperTray(ctx context.Context, sheets int) error {
 	return f.real.CalibratePaperTray(ctx, sheets)
+}
+func (f *failingEvidenceStore) CalibratePaperTraySnapshot(ctx context.Context, sheets int) (state.PaperSupplySnapshot, error) {
+	return f.real.CalibratePaperTraySnapshot(ctx, sheets)
+}
+func (f *failingEvidenceStore) InvalidatePaperCalibration(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
+	return f.real.InvalidatePaperCalibration(ctx)
 }
 func (f *failingEvidenceStore) TrayCapacity() int {
 	return f.real.TrayCapacity()

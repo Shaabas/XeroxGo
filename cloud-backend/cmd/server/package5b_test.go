@@ -448,15 +448,46 @@ func TestPackage5B_RefillConfirmationDetailedBinding(t *testing.T) {
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hResolve3})
 	time.Sleep(40 * time.Millisecond)
 
-	// 4. Timeout returns error and retains pending calibration until resolved
+	// 4. Ambiguous timeout returns error, invalidates affected connection, and requires fresh session telemetry
 	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancelTimeout()
 	if err := app.hub.SendRefill(timeoutCtx, kioskID, 50); err == nil {
 		t.Fatal("expected timeout error when no ack is returned")
 	}
-	// Drain the un-acked refill message sent during timeout test by rejecting it
+	// Drain the un-acked refill message sent during timeout test
 	ackCh <- ackResponse{ok: false, calibrated: false, sheets: nil}
 	time.Sleep(40 * time.Millisecond)
+
+	// Reconnect fresh session and send fresh session telemetry before downward calibration
+	conn2, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws redial failed: %v", err)
+	}
+	defer conn2.CloseNow()
+	conn = conn2
+	go func(c *websocket.Conn) {
+		for {
+			var req struct {
+				Type      string `json:"type"`
+				RequestID string `json:"request_id"`
+			}
+			if err := wsjson.Read(ctx, c, &req); err != nil {
+				return
+			}
+			if req.Type != "refill" {
+				continue
+			}
+			resp := <-ackCh
+			_ = wsjson.Write(ctx, c, map[string]interface{}{
+				"type":          "refill_ack",
+				"request_id":    req.RequestID,
+				"ok":            resp.ok,
+				"calibrated":    resp.calibrated,
+				"sheets":        resp.sheets,
+				"inventory_seq": resp.inventorySeq,
+			})
+		}
+	}(conn2)
 
 	// 5. Downward calibration immediately updates cached kiosk inventory and blocks reservations
 	now = now.Add(time.Second)
@@ -746,16 +777,21 @@ func TestPackage5B_RefillPreservesFaultAndHandlesConcurrentAndStaleAndTimeout(t 
 	}
 	<-refillCh // drain un-acked refill message
 
-	// While calibration outcome is unconfirmed, checkPrinterCondition must NOT authorize reservations using obsolete 100 sheets
+	// While calibration outcome timed out, affected connection is invalidated and checkPrinterCondition must NOT authorize reservations
 	if stock, condErr := app.checkPrinterCondition(kioskID); condErr == nil {
-		t.Fatalf("expected reservation admission to block while calibration outcome is unconfirmed, got stock=%d", stock)
+		t.Fatalf("expected reservation admission to block after ambiguous refill timeout, got stock=%d", stock)
 	}
 
-	// Authoritative Pi telemetry with advanced InventorySeq (5 > 4) clears uncertainty
+	// Reconnect and send fresh authoritative Pi telemetry with advanced InventorySeq (5 > 4)
+	conn2, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws redial failed: %v", err)
+	}
+	defer conn2.CloseNow()
 	t3 := time.Now().UTC().Add(100 * time.Millisecond)
 	h3 := makeHealthyHealth(5, 150, t3)
 	h3.InventorySeq = 5
-	_ = wsjson.Write(ctx, conn, map[string]interface{}{
+	_ = wsjson.Write(ctx, conn2, map[string]interface{}{
 		"type":   "health",
 		"health": h3,
 	})
@@ -763,7 +799,7 @@ func TestPackage5B_RefillPreservesFaultAndHandlesConcurrentAndStaleAndTimeout(t 
 
 	stock, condErr := app.checkPrinterCondition(kioskID)
 	if condErr != nil || stock != 5 {
-		t.Fatalf("expected authoritative advanced-sequence telemetry to restore admission with 5 sheets, got stock=%d err=%+v", stock, condErr)
+		t.Fatalf("expected fresh session telemetry to restore admission with 5 sheets, got stock=%d err=%+v", stock, condErr)
 	}
 }
 
@@ -1059,35 +1095,16 @@ func TestPackage5B_AuthoritativeInventorySequenceAndUncertaintyRecovery(t *testi
 		t.Fatalf("in-flight SendRefill(30) failed: %v", err)
 	}
 
-	// 5. Unresolved timed-out calibration prevents transmission of another calibration,
-	// and late matching outcome correctly resolves uncertainty.
+	// 5. Ambiguous timed-out calibration invalidates the affected connection and rejects availability
+	// until a fresh session connects and sends fresh telemetry.
 	shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
 	defer shortCancel()
 	if err := app.hub.SendRefill(shortCtx, kioskID, 5); err == nil {
 		t.Fatal("expected timeout on SendRefill(5)")
 	}
-	lateReq := <-refillCh
-	// Another calibration MUST NOT be transmitted while the timed-out one is unresolved
-	if err := app.hub.SendRefill(ctx, kioskID, 20); err == nil {
-		t.Fatal("expected second SendRefill rejected while earlier timed-out refill is unresolved")
-	}
-	select {
-	case unexpected := <-refillCh:
-		t.Fatalf("expected no refill transmitted while prior refill unresolved, got %+v", unexpected)
-	default:
-	}
-	// Late matching outcome arrives and resolves uncertainty
-	_ = wsjson.Write(ctx, conn, map[string]interface{}{
-		"type":          "refill_ack",
-		"request_id":    lateReq.RequestID,
-		"ok":            true,
-		"calibrated":    true,
-		"sheets":        5,
-		"inventory_seq": 4,
-	})
-	time.Sleep(40 * time.Millisecond)
-	if stock, condErr := app.checkPrinterCondition(kioskID); condErr != nil || stock != 5 {
-		t.Fatalf("expected late matching outcome to resolve uncertainty with 5 sheets, got stock=%d err=%+v", stock, condErr)
+	<-refillCh
+	if stock, condErr := app.checkPrinterCondition(kioskID); condErr == nil {
+		t.Fatalf("expected availability rejected after ambiguous refill timeout, got stock=%d", stock)
 	}
 
 	// 6. Reconnect with authoritative current inventory restores clean readiness

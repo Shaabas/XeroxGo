@@ -146,7 +146,7 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 		MockCapabilities: &printer.PrinterCapabilities{
@@ -226,7 +226,7 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 		MockCapabilities: &printer.PrinterCapabilities{
@@ -345,13 +345,15 @@ func TestPackage5B_OldTelemetryAcquisitionOverlappingDownwardCalibration(t *test
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
+
+	setHealthySnapshot(client, time.Now().UTC())
 
 	pollerStarted := make(chan struct{})
 	releasePoller := make(chan struct{})
@@ -428,15 +430,15 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 	var physCap int
 	submitted := 0
 	client, err := NewClient(ClientConfig{
-		CloudURL:       "ws://127.0.0.1:8080/ws",
-		KioskID:        "kiosk-5b-bounds",
-		StateStore:     st,
-		CUPSQueue:      "HPTank1020w",
-		DownloadDir:    tmpDir,
-		IdleQRContent:  "https://kiosk.test",
-		ScreenSink:     func(*image.RGBA) error { return nil },
+		CloudURL:      "ws://127.0.0.1:8080/ws",
+		KioskID:       "kiosk-5b-bounds",
+		StateStore:    st,
+		CUPSQueue:     "HPTank1020w",
+		DownloadDir:   tmpDir,
+		IdleQRContent: "https://kiosk.test",
+		ScreenSink:    func(*image.RGBA) error { return nil },
 		MockCUPSState: testHealthyCUPSState,
-		MockIPPState:   testHealthyIPPState,
+		MockIPPState:  testHealthyIPPState,
 		MockSNMPHealth: func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth {
 			h := testHealthySNMPHealth(ctx, estimatedSheets)
 			h.InputTrayCapacityKnown = physCapKnown

@@ -47,6 +47,22 @@ type StoredJob struct {
 	UpdatedAt            time.Time
 }
 
+// PaperSupplySnapshot captures an atomic, durable snapshot of paper inventory state.
+type PaperSupplySnapshot struct {
+	EstimatedSheets int
+	Calibrated      bool
+	InventorySeq    uint64
+}
+
+// ToContract converts PaperSupplySnapshot to the wire-level contracts.InventorySnapshot.
+func (p PaperSupplySnapshot) ToContract() contracts.InventorySnapshot {
+	return contracts.InventorySnapshot{
+		EstimatedSheets:     p.EstimatedSheets,
+		InventoryCalibrated: p.Calibrated,
+		InventorySeq:        p.InventorySeq,
+	}
+}
+
 // JobEvidence stores durable per-job hardware counter attribution evidence.
 type JobEvidence struct {
 	JobID                       string
@@ -189,7 +205,8 @@ CREATE TABLE IF NOT EXISTS printer_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     estimated_sheets INTEGER NOT NULL
         CHECK (estimated_sheets >= 0),
-    is_calibrated INTEGER NOT NULL DEFAULT 0
+    is_calibrated INTEGER NOT NULL DEFAULT 0,
+    inventory_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS job_evidence (
@@ -400,6 +417,12 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE printer_state ADD COLUMN is_calibrated INTEGER NOT NULL DEFAULT 0;"); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("migrate printer_state add is_calibrated: %w", err)
+		}
+	}
+	if !printerCols["inventory_seq"] {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE printer_state ADD COLUMN inventory_seq INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("migrate printer_state add inventory_seq: %w", err)
 		}
 	}
 	if !evidenceCols["evidence_verification_pending"] {
@@ -640,45 +663,59 @@ func (s *Store) RecordSheetProgress(
 	ctx context.Context,
 	event contracts.JobProgressEvent,
 ) error {
+	_, err := s.RecordSheetProgressWithInventory(ctx, event)
+	return err
+}
+
+// RecordSheetProgressWithInventory atomically persists job progress, updates paper inventory,
+// and returns the committed durable inventory snapshot read inside the same transaction.
+func (s *Store) RecordSheetProgressWithInventory(
+	ctx context.Context,
+	event contracts.JobProgressEvent,
+) (PaperSupplySnapshot, error) {
 	if s == nil || s.db == nil {
-		return errors.New("store is not open")
+		return PaperSupplySnapshot{}, errors.New("store is not open")
 	}
 	if ctx == nil {
-		return errors.New("context cannot be nil")
+		return PaperSupplySnapshot{}, errors.New("context cannot be nil")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return PaperSupplySnapshot{}, err
 	}
 	if event.JobID == "" {
-		return errors.New("event.job_id cannot be empty")
+		return PaperSupplySnapshot{}, errors.New("event.job_id cannot be empty")
 	}
 	if !isValidStatus(event.Status) {
-		return fmt.Errorf("invalid status in progress event: %q", event.Status)
+		return PaperSupplySnapshot{}, fmt.Errorf("invalid status in progress event: %q", event.Status)
 	}
 	if event.PagesPrinted < 0 {
-		return fmt.Errorf("pages_printed cannot be negative, got %d", event.PagesPrinted)
+		return PaperSupplySnapshot{}, fmt.Errorf("pages_printed cannot be negative, got %d", event.PagesPrinted)
 	}
 	if event.SheetsPrinted < 0 {
-		return fmt.Errorf("sheets_printed cannot be negative, got %d", event.SheetsPrinted)
+		return PaperSupplySnapshot{}, fmt.Errorf("sheets_printed cannot be negative, got %d", event.SheetsPrinted)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return PaperSupplySnapshot{}, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
 
 	if _, err := recordSheetProgressTx(ctx, tx, event, false); err != nil {
-		return err
+		return PaperSupplySnapshot{}, err
+	}
+	snap, err := getPaperSupplyTx(ctx, tx, s.TrayCapacity())
+	if err != nil {
+		return PaperSupplySnapshot{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit sheet progress transaction: %w", err)
+		return PaperSupplySnapshot{}, fmt.Errorf("failed to commit sheet progress transaction: %w", err)
 	}
 
-	return nil
+	return snap, nil
 }
 
 // recordSheetProgressTx applies validated, monotonic job progress and atomic paper stock
@@ -753,21 +790,29 @@ WHERE job_id = ?;`
 
 	deltaSheets := targetSheets - currentSheets
 	if deltaSheets > 0 {
-		decQuery := `
+		var curEst, curCalib int
+		if err := tx.QueryRowContext(ctx, `SELECT estimated_sheets, is_calibrated FROM printer_state WHERE id = 1;`).Scan(&curEst, &curCalib); err != nil {
+			return false, fmt.Errorf("failed to read paper inventory before decrement: %w", err)
+		}
+		if curEst >= deltaSheets {
+			if _, err := tx.ExecContext(ctx, `
 UPDATE printer_state
-SET estimated_sheets = estimated_sheets - ?
-WHERE id = 1
-  AND estimated_sheets >= ?;`
-		res, err := tx.ExecContext(ctx, decQuery, deltaSheets, deltaSheets)
-		if err != nil {
-			return false, fmt.Errorf("failed to decrement sheets: %w", err)
-		}
-		rows, err := res.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("failed to check affected rows during decrement: %w", err)
-		}
-		if rows == 0 {
-			return false, errors.New("insufficient sheets in paper tray")
+SET estimated_sheets = estimated_sheets - ?,
+    inventory_seq = inventory_seq + 1
+WHERE id = 1;`, deltaSheets); err != nil {
+				return false, fmt.Errorf("failed to decrement sheets: %w", err)
+			}
+		} else if curEst > 0 || curCalib != 0 {
+			// Verified physical consumption exceeded the estimate: preserve truthful physical
+			// progress, clamp inventory to zero, and invalidate calibration.
+			if _, err := tx.ExecContext(ctx, `
+UPDATE printer_state
+SET estimated_sheets = 0,
+    is_calibrated = 0,
+    inventory_seq = inventory_seq + 1
+WHERE id = 1;`); err != nil {
+				return false, fmt.Errorf("failed to clamp underflowed paper inventory: %w", err)
+			}
 		}
 	}
 
@@ -1713,7 +1758,8 @@ func (s *Store) DecrementSheets(
 
 	query := `
 UPDATE printer_state
-SET estimated_sheets = estimated_sheets - ?
+SET estimated_sheets = estimated_sheets - ?,
+    inventory_seq = inventory_seq + 1
 WHERE id = 1
   AND estimated_sheets >= ?;`
 
@@ -1733,32 +1779,68 @@ WHERE id = 1
 	return nil
 }
 
+func getPaperSupplyTx(ctx context.Context, tx *sql.Tx, trayCap int) (PaperSupplySnapshot, error) {
+	var est, calib int
+	var seq int64
+	err := tx.QueryRowContext(ctx, "SELECT estimated_sheets, is_calibrated, inventory_seq FROM printer_state WHERE id = 1;").Scan(&est, &calib, &seq)
+	if err != nil {
+		return PaperSupplySnapshot{}, fmt.Errorf("failed to query paper supply: %w", err)
+	}
+	if est < 0 || est > trayCap {
+		return PaperSupplySnapshot{}, fmt.Errorf("stored estimated_sheets %d outside configured capacity bounds [0, %d]", est, trayCap)
+	}
+	if seq < 0 {
+		seq = 0
+	}
+	return PaperSupplySnapshot{
+		EstimatedSheets: est,
+		Calibrated:      calib == 1,
+		InventorySeq:    uint64(seq),
+	}, nil
+}
+
+// GetPaperSupplySnapshot returns estimated_sheets, is_calibrated, and durable inventory_seq
+// as one consistent snapshot.
+func (s *Store) GetPaperSupplySnapshot(ctx context.Context) (PaperSupplySnapshot, error) {
+	if s == nil || s.db == nil {
+		return PaperSupplySnapshot{}, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return PaperSupplySnapshot{}, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return PaperSupplySnapshot{}, err
+	}
+
+	var est, calib int
+	var seq int64
+	err := s.db.QueryRowContext(ctx, "SELECT estimated_sheets, is_calibrated, inventory_seq FROM printer_state WHERE id = 1;").Scan(&est, &calib, &seq)
+	if err != nil {
+		return PaperSupplySnapshot{}, fmt.Errorf("failed to query paper supply: %w", err)
+	}
+	cap := s.TrayCapacity()
+	if est < 0 || est > cap {
+		return PaperSupplySnapshot{}, fmt.Errorf("stored estimated_sheets %d outside configured capacity bounds [0, %d]", est, cap)
+	}
+	if seq < 0 {
+		seq = 0
+	}
+	return PaperSupplySnapshot{
+		EstimatedSheets: est,
+		Calibrated:      calib == 1,
+		InventorySeq:    uint64(seq),
+	}, nil
+}
+
 // GetPaperSupply returns the estimated physical stock and whether the tray has been calibrated.
 func (s *Store) GetPaperSupply(
 	ctx context.Context,
 ) (sheets int, calibrated bool, err error) {
-	if s == nil || s.db == nil {
-		return 0, false, errors.New("store is not open")
-	}
-	if ctx == nil {
-		return 0, false, errors.New("context cannot be nil")
-	}
-	if err := ctx.Err(); err != nil {
+	snap, err := s.GetPaperSupplySnapshot(ctx)
+	if err != nil {
 		return 0, false, err
 	}
-
-	var est int
-	var calib int
-	err = s.db.QueryRowContext(ctx, "SELECT estimated_sheets, is_calibrated FROM printer_state WHERE id = 1;").Scan(&est, &calib)
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to query paper supply: %w", err)
-	}
-	cap := s.TrayCapacity()
-	if est < 0 || est > cap {
-		return 0, false, fmt.Errorf("stored estimated_sheets %d outside configured capacity bounds [0, %d]", est, cap)
-	}
-
-	return est, calib == 1, nil
+	return snap.EstimatedSheets, snap.Calibrated, nil
 }
 
 // ResetPaperTray delegates directly to CalibratePaperTray to ensure all inventory updates
@@ -1776,23 +1858,33 @@ func (s *Store) CalibratePaperTray(
 	ctx context.Context,
 	sheets int,
 ) error {
+	_, err := s.CalibratePaperTraySnapshot(ctx, sheets)
+	return err
+}
+
+// CalibratePaperTraySnapshot atomically calibrates paper tray inventory to sheets, increments
+// durable inventory_seq (including same-count calibration), and returns the committed snapshot.
+func (s *Store) CalibratePaperTraySnapshot(
+	ctx context.Context,
+	sheets int,
+) (PaperSupplySnapshot, error) {
 	if s == nil || s.db == nil {
-		return errors.New("store is not open")
+		return PaperSupplySnapshot{}, errors.New("store is not open")
 	}
 	if ctx == nil {
-		return errors.New("context cannot be nil")
+		return PaperSupplySnapshot{}, errors.New("context cannot be nil")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return PaperSupplySnapshot{}, err
 	}
 	cap := s.TrayCapacity()
 	if sheets < 0 || sheets > cap {
-		return fmt.Errorf("sheets must be between 0 and %d inclusive, got %d", cap, sheets)
+		return PaperSupplySnapshot{}, fmt.Errorf("sheets must be between 0 and %d inclusive, got %d", cap, sheets)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin calibration tx: %w", err)
+		return PaperSupplySnapshot{}, fmt.Errorf("begin calibration tx: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -1808,25 +1900,74 @@ WHERE status IN (?, ?)
 		contracts.JobStatusPausedError,
 	).Scan(&blockingCount)
 	if err != nil {
-		return fmt.Errorf("check active or uncertain jobs before calibration: %w", err)
+		return PaperSupplySnapshot{}, fmt.Errorf("check active or uncertain jobs before calibration: %w", err)
 	}
 	if blockingCount > 0 {
-		return fmt.Errorf("cannot calibrate paper tray while %d active or unresolved physical job(s) exist", blockingCount)
+		return PaperSupplySnapshot{}, fmt.Errorf("cannot calibrate paper tray while %d active or unresolved physical job(s) exist", blockingCount)
 	}
 
-	res, err := tx.ExecContext(ctx, `UPDATE printer_state SET estimated_sheets = ?, is_calibrated = 1 WHERE id = 1;`, sheets)
+	res, err := tx.ExecContext(ctx, `UPDATE printer_state SET estimated_sheets = ?, is_calibrated = 1, inventory_seq = inventory_seq + 1 WHERE id = 1;`, sheets)
 	if err != nil {
-		return fmt.Errorf("failed to calibrate paper tray: %w", err)
+		return PaperSupplySnapshot{}, fmt.Errorf("failed to calibrate paper tray: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("check affected rows during calibration: %w", err)
+		return PaperSupplySnapshot{}, fmt.Errorf("check affected rows during calibration: %w", err)
 	}
 	if rows == 0 {
-		return errors.New("printer_state record not found")
+		return PaperSupplySnapshot{}, errors.New("printer_state record not found")
 	}
 
-	return tx.Commit()
+	snap, err := getPaperSupplyTx(ctx, tx, cap)
+	if err != nil {
+		return PaperSupplySnapshot{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PaperSupplySnapshot{}, fmt.Errorf("commit calibration tx: %w", err)
+	}
+	return snap, nil
+}
+
+// InvalidatePaperCalibration atomically invalidates paper calibration (is_calibrated = 0)
+// while retaining estimated_sheets for outstanding job reconciliation. Does not increment
+// inventory_seq repeatedly if calibration is already invalid.
+func (s *Store) InvalidatePaperCalibration(ctx context.Context) (PaperSupplySnapshot, bool, error) {
+	if s == nil || s.db == nil {
+		return PaperSupplySnapshot{}, false, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return PaperSupplySnapshot{}, false, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return PaperSupplySnapshot{}, false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PaperSupplySnapshot{}, false, fmt.Errorf("begin invalidate calibration tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	cap := s.TrayCapacity()
+	snap, err := getPaperSupplyTx(ctx, tx, cap)
+	if err != nil {
+		return PaperSupplySnapshot{}, false, err
+	}
+	if !snap.Calibrated {
+		return snap, false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;`); err != nil {
+		return PaperSupplySnapshot{}, false, fmt.Errorf("invalidate paper calibration: %w", err)
+	}
+	updated, err := getPaperSupplyTx(ctx, tx, cap)
+	if err != nil {
+		return PaperSupplySnapshot{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PaperSupplySnapshot{}, false, fmt.Errorf("commit invalidate calibration tx: %w", err)
+	}
+	return updated, true, nil
 }
 
 // FinalizeOrderFailure atomically persists a job's failure outcome (PAUSED_ERROR or FAILED_REFUNDABLE),
@@ -1840,24 +1981,35 @@ func (s *Store) FinalizeOrderFailure(
 	event contracts.JobProgressEvent,
 	invalidateInventory bool,
 ) ([]StoredJob, error) {
+	jobs, _, err := s.FinalizeOrderFailureWithInventory(ctx, orderID, jobID, event, invalidateInventory)
+	return jobs, err
+}
+
+func (s *Store) FinalizeOrderFailureWithInventory(
+	ctx context.Context,
+	orderID string,
+	jobID string,
+	event contracts.JobProgressEvent,
+	invalidateInventory bool,
+) ([]StoredJob, PaperSupplySnapshot, error) {
 	if s == nil || s.db == nil {
-		return nil, errors.New("store is not open")
+		return nil, PaperSupplySnapshot{}, errors.New("store is not open")
 	}
 	if ctx == nil {
-		return nil, errors.New("context cannot be nil")
+		return nil, PaperSupplySnapshot{}, errors.New("context cannot be nil")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, PaperSupplySnapshot{}, err
 	}
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
-		return nil, errors.New("job_id cannot be empty")
+		return nil, PaperSupplySnapshot{}, errors.New("job_id cannot be empty")
 	}
 	if event.Status != contracts.JobStatusPausedError && event.Status != contracts.JobStatusFailedRefundable {
-		return nil, fmt.Errorf("FinalizeOrderFailure requires PAUSED_ERROR or FAILED_REFUNDABLE, got %q", event.Status)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("FinalizeOrderFailure requires PAUSED_ERROR or FAILED_REFUNDABLE, got %q", event.Status)
 	}
 	if event.PagesPrinted < 0 || event.SheetsPrinted < 0 {
-		return nil, fmt.Errorf("invalid negative progress pages=%d sheets=%d", event.PagesPrinted, event.SheetsPrinted)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("invalid negative progress pages=%d sheets=%d", event.PagesPrinted, event.SheetsPrinted)
 	}
 
 	ts := event.Timestamp.UTC()
@@ -1868,7 +2020,7 @@ func (s *Store) FinalizeOrderFailure(
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("begin FinalizeOrderFailure tx: %w", err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("begin FinalizeOrderFailure tx: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -1881,15 +2033,15 @@ FROM jobs
 WHERE job_id = ?;`, jobID).Scan(&targetOrderID, &currentStatus)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("job not found: %s", jobID)
+			return nil, PaperSupplySnapshot{}, fmt.Errorf("job not found: %s", jobID)
 		}
-		return nil, fmt.Errorf("query target job %s: %w", jobID, err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("query target job %s: %w", jobID, err)
 	}
 
 	trimmedOrderID := strings.TrimSpace(orderID)
 	trimmedTargetOrderID := strings.TrimSpace(targetOrderID)
 	if trimmedOrderID != "" && trimmedTargetOrderID != "" && trimmedOrderID != trimmedTargetOrderID {
-		return nil, fmt.Errorf("order_id mismatch for job %s: got %q, want %q", jobID, trimmedOrderID, trimmedTargetOrderID)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("order_id mismatch for job %s: got %q, want %q", jobID, trimmedOrderID, trimmedTargetOrderID)
 	}
 
 	resolvedOrderID := trimmedOrderID
@@ -1908,7 +2060,7 @@ WHERE job_id = ?;`, jobID).Scan(&targetOrderID, &currentStatus)
 		evtCopy.JobID = jobID
 		evtCopy.Timestamp = ts
 		if _, err := recordSheetProgressTx(ctx, tx, evtCopy, true); err != nil {
-			return nil, fmt.Errorf("finalize target job %s outcome: %w", jobID, err)
+			return nil, PaperSupplySnapshot{}, fmt.Errorf("finalize target job %s outcome: %w", jobID, err)
 		}
 	}
 
@@ -1921,7 +2073,7 @@ WHERE (order_id = ? OR (order_id = '' AND job_id = ?))
   AND job_id != ?
 ORDER BY document_index ASC;`, resolvedOrderID, resolvedOrderID, jobID)
 	if err != nil {
-		return nil, fmt.Errorf("query sibling jobs for order %s: %w", resolvedOrderID, err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("query sibling jobs for order %s: %w", resolvedOrderID, err)
 	}
 
 	type siblingRow struct {
@@ -1938,14 +2090,14 @@ ORDER BY document_index ASC;`, resolvedOrderID, resolvedOrderID, jobID)
 		var subInt int
 		if err := rows.Scan(&r.id, &r.status, &subInt, &r.cupsID, &r.sheets, &r.pages); err != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("scan sibling job for order %s: %w", resolvedOrderID, err)
+			return nil, PaperSupplySnapshot{}, fmt.Errorf("scan sibling job for order %s: %w", resolvedOrderID, err)
 		}
 		r.submitted = subInt != 0
 		siblings = append(siblings, r)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, fmt.Errorf("iterate sibling jobs for order %s: %w", resolvedOrderID, err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("iterate sibling jobs for order %s: %w", resolvedOrderID, err)
 	}
 	_ = rows.Close()
 
@@ -1980,14 +2132,19 @@ WHERE job_id = ?;`,
 			tsNS,
 			sib.id,
 		); err != nil {
-			return nil, fmt.Errorf("update sibling job %s outcome: %w", sib.id, err)
+			return nil, PaperSupplySnapshot{}, fmt.Errorf("update sibling job %s outcome: %w", sib.id, err)
 		}
 	}
 
 	if invalidateInventory {
-		if _, err := tx.ExecContext(ctx, `UPDATE printer_state SET is_calibrated = 0 WHERE id = 1;`); err != nil {
-			return nil, fmt.Errorf("invalidate paper calibration: %w", err)
+		if _, err := tx.ExecContext(ctx, `UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;`); err != nil {
+			return nil, PaperSupplySnapshot{}, fmt.Errorf("invalidate paper calibration: %w", err)
 		}
+	}
+
+	invSnap, err := getPaperSupplyTx(ctx, tx, s.TrayCapacity())
+	if err != nil {
+		return nil, PaperSupplySnapshot{}, err
 	}
 
 	outRows, err := tx.QueryContext(ctx, `
@@ -2002,7 +2159,7 @@ FROM jobs
 WHERE order_id = ? OR (order_id = '' AND job_id = ?)
 ORDER BY document_index ASC;`, resolvedOrderID, resolvedOrderID)
 	if err != nil {
-		return nil, fmt.Errorf("reload order %s jobs: %w", resolvedOrderID, err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("reload order %s jobs: %w", resolvedOrderID, err)
 	}
 	defer outRows.Close()
 
@@ -2010,18 +2167,18 @@ ORDER BY document_index ASC;`, resolvedOrderID, resolvedOrderID)
 	for outRows.Next() {
 		job, err := scanStoredJob(outRows.Scan)
 		if err != nil {
-			return nil, fmt.Errorf("scan reloaded job for order %s: %w", resolvedOrderID, err)
+			return nil, PaperSupplySnapshot{}, fmt.Errorf("scan reloaded job for order %s: %w", resolvedOrderID, err)
 		}
 		updated = append(updated, *job)
 	}
 	if err := outRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate reloaded jobs for order %s: %w", resolvedOrderID, err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("iterate reloaded jobs for order %s: %w", resolvedOrderID, err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit FinalizeOrderFailure: %w", err)
+		return nil, PaperSupplySnapshot{}, fmt.Errorf("commit FinalizeOrderFailure: %w", err)
 	}
-	return updated, nil
+	return updated, invSnap, nil
 }
 
 // GetPendingOutcomeSyncJobs returns jobs whose latest durable outcome has not yet been
