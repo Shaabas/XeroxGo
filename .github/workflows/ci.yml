@@ -5,11 +5,102 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      full_verification:
+        description: 'Run comprehensive verification across all components'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    name: Verification Gates (Gate 1 - 6)
+  detect-changes:
+    name: Detect Affected Components
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      core: ${{ steps.classify.outputs.core }}
+      cloud: ${{ steps.classify.outputs.cloud }}
+      kiosk: ${{ steps.classify.outputs.kiosk }}
+      emulator: ${{ steps.classify.outputs.emulator }}
+      frontend: ${{ steps.classify.outputs.frontend }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      - name: Checkout Classifier Script
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Classify Changed Files
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FORCE_FULL: ${{ inputs.full_verification }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]] || [[ "$EVENT_NAME" == "workflow_dispatch" && "${FORCE_FULL:-true}" == "true" ]]; then
+            RESULT=$(node scripts/classify_ci_changes.js --full)
+          elif [[ "$EVENT_NAME" == "pull_request" && -n "$PR_NUMBER" ]]; then
+            if CHANGED_FILES=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename'); then
+              RESULT=$(printf '%s\n' "$CHANGED_FILES" | node scripts/classify_ci_changes.js)
+            else
+              echo "::warning::Failed to fetch PR files via GitHub API; falling back to full verification."
+              RESULT=$(node scripts/classify_ci_changes.js --full)
+            fi
+          else
+            RESULT=$(node scripts/classify_ci_changes.js --full)
+          fi
+
+          echo "Classification: $RESULT"
+          echo "core=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.core));" "$RESULT")" >> "$GITHUB_OUTPUT"
+          echo "cloud=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.cloud));" "$RESULT")" >> "$GITHUB_OUTPUT"
+          echo "kiosk=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.kiosk));" "$RESULT")" >> "$GITHUB_OUTPUT"
+          echo "emulator=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.emulator));" "$RESULT")" >> "$GITHUB_OUTPUT"
+          echo "frontend=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.frontend));" "$RESULT")" >> "$GITHUB_OUTPUT"
+          echo "reason=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.reason));" "$RESULT")" >> "$GITHUB_OUTPUT"
+
+  core:
+    name: Contracts & Repo Hygiene
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Run Core Verification Gate
+        run: ./scripts/verify_gate.sh --gate=core
+
+  cloud:
+    name: Cloud Backend
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.cloud == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
     services:
       postgres:
         image: postgres:16-alpine
@@ -21,14 +112,14 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -36,28 +127,162 @@ jobs:
           go-version: '1.26'
           cache: true
 
+      - name: Install Document Conversion Dependencies (qpdf, ghostscript, libreoffice, poppler-utils)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf ghostscript libreoffice poppler-utils
+
+      - name: Run Cloud Backend Verification Gate
+        env:
+          XEROXGO_TEST_POSTGRES_URL: postgres://postgres:password@localhost:5432/xeroxgo_test?sslmode=disable
+        run: ./scripts/verify_gate.sh --gate=cloud
+
+  kiosk:
+    name: Kiosk Daemon
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.kiosk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Install CUPS Filters (cups-filters)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cups-filters
+
+      - name: Run Kiosk Daemon Verification Gate
+        run: ./scripts/verify_gate.sh --gate=kiosk
+
+  emulator:
+    name: Printer Emulator
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.emulator == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+          cache-dependency-path: tools/printer-emulator/go.sum
+
+      - name: Run Printer Emulator Verification Gate
+        run: ./scripts/verify_gate.sh --gate=emulator
+
+  frontend:
+    name: Frontend
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Install Runtime Dependencies (qpdf, ghostscript, libreoffice, poppler-utils, cups-filters)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qpdf ghostscript libreoffice poppler-utils cups-filters
+      - name: Run Frontend Verification Gate
+        run: ./scripts/verify_gate.sh --gate=frontend
 
-      - name: Run Verification Gates
+  verify:
+    name: Verification Gates (Gate 1 - 6)
+    needs: [ detect-changes, core, cloud, kiosk, emulator, frontend ]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate Required Verification Gates
         env:
-          XEROXGO_TEST_POSTGRES_URL: postgres://postgres:password@localhost:5432/xeroxgo_test?sslmode=disable
-        run: ./scripts/verify_gate.sh
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          REASON: ${{ needs.detect-changes.outputs.reason }}
+          REQ_CORE: ${{ needs.detect-changes.outputs.core }}
+          RES_CORE: ${{ needs.core.result }}
+          REQ_CLOUD: ${{ needs.detect-changes.outputs.cloud }}
+          RES_CLOUD: ${{ needs.cloud.result }}
+          REQ_KIOSK: ${{ needs.detect-changes.outputs.kiosk }}
+          RES_KIOSK: ${{ needs.kiosk.result }}
+          REQ_EMULATOR: ${{ needs.detect-changes.outputs.emulator }}
+          RES_EMULATOR: ${{ needs.emulator.result }}
+          REQ_FRONTEND: ${{ needs.detect-changes.outputs.frontend }}
+          RES_FRONTEND: ${{ needs.frontend.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### XeroxGo CI Verification Summary"
+            echo ""
+            echo "**Trigger Reason:** \`${REASON}\`"
+            echo ""
+            echo "| Component | Required | Result |"
+            echo "| --- | --- | --- |"
+            echo "| detect-changes | true | ${DETECT_RESULT} |"
+            echo "| core | ${REQ_CORE} | ${RES_CORE} |"
+            echo "| cloud | ${REQ_CLOUD} | ${RES_CLOUD} |"
+            echo "| kiosk | ${REQ_KIOSK} | ${RES_KIOSK} |"
+            echo "| emulator | ${REQ_EMULATOR} | ${RES_EMULATOR} |"
+            echo "| frontend | ${REQ_FRONTEND} | ${RES_FRONTEND} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$DETECT_RESULT" != "success" ]]; then
+            echo "ERROR: detect-changes did not succeed (result=$DETECT_RESULT)."
+            exit 1
+          fi
+
+          check_gate() {
+            local name="$1"
+            local required="$2"
+            local result="$3"
+            if [[ "$required" == "true" && "$result" != "success" ]]; then
+              echo "ERROR: Required gate '$name' did not succeed (result=$result)."
+              return 1
+            fi
+            if [[ "$required" != "true" && "$result" != "skipped" && "$result" != "success" ]]; then
+              echo "ERROR: Gate '$name' ended in unexpected state (required=$required, result=$result)."
+              return 1
+            fi
+            return 0
+          }
+
+          FAILED=0
+          check_gate "core" "$REQ_CORE" "$RES_CORE" || FAILED=1
+          check_gate "cloud" "$REQ_CLOUD" "$RES_CLOUD" || FAILED=1
+          check_gate "kiosk" "$REQ_KIOSK" "$RES_KIOSK" || FAILED=1
+          check_gate "emulator" "$REQ_EMULATOR" "$RES_EMULATOR" || FAILED=1
+          check_gate "frontend" "$REQ_FRONTEND" "$RES_FRONTEND" || FAILED=1
+
+          exit "$FAILED"
 
   deploy-frontend:
     name: Deploy Frontend to Vercel
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [ verify ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Cache Busting Asset Tagging
         run: |
