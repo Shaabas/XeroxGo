@@ -101,24 +101,24 @@ func sendTestHealthyStatus(ctx context.Context, t *testing.T, hub *ws.Hub, conn 
 	t.Helper()
 	now := time.Now().UTC()
 	h := contracts.PrinterHealth{
-		Online:              true,
-		State:               "IDLE",
-		EvaluatedHealth:     contracts.EvaluatedHealthHealthy,
-		NativeIPPAdmission:  contracts.AcceptingJobsAccepting,
-		LocalCUPSAdmission:  contracts.AcceptingJobsAccepting,
-		PaperTrayStatus:     "OK",
+		Online:                 true,
+		State:                  "IDLE",
+		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+		PaperTrayStatus:        "OK",
 		EstimatedSheets:        250,
 		ConfiguredTrayCapacity: 250,
 		InventoryCalibrated:    true,
-		ExecutionSafe:       true,
-		TonerLevelPercent:   90,
-		TonerLevelKnown:     true,
-		DrumLifePercent:     95,
-		DrumLifeKnown:       true,
-		InputTrayLevel:      -1,
-		InputTrayCapacity:   -1,
-		UpdatedAt:           now,
-		EvidenceFreshness:   contracts.BuildUniformEvidenceFreshness(now, contracts.DefaultTelemetryMaxAge),
+		ExecutionSafe:          true,
+		TonerLevelPercent:      90,
+		TonerLevelKnown:        true,
+		DrumLifePercent:        95,
+		DrumLifeKnown:          true,
+		InputTrayLevel:         -1,
+		InputTrayCapacity:      -1,
+		UpdatedAt:              now,
+		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, contracts.DefaultTelemetryMaxAge),
 	}
 	if err := wsjson.Write(ctx, conn, wireMsg{Type: "health", Health: &h}); err != nil {
 		t.Fatalf("failed to send test healthy status for %s: %v", kioskID, err)
@@ -281,6 +281,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		EstimatedSheets:        0,
 		ConfiguredTrayCapacity: 250,
 		InventoryCalibrated:    true,
+		InventorySeq:           1,
 		ExecutionSafe:          true,
 		UpdatedAt:              now4,
 		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now4, contracts.DefaultTelemetryMaxAge),
@@ -314,6 +315,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		EstimatedSheets:        5,
 		ConfiguredTrayCapacity: 250,
 		InventoryCalibrated:    true,
+		InventorySeq:           2,
 		ExecutionSafe:          true,
 		UpdatedAt:              now5,
 		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now5, contracts.DefaultTelemetryMaxAge),
@@ -347,6 +349,7 @@ func TestPaperAvailability_OrderClaim_Guards(t *testing.T) {
 		EstimatedSheets:        50,
 		ConfiguredTrayCapacity: 250,
 		InventoryCalibrated:    true,
+		InventorySeq:           3,
 		ExecutionSafe:          true,
 		UpdatedAt:              now6,
 		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now6, contracts.DefaultTelemetryMaxAge),
@@ -386,7 +389,7 @@ func TestPaperAvailability_PaymentInitiation_Revalidation(t *testing.T) {
 		NativeIPPAdmission: contracts.AcceptingJobsAccepting,
 		PaperTrayStatus:    "OK",
 		EstimatedSheets:    20,
-		UpdatedAt:       time.Now().UTC(),
+		UpdatedAt:          time.Now().UTC(),
 	})
 	defer func() {
 		cancel()

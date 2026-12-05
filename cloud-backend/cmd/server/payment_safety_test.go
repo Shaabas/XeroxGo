@@ -12,9 +12,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"strings"
 	"testing"
 	"time"
 
@@ -1193,6 +1193,11 @@ func TestPaymentSafety_KioskAckTransitionsIntentToAcknowledged(t *testing.T) {
 			"job_id":   jobCmd.JobID,
 			"kiosk_id": kioskID,
 			"status":   string(contracts.JobStatusSpooling),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     150,
+				"inventory_calibrated": true,
+				"inventory_seq":        1,
+			},
 		},
 	}
 	if err := wsjson.Write(ctx, wsConn, ackMsg); err != nil {
@@ -1340,6 +1345,11 @@ func TestPaymentSafety_CompleteEndToEndSimulatedFlow(t *testing.T) {
 			"job_id":   jobCmd.JobID,
 			"kiosk_id": kioskID,
 			"status":   string(contracts.JobStatusSpooling),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     150,
+				"inventory_calibrated": true,
+				"inventory_seq":        1,
+			},
 		},
 	}
 	if err := wsjson.Write(ctx, wsConn, ackMsg); err != nil {
@@ -1385,6 +1395,11 @@ func TestPaymentSafety_CompleteEndToEndSimulatedFlow(t *testing.T) {
 			"pages_printed":  1,
 			"sheets_printed": 1,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     149,
+				"inventory_calibrated": true,
+				"inventory_seq":        2,
+			},
 		},
 	}
 	_ = wsjson.Write(ctx, wsConn, printProg)
@@ -1400,6 +1415,11 @@ func TestPaymentSafety_CompleteEndToEndSimulatedFlow(t *testing.T) {
 			"pages_printed":  jobCmd.TotalPages,
 			"sheets_printed": jobCmd.TotalSheets,
 			"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+			"inventory": map[string]interface{}{
+				"estimated_sheets":     148,
+				"inventory_calibrated": true,
+				"inventory_seq":        3,
+			},
 		},
 	}
 	_ = wsjson.Write(ctx, wsConn, compProg)
@@ -2578,4 +2598,3 @@ func TestPaymentSafety_InterruptedProcessing_KioskOffline_DurableIntentPreserved
 		t.Fatalf("expected pending command for job_%s, got %+v", orderID, pendingCmds)
 	}
 }
-

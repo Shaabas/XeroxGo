@@ -77,6 +77,7 @@ func TestHub_ProgressAckOnlyAfterDurableCommit(t *testing.T) {
 		JobID:     "nonexistent-job",
 		KioskID:   kioskID,
 		Status:    contracts.JobStatusFailedRefundable,
+		Inventory: &contracts.InventorySnapshot{EstimatedSheets: 50, InventoryCalibrated: true, InventorySeq: 1},
 		Timestamp: time.Now().UTC(),
 	}
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "progress", Progress: &badEvt, OutcomeVersion: 7}); err != nil {
@@ -91,6 +92,7 @@ func TestHub_ProgressAckOnlyAfterDurableCommit(t *testing.T) {
 		PagesPrinted:  0,
 		SheetsPrinted: 0,
 		ErrorReason:   "download failed",
+		Inventory:     &contracts.InventorySnapshot{EstimatedSheets: 50, InventoryCalibrated: true, InventorySeq: 1},
 		Timestamp:     time.Now().UTC(),
 	}
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "progress", Progress: &goodEvt, OutcomeVersion: 3}); err != nil {
@@ -368,7 +370,6 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 	}
 }
 
-
 func TestHub_SendJob_FailsClosedOnMissingOrderOrIntent(t *testing.T) {
 	st := newTestStore(t)
 	hub := NewHub(st)
@@ -388,7 +389,7 @@ func TestHub_SendJob_FailsClosedOnMissingOrderOrIntent(t *testing.T) {
 		JobID: "job-missing-1", OrderID: "ord-missing-1", KioskID: "kiosk-missing-ord",
 		DisplayCode: "1111", DownloadURL: "http://localhost/doc.pdf",
 		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		TotalPages:     1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	})
 	if err == nil {
 		t.Fatalf("expected SendJob to fail closed when order/dispatch intent lookup fails")

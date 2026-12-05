@@ -97,6 +97,11 @@ func TestAuthoritativeErrorRefresh_SequenceAndRecoveryToIdle(t *testing.T) {
 	client.CheckPrinterHealth(ctx)
 	client.CheckPrinterHealth(ctx)
 
+	// Recalibrate paper inventory after physical depletion before cycle 3 completes recovery
+	if _, err := client.cfg.StateStore.CalibratePaperTraySnapshot(ctx, 100); err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+
 	// 5. Cycle 3 completes recovery -> transitions to ModeIdle
 	client.CheckPrinterHealth(ctx)
 
