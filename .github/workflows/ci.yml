@@ -18,26 +18,33 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) ||
+      github.event_name == 'workflow_dispatch' && format('manual-{0}-{1}', github.ref_name, github.run_id) ||
+      format('main-{0}', github.ref)
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   detect-changes:
     name: Detect Affected Components
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     outputs:
+      full: ${{ steps.classify.outputs.full }}
       core: ${{ steps.classify.outputs.core }}
       cloud: ${{ steps.classify.outputs.cloud }}
       kiosk: ${{ steps.classify.outputs.kiosk }}
       emulator: ${{ steps.classify.outputs.emulator }}
       frontend: ${{ steps.classify.outputs.frontend }}
       reason: ${{ steps.classify.outputs.reason }}
+      tested_sha: ${{ steps.classify.outputs.tested_sha }}
     steps:
-      - name: Checkout Classifier Script
+      - name: Checkout Immutable Revision
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -47,26 +54,43 @@ jobs:
       - name: Classify Changed Files
         id: classify
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CURRENT_SHA: ${{ github.sha }}
           FORCE_FULL: ${{ inputs.full_verification }}
         run: |
           set -euo pipefail
+          TESTED_SHA="${HEAD_SHA:-$CURRENT_SHA}"
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$HEAD_SHA" ]]; then
+            ACTUAL_HEAD=$(git rev-parse HEAD)
+            if [[ "$ACTUAL_HEAD" != "$HEAD_SHA" ]]; then
+              echo "Checked out merge commit ($ACTUAL_HEAD) for PR head ($HEAD_SHA); verifying immutable head revision."
+            fi
+          fi
+
           if [[ "$EVENT_NAME" == "push" ]] || [[ "$EVENT_NAME" == "workflow_dispatch" && "${FORCE_FULL:-true}" == "true" ]]; then
             RESULT=$(node scripts/classify_ci_changes.js --full)
-          elif [[ "$EVENT_NAME" == "pull_request" && -n "$PR_NUMBER" ]]; then
-            if CHANGED_FILES=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename'); then
-              RESULT=$(printf '%s\n' "$CHANGED_FILES" | node scripts/classify_ci_changes.js)
+          elif [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
+            if MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) && DIFF_OUT=$(git diff --name-status -M "$MERGE_BASE" "$HEAD_SHA" 2>/dev/null); then
+              if [[ -n "$DIFF_OUT" ]]; then
+                RESULT=$(printf '%s\n' "$DIFF_OUT" | node scripts/classify_ci_changes.js)
+              else
+                echo "::warning::Empty diff between $MERGE_BASE and $HEAD_SHA; falling back to full verification."
+                RESULT=$(node scripts/classify_ci_changes.js --full)
+              fi
             else
-              echo "::warning::Failed to fetch PR files via GitHub API; falling back to full verification."
+              echo "::warning::Unable to compute git merge-base/diff for $BASE_SHA..$HEAD_SHA; falling back to full verification."
               RESULT=$(node scripts/classify_ci_changes.js --full)
             fi
           else
             RESULT=$(node scripts/classify_ci_changes.js --full)
           fi
 
+          echo "Tested Revision: $TESTED_SHA"
           echo "Classification: $RESULT"
+          echo "tested_sha=${TESTED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "full=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.full));" "$RESULT")" >> "$GITHUB_OUTPUT"
           echo "core=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.core));" "$RESULT")" >> "$GITHUB_OUTPUT"
           echo "cloud=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.cloud));" "$RESULT")" >> "$GITHUB_OUTPUT"
           echo "kiosk=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.kiosk));" "$RESULT")" >> "$GITHUB_OUTPUT"
@@ -127,10 +151,10 @@ jobs:
           go-version: '1.26'
           cache: true
 
-      - name: Install Document Conversion Dependencies (qpdf, ghostscript, libreoffice, poppler-utils)
+      - name: Install Document & Imposition Dependencies (qpdf, ghostscript, libreoffice, poppler-utils, cups-filters)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qpdf ghostscript libreoffice poppler-utils
+          sudo apt-get install -y --no-install-recommends qpdf ghostscript libreoffice poppler-utils cups-filters
 
       - name: Run Cloud Backend Verification Gate
         env:
@@ -155,10 +179,25 @@ jobs:
           go-version: '1.26'
           cache: true
 
-      - name: Install CUPS Filters (cups-filters)
+      - name: Install & Start Live CUPS/IPP/Avahi Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cups-filters
+          sudo apt-get install -y cups-filters cups-ipp-utils avahi-daemon dbus
+          sudo mkdir -p /run/dbus
+          if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+            sudo systemctl enable --now dbus avahi-daemon
+          else
+            sudo service dbus start
+            sudo service avahi-daemon start
+          fi
+          for i in $(seq 1 15); do
+            if avahi-daemon -c >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          avahi-daemon -c
+          command -v ippeveprinter ipptool
 
       - name: Run Kiosk Daemon Verification Gate
         run: ./scripts/verify_gate.sh --gate=kiosk
@@ -210,12 +249,25 @@ jobs:
     needs: [ detect-changes, core, cloud, kiosk, emulator, frontend ]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
+      - name: Checkout Evaluator Script
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: Evaluate Required Verification Gates
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TESTED_SHA: ${{ needs.detect-changes.outputs.tested_sha }}
           DETECT_RESULT: ${{ needs.detect-changes.result }}
           REASON: ${{ needs.detect-changes.outputs.reason }}
+          IS_FULL: ${{ needs.detect-changes.outputs.full }}
           REQ_CORE: ${{ needs.detect-changes.outputs.core }}
           RES_CORE: ${{ needs.core.result }}
           REQ_CLOUD: ${{ needs.detect-changes.outputs.cloud }}
@@ -231,46 +283,22 @@ jobs:
           {
             echo "### XeroxGo CI Verification Summary"
             echo ""
-            echo "**Trigger Reason:** \`${REASON}\`"
+            echo "- **Event:** \`${EVENT_NAME}\`"
+            echo "- **Tested Revision:** \`${TESTED_SHA:-unknown}\`"
+            echo "- **Comprehensive Run:** \`${IS_FULL:-missing}\`"
+            echo "- **Trigger Reason:** \`${REASON:-missing}\`"
             echo ""
             echo "| Component | Required | Result |"
             echo "| --- | --- | --- |"
             echo "| detect-changes | true | ${DETECT_RESULT} |"
-            echo "| core | ${REQ_CORE} | ${RES_CORE} |"
-            echo "| cloud | ${REQ_CLOUD} | ${RES_CLOUD} |"
-            echo "| kiosk | ${REQ_KIOSK} | ${RES_KIOSK} |"
-            echo "| emulator | ${REQ_EMULATOR} | ${RES_EMULATOR} |"
-            echo "| frontend | ${REQ_FRONTEND} | ${RES_FRONTEND} |"
+            echo "| core | ${REQ_CORE:-missing} | ${RES_CORE} |"
+            echo "| cloud | ${REQ_CLOUD:-missing} | ${RES_CLOUD} |"
+            echo "| kiosk | ${REQ_KIOSK:-missing} | ${RES_KIOSK} |"
+            echo "| emulator | ${REQ_EMULATOR:-missing} | ${RES_EMULATOR} |"
+            echo "| frontend | ${REQ_FRONTEND:-missing} | ${RES_FRONTEND} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [[ "$DETECT_RESULT" != "success" ]]; then
-            echo "ERROR: detect-changes did not succeed (result=$DETECT_RESULT)."
-            exit 1
-          fi
-
-          check_gate() {
-            local name="$1"
-            local required="$2"
-            local result="$3"
-            if [[ "$required" == "true" && "$result" != "success" ]]; then
-              echo "ERROR: Required gate '$name' did not succeed (result=$result)."
-              return 1
-            fi
-            if [[ "$required" != "true" && "$result" != "skipped" && "$result" != "success" ]]; then
-              echo "ERROR: Gate '$name' ended in unexpected state (required=$required, result=$result)."
-              return 1
-            fi
-            return 0
-          }
-
-          FAILED=0
-          check_gate "core" "$REQ_CORE" "$RES_CORE" || FAILED=1
-          check_gate "cloud" "$REQ_CLOUD" "$RES_CLOUD" || FAILED=1
-          check_gate "kiosk" "$REQ_KIOSK" "$RES_KIOSK" || FAILED=1
-          check_gate "emulator" "$REQ_EMULATOR" "$RES_EMULATOR" || FAILED=1
-          check_gate "frontend" "$REQ_FRONTEND" "$RES_FRONTEND" || FAILED=1
-
-          exit "$FAILED"
+          node scripts/evaluate_ci_gates.js
 
   deploy-frontend:
     name: Deploy Frontend to Vercel

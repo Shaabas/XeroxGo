@@ -125,6 +125,10 @@ run_core_gates() {
         FAILED=1
     fi
     echo ""
+    if [[ "$gate1_passed" != "true" || "$gate2_passed" != "true" ]]; then
+        return 1
+    fi
+    return 0
 }
 
 run_cloud_gate() {
@@ -150,11 +154,14 @@ run_cloud_gate() {
 
     if [[ "$ok" == "true" ]]; then
         echo "Cloud Backend Gate PASSED."
+        echo ""
+        return 0
     else
         echo "Cloud Backend Gate FAILED."
         FAILED=1
+        echo ""
+        return 1
     fi
-    echo ""
 }
 
 run_kiosk_gate() {
@@ -180,11 +187,14 @@ run_kiosk_gate() {
 
     if [[ "$ok" == "true" ]]; then
         echo "Kiosk Daemon Gate PASSED."
+        echo ""
+        return 0
     else
         echo "Kiosk Daemon Gate FAILED."
         FAILED=1
+        echo ""
+        return 1
     fi
-    echo ""
 }
 
 run_emulator_gate() {
@@ -197,11 +207,14 @@ run_emulator_gate() {
 
     if [[ "$ok" == "true" ]]; then
         echo "Printer Emulator Gate PASSED."
+        echo ""
+        return 0
     else
         echo "Printer Emulator Gate FAILED."
         FAILED=1
+        echo ""
+        return 1
     fi
-    echo ""
 }
 
 run_frontend_gate() {
@@ -227,18 +240,21 @@ run_frontend_gate() {
     fi
 
     echo "Running frontend & CI classifier test suite..."
-    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js scripts/classify_ci_changes_test.js; then
+    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
         echo "ERROR: Frontend tests failed."
         gate6_passed=false
     fi
 
     if [[ "$gate6_passed" == "true" ]]; then
         echo "Gate 6 PASSED: Frontend syntax checks and tests passed."
+        echo ""
+        return 0
     else
         echo "Gate 6 FAILED: Frontend checks failed."
         FAILED=1
+        echo ""
+        return 1
     fi
-    echo ""
 }
 
 echo "Starting XeroxGo Verification Gate (gate=${GATE})..."
