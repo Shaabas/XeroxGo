@@ -48,6 +48,16 @@ const (
 	AcceptingJobsNotAccepting AcceptingJobsStatus = "NOT_ACCEPTING"
 )
 
+// Durable maintenance lifecycle states shared across cloud, Pi, and staff API.
+const (
+	MaintenanceNone           = "NONE"
+	MaintenanceStarting       = "STARTING"
+	MaintenanceActive         = "ACTIVE"
+	MaintenanceEnding         = "ENDING"
+	MaintenanceStartUncertain = "START_UNCERTAIN"
+	MaintenanceEndUncertain   = "END_UNCERTAIN"
+)
+
 // HealthReason represents a structured blocking fault or non-blocking warning.
 type HealthReason struct {
 	Code    string `json:"code"`
@@ -83,6 +93,9 @@ type PrinterHealth struct {
 	ConfiguredTrayCapacity int                      `json:"configured_tray_capacity,omitempty"` // Configured physical tray capacity on the kiosk
 	InventoryCalibrated    bool                     `json:"inventory_calibrated"`               // Existing SQLite inventory calibration validity
 	InventorySeq           uint64                   `json:"inventory_seq,omitempty"`            // Monotonic calibration sequence from kiosk
+	MaintenanceActive      bool                     `json:"maintenance_active,omitempty"`       // True when preventative maintenance interlock is active or uncertain
+	MaintenanceSessionID   string                   `json:"maintenance_session_id,omitempty"`   // Active durable maintenance session ID
+	MaintenanceState       string                   `json:"maintenance_state,omitempty"`        // Durable maintenance lifecycle state
 	ExecutionSafe          bool                     `json:"execution_safe"`                     // Local durable execution-safety readiness
 	ExecutionSafetyReason  string                   `json:"execution_safety_reason,omitempty"`
 	TonerLevelPercent      int                      `json:"toner_level_percent"` // 0 - 100 when TonerLevelKnown is true; -1 when unknown

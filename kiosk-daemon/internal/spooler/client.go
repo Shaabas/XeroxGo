@@ -34,18 +34,21 @@ import (
 )
 
 type wireMessage struct {
-	Type           string                      `json:"type"`
-	Job            *contracts.PrintJobCommand  `json:"job,omitempty"`
-	Progress       *contracts.JobProgressEvent `json:"progress,omitempty"`
-	Health         *contracts.PrinterHealth    `json:"health,omitempty"`
-	Sheets         *int                        `json:"sheets,omitempty"`
-	RequestID      string                      `json:"request_id,omitempty"`
-	OK             bool                        `json:"ok,omitempty"`
-	Calibrated     bool                        `json:"calibrated,omitempty"`
-	InventorySeq   uint64                      `json:"inventory_seq,omitempty"`
-	OutcomeVersion int64                       `json:"outcome_version,omitempty"`
-	Error          string                      `json:"error,omitempty"`
-	Ads            []contracts.AdItem          `json:"ads,omitempty"`
+	Type                 string                      `json:"type"`
+	Job                  *contracts.PrintJobCommand  `json:"job,omitempty"`
+	Progress             *contracts.JobProgressEvent `json:"progress,omitempty"`
+	Health               *contracts.PrinterHealth    `json:"health,omitempty"`
+	Sheets               *int                        `json:"sheets,omitempty"`
+	RequestID            string                      `json:"request_id,omitempty"`
+	MaintenanceSessionID string                      `json:"maintenance_session_id,omitempty"`
+	MaintenanceState     string                      `json:"maintenance_state,omitempty"`
+	StartedBy            string                      `json:"started_by,omitempty"`
+	OK                   bool                        `json:"ok,omitempty"`
+	Calibrated           bool                        `json:"calibrated,omitempty"`
+	InventorySeq         uint64                      `json:"inventory_seq,omitempty"`
+	OutcomeVersion       int64                       `json:"outcome_version,omitempty"`
+	Error                string                      `json:"error,omitempty"`
+	Ads                  []contracts.AdItem          `json:"ads,omitempty"`
 }
 
 // StateStore defines the persistence interface required by the spooler client.
@@ -82,6 +85,9 @@ type StateStore interface {
 	EndInventoryObservation(ctx context.Context) error
 	HasPendingInventoryObservation(ctx context.Context) (bool, error)
 	ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error)
+	GetMaintenanceState(ctx context.Context) (state.MaintenanceState, error)
+	ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (state.MaintenanceState, state.PaperSupplySnapshot, error)
+	ClearMaintenance(ctx context.Context, sessionID string) (state.MaintenanceState, error)
 	TrayCapacity() int
 }
 
@@ -1119,6 +1125,10 @@ func (c *Client) handleConnection(ctx context.Context, conn *websocket.Conn) {
 			c.handleSyncAds(msg.Ads)
 		} else if msg.Type == "refill" {
 			c.handleRefillMessage(connCtx, conn, msg)
+		} else if msg.Type == "maintenance_start" {
+			c.handleMaintenanceStartMessage(connCtx, conn, msg)
+		} else if msg.Type == "maintenance_end" {
+			c.handleMaintenanceEndMessage(connCtx, conn, msg)
 		} else if msg.Type == "progress_ack" {
 			c.handleProgressAck(connCtx, msg)
 			c.signalOutcomeSync()
@@ -1717,6 +1727,10 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 		return
 	}
 	if strings.TrimSpace(cmd.JobID) == "" {
+		return
+	}
+	if maintActive, _ := c.isMaintenanceActive(context.Background()); maintActive {
+		log.Printf("[SPOOLER] Rejecting incoming job %s: kiosk is in preventative maintenance mode", cmd.JobID)
 		return
 	}
 	// Block new job admission while safety-critical outcomes for the same job or paused/failed state
@@ -2562,6 +2576,11 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	}
 	if strings.TrimSpace(cmd.OrderID) == "" {
 		cmd.OrderID = cmd.JobID
+	}
+	if maintActive, _ := c.isMaintenanceActive(ctx); maintActive {
+		log.Printf("[SPOOLER] Blocking execution of job %s: kiosk is in preventative maintenance", cmd.JobID)
+		c.handleJobError(ctx, cmd, 0, 0, "kiosk is in preventative maintenance mode")
+		return
 	}
 
 	if c.pinController != nil {
@@ -4766,6 +4785,7 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	effectiveH.InventoryCalibrated = latestCalibrated
 	effectiveH.InventorySeq = curSnap.InventorySeq
 	effectiveH.EstimatedSheets = latestSheets
+	c.attachMaintenanceToHealth(ctx, &effectiveH)
 	if !latestCalibrated && effectiveH.PaperTrayStatus != "EMPTY" {
 		effectiveH.PaperTrayStatus = "UNKNOWN"
 	} else if latestCalibrated &&
@@ -5224,6 +5244,29 @@ func (c *Client) handleRefillMessage(ctx context.Context, conn *websocket.Conn, 
 		sendAck(false, 0, 0, errMsg)
 		return
 	}
+	if incJobs, incErr := c.cfg.StateStore.GetIncompleteJobs(ctx); incErr != nil {
+		errMsg := fmt.Sprintf("failed to verify unresolved physical jobs before calibration: %v", incErr)
+		log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
+		sendAck(false, 0, 0, errMsg)
+		return
+	} else if len(incJobs) > 0 {
+		errMsg := "cannot calibrate paper tray while unresolved physical print job exists"
+		log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
+		sendAck(false, 0, 0, errMsg)
+		return
+	}
+	if msg.MaintenanceSessionID != "" {
+		maint, mErr := c.cfg.StateStore.GetMaintenanceState(ctx)
+		if mErr != nil || maint.State != contracts.MaintenanceActive || maint.SessionID != strings.TrimSpace(msg.MaintenanceSessionID) {
+			errMsg := "calibration maintenance session mismatch or maintenance inactive"
+			if mErr != nil {
+				errMsg = fmt.Sprintf("failed to verify maintenance state for calibration: %v", mErr)
+			}
+			log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
+			sendAck(false, 0, 0, errMsg)
+			return
+		}
+	}
 
 	now := time.Now().UTC()
 	cap := c.configuredTrayCapacity()
@@ -5342,6 +5385,7 @@ func (c *Client) CurrentHealthSnapshot(ctx context.Context) contracts.PrinterHea
 	h.InventorySeq = invSnap.InventorySeq
 	h.ExecutionSafe = execSafe
 	h.ExecutionSafetyReason = execReason
+	c.attachMaintenanceToHealth(ctx, &h)
 
 	if ok, _, freshReason := contracts.ValidateHealthEvidenceFreshness(h, now, DefaultTelemetryMaxAge); !ok {
 		// Preserve original timestamps so reading expired telemetry never extends age.

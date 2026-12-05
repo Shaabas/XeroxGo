@@ -231,4 +231,3 @@ func TestUpdateStaffPasswordRevokesSessions(t *testing.T) {
 		t.Fatalf("new password should succeed: %v", err)
 	}
 }
-

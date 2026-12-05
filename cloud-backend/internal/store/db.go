@@ -388,6 +388,19 @@ CREATE TABLE IF NOT EXISTS attendant_kiosks (
 );
 CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
+CREATE TABLE IF NOT EXISTS kiosk_maintenance (
+    kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    op_id TEXT NOT NULL DEFAULT '',
+    started_by TEXT NOT NULL DEFAULT '',
+    start_inventory_seq BIGINT NOT NULL DEFAULT 0,
+    last_calibrated_seq BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    started_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
     token TEXT NOT NULL,
@@ -546,6 +559,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE TABLE IF NOT EXISTS kiosks (kiosk_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 			"CREATE TABLE IF NOT EXISTS attendant_kiosks (username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, created_at_ns BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (username, kiosk_id));",
 			"CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);",
+			"CREATE TABLE IF NOT EXISTS kiosk_maintenance (kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, session_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')), op_id TEXT NOT NULL DEFAULT '', started_by TEXT NOT NULL DEFAULT '', start_inventory_seq BIGINT NOT NULL DEFAULT 0, last_calibrated_seq BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', started_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 		}
 
 		// Preflight check: detect existing duplicate active sessions before migrating.
@@ -578,7 +592,7 @@ SELECT COUNT(1) FROM (
 		canonicalTables := []string{
 			"orders", "order_documents", "print_configs", "pricing", "payment_webhooks",
 			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
-			"attendant_kiosks", "conversions", "pin_reservations", "pin_rate_limits",
+			"attendant_kiosks", "kiosk_maintenance", "conversions", "pin_reservations", "pin_rate_limits",
 			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
 		}
 		var newlyCreated []string
@@ -827,6 +841,19 @@ CREATE TABLE IF NOT EXISTS attendant_kiosks (
     PRIMARY KEY (username, kiosk_id)
 );
 CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
+
+CREATE TABLE IF NOT EXISTS kiosk_maintenance (
+    kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    op_id TEXT NOT NULL DEFAULT '',
+    started_by TEXT NOT NULL DEFAULT '',
+    start_inventory_seq BIGINT NOT NULL DEFAULT 0,
+    last_calibrated_seq BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    started_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,

@@ -219,14 +219,14 @@ func TestCloudHub_RejectsMalformedContradictoryAndStaleReplayTelemetry(t *testin
 
 	// 2. Stale observation (> 6s old UpdatedAt) replayed with current WS receipt must not make kiosk ready.
 	staleObservation := contracts.PrinterHealth{
-		Online:          true,
-		State:           "IDLE",
-		EvaluatedHealth: contracts.EvaluatedHealthHealthy,
-		PaperTrayStatus: "OK",
-		ExecutionSafe:   true,
+		Online:            true,
+		State:             "IDLE",
+		EvaluatedHealth:   contracts.EvaluatedHealthHealthy,
+		PaperTrayStatus:   "OK",
+		ExecutionSafe:     true,
 		TonerLevelPercent: -1,
 		DrumLifePercent:   -1,
-		UpdatedAt:       time.Now().UTC().Add(-7 * time.Second),
+		UpdatedAt:         time.Now().UTC().Add(-7 * time.Second),
 	}
 	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &staleObservation})
 	time.Sleep(50 * time.Millisecond)

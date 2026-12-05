@@ -54,6 +54,15 @@ type PaperSupplySnapshot struct {
 	InventorySeq    uint64
 }
 
+// MaintenanceState captures durable preventative maintenance interlock state on the Pi.
+type MaintenanceState struct {
+	SessionID   string
+	State       string
+	StartSeq    uint64
+	StartedBy   string
+	UpdatedAtNS int64
+}
+
 // ToContract converts PaperSupplySnapshot to the wire-level contracts.InventorySnapshot.
 func (p PaperSupplySnapshot) ToContract() contracts.InventorySnapshot {
 	return contracts.InventorySnapshot{
@@ -207,7 +216,12 @@ CREATE TABLE IF NOT EXISTS printer_state (
         CHECK (estimated_sheets >= 0),
     is_calibrated INTEGER NOT NULL DEFAULT 0,
     inventory_seq INTEGER NOT NULL DEFAULT 0,
-    inventory_observation_pending INTEGER NOT NULL DEFAULT 0
+    inventory_observation_pending INTEGER NOT NULL DEFAULT 0,
+    maintenance_session_id TEXT NOT NULL DEFAULT '',
+    maintenance_state TEXT NOT NULL DEFAULT 'NONE',
+    maintenance_start_seq INTEGER NOT NULL DEFAULT 0,
+    maintenance_started_by TEXT NOT NULL DEFAULT '',
+    maintenance_updated_at_ns INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS job_evidence (
@@ -430,6 +444,23 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE printer_state ADD COLUMN inventory_observation_pending INTEGER NOT NULL DEFAULT 0;"); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("migrate printer_state add inventory_observation_pending: %w", err)
+		}
+	}
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"maintenance_session_id", "ALTER TABLE printer_state ADD COLUMN maintenance_session_id TEXT NOT NULL DEFAULT '';"},
+		{"maintenance_state", "ALTER TABLE printer_state ADD COLUMN maintenance_state TEXT NOT NULL DEFAULT 'NONE';"},
+		{"maintenance_start_seq", "ALTER TABLE printer_state ADD COLUMN maintenance_start_seq INTEGER NOT NULL DEFAULT 0;"},
+		{"maintenance_started_by", "ALTER TABLE printer_state ADD COLUMN maintenance_started_by TEXT NOT NULL DEFAULT '';"},
+		{"maintenance_updated_at_ns", "ALTER TABLE printer_state ADD COLUMN maintenance_updated_at_ns INTEGER NOT NULL DEFAULT 0;"},
+	} {
+		if !printerCols[col.name] {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("migrate printer_state add %s: %w", col.name, err)
+			}
 		}
 	}
 	if !evidenceCols["evidence_verification_pending"] {
@@ -2092,6 +2123,183 @@ func (s *Store) ResolveInventoryObservationWithInvalidation(ctx context.Context)
 		return PaperSupplySnapshot{}, false, fmt.Errorf("commit resolve inventory observation tx: %w", err)
 	}
 	return updated, changed, nil
+}
+
+// GetMaintenanceState returns the durable preventative maintenance interlock state.
+func (s *Store) GetMaintenanceState(ctx context.Context) (MaintenanceState, error) {
+	if s == nil || s.db == nil {
+		return MaintenanceState{}, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return MaintenanceState{}, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintenanceState{}, err
+	}
+	var st MaintenanceState
+	var startSeq int64
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns
+		FROM printer_state WHERE id = 1;
+	`).Scan(&st.SessionID, &st.State, &startSeq, &st.StartedBy, &st.UpdatedAtNS); err != nil {
+		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
+	}
+	if strings.TrimSpace(st.State) == "" {
+		st.State = contracts.MaintenanceNone
+	}
+	if startSeq > 0 {
+		st.StartSeq = uint64(startSeq)
+	}
+	return st, nil
+}
+
+// ActivateMaintenance atomically persists the durable maintenance interlock and invalidates
+// paper calibration (is_calibrated = 0) in a single transaction, recording maintenance_start_seq.
+func (s *Store) ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (MaintenanceState, PaperSupplySnapshot, error) {
+	if s == nil || s.db == nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, err
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return MaintenanceState{}, PaperSupplySnapshot{}, errors.New("maintenance session_id cannot be empty")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("begin activate maintenance tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var curSessID, curState, curStartedBy string
+	var curStartSeq, curUpdatedNS int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns
+		FROM printer_state WHERE id = 1;
+	`).Scan(&curSessID, &curState, &curStartSeq, &curStartedBy, &curUpdatedNS); err != nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("query maintenance state: %w", err)
+	}
+	if curState == "" {
+		curState = contracts.MaintenanceNone
+	}
+	cap := s.TrayCapacity()
+	if curState == contracts.MaintenanceActive && curSessID == sessionID {
+		snap, err := getPaperSupplyTx(ctx, tx, cap)
+		if err != nil {
+			return MaintenanceState{}, PaperSupplySnapshot{}, err
+		}
+		return MaintenanceState{
+			SessionID:   curSessID,
+			State:       curState,
+			StartSeq:    uint64(maxInt64(curStartSeq, 0)),
+			StartedBy:   curStartedBy,
+			UpdatedAtNS: curUpdatedNS,
+		}, snap, nil
+	}
+	if curState != contracts.MaintenanceNone && curSessID != sessionID {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("another maintenance session %q is already active", curSessID)
+	}
+
+	snap, err := getPaperSupplyTx(ctx, tx, cap)
+	if err != nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, err
+	}
+	nowNS := time.Now().UTC().UnixNano()
+	if snap.Calibrated {
+		if _, err := tx.ExecContext(ctx, `UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;`); err != nil {
+			return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("invalidate calibration on maintenance start: %w", err)
+		}
+		snap, err = getPaperSupplyTx(ctx, tx, cap)
+		if err != nil {
+			return MaintenanceState{}, PaperSupplySnapshot{}, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE printer_state
+		SET maintenance_session_id = ?,
+			maintenance_state = ?,
+			maintenance_start_seq = ?,
+			maintenance_started_by = ?,
+			maintenance_updated_at_ns = ?
+		WHERE id = 1;
+	`, sessionID, contracts.MaintenanceActive, int64(snap.InventorySeq), strings.TrimSpace(startedBy), nowNS); err != nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("persist active maintenance state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("commit activate maintenance tx: %w", err)
+	}
+	return MaintenanceState{
+		SessionID:   sessionID,
+		State:       contracts.MaintenanceActive,
+		StartSeq:    snap.InventorySeq,
+		StartedBy:   strings.TrimSpace(startedBy),
+		UpdatedAtNS: nowNS,
+	}, snap, nil
+}
+
+// ClearMaintenance atomically clears the durable maintenance interlock for the matching session ID.
+func (s *Store) ClearMaintenance(ctx context.Context, sessionID string) (MaintenanceState, error) {
+	if s == nil || s.db == nil {
+		return MaintenanceState{}, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return MaintenanceState{}, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintenanceState{}, err
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return MaintenanceState{}, errors.New("maintenance session_id cannot be empty")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MaintenanceState{}, fmt.Errorf("begin clear maintenance tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var curSessID, curState string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT maintenance_session_id, maintenance_state
+		FROM printer_state WHERE id = 1;
+	`).Scan(&curSessID, &curState); err != nil {
+		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
+	}
+	if curState == "" || curState == contracts.MaintenanceNone {
+		return MaintenanceState{State: contracts.MaintenanceNone}, nil
+	}
+	if curSessID != sessionID {
+		return MaintenanceState{}, fmt.Errorf("maintenance session mismatch: active=%q requested=%q", curSessID, sessionID)
+	}
+	nowNS := time.Now().UTC().UnixNano()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE printer_state
+		SET maintenance_session_id = '',
+			maintenance_state = ?,
+			maintenance_start_seq = 0,
+			maintenance_started_by = '',
+			maintenance_updated_at_ns = ?
+		WHERE id = 1;
+	`, contracts.MaintenanceNone, nowNS); err != nil {
+		return MaintenanceState{}, fmt.Errorf("clear maintenance state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return MaintenanceState{}, fmt.Errorf("commit clear maintenance tx: %w", err)
+	}
+	return MaintenanceState{State: contracts.MaintenanceNone, UpdatedAtNS: nowNS}, nil
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // FinalizeOrderFailure atomically persists a job's failure outcome (PAUSED_ERROR or FAILED_REFUNDABLE),

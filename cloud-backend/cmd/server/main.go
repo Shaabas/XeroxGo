@@ -1255,6 +1255,10 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/staff/me", app.handleStaffMe)
 	mux.HandleFunc("/api/staff/password", app.handleStaffPassword)
 
+	// Protected Attendant Portal API (requires ADMIN or assigned ATTENDANT role)
+	mux.HandleFunc("/api/attendant/kiosks", app.handleAttendantKiosks)
+	mux.HandleFunc("/api/attendant/kiosks/", app.handleAttendantKiosks)
+
 	// Protected Admin Dashboard API (requires ADMIN role)
 	mux.HandleFunc("/api/admin/staff", app.handleAdminStaff)
 	mux.HandleFunc("/api/admin/staff/", app.handleAdminStaff)

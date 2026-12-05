@@ -131,6 +131,12 @@ type AvailabilityDecision struct {
 // across telemetry freshness, evaluated health, execution safety, blocking hardware states,
 // configured capacity bounds, calibrated effective paper inventory, and native/local admission.
 func EvaluateHealthAvailability(h PrinterHealth, now time.Time, maxAge time.Duration) AvailabilityDecision {
+	if h.MaintenanceActive || (h.MaintenanceState != "" && h.MaintenanceState != MaintenanceNone) {
+		return AvailabilityDecision{
+			Code:   "MAINTENANCE_ACTIVE",
+			Reason: "kiosk is in preventative maintenance mode",
+		}
+	}
 	if ok, code, reason := evaluateReadyHealth(h, now, maxAge); !ok {
 		return AvailabilityDecision{Code: code, Reason: reason}
 	}

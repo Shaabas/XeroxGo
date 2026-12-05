@@ -159,6 +159,15 @@ func (f *failingEvidenceStore) HasPendingInventoryObservation(ctx context.Contex
 func (f *failingEvidenceStore) ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error) {
 	return f.real.ResolveInventoryObservationWithInvalidation(ctx)
 }
+func (f *failingEvidenceStore) GetMaintenanceState(ctx context.Context) (state.MaintenanceState, error) {
+	return f.real.GetMaintenanceState(ctx)
+}
+func (f *failingEvidenceStore) ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (state.MaintenanceState, state.PaperSupplySnapshot, error) {
+	return f.real.ActivateMaintenance(ctx, sessionID, startedBy)
+}
+func (f *failingEvidenceStore) ClearMaintenance(ctx context.Context, sessionID string) (state.MaintenanceState, error) {
+	return f.real.ClearMaintenance(ctx, sessionID)
+}
 func (f *failingEvidenceStore) TrayCapacity() int {
 	return f.real.TrayCapacity()
 }

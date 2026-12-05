@@ -226,6 +226,14 @@ run_frontend_gate() {
         echo "ERROR: node --check frontend/js/admin.js failed."
         gate6_passed=false
     fi
+    if ! node --check frontend/js/attendant.js; then
+        echo "ERROR: node --check frontend/js/attendant.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check frontend/js/attendant_test.js; then
+        echo "ERROR: node --check frontend/js/attendant_test.js failed."
+        gate6_passed=false
+    fi
     if ! node --check frontend/js/portal.js; then
         echo "ERROR: node --check frontend/js/portal.js failed."
         gate6_passed=false
@@ -240,7 +248,7 @@ run_frontend_gate() {
     fi
 
     echo "Running frontend & CI classifier test suite..."
-    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
+    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js frontend/js/attendant_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
         echo "ERROR: Frontend tests failed."
         gate6_passed=false
     fi

@@ -630,4 +630,3 @@ func TestStore_PreflightFailClosed_OnDatabaseError(t *testing.T) {
 		t.Fatalf("expected error to mention preflight failure, got: %v", err)
 	}
 }
-

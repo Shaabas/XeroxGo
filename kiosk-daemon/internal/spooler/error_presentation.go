@@ -105,10 +105,18 @@ var (
 	errPresExecutionSafetyBarrier = errorPresentation{Code: ErrCodeExecutionSafetyBarrier, Copy: copyTemporarilyUnavailable}
 	errPresCloudDisconnected      = errorPresentation{Code: ErrCodeCloudDisconnected, Copy: copyTemporarilyUnavailable}
 	errPresPersistenceFailure     = errorPresentation{Code: ErrCodePersistenceFailure, Copy: copyTemporarilyUnavailable}
-	errPresUnclassifiedSystem     = errorPresentation{Code: ErrCodeUnclassifiedSystem, Copy: copyTemporarilyUnavailable}
-	errPresDownloadFailed         = errorPresentation{Code: ErrCodeDownloadFailed, Copy: copyPrintingInterrupted}
-	errPresPreSubmissionFailed    = errorPresentation{Code: ErrCodePreSubmissionFailed, Copy: copyPrintingInterrupted}
-	errPresExecutionInterrupted   = errorPresentation{Code: ErrCodeExecutionInterrupted, Copy: copyPrintingInterrupted}
+	errPresMaintenance            = errorPresentation{
+		Code: "XG-504",
+		Copy: errorCopy{
+			Title:       "Kiosk Under Maintenance",
+			Description: "Temporarily unavailable for servicing.",
+			Instruction: "Please check back shortly or use another kiosk.",
+		},
+	}
+	errPresUnclassifiedSystem   = errorPresentation{Code: ErrCodeUnclassifiedSystem, Copy: copyTemporarilyUnavailable}
+	errPresDownloadFailed       = errorPresentation{Code: ErrCodeDownloadFailed, Copy: copyPrintingInterrupted}
+	errPresPreSubmissionFailed  = errorPresentation{Code: ErrCodePreSubmissionFailed, Copy: copyPrintingInterrupted}
+	errPresExecutionInterrupted = errorPresentation{Code: ErrCodeExecutionInterrupted, Copy: copyPrintingInterrupted}
 )
 
 // collectConfirmedFaultKinds returns the set of distinct confirmed printer fault categories
@@ -216,6 +224,9 @@ func resolveServiceErrorPresentation(
 	persistenceBlocked bool,
 	now time.Time,
 ) errorPresentation {
+	if snap.MaintenanceActive || (snap.MaintenanceState != "" && snap.MaintenanceState != contracts.MaintenanceNone) {
+		return errPresMaintenance
+	}
 	if cloudDisconnected {
 		return errPresCloudDisconnected
 	}

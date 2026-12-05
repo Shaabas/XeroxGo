@@ -1,0 +1,441 @@
+(function () {
+  "use strict";
+
+  const POLL_INTERVAL_MS = 3000;
+
+  function statusBadgeClass(category) {
+    switch (String(category || "").toUpperCase()) {
+      case "READY":
+        return "badge badge-ready";
+      case "MAINTENANCE":
+        return "badge badge-maintenance";
+      case "FAULT":
+        return "badge badge-fault";
+      case "STALE":
+        return "badge badge-stale";
+      default:
+        return "badge badge-offline";
+    }
+  }
+
+  function validateExactRefillInput(rawValue, effectiveCapacity) {
+    const trimmed = String(rawValue ?? "").trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      return { valid: false, error: "Enter a whole non-negative sheet count." };
+    }
+    const sheets = Number(trimmed);
+    if (!Number.isSafeInteger(sheets) || sheets < 0) {
+      return { valid: false, error: "Sheet count must be zero or greater." };
+    }
+    if (!Number.isFinite(effectiveCapacity) || effectiveCapacity <= 0) {
+      return { valid: false, error: "Effective tray capacity is unavailable." };
+    }
+    if (sheets > effectiveCapacity) {
+      return {
+        valid: false,
+        error: `Sheet count (${sheets}) exceeds effective tray capacity (${effectiveCapacity}).`,
+      };
+    }
+    return { valid: true, sheets };
+  }
+
+  function computeActionState(kiosk, inFlight) {
+    const busy = Boolean(inFlight);
+    const el = (kiosk && kiosk.eligibility) || {};
+    return {
+      canStart: !busy && Boolean(el.can_start_maintenance),
+      canEnd: !busy && Boolean(el.can_end_maintenance),
+      canRefill: !busy && Boolean(el.can_refill),
+      startReason: el.start_reason || "",
+      endReason: el.end_reason || "",
+      refillReason: el.refill_reason || "",
+    };
+  }
+
+  function formatInventorySummary(kiosk) {
+    if (!kiosk) return "-";
+    const cap = kiosk.effective_capacity || kiosk.configured_tray_capacity || 0;
+    const cal = kiosk.inventory_calibrated ? "Calibrated" : "Uncalibrated";
+    return `${kiosk.estimated_sheets} / ${cap} (${cal}, seq ${kiosk.inventory_seq || 0})`;
+  }
+
+  const exported = {
+    statusBadgeClass,
+    validateExactRefillInput,
+    computeActionState,
+    formatInventorySummary,
+  };
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = exported;
+  }
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+
+  const state = {
+    user: null,
+    kiosks: [],
+    selectedKioskID: null,
+    inFlightMutation: false,
+    pollInFlight: false,
+    pollTimer: null,
+  };
+
+  const els = {
+    loader: document.getElementById("app-loader"),
+    authView: document.getElementById("auth-view"),
+    portalView: document.getElementById("portal-view"),
+    loginForm: document.getElementById("login-form"),
+    loginUser: document.getElementById("login-username"),
+    loginPass: document.getElementById("login-password"),
+    loginErr: document.getElementById("login-error"),
+    loginSubmit: document.getElementById("login-submit"),
+    staffRole: document.getElementById("staff-role-badge"),
+    staffUser: document.getElementById("staff-username"),
+    adminLink: document.getElementById("admin-link"),
+    logoutBtn: document.getElementById("logout-btn"),
+    refreshBtn: document.getElementById("refresh-btn"),
+    openPwBtn: document.getElementById("open-password-btn"),
+    closePwBtn: document.getElementById("close-password-btn"),
+    pwSection: document.getElementById("password-section"),
+    pwForm: document.getElementById("password-form"),
+    pwCur: document.getElementById("cur-password"),
+    pwNew: document.getElementById("new-password"),
+    pwFeedback: document.getElementById("password-feedback"),
+    pwSubmit: document.getElementById("password-submit"),
+    globalBanner: document.getElementById("global-banner"),
+    kioskList: document.getElementById("kiosk-list"),
+    detailSection: document.getElementById("detail-section"),
+    detailTitle: document.getElementById("detail-title"),
+    detailSubtitle: document.getElementById("detail-subtitle"),
+    detailBadge: document.getElementById("detail-status-badge"),
+    detailGuidance: document.getElementById("detail-guidance"),
+    detailMaintBanner: document.getElementById("detail-maint-banner"),
+    detailFeedback: document.getElementById("detail-action-feedback"),
+    mConn: document.getElementById("m-connectivity"),
+    mInv: document.getElementById("m-inventory"),
+    mTray: document.getElementById("m-tray"),
+    mMaint: document.getElementById("m-maint"),
+    startReason: document.getElementById("start-reason"),
+    startBtn: document.getElementById("start-maint-btn"),
+    refillReason: document.getElementById("refill-reason"),
+    refillCap: document.getElementById("refill-cap"),
+    refillForm: document.getElementById("refill-form"),
+    refillSheets: document.getElementById("refill-sheets"),
+    refillBtn: document.getElementById("refill-btn"),
+    endReason: document.getElementById("end-reason"),
+    endBtn: document.getElementById("end-maint-btn"),
+    modal: document.getElementById("confirm-modal"),
+    confirmTitle: document.getElementById("confirm-title"),
+    confirmBody: document.getElementById("confirm-body"),
+    confirmCancel: document.getElementById("confirm-cancel"),
+    confirmOk: document.getElementById("confirm-ok"),
+  };
+
+  async function apiFetch(url, opts) {
+    const res = await fetch(url, Object.assign({
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+    }, opts || {}));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `Request failed (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function showBanner(el, msg, kind) {
+    if (!el) return;
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.className = `alert alert-${kind || "info"}`;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function confirmDialog(title, body) {
+    return new Promise((resolve) => {
+      els.confirmTitle.textContent = title;
+      els.confirmBody.textContent = body;
+      els.modal.classList.remove("hidden");
+      const cleanup = (ok) => {
+        els.modal.classList.add("hidden");
+        els.confirmOk.removeEventListener("click", onOk);
+        els.confirmCancel.removeEventListener("click", onCancel);
+        resolve(ok);
+      };
+      const onOk = () => cleanup(true);
+      const onCancel = () => cleanup(false);
+      els.confirmOk.addEventListener("click", onOk);
+      els.confirmCancel.addEventListener("click", onCancel);
+    });
+  }
+
+  function renderKioskList() {
+    els.kioskList.innerHTML = "";
+    if (!state.kiosks.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "No enabled kiosks assigned to your account.";
+      els.kioskList.appendChild(empty);
+      els.detailSection.classList.add("hidden");
+      return;
+    }
+    if (!state.selectedKioskID || !state.kiosks.some((k) => k.kiosk_id === state.selectedKioskID)) {
+      state.selectedKioskID = state.kiosks[0].kiosk_id;
+    }
+    for (const k of state.kiosks) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "kiosk-tile" + (k.kiosk_id === state.selectedKioskID ? " selected" : "");
+      const head = document.createElement("div");
+      head.className = "kiosk-tile-head";
+      const title = document.createElement("strong");
+      title.textContent = k.display_name || k.kiosk_id;
+      const badge = document.createElement("span");
+      badge.className = statusBadgeClass(k.status_category);
+      badge.textContent = k.status_category;
+      head.appendChild(title);
+      head.appendChild(badge);
+      const sub = document.createElement("div");
+      sub.className = "muted small";
+      sub.textContent = `${k.kiosk_id}${k.location ? " · " + k.location : ""} · ${formatInventorySummary(k)}`;
+      btn.appendChild(head);
+      btn.appendChild(sub);
+      btn.addEventListener("click", () => {
+        state.selectedKioskID = k.kiosk_id;
+        showBanner(els.detailFeedback, "", "info");
+        renderKioskList();
+        renderSelectedKiosk();
+      });
+      els.kioskList.appendChild(btn);
+    }
+    renderSelectedKiosk();
+  }
+
+  function renderSelectedKiosk() {
+    const k = state.kiosks.find((item) => item.kiosk_id === state.selectedKioskID);
+    if (!k) {
+      els.detailSection.classList.add("hidden");
+      return;
+    }
+    els.detailSection.classList.remove("hidden");
+    els.detailTitle.textContent = k.display_name || k.kiosk_id;
+    els.detailSubtitle.textContent = `${k.kiosk_id}${k.location ? " · " + k.location : ""}`;
+    els.detailBadge.className = statusBadgeClass(k.status_category);
+    els.detailBadge.textContent = k.status_category;
+
+    els.mConn.textContent = k.connected ? (k.telemetry_fresh ? "Online (Fresh)" : "Online (Stale)") : "Offline";
+    els.mInv.textContent = formatInventorySummary(k);
+    els.mTray.textContent = k.paper_tray_status || "UNKNOWN";
+    els.mMaint.textContent = k.maintenance ? k.maintenance.state : "NONE";
+
+    showBanner(els.detailGuidance, k.fault_guidance || (k.availability_reason && k.status_category !== "READY" ? k.availability_reason : ""), "warn");
+    if (k.maintenance && k.maintenance.state !== "NONE") {
+      const m = k.maintenance;
+      const errNote = m.last_error ? ` Last issue: ${m.last_error}` : "";
+      showBanner(els.detailMaintBanner, `Maintenance ${m.state} (session ${m.session_id}, start_seq=${m.start_inventory_seq}).${errNote}`, "info");
+    } else {
+      showBanner(els.detailMaintBanner, "", "info");
+    }
+
+    const actions = computeActionState(k, state.inFlightMutation);
+    els.startBtn.disabled = !actions.canStart;
+    els.startReason.textContent = actions.startReason || "Blocks customer admission and invalidates calibration.";
+    els.refillBtn.disabled = !actions.canRefill;
+    els.refillSheets.disabled = !actions.canRefill;
+    els.refillCap.textContent = String(k.effective_capacity || 0);
+    els.refillReason.textContent = actions.refillReason || "Enter exact physical sheets loaded in tray.";
+    els.endBtn.disabled = !actions.canEnd;
+    els.endReason.textContent = actions.endReason || "Requires healthy hardware and post-start calibration.";
+  }
+
+  async function loadKiosks() {
+    if (!state.user || state.pollInFlight) return;
+    state.pollInFlight = true;
+    try {
+      const data = await apiFetch("/api/attendant/kiosks");
+      state.kiosks = Array.isArray(data.kiosks) ? data.kiosks : [];
+      showBanner(els.globalBanner, "", "info");
+      renderKioskList();
+    } catch (err) {
+      if (err.status === 401) {
+        stopPolling();
+        showAuthView();
+        return;
+      }
+      showBanner(els.globalBanner, err.message, "error");
+    } finally {
+      state.pollInFlight = false;
+    }
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (!state.user || document.visibilityState !== "visible") return;
+    state.pollTimer = setTimeout(async () => {
+      await loadKiosks();
+      schedulePoll();
+    }, POLL_INTERVAL_MS);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function showAuthView() {
+    state.user = null;
+    stopPolling();
+    els.loader.classList.add("hidden");
+    els.portalView.classList.add("hidden");
+    els.authView.classList.remove("hidden");
+  }
+
+  function showPortalView(user) {
+    state.user = user;
+    els.loader.classList.add("hidden");
+    els.authView.classList.add("hidden");
+    els.portalView.classList.remove("hidden");
+    els.staffUser.textContent = user.username;
+    els.staffRole.textContent = user.role;
+    if (user.role === "ADMIN") {
+      els.adminLink.classList.remove("hidden");
+    } else {
+      els.adminLink.classList.add("hidden");
+    }
+    loadKiosks().then(schedulePoll);
+  }
+
+  async function runMutation(fn, successMsg) {
+    if (state.inFlightMutation) return;
+    state.inFlightMutation = true;
+    renderSelectedKiosk();
+    showBanner(els.detailFeedback, "", "info");
+    try {
+      await fn();
+      await loadKiosks();
+      showBanner(els.detailFeedback, successMsg, "success");
+    } catch (err) {
+      await loadKiosks();
+      showBanner(els.detailFeedback, err.message, "error");
+    } finally {
+      state.inFlightMutation = false;
+      renderSelectedKiosk();
+    }
+  }
+
+  els.loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    showBanner(els.loginErr, "", "error");
+    els.loginSubmit.disabled = true;
+    try {
+      const data = await apiFetch("/api/staff/login", {
+        method: "POST",
+        body: JSON.stringify({ username: els.loginUser.value.trim(), password: els.loginPass.value }),
+      });
+      els.loginPass.value = "";
+      showPortalView(data.user);
+    } catch (err) {
+      showBanner(els.loginErr, err.message, "error");
+    } finally {
+      els.loginSubmit.disabled = false;
+    }
+  });
+
+  els.logoutBtn.addEventListener("click", async () => {
+    await apiFetch("/api/staff/logout", { method: "POST", body: "{}" }).catch(() => {});
+    showAuthView();
+  });
+
+  els.refreshBtn.addEventListener("click", () => loadKiosks());
+
+  els.startBtn.addEventListener("click", async () => {
+    const k = state.kiosks.find((item) => item.kiosk_id === state.selectedKioskID);
+    if (!k) return;
+    const ok = await confirmDialog("Start Preventative Maintenance", `Block customer service and start maintenance on ${k.display_name || k.kiosk_id}?`);
+    if (!ok) return;
+    await runMutation(
+      () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/maintenance/start`, { method: "POST", body: "{}" }),
+      "Maintenance started and confirmed by kiosk."
+    );
+  });
+
+  els.refillForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const k = state.kiosks.find((item) => item.kiosk_id === state.selectedKioskID);
+    if (!k) return;
+    const check = validateExactRefillInput(els.refillSheets.value, k.effective_capacity);
+    if (!check.valid) {
+      showBanner(els.detailFeedback, check.error, "error");
+      return;
+    }
+    await runMutation(
+      () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/refill`, {
+        method: "POST",
+        body: JSON.stringify({ sheets: check.sheets }),
+      }),
+      `Exact paper count calibrated to ${check.sheets} sheets.`
+    );
+  });
+
+  els.endBtn.addEventListener("click", async () => {
+    const k = state.kiosks.find((item) => item.kiosk_id === state.selectedKioskID);
+    if (!k) return;
+    const ok = await confirmDialog("End Maintenance", `Re-open customer service on ${k.display_name || k.kiosk_id}?`);
+    if (!ok) return;
+    await runMutation(
+      () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/maintenance/end`, { method: "POST", body: "{}" }),
+      "Maintenance ended and kiosk returned to service."
+    );
+  });
+
+  els.openPwBtn.addEventListener("click", () => els.pwSection.classList.remove("hidden"));
+  els.closePwBtn.addEventListener("click", () => els.pwSection.classList.add("hidden"));
+  els.pwForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.pwSubmit.disabled = true;
+    showBanner(els.pwFeedback, "", "info");
+    try {
+      await apiFetch("/api/staff/password", {
+        method: "POST",
+        body: JSON.stringify({ current_password: els.pwCur.value, new_password: els.pwNew.value }),
+      });
+      els.pwCur.value = "";
+      els.pwNew.value = "";
+      showBanner(els.pwFeedback, "Password updated.", "success");
+    } catch (err) {
+      showBanner(els.pwFeedback, err.message, "error");
+    } finally {
+      els.pwSubmit.disabled = false;
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.user) {
+      loadKiosks().then(schedulePoll);
+    } else {
+      stopPolling();
+    }
+  });
+
+  (async function init() {
+    try {
+      const me = await apiFetch("/api/staff/me");
+      if (me && me.user) {
+        showPortalView(me.user);
+      } else {
+        showAuthView();
+      }
+    } catch {
+      showAuthView();
+    }
+  })();
+})();

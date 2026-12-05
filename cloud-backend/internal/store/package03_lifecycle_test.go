@@ -732,10 +732,10 @@ func TestPackage03_Scenario12_ConcurrentMobileUploads_CannotOvercommitPaper(t *t
 }
 
 // Regression test for Correction 1:
-// 1. Capture payment successfully -> establishes COMPLETED session and pending dispatch intent.
-// 2. Late CancelKioskSession on that session must be an idempotent no-op:
-//    order remains DISPATCHED and dispatch intent remains unchanged (PENDING).
-// 3. Existing cancellation-wins behavior: subsequent uncaptured demo payment against canceled session must be rejected.
+//  1. Capture payment successfully -> establishes COMPLETED session and pending dispatch intent.
+//  2. Late CancelKioskSession on that session must be an idempotent no-op:
+//     order remains DISPATCHED and dispatch intent remains unchanged (PENDING).
+//  3. Existing cancellation-wins behavior: subsequent uncaptured demo payment against canceled session must be rejected.
 func TestPackage03_LateCancellationAfterPayment_PreservesPaidAndDispatch(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
