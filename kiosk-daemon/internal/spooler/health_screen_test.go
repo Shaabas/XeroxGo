@@ -1518,8 +1518,8 @@ func TestHealthScreen_IndependentCUPSRecovery_ReconcilesSheetsWithoutAutoComplet
 	if err != nil || saved == nil {
 		t.Fatalf("failed to query job: %v", err)
 	}
-	if saved.Status != contracts.JobStatusFailedRefundable {
-		t.Fatalf("expected quiescent completed CUPS without full physical proof to finalize FAILED_REFUNDABLE, got %s", saved.Status)
+	if saved.Status != contracts.JobStatusPausedError {
+		t.Fatalf("expected positively completed CUPS job without full physical proof to remain PAUSED_ERROR, got %s", saved.Status)
 	}
 	if saved.SheetsPrinted != 1 {
 		t.Fatalf("expected SheetsPrinted to remain 1 (verified physical progress), got %d (promoted unverified CUPS counter)", saved.SheetsPrinted)
@@ -1530,8 +1530,8 @@ func TestHealthScreen_IndependentCUPSRecovery_ReconcilesSheetsWithoutAutoComplet
 	if saved.CUPSJobID != "HPTank-999" {
 		t.Fatalf("expected CUPSJobID=HPTank-999, got %s", saved.CUPSJobID)
 	}
-	if !strings.Contains(saved.ErrorReason, "without full physical proof") {
-		t.Fatalf("expected ErrorReason to mention without full physical proof, got: %q", saved.ErrorReason)
+	if !strings.Contains(saved.ErrorReason, "without physical proof") {
+		t.Fatalf("expected ErrorReason to mention without physical proof, got: %q", saved.ErrorReason)
 	}
 }
 
@@ -2656,10 +2656,11 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 		KioskID:          "kiosk-odo",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://kiosk.test/ready",
 		ScreenSink:       func(*image.RGBA) error { return nil },
-		CUPSRunner:       runner,
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:       poller,
 		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
@@ -2679,8 +2680,8 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 	if err != nil || saved == nil {
 		t.Fatalf("failed to query job: %v", err)
 	}
-	if saved.Status != contracts.JobStatusFailedRefundable {
-		t.Fatalf("expected quiescent completed CUPS with incomplete physical output to finalize FAILED_REFUNDABLE, got %s", saved.Status)
+	if saved.Status != contracts.JobStatusPausedError {
+		t.Fatalf("expected positively completed CUPS job with incomplete physical output to remain PAUSED_ERROR, got %s", saved.Status)
 	}
 	if saved.SheetsPrinted != 2 {
 		t.Fatalf("expected SheetsPrinted to reflect verified physical progress (2), got %d", saved.SheetsPrinted)
@@ -2779,10 +2780,11 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 		KioskID:          "kiosk-noodo",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://kiosk.test/ready",
 		ScreenSink:       func(*image.RGBA) error { return nil },
-		CUPSRunner:       runner,
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:       nil, // MISSING ODONOMETER
 		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
@@ -3043,10 +3045,11 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 		KioskID:          "kiosk-full",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://kiosk.test/ready",
 		ScreenSink:       func(*image.RGBA) error { return nil },
-		CUPSRunner:       runner,
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:       poller,
 		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,

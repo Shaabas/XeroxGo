@@ -80,19 +80,20 @@ func TestCUPS_SuccessfulSubmissionAndIdempotentTracking(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          snmpPoller,
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-cups",
+		StateStore:       store,
+		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
+		SNMPPoller:       snmpPoller,
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -180,15 +181,16 @@ func TestCUPS_AmbiguousSubmissionCrashedDuringLP(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-cups",
+		StateStore:       store,
+		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -305,19 +307,20 @@ func TestCUPS_RestartReconcilesActiveJobInQueue(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          snmpPoller,
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-cups",
+		StateStore:       store,
+		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
+		SNMPPoller:       snmpPoller,
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -415,19 +418,22 @@ func TestCUPS_RestartReconcilesAlreadyCompletedJob(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1002, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:     "ws://127.0.0.1:8080/ws",
+		KioskID:      "kiosk-cups",
+		StateStore:   store,
+		CUPSQueue:    "DCPT310",
+		NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:   withEmptyNativeIPPEvidence(runner),
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1002, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -499,15 +505,16 @@ func TestCUPS_DuplicateCommandsIgnored(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-cups",
+		StateStore:       store,
+		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -569,7 +576,8 @@ func TestCUPS_RetriedDispatch_NeverDuplicatesSubmission(t *testing.T) {
 		KioskID:       "kiosk-cups",
 		StateStore:    store,
 		CUPSQueue:     "DCPT310",
-		CUPSRunner:    runner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(runner),
 		DownloadDir:   tmpDir,
 		IdleQRContent: "https://example.com/qr",
 		ScreenSink:    noopSink,
@@ -667,18 +675,21 @@ func TestCUPS_RestartWithCompletedJob_ReconcilesRemainingSheets(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:     "ws://127.0.0.1:8080/ws",
+		KioskID:      "kiosk-cups",
+		StateStore:   store,
+		CUPSQueue:    "DCPT310",
+		NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:   withEmptyNativeIPPEvidence(runner),
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -792,18 +803,21 @@ func TestCUPS_RestartWithCompletedJob_PrinterHardwareError_PausesForReconciliati
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:     "ws://127.0.0.1:8080/ws",
+		KioskID:      "kiosk-cups",
+		StateStore:   store,
+		CUPSQueue:    "DCPT310",
+		NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:   withEmptyNativeIPPEvidence(runner),
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -895,19 +909,22 @@ func TestCUPS_RestartWithCompletedJob_InsufficientStock_PausesForReconciliation(
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1005, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:     "ws://127.0.0.1:8080/ws",
+		KioskID:      "kiosk-cups",
+		StateStore:   store,
+		CUPSQueue:    "DCPT310",
+		NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:   withEmptyNativeIPPEvidence(runner),
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1005, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+		},
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -1028,19 +1045,20 @@ func TestSpooler_PrePrintInventoryCheck_HonorsCloudTotalSheets(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		CUPSRunner:          runner,
-		SNMPPoller:          snmpPoller,
-		MockCUPSState:      testHealthyCUPSState,
-		MockIPPState:        testHealthyIPPState,
-		MockSNMPHealth:      testHealthySNMPHealth,
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-cups",
+		StateStore:       store,
+		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
+		SNMPPoller:       snmpPoller,
+		MockCUPSState:    testHealthyCUPSState,
+		MockIPPState:     testHealthyIPPState,
+		MockSNMPHealth:   testHealthySNMPHealth,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
@@ -1104,14 +1122,15 @@ func TestSpooler_DuplicateCompletion_NeverDoubleDeducts(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:            "ws://127.0.0.1:8080/ws",
-		KioskID:             "kiosk-cups",
-		StateStore:          store,
-		CUPSQueue:           "DCPT310",
-		DownloadDir:         tmpDir,
-		IdleQRContent:       "https://example.com/qr",
-		ScreenSink:          noopSink,
-		CapabilityPolicy:    &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+		CloudURL:         "ws://127.0.0.1:8080/ws",
+		KioskID:          "kiosk-cups",
+		StateStore:       store,
+		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       noopSink,
+		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)

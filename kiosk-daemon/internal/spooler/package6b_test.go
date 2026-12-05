@@ -56,6 +56,7 @@ func TestPackage6B_DefinitelyUnsubmittedFailure_FinalizesWithoutInventoryInvalid
 		KioskID:          "kiosk-1",
 		StateStore:       st,
 		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://example.com/qr",
 		ScreenSink:       noopSink,
@@ -149,7 +150,8 @@ func TestPackage6B_SubmittedFailure_ActiveFaultPausesAndInvalidatesInventory_The
 		KioskID:          "kiosk-1",
 		StateStore:       st,
 		CUPSQueue:        "DCPT310",
-		CUPSRunner:       runner,
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://example.com/qr",
 		ScreenSink:       noopSink,
@@ -296,6 +298,7 @@ func TestPackage6B_OutcomeSyncRetransmitsOnReconnectWithOriginalTimestamp(t *tes
 		KioskID:          cmd.KioskID,
 		StateStore:       st,
 		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://example.com/qr",
 		ScreenSink:       noopSink,
@@ -380,8 +383,8 @@ func TestPackage6B_HealthyButPrinting_And_PreCancellationTelemetry_CannotFinaliz
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -406,7 +409,7 @@ func TestPackage6B_HealthyButPrinting_And_PreCancellationTelemetry_CannotFinaliz
 	client.snapshotMu.Unlock()
 
 	stored, _ := st.GetJob(ctx, cmd.JobID)
-	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "interrupted", false)
+	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "interrupted")
 	if status != contracts.JobStatusPausedError {
 		t.Fatalf("expected healthy-but-PRINTING telemetry to stay PAUSED_ERROR, got %s", status)
 	}
@@ -429,7 +432,7 @@ func TestPackage6B_HealthyButPrinting_And_PreCancellationTelemetry_CannotFinaliz
 	client.snapshotMu.Unlock()
 
 	stored, _ = st.GetJob(ctx, cmd.JobID)
-	status = client.reconcileSubmittedOrInterruptedJob(ctx, stored, "interrupted", false)
+	status = client.reconcileSubmittedOrInterruptedJob(ctx, stored, "interrupted")
 	if status != contracts.JobStatusPausedError {
 		t.Fatalf("expected pre-cancellation telemetry to stay PAUSED_ERROR, got %s", status)
 	}
@@ -471,8 +474,8 @@ func TestPackage6B_ActiveFaultWithResumedProcessingCUPS_AttemptsSafeTermination(
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -481,7 +484,7 @@ func TestPackage6B_ActiveFaultWithResumedProcessingCUPS_AttemptsSafeTermination(
 
 	client.setHardwareFault(true, "paper jam", "Paper jam")
 	stored, _ := st.GetJob(ctx, cmd.JobID)
-	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "paper jam", false)
+	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "paper jam")
 	if cancelCalled.Load() == 0 {
 		t.Fatalf("expected active resumable processing CUPS job to be canceled even during hardware fault")
 	}
@@ -521,8 +524,8 @@ func TestPackage6B_CompletedCUPSWithFullVerifiedSheets_WithoutCounterEvidence_Ca
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -546,12 +549,12 @@ func TestPackage6B_CompletedCUPSWithFullVerifiedSheets_WithoutCounterEvidence_Ca
 	client.snapshotMu.Unlock()
 
 	stored, _ := st.GetJob(ctx, cmd.JobID)
-	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "reconcile", true)
+	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "reconcile")
 	if status == contracts.JobStatusCompleted {
 		t.Fatalf("must NOT complete without fresh SNMP counter evidence even when saved sheets == TotalSheets")
 	}
-	if status != contracts.JobStatusFailedRefundable {
-		t.Fatalf("expected completed CUPS + empty queue + fresh quiescence without counter proof to finalize FAILED_REFUNDABLE, got %s", status)
+	if status != contracts.JobStatusPausedError {
+		t.Fatalf("expected positively completed CUPS job without counter proof to remain PAUSED_ERROR (not FAILED_REFUNDABLE), got %s", status)
 	}
 	after, _ := st.GetJob(ctx, cmd.JobID)
 	if after.SheetsPrinted != 2 {
@@ -602,8 +605,8 @@ func TestPackage6B_InterruptedCUPS_WithValidCounterEvidence_CompletesAndFinalize
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		SNMPPoller: func(_ context.Context) printer.HardwareTelemetry {
 			return printer.HardwareTelemetry{
 				Online: true, HasLife: true, LifeCount: 102, CounterIndex: "1.1", CounterUnit: 8,
@@ -633,7 +636,7 @@ func TestPackage6B_InterruptedCUPS_WithValidCounterEvidence_CompletesAndFinalize
 	client.snapshotMu.Unlock()
 
 	stored0, _ := st.GetJob(ctx, cmd0.JobID)
-	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored0, "reconcile", true)
+	status := client.reconcileSubmittedOrInterruptedJob(ctx, stored0, "reconcile")
 	if status != contracts.JobStatusCompleted {
 		t.Fatalf("expected valid counter evidence + completed CUPS to reconcile to COMPLETED, got %s", status)
 	}
@@ -793,7 +796,6 @@ func TestPackage6B_LostCompletedOutcome_RetransmitsWithOriginalTimestamp_And_Sta
 	}
 	t.Fatalf("expected lost COMPLETED outcome to retransmit and clear after connected retry ack")
 }
-
 
 type failingPendingOutcomeStore struct {
 	StateStore
@@ -1121,8 +1123,8 @@ func TestPackage6B_VerifyPostTerminationQuiescence_NoRecursiveDeadlock(t *testin
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		MockHealth: func(_ context.Context, sheets int) contracts.PrinterHealth {
 			now := time.Now().UTC()
 			return contracts.PrinterHealth{
@@ -1152,7 +1154,7 @@ func TestPackage6B_VerifyPostTerminationQuiescence_NoRecursiveDeadlock(t *testin
 	go func() {
 		defer wg.Done()
 		stored, _ := st.GetJob(ctx, cmd.JobID)
-		status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "interrupted", false)
+		status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "interrupted")
 		if status != contracts.JobStatusFailedRefundable {
 			t.Errorf("expected canceled + empty queue + fresh MockHealth to finalize FAILED_REFUNDABLE, got %s", status)
 		}
@@ -1169,7 +1171,6 @@ func TestPackage6B_VerifyPostTerminationQuiescence_NoRecursiveDeadlock(t *testin
 		t.Fatal("deadlock detected between CheckPrinterHealth and reconcileSubmittedOrInterruptedJob")
 	}
 }
-
 
 type failAllFailurePersistenceStore struct {
 	StateStore
@@ -1243,8 +1244,8 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 	client1, err := NewClient(ClientConfig{
 		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: wrapped1, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
-		TrustedOrigins: []string{"http://127.0.0.1:1"},
-		MockHealth:     testHealthyMockHealth,
+		TrustedOrigins:   []string{"http://127.0.0.1:1"},
+		MockHealth:       testHealthyMockHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -1325,7 +1326,6 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 		t.Fatalf("re-delivered sibling must never print after restart")
 	}
 }
-
 
 type failSpoolBoundaryStore struct {
 	StateStore
@@ -1743,7 +1743,7 @@ func TestPackage6B_FailedStartupStateRead_BlocksReadinessAndPrinting(t *testing.
 	client, err := NewClient(ClientConfig{
 		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: wrapped, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
-		MockHealth: testHealthyMockHealth,
+		MockHealth:       testHealthyMockHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -1762,7 +1762,6 @@ func TestPackage6B_FailedStartupStateRead_BlocksReadinessAndPrinting(t *testing.
 		t.Fatalf("expected readiness and ExecutionSafe=false when startup recovery failed (ready=%v, safe=%v)", ready, h.ExecutionSafe)
 	}
 }
-
 
 type failGetJobsOrderStore struct {
 	StateStore

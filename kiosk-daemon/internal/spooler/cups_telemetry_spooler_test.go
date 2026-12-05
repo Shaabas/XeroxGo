@@ -67,12 +67,13 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 		KioskID:                "kiosk-local-cups-adm",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/cups",
 		HealthPollInterval:     20 * time.Millisecond,
 		ConfiguredTrayCapacity: 250,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 			return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
 		},
@@ -246,12 +247,13 @@ func TestSpoolerCanonical_ActivePrint_RealStructuredCUPSRunner(t *testing.T) {
 		KioskID:                "kiosk-real-cups-ipp",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/realcups",
 		HealthPollInterval:     15 * time.Millisecond,
 		ConfiguredTrayCapacity: 250,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 			life := int64(1000)
 			stStr := "IDLE"
@@ -325,6 +327,7 @@ func TestSpoolerCanonical_AtomicSnapshot_MutuallyExclusiveAcceptanceNeverCombine
 		KioskID:                "kiosk-atomic-snap",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/atomic",
 		ConfiguredTrayCapacity: 250,
@@ -424,12 +427,13 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 		KioskID:                "kiosk-local-hook",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/localhook",
 		HealthPollInterval:     20 * time.Millisecond,
 		ConfiguredTrayCapacity: 250,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 			if localCUPSMode.CompareAndSwap(3, 0) && client != nil {
 				client.refreshPrinterHealthTelemetry(ctx)
@@ -554,12 +558,13 @@ func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) 
 		KioskID:                "kiosk-local-rec",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/localrec",
 		HealthPollInterval:     20 * time.Millisecond,
 		ConfiguredTrayCapacity: 250,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 			life := int64(1000)
 			if printedPhase.Load() == 1 {

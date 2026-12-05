@@ -1273,7 +1273,7 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 	// Attempt to process doc 0 -> BeginJobSpooling rejects, then reconciliation pauses doc 0 & doc 1
 	client.processJob(ctx, cmd0)
 	if stored0, _ := store.GetJob(ctx, cmd0.JobID); stored0 != nil {
-		client.reconcileSubmittedOrInterruptedJob(ctx, stored0, "interrupted during submission; manual reconciliation required", false)
+		client.reconcileSubmittedOrInterruptedJob(ctx, stored0, "interrupted during submission; manual reconciliation required")
 	}
 
 	// MockCUPSPrint must NOT have been called
@@ -1349,8 +1349,9 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 		ScreenSink:     func(*image.RGBA) error { return nil },
 		HTTPClient:     fileServer.Client(),
 		CUPSQueue:      "TestQueue",
-		CUPSRunner:     runner,
-		MockCUPSState: testHealthyCUPSState,
+		NativeIPPURI:   "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:     withEmptyNativeIPPEvidence(runner),
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 	})
@@ -1877,7 +1878,8 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2016,7 +2018,8 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			ScreenSink:    func(*image.RGBA) error { return nil },
 			HTTPClient:    fileServer.Client(),
 			CUPSQueue:     "MockQueue",
-			CUPSRunner:    mockRunner,
+			NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 			MockCUPSPrint: mockCUPS,
 		})
 		if err != nil {
@@ -2109,7 +2112,8 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			ScreenSink:    func(*image.RGBA) error { return nil },
 			HTTPClient:    fileServer.Client(),
 			CUPSQueue:     "MockQueue",
-			CUPSRunner:    mockRunner,
+			NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 			MockCUPSPrint: mockCUPS,
 		})
 		if err != nil {
@@ -2199,7 +2203,8 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2314,7 +2319,8 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2509,7 +2515,8 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2559,11 +2566,11 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 }
 
 // TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum verifies:
-// 1. Independent CUPS command line options (-n copies, -o sides=..., -o print-color-mode=...)
-//    are faithfully constructed and applied per document.
-// 2. Tampered checksum on any document in a multi-document order fails closed immediately,
-//    transitions the failing document to PAUSED_ERROR, halts subsequent siblings before physical submission,
-//    and ensures zero physical output for the failed or subsequent documents.
+//  1. Independent CUPS command line options (-n copies, -o sides=..., -o print-color-mode=...)
+//     are faithfully constructed and applied per document.
+//  2. Tampered checksum on any document in a multi-document order fails closed immediately,
+//     transitions the failing document to PAUSED_ERROR, halts subsequent siblings before physical submission,
+//     and ensures zero physical output for the failed or subsequent documents.
 func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "cups_opts_tamper.db")
@@ -2657,17 +2664,18 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskID:       "kiosk-cups-opts",
-		StateStore:    store,
-		DownloadDir:   tmpDir,
-		IdleQRContent: "https://example.com/qr",
-		ScreenSink:    func(*image.RGBA) error { return nil },
-		HTTPClient:    fileServer.Client(),
-		CUPSQueue:      "MockQueue",
-		CUPSRunner:     mockRunner,
-		SNMPPoller:     snmpPoller,
-		MockCUPSState:   testHealthyCUPSState,
+		CloudURL:         strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskID:          "kiosk-cups-opts",
+		StateStore:       store,
+		DownloadDir:      tmpDir,
+		IdleQRContent:    "https://example.com/qr",
+		ScreenSink:       func(*image.RGBA) error { return nil },
+		HTTPClient:       fileServer.Client(),
+		CUPSQueue:        "MockQueue",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(mockRunner),
+		SNMPPoller:       snmpPoller,
+		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
 		MockSNMPHealth:   testHealthySNMPHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
