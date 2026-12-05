@@ -1,0 +1,493 @@
+package spooler
+
+import (
+	"context"
+	"errors"
+	"image"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"xeroxgo/kiosk-daemon/internal/printer"
+	"xeroxgo/kiosk-daemon/internal/state"
+	"xeroxgo/pkg/contracts"
+)
+
+func setHealthySnapshot(client *Client, now time.Time) {
+	client.snapshotMu.Lock()
+	client.latestSnap = telemetrySnapshot{
+		HasSample: true, Seq: 1, AcquiredAt: now,
+		Health: contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting,
+			LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			ExecutionSafe:      true, UpdatedAt: now,
+			EvidenceFreshness: &contracts.HealthEvidenceFreshness{
+				CUPS:      contracts.SourceFreshness{Available: true, Fresh: true, ObservedAt: &now},
+				NativeIPP: contracts.SourceFreshness{Available: true, Fresh: true, ObservedAt: &now},
+				SNMP:      contracts.SourceFreshness{Available: true, Fresh: true, ObservedAt: &now},
+			},
+		},
+	}
+	client.snapshotMu.Unlock()
+}
+
+type failingEvidenceStore struct {
+	state.Store
+	real               *state.Store
+	failRecordEvidence error
+}
+
+func (f *failingEvidenceStore) SaveJob(ctx context.Context, cmd contracts.PrintJobCommand, status contracts.JobStatus) error {
+	return f.real.SaveJob(ctx, cmd, status)
+}
+func (f *failingEvidenceStore) BeginJobSpooling(ctx context.Context, jobID string) error {
+	return f.real.BeginJobSpooling(ctx, jobID)
+}
+func (f *failingEvidenceStore) UpdateProgress(ctx context.Context, event contracts.JobProgressEvent) error {
+	return f.real.UpdateProgress(ctx, event)
+}
+func (f *failingEvidenceStore) RecordSheetProgress(ctx context.Context, event contracts.JobProgressEvent) error {
+	return f.real.RecordSheetProgress(ctx, event)
+}
+func (f *failingEvidenceStore) FinalizeOrderFailure(ctx context.Context, orderID string, jobID string, event contracts.JobProgressEvent, invalidateInventory bool) ([]state.StoredJob, error) {
+	return f.real.FinalizeOrderFailure(ctx, orderID, jobID, event, invalidateInventory)
+}
+func (f *failingEvidenceStore) GetPendingOutcomeSyncJobs(ctx context.Context) ([]state.StoredJob, error) {
+	return f.real.GetPendingOutcomeSyncJobs(ctx)
+}
+func (f *failingEvidenceStore) MarkOutcomeSynced(ctx context.Context, jobID string, version int64) error {
+	return f.real.MarkOutcomeSynced(ctx, jobID, version)
+}
+func (f *failingEvidenceStore) MarkJobSubmitting(ctx context.Context, jobID string) error {
+	return f.real.MarkJobSubmitting(ctx, jobID)
+}
+func (f *failingEvidenceStore) MarkJobSubmittingWithBaseline(ctx context.Context, jobID string, baselineSet bool, baselineValue int64, baselineIndex string, baselineUnit int64, baselineObservedAt time.Time) error {
+	return f.real.MarkJobSubmittingWithBaseline(ctx, jobID, baselineSet, baselineValue, baselineIndex, baselineUnit, baselineObservedAt)
+}
+func (f *failingEvidenceStore) GetJobEvidence(ctx context.Context, jobID string) (*state.JobEvidence, error) {
+	return f.real.GetJobEvidence(ctx, jobID)
+}
+func (f *failingEvidenceStore) RecordAcceptedCounterEvidence(ctx context.Context, jobID string, value int64, index string, unit int64, observedAt time.Time) error {
+	if f.failRecordEvidence != nil {
+		return f.failRecordEvidence
+	}
+	return f.real.RecordAcceptedCounterEvidence(ctx, jobID, value, index, unit, observedAt)
+}
+func (f *failingEvidenceStore) MarkJobAttributionInvalid(ctx context.Context, jobID string, reason string) error {
+	return f.real.MarkJobAttributionInvalid(ctx, jobID, reason)
+}
+func (f *failingEvidenceStore) RecordJobSubmission(ctx context.Context, jobID string, cupsJobID string) error {
+	return f.real.RecordJobSubmission(ctx, jobID, cupsJobID)
+}
+func (f *failingEvidenceStore) GetIncompleteJobs(ctx context.Context) ([]state.StoredJob, error) {
+	return f.real.GetIncompleteJobs(ctx)
+}
+func (f *failingEvidenceStore) GetJob(ctx context.Context, jobID string) (*state.StoredJob, error) {
+	return f.real.GetJob(ctx, jobID)
+}
+func (f *failingEvidenceStore) GetJobsByOrderID(ctx context.Context, orderID string) ([]state.StoredJob, error) {
+	return f.real.GetJobsByOrderID(ctx, orderID)
+}
+func (f *failingEvidenceStore) IsOrderCompleted(ctx context.Context, orderID string) (bool, error) {
+	return f.real.IsOrderCompleted(ctx, orderID)
+}
+func (f *failingEvidenceStore) GetEstimatedSheets(ctx context.Context) (int, error) {
+	return f.real.GetEstimatedSheets(ctx)
+}
+func (f *failingEvidenceStore) GetPaperSupply(ctx context.Context) (int, bool, error) {
+	return f.real.GetPaperSupply(ctx)
+}
+func (f *failingEvidenceStore) ResetPaperTray(ctx context.Context, sheets int) error {
+	return f.real.ResetPaperTray(ctx, sheets)
+}
+func (f *failingEvidenceStore) CalibratePaperTray(ctx context.Context, sheets int) error {
+	return f.real.CalibratePaperTray(ctx, sheets)
+}
+func (f *failingEvidenceStore) TrayCapacity() int {
+	return f.real.TrayCapacity()
+}
+
+func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailClosed(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pa_evidence.db")
+	st, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pa-sticky", OrderID: "ord-pa-sticky", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pa", DisplayCode: "1111", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	if err := st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 500, "1.1", 7, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatalf("MarkJobSubmittingWithBaseline: %v", err)
+	}
+	if err := st.RecordJobSubmission(ctx, cmd.JobID, "HPTank-50"); err != nil {
+		t.Fatalf("RecordJobSubmission: %v", err)
+	}
+
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" {
+			for i, a := range args {
+				if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+					return []byte("HPTank-50 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+				}
+			}
+		}
+		return []byte(""), nil
+	}
+
+	// 1. First invocation observes counter regression (495 < 500) -> durably invalidates attribution
+	pollerRegress := func(context.Context) printer.HardwareTelemetry {
+		return printer.HardwareTelemetry{
+			Online: true, HasLife: true, LifeCount: 495, CounterIndex: "1.1", CounterUnit: 7,
+			HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+		}
+	}
+	c1, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
+		CUPSRunner: runner, SNMPPoller: pollerRegress, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		ScreenSink: noopSink, CompletionSettleWindow: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient 1: %v", err)
+	}
+	setHealthySnapshot(c1, time.Now().UTC())
+	stored, _ := st.GetJob(ctx, cmd.JobID)
+	c1.resumeCUPSMonitoring(ctx, stored)
+
+	ev, err := st.GetJobEvidence(ctx, cmd.JobID)
+	if err != nil || ev == nil || !ev.AttributionInvalid {
+		t.Fatalf("expected sticky AttributionInvalid=true after regression, got ev=%+v err=%v", ev, err)
+	}
+	_ = st.Close()
+
+	// 2. Reopen store after restart: even with healthy counter=502, sticky attribution-invalid blocks completion
+	st2, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer st2.Close()
+
+	pollerHealthy := func(context.Context) printer.HardwareTelemetry {
+		return printer.HardwareTelemetry{
+			Online: true, HasLife: true, LifeCount: 502, CounterIndex: "1.1", CounterUnit: 7,
+			HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+		}
+	}
+	c2, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st2, CUPSQueue: "HPTank",
+		CUPSRunner: runner, SNMPPoller: pollerHealthy, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		ScreenSink: noopSink, CompletionSettleWindow: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient 2: %v", err)
+	}
+	setHealthySnapshot(c2, time.Now().UTC())
+	stored2, _ := st2.GetJob(ctx, cmd.JobID)
+	status := c2.reconcileSubmittedOrInterruptedJob(ctx, stored2, "restart reconcile")
+	if status == contracts.JobStatusCompleted || status == contracts.JobStatusFailedRefundable {
+		t.Fatalf("expected sticky attribution invalidation to prevent COMPLETED and FAILED_REFUNDABLE, got %s", status)
+	}
+
+	// 3. Durable evidence persistence failure fails closed and blocks certification & unsafe admission
+	cmd2 := contracts.PrintJobCommand{
+		JobID: "job-pa-pfail", OrderID: "ord-pa-pfail", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pa", DisplayCode: "2222", DownloadURL: "http://127.0.0.1:1/b.pdf",
+		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	_ = st2.SaveJob(ctx, cmd2, contracts.JobStatusDispatched)
+	_ = st2.MarkJobSubmittingWithBaseline(ctx, cmd2.JobID, true, 600, "1.1", 7, time.Now().UTC().Add(-time.Second))
+	_ = st2.RecordJobSubmission(ctx, cmd2.JobID, "HPTank-51")
+
+	failStore := &failingEvidenceStore{
+		real:               st2,
+		failRecordEvidence: errors.New("sqlite disk full on evidence"),
+	}
+	c3, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: failStore, CUPSQueue: "HPTank",
+		CUPSRunner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				for i, a := range args {
+					if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+						return []byte("HPTank-51 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+					}
+				}
+			}
+			return []byte(""), nil
+		},
+		SNMPPoller: func(context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{
+				Online: true, HasLife: true, LifeCount: 602, CounterIndex: "1.1", CounterUnit: 7,
+				HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+			}
+		},
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CompletionSettleWindow: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient 3: %v", err)
+	}
+	setHealthySnapshot(c3, time.Now().UTC())
+	stored3, _ := st2.GetJob(ctx, cmd2.JobID)
+	status3 := c3.reconcileSubmittedOrInterruptedJob(ctx, stored3, "reconcile persistence fail")
+	if status3 == contracts.JobStatusCompleted {
+		t.Fatalf("expected evidence persistence failure to block certification, got COMPLETED")
+	}
+	if safe, _ := c3.computeExecutionSafety(ctx, ""); safe {
+		t.Fatal("expected computeExecutionSafety=false when unresolved job remains uncertified")
+	}
+}
+
+func TestPackageA_CanceledJob_NativeQueueOccupiedVsEmpty(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_cancel.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pa-cancel", OrderID: "ord-pa-cancel", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pa", DisplayCode: "3333", DownloadURL: "http://127.0.0.1:1/c.pdf",
+		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
+	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "1.1", 7, time.Now().UTC().Add(-time.Second))
+	_ = st.RecordJobSubmission(ctx, cmd.JobID, "HPTank-60")
+
+	var nativeHasJob atomic.Bool
+	nativeHasJob.Store(true)
+
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" {
+			for i, a := range args {
+				if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+					return []byte("HPTank-60 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-canceled-by-user\n"), nil
+				}
+			}
+			return []byte(""), nil
+		}
+		if name == "ipptool" {
+			if nativeHasJob.Load() {
+				return []byte(`
+"/tmp/req.test":
+    Get all not-completed jobs                                                 [PASS]
+        RECEIVED: 180 bytes in response
+        status-code = successful-ok
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+        job-id (integer) = 742
+        job-state (enum) = processing
+`), nil
+			}
+			return []byte(`
+"/tmp/req.test":
+    Get all not-completed jobs                                                 [PASS]
+        RECEIVED: 72 bytes in response
+        status-code = successful-ok
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+`), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
+		NativeIPPURI: "ipp://192.168.1.50:631/ipp/print", CUPSRunner: runner,
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		MockHealth: func(context.Context, int) contracts.PrinterHealth {
+			now := time.Now().UTC()
+			return contracts.PrinterHealth{
+				Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+				NativeIPPAdmission: contracts.AcceptingJobsAccepting,
+				LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+				UpdatedAt:          now,
+				EvidenceFreshness:  contracts.BuildUniformEvidenceFreshness(now, DefaultTelemetryMaxAge),
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	stored, _ := st.GetJob(ctx, cmd.JobID)
+	s1 := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "canceled")
+	if s1 != contracts.JobStatusPausedError {
+		t.Fatalf("expected PAUSED_ERROR when native IPP queue has outstanding job, got %s", s1)
+	}
+
+	nativeHasJob.Store(false)
+	stored, _ = st.GetJob(ctx, cmd.JobID)
+	s2 := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "canceled")
+	if s2 != contracts.JobStatusFailedRefundable {
+		t.Fatalf("expected FAILED_REFUNDABLE when both queues empty and hardware fresh/quiescent, got %s", s2)
+	}
+}
+
+func TestPackageA_VerifiedProgressNeverDoubleDeductedAcrossResume(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_nodeduct.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pa-nodeduct", OrderID: "ord-pa-nodeduct", DocumentIndex: 0, TotalDocuments: 1,
+		KioskID: "kiosk-pa", DisplayCode: "4444", DownloadURL: "http://127.0.0.1:1/d.pdf",
+		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 3, TotalSheets: 3, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
+	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 1000, "1.1", 7, time.Now().UTC().Add(-time.Second))
+	_ = st.RecordJobSubmission(ctx, cmd.JobID, "HPTank-70")
+	// Simulate 2 sheets already persisted & deducted from 150 -> 148, with highest accepted counter 1002
+	_ = st.RecordAcceptedCounterEvidence(ctx, cmd.JobID, 1002, "1.1", 7, time.Now().UTC())
+	_ = st.RecordSheetProgress(ctx, contracts.JobProgressEvent{
+		JobID: cmd.JobID, KioskID: "kiosk-pa", Status: contracts.JobStatusPrinting,
+		PagesPrinted: 2, SheetsPrinted: 2, Timestamp: time.Now().UTC(),
+	})
+
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" {
+			for i, a := range args {
+				if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+					return []byte("HPTank-70 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+				}
+			}
+		}
+		return []byte(""), nil
+	}
+	poller := func(context.Context) printer.HardwareTelemetry {
+		return printer.HardwareTelemetry{
+			Online: true, HasLife: true, LifeCount: 1003, CounterIndex: "1.1", CounterUnit: 7,
+			HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+		}
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
+		CUPSRunner: runner, SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		ScreenSink: noopSink, CompletionSettleWindow: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	setHealthySnapshot(client, time.Now().UTC())
+
+	stored, _ := st.GetJob(ctx, cmd.JobID)
+	client.resumeCUPSMonitoring(ctx, stored)
+
+	after, _ := st.GetJob(ctx, cmd.JobID)
+	if after.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected job COMPLETED after resuming from sheet 2 to 3, got %+v", after)
+	}
+	rem, _ := st.GetEstimatedSheets(ctx)
+	if rem != 147 {
+		t.Fatalf("expected inventory deducted once per sheet (150 -> 147), got %d", rem)
+	}
+}
+
+func TestPackageA_MultiDocCompletionDelay_SettlesAndPrintsNextDocument(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_mdoc_delay.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	var doc1Polls atomic.Int32
+	var life atomic.Int64
+	life.Store(200)
+
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lp" {
+			return []byte("request id is HPTank-81 (1 file(s))"), nil
+		}
+		if name == "lpstat" {
+			for i, a := range args {
+				if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+					return []byte("HPTank-81 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+				}
+			}
+		}
+		return []byte(""), nil
+	}
+
+	poller := func(context.Context) printer.HardwareTelemetry {
+		n := doc1Polls.Add(1)
+		// First 2 post-completion polls still show PRINTING (delayed quiescence), then IDLE
+		stState := "IDLE"
+		if n >= 3 && n <= 4 {
+			stState = "PRINTING"
+		}
+		return printer.HardwareTelemetry{
+			Online: true, HasLife: true, LifeCount: life.Load(), CounterIndex: "1.1", CounterUnit: 7,
+			HasCounterMeta: true, HasFlags: true, StatusState: stState, ObservedAt: time.Now().UTC(),
+		}
+	}
+
+	// Set up doc 0 as already submitted and CUPS-completed, with doc 1 untouched DISPATCHED.
+	cmd0 := contracts.PrintJobCommand{
+		JobID: "job-mdoc-delay-0", OrderID: "ord-mdoc-delay", DocumentIndex: 0, TotalDocuments: 2,
+		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "http://127.0.0.1:1/0.pdf",
+		SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	cmd1 := contracts.PrintJobCommand{
+		JobID: "job-mdoc-delay-1", OrderID: "ord-mdoc-delay", DocumentIndex: 1, TotalDocuments: 2,
+		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "http://127.0.0.1:1/1.pdf",
+		SHA256Checksum: strings.Repeat("f", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	_ = st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
+	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
+	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd0.JobID, true, 200, "1.1", 7, time.Now().UTC().Add(-time.Second))
+	_ = st.RecordJobSubmission(ctx, cmd0.JobID, "HPTank-81")
+	life.Store(201)
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
+		CUPSRunner: runner, SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		ScreenSink: func(*image.RGBA) error { return nil }, CompletionSettleWindow: 80 * time.Millisecond,
+		HealthPollInterval: 50 * time.Millisecond,
+		MockCUPSState:      testHealthyCUPSState,
+		MockIPPState:       testHealthyIPPState,
+		MockSNMPHealth:     testHealthySNMPHealth,
+		CapabilityPolicy:   &printer.PrinterCapabilityPolicy{RequireA4: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	setHealthySnapshot(client, time.Now().UTC())
+
+	// Doc 0 settles across pending retry without failing doc 1
+	stored0, _ := st.GetJob(ctx, cmd0.JobID)
+	client.resumeCUPSMonitoring(ctx, stored0)
+
+	j0, _ := st.GetJob(ctx, cmd0.JobID)
+	if j0.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected doc 0 COMPLETED after delayed quiescence, got %+v", j0)
+	}
+	j1, _ := st.GetJob(ctx, cmd1.JobID)
+	if j1.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected doc 1 to remain DISPATCHED (not failed) while doc 0 settled, got %+v", j1)
+	}
+}

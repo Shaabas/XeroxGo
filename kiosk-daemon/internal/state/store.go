@@ -47,6 +47,24 @@ type StoredJob struct {
 	UpdatedAt            time.Time
 }
 
+// JobEvidence stores durable per-job hardware counter attribution evidence.
+type JobEvidence struct {
+	JobID                    string
+	BaselineCounterSet       bool
+	BaselineCounterValue     int64
+	BaselineCounterIndex     string
+	BaselineCounterUnit      int64
+	BaselineObservedAt       time.Time
+	HighestCounterSet        bool
+	HighestCounterValue      int64
+	HighestCounterIndex      string
+	HighestCounterUnit       int64
+	HighestObservedAt        time.Time
+	AttributionInvalid       bool
+	AttributionInvalidReason string
+	UpdatedAt                time.Time
+}
+
 func isValidStatus(status contracts.JobStatus) bool {
 	switch status {
 	case contracts.JobStatusUploaded,
@@ -171,6 +189,23 @@ CREATE TABLE IF NOT EXISTS printer_state (
     estimated_sheets INTEGER NOT NULL
         CHECK (estimated_sheets >= 0),
     is_calibrated INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS job_evidence (
+    job_id TEXT PRIMARY KEY,
+    baseline_counter_set INTEGER NOT NULL DEFAULT 0,
+    baseline_counter_value INTEGER NOT NULL DEFAULT 0,
+    baseline_counter_index TEXT NOT NULL DEFAULT '',
+    baseline_counter_unit INTEGER NOT NULL DEFAULT 0,
+    baseline_observed_at_ns INTEGER NOT NULL DEFAULT 0,
+    highest_counter_set INTEGER NOT NULL DEFAULT 0,
+    highest_counter_value INTEGER NOT NULL DEFAULT 0,
+    highest_counter_index TEXT NOT NULL DEFAULT '',
+    highest_counter_unit INTEGER NOT NULL DEFAULT 0,
+    highest_observed_at_ns INTEGER NOT NULL DEFAULT 0,
+    attribution_invalid INTEGER NOT NULL DEFAULT 0,
+    attribution_invalid_reason TEXT NOT NULL DEFAULT '',
+    updated_at_ns INTEGER NOT NULL
 );
 `
 	if _, err := db.ExecContext(ctx, schema); err != nil {
@@ -912,7 +947,226 @@ WHERE job_id = ?
 	if rows == 0 {
 		return fmt.Errorf("job %s is not eligible for submission", jobID)
 	}
+
+	evQuery := `
+INSERT INTO job_evidence (
+    job_id,
+    baseline_counter_set, baseline_counter_value, baseline_counter_index, baseline_counter_unit, baseline_observed_at_ns,
+    highest_counter_set, highest_counter_value, highest_counter_index, highest_counter_unit, highest_observed_at_ns,
+    attribution_invalid, attribution_invalid_reason, updated_at_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
+ON CONFLICT(job_id) DO UPDATE SET
+    baseline_counter_set = CASE WHEN job_evidence.baseline_counter_set = 1 THEN 1 ELSE excluded.baseline_counter_set END,
+    baseline_counter_value = CASE WHEN job_evidence.baseline_counter_set = 1 THEN job_evidence.baseline_counter_value ELSE excluded.baseline_counter_value END,
+    baseline_counter_index = CASE WHEN job_evidence.baseline_counter_set = 1 THEN job_evidence.baseline_counter_index ELSE excluded.baseline_counter_index END,
+    baseline_counter_unit = CASE WHEN job_evidence.baseline_counter_set = 1 THEN job_evidence.baseline_counter_unit ELSE excluded.baseline_counter_unit END,
+    baseline_observed_at_ns = CASE WHEN job_evidence.baseline_counter_set = 1 THEN job_evidence.baseline_observed_at_ns ELSE excluded.baseline_observed_at_ns END,
+    highest_counter_set = CASE WHEN job_evidence.highest_counter_set = 1 THEN 1 ELSE excluded.highest_counter_set END,
+    highest_counter_value = CASE WHEN job_evidence.highest_counter_set = 1 THEN job_evidence.highest_counter_value ELSE excluded.highest_counter_value END,
+    highest_counter_index = CASE WHEN job_evidence.highest_counter_set = 1 THEN job_evidence.highest_counter_index ELSE excluded.highest_counter_index END,
+    highest_counter_unit = CASE WHEN job_evidence.highest_counter_set = 1 THEN job_evidence.highest_counter_unit ELSE excluded.highest_counter_unit END,
+    highest_observed_at_ns = CASE WHEN job_evidence.highest_counter_set = 1 THEN job_evidence.highest_observed_at_ns ELSE excluded.highest_observed_at_ns END,
+    updated_at_ns = excluded.updated_at_ns;`
+	if _, err := tx.ExecContext(
+		ctx,
+		evQuery,
+		jobID,
+		setInt, baselineValue, baselineIndex, baselineUnit, obsNS,
+		setInt, baselineValue, baselineIndex, baselineUnit, obsNS,
+		nowNS,
+	); err != nil {
+		return fmt.Errorf("failed to initialize durable job evidence for %s: %w", jobID, err)
+	}
 	return tx.Commit()
+}
+
+// GetJobEvidence returns the durable counter evidence row for jobID, or nil if none exists.
+func (s *Store) GetJobEvidence(ctx context.Context, jobID string) (*JobEvidence, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return nil, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(jobID) == "" {
+		return nil, errors.New("job_id cannot be empty")
+	}
+
+	var ev JobEvidence
+	var baseSetInt, highSetInt, invalidInt int
+	var baseObsNS, highObsNS, updatedNS int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT
+    job_id,
+    baseline_counter_set, baseline_counter_value, baseline_counter_index, baseline_counter_unit, baseline_observed_at_ns,
+    highest_counter_set, highest_counter_value, highest_counter_index, highest_counter_unit, highest_observed_at_ns,
+    attribution_invalid, attribution_invalid_reason, updated_at_ns
+FROM job_evidence
+WHERE job_id = ?;`, jobID).Scan(
+		&ev.JobID,
+		&baseSetInt, &ev.BaselineCounterValue, &ev.BaselineCounterIndex, &ev.BaselineCounterUnit, &baseObsNS,
+		&highSetInt, &ev.HighestCounterValue, &ev.HighestCounterIndex, &ev.HighestCounterUnit, &highObsNS,
+		&invalidInt, &ev.AttributionInvalidReason, &updatedNS,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("query job evidence for %s: %w", jobID, err)
+	}
+	ev.BaselineCounterSet = baseSetInt != 0
+	if baseObsNS > 0 {
+		ev.BaselineObservedAt = time.Unix(0, baseObsNS).UTC()
+	}
+	ev.HighestCounterSet = highSetInt != 0
+	if highObsNS > 0 {
+		ev.HighestObservedAt = time.Unix(0, highObsNS).UTC()
+	}
+	ev.AttributionInvalid = invalidInt != 0
+	if updatedNS > 0 {
+		ev.UpdatedAt = time.Unix(0, updatedNS).UTC()
+	}
+	return &ev, nil
+}
+
+// RecordAcceptedCounterEvidence durably records a validated, monotonic raw hardware counter
+// observation for jobID. Fails closed if evidence is missing, attribution is invalidated,
+// identity/unit mismatches, or the counter regresses.
+func (s *Store) RecordAcceptedCounterEvidence(
+	ctx context.Context,
+	jobID string,
+	value int64,
+	index string,
+	unit int64,
+	observedAt time.Time,
+) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is not open")
+	}
+	if ctx == nil {
+		return errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(jobID) == "" {
+		return errors.New("job_id cannot be empty")
+	}
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin record accepted counter evidence tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var baseSetInt, highSetInt, invalidInt int
+	var baseVal, highVal, baseUnit, highUnit int64
+	var baseIdx, highIdx, invalidReason string
+	err = tx.QueryRowContext(ctx, `
+SELECT
+    baseline_counter_set, baseline_counter_value, baseline_counter_index, baseline_counter_unit,
+    highest_counter_set, highest_counter_value, highest_counter_index, highest_counter_unit,
+    attribution_invalid, attribution_invalid_reason
+FROM job_evidence
+WHERE job_id = ?;`, jobID).Scan(
+		&baseSetInt, &baseVal, &baseIdx, &baseUnit,
+		&highSetInt, &highVal, &highIdx, &highUnit,
+		&invalidInt, &invalidReason,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("job evidence not initialized for %s", jobID)
+		}
+		return fmt.Errorf("query job evidence for %s: %w", jobID, err)
+	}
+	if invalidInt != 0 {
+		return fmt.Errorf("attribution already invalidated for %s: %s", jobID, invalidReason)
+	}
+	if baseSetInt == 0 {
+		return fmt.Errorf("baseline counter not set in durable evidence for %s", jobID)
+	}
+	if index != baseIdx || unit != baseUnit {
+		return fmt.Errorf("counter identity/unit mismatch for %s: got (%q, %d), baseline (%q, %d)", jobID, index, unit, baseIdx, baseUnit)
+	}
+	if value < baseVal {
+		return fmt.Errorf("counter regressed below baseline for %s: %d < %d", jobID, value, baseVal)
+	}
+	if highSetInt != 0 && value < highVal {
+		return fmt.Errorf("counter regressed below highest accepted observation for %s: %d < %d", jobID, value, highVal)
+	}
+
+	nowNS := time.Now().UTC().UnixNano()
+	obsNS := observedAt.UTC().UnixNano()
+	res, err := tx.ExecContext(ctx, `
+UPDATE job_evidence
+SET highest_counter_set = 1,
+    highest_counter_value = ?,
+    highest_counter_index = ?,
+    highest_counter_unit = ?,
+    highest_observed_at_ns = ?,
+    updated_at_ns = ?
+WHERE job_id = ?
+  AND attribution_invalid = 0;`, value, index, unit, obsNS, nowNS, jobID)
+	if err != nil {
+		return fmt.Errorf("update accepted counter evidence for %s: %w", jobID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check affected rows for job evidence %s: %w", jobID, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("job evidence for %s could not be updated (invalidated or missing)", jobID)
+	}
+	return tx.Commit()
+}
+
+// MarkJobAttributionInvalid durably records a sticky definitive attribution-invalid state
+// and reason for jobID so later monitoring invocations or restarts cannot certify output.
+func (s *Store) MarkJobAttributionInvalid(ctx context.Context, jobID string, reason string) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is not open")
+	}
+	if ctx == nil {
+		return errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(jobID) == "" {
+		return errors.New("job_id cannot be empty")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "definitive counter attribution violation"
+	}
+
+	nowNS := time.Now().UTC().UnixNano()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO job_evidence (
+    job_id,
+    baseline_counter_set, baseline_counter_value, baseline_counter_index, baseline_counter_unit, baseline_observed_at_ns,
+    highest_counter_set, highest_counter_value, highest_counter_index, highest_counter_unit, highest_observed_at_ns,
+    attribution_invalid, attribution_invalid_reason, updated_at_ns
+) VALUES (?, 0, 0, '', 0, 0, 0, 0, '', 0, 0, 1, ?, ?)
+ON CONFLICT(job_id) DO UPDATE SET
+    attribution_invalid = 1,
+    attribution_invalid_reason = CASE
+        WHEN job_evidence.attribution_invalid = 1 AND job_evidence.attribution_invalid_reason != '' THEN job_evidence.attribution_invalid_reason
+        ELSE excluded.attribution_invalid_reason
+    END,
+    updated_at_ns = excluded.updated_at_ns;`, jobID, reason, nowNS)
+	if err != nil {
+		return fmt.Errorf("mark job attribution invalid for %s: %w", jobID, err)
+	}
+	return nil
 }
 
 func (s *Store) RecordJobSubmission(

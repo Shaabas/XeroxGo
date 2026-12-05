@@ -60,6 +60,9 @@ type StateStore interface {
 	MarkOutcomeSynced(ctx context.Context, jobID string, version int64) error
 	MarkJobSubmitting(ctx context.Context, jobID string) error
 	MarkJobSubmittingWithBaseline(ctx context.Context, jobID string, baselineSet bool, baselineValue int64, baselineIndex string, baselineUnit int64, baselineObservedAt time.Time) error
+	GetJobEvidence(ctx context.Context, jobID string) (*state.JobEvidence, error)
+	RecordAcceptedCounterEvidence(ctx context.Context, jobID string, value int64, index string, unit int64, observedAt time.Time) error
+	MarkJobAttributionInvalid(ctx context.Context, jobID string, reason string) error
 	RecordJobSubmission(ctx context.Context, jobID string, cupsJobID string) error
 	GetIncompleteJobs(ctx context.Context) ([]state.StoredJob, error)
 	GetJob(ctx context.Context, jobID string) (*state.StoredJob, error)
@@ -121,6 +124,7 @@ type ClientConfig struct {
 	HeartbeatInterval            time.Duration
 	MinBackoff                   time.Duration
 	MaxBackoff                   time.Duration
+	CompletionSettleWindow       time.Duration
 }
 
 // Client connects to the cloud WebSocket hub, handles heartbeats, downloads and verifies PDFs,
@@ -203,24 +207,26 @@ type Client struct {
 	ippStateMu sync.RWMutex
 	ippState   printer.IPPPrinterStateResult
 
-	snmpMonitor           *printer.SNMPHealthMonitor
-	nativeIPPMu           sync.Mutex
-	resolvedIPPURI        string
-	acqMu                 sync.Mutex
-	acqSeq                uint64
-	calibrationSeq        uint64
-	lastRecoverySeq       uint64
-	snapshotMu            sync.RWMutex
-	latestSnap            telemetrySnapshot
-	reconcileMu           sync.Mutex
-	reconciling           atomic.Bool
-	repairMu              sync.Mutex
-	lastRepairAttempt     time.Time
-	persistenceMu         sync.Mutex
-	pendingFinalizations  map[string]pendingFinalizeOp
-	persistenceReadErr    string
-	startupRecoveryFailed bool
-	outcomeSyncCh         chan struct{}
+	snmpMonitor            *printer.SNMPHealthMonitor
+	nativeIPPMu            sync.Mutex
+	resolvedIPPURI         string
+	acqMu                  sync.Mutex
+	acqSeq                 uint64
+	calibrationSeq         uint64
+	lastRecoverySeq        uint64
+	snapshotMu             sync.RWMutex
+	latestSnap             telemetrySnapshot
+	reconcileMu            sync.Mutex
+	reconciling            atomic.Bool
+	repairMu               sync.Mutex
+	lastRepairAttempt      time.Time
+	lastRepairRejectReason string
+	lastRepairRejectLogAt  time.Time
+	persistenceMu          sync.Mutex
+	pendingFinalizations   map[string]pendingFinalizeOp
+	persistenceReadErr     string
+	startupRecoveryFailed  bool
+	outcomeSyncCh          chan struct{}
 }
 
 type pendingFinalizeOp struct {
@@ -863,7 +869,7 @@ func (c *Client) Run(ctx context.Context) error {
 						}
 					}
 					incCopy := incomplete
-					c.reconcileSubmittedOrInterruptedJob(ctx, &incCopy, reason, true)
+					c.reconcileSubmittedOrInterruptedJob(ctx, &incCopy, reason)
 				}
 			}
 
@@ -1962,25 +1968,17 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 
 	// Package 6B requirement: uncertain consumption must be reconciled before clearing the
 	// corresponding execution-safety barrier and restoring available inventory.
-	baseline := printer.CounterBaseline{
-		HasBaseline:     job.BaselineCounterSet,
-		Value:           job.BaselineCounterValue,
-		Index:           job.BaselineCounterIndex,
-		Unit:            job.BaselineCounterUnit,
-		ObservedAt:      job.BaselineObservedAt,
-		PersistedSheets: job.SheetsPrinted,
-	}
 	poller := c.snmpPoller
 	if poller == nil {
 		if snmpCfg := c.getSNMPConfig(); snmpCfg != nil {
 			cfgCopy := *snmpCfg
-			counterIdx := baseline.Index
+			counterIdx := job.BaselineCounterIndex
 			poller = func(pCtx context.Context) printer.HardwareTelemetry {
 				return printer.PollSelectedCounterTelemetry(pCtx, cfgCopy, counterIdx)
 			}
 		}
 	}
-	err := printer.MonitorCUPSJobWithTelemetryBaselineCustom(jobCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, cmd, job.CUPSJobID, onPage, 500*time.Millisecond, poller, baseline)
+	err := c.monitorCUPSWithPendingRetry(jobCtx, job, onPage, poller)
 
 	cancelJob()
 	<-monitorDone
@@ -1997,6 +1995,13 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 	if err != nil {
 		if isHw, reason, _ := faultFromPrintStreamError(err); isHw {
 			handleJobInterruption(reason, true)
+			return
+		}
+		var pendingErr *printer.CompletionPendingError
+		if errors.As(err, &pendingErr) {
+			// CUPS completed positively and no hardware/attribution fault occurred; reconcile conservatively
+			// to PAUSED_ERROR without inferring FAILED_REFUNDABLE or holding/canceling CUPS.
+			c.reconcileSubmittedOrInterruptedJob(ctx, job, pendingErr.Reason)
 			return
 		}
 		c.handleJobError(ctx, cmd, curPages, curSheets, fmt.Sprintf("CUPS monitoring error: %v", err))
@@ -3140,8 +3145,43 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 				SNMPConfig:          c.getSNMPConfig(),
 				TelemetryPoller:     c.snmpPoller,
 				PreserveJobOnCancel: preserveCUPSJob.Load,
+				SettleWindow:        c.completionSettleWindow(),
+				OnCounterAccepted: func(value int64, index string, unit int64, observedAt time.Time) error {
+					return c.cfg.StateStore.RecordAcceptedCounterEvidence(jobCtx, cmd.JobID, value, index, unit, observedAt)
+				},
+				OnAttributionInvalid: func(reason string) {
+					_ = c.cfg.StateStore.MarkJobAttributionInvalid(context.Background(), cmd.JobID, reason)
+				},
+				VerifyQueuesEmpty: func(qCtx context.Context) error {
+					cID := c.GetCUPSJobID(cmd.JobID)
+					return c.verifyQueuesEmpty(qCtx, cID)
+				},
 			}
 			printErr = printer.PrintPDFWithCUPSHooksCustom(jobCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, streamCmd, printPath, onPage, 500*time.Millisecond, hooks)
+			var pendingErr *printer.CompletionPendingError
+			if errors.As(printErr, &pendingErr) {
+				cupsJobIDMu.Lock()
+				cID := activeCUPSJobID
+				cupsJobIDMu.Unlock()
+				if cID == "" {
+					cID = c.GetCUPSJobID(cmd.JobID)
+				}
+				if cID != "" && c.cfg.StateStore != nil {
+					if storedForRetry, gErr := c.cfg.StateStore.GetJob(jobCtx, cmd.JobID); gErr == nil && storedForRetry != nil {
+						retryPoller := c.snmpPoller
+						if retryPoller == nil {
+							if snmpCfg := c.getSNMPConfig(); snmpCfg != nil {
+								cfgCopy := *snmpCfg
+								counterIdx := storedForRetry.BaselineCounterIndex
+								retryPoller = func(pCtx context.Context) printer.HardwareTelemetry {
+									return printer.PollSelectedCounterTelemetry(pCtx, cfgCopy, counterIdx)
+								}
+							}
+						}
+						printErr = c.monitorCUPSWithPendingRetry(jobCtx, storedForRetry, onPage, retryPoller)
+					}
+				}
+			}
 		}
 	} else {
 		log.Printf("[SPOOLER] Streaming job %s to PJL printer %s", cmd.JobID, c.cfg.PrinterAddr)
@@ -3171,6 +3211,17 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		if isHw, reason, _ := faultFromPrintStreamError(printErr); isHw {
 			handleJobInterruption(reason, true)
 			return
+		}
+		var pendingErr *printer.CompletionPendingError
+		if errors.As(printErr, &pendingErr) {
+			persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stored, sErr := c.cfg.StateStore.GetJob(persistCtx, cmd.JobID)
+			if sErr == nil && stored != nil {
+				c.reconcileSubmittedOrInterruptedJob(persistCtx, stored, pendingErr.Reason)
+				persistCancel()
+				return
+			}
+			persistCancel()
 		}
 		// Consume shared telemetry snapshot (refresh in-memory MockHealth simulation on simulated stream abort).
 		var h contracts.PrinterHealth
@@ -3443,7 +3494,7 @@ func (c *Client) handleJobError(ctx context.Context, cmd contracts.PrintJobComma
 		if sheetsPrinted > storedCopy.SheetsPrinted {
 			storedCopy.SheetsPrinted = sheetsPrinted
 		}
-		c.reconcileSubmittedOrInterruptedJob(persistCtx, &storedCopy, reason, false)
+		c.reconcileSubmittedOrInterruptedJob(persistCtx, &storedCopy, reason)
 	}
 
 	c.scheduleResetToIdle(c.cfg.ErrorDisplayDuration)
@@ -3648,18 +3699,158 @@ func (c *Client) finalizeStoppedUnsubmittedSiblings(ctx context.Context, orderID
 	}
 }
 
+func (c *Client) completionSettleWindow() time.Duration {
+	if c.cfg.CompletionSettleWindow > 0 {
+		return c.cfg.CompletionSettleWindow
+	}
+	return 10 * time.Second
+}
+
+func (c *Client) verifyQueuesEmpty(ctx context.Context, allowedCUPSJobID string) error {
+	cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
+	if cupsQ != "" {
+		if err := printer.VerifyNoUnrelatedActiveCUPSJob(ctx, c.cfg.CUPSRunner, cupsQ, allowedCUPSJobID); err != nil {
+			return err
+		}
+	}
+
+	c.nativeIPPMu.Lock()
+	nativeURI := c.resolvedIPPURI
+	c.nativeIPPMu.Unlock()
+	if strings.TrimSpace(nativeURI) == "" {
+		nativeURI = strings.TrimSpace(c.cfg.NativeIPPURI)
+	}
+	if nativeURI == "" && cupsQ != "" {
+		if resolved, rErr := printer.ResolveNativeIPPEndpoint(ctx, c.cfg.CUPSRunner, cupsQ, ""); rErr == nil && resolved != "" {
+			nativeURI = resolved
+			c.nativeIPPMu.Lock()
+			c.resolvedIPPURI = resolved
+			c.nativeIPPMu.Unlock()
+		} else if c.cfg.CUPSRunner == nil && c.snmpPoller == nil && c.healthPoller == nil && c.cfg.MockHealth == nil && c.cfg.MockCUPSState == nil && c.cfg.MockIPPState == nil && rErr != nil {
+			return rErr
+		}
+	}
+	if nativeURI != "" {
+		jobsRes := printer.QueryNativeIPPActiveJobs(ctx, c.cfg.CUPSRunner, nativeURI)
+		if !jobsRes.Verified {
+			return errors.New(jobsRes.Error)
+		}
+		if len(jobsRes.OutstandingJobIDs) > 0 {
+			return fmt.Errorf("outstanding native IPP jobs: %v", jobsRes.OutstandingJobIDs)
+		}
+	}
+	return nil
+}
+
+func (c *Client) buildCounterBaseline(ctx context.Context, stored *state.StoredJob) (printer.CounterBaseline, error) {
+	if stored == nil {
+		return printer.CounterBaseline{}, errors.New("stored job cannot be nil")
+	}
+	baseline := printer.CounterBaseline{
+		HasBaseline:     stored.BaselineCounterSet,
+		Value:           stored.BaselineCounterValue,
+		Index:           stored.BaselineCounterIndex,
+		Unit:            stored.BaselineCounterUnit,
+		ObservedAt:      stored.BaselineObservedAt,
+		PersistedSheets: stored.SheetsPrinted,
+		SettleWindow:    c.completionSettleWindow(),
+		VerifyQueuesEmpty: func(qCtx context.Context) error {
+			return c.verifyQueuesEmpty(qCtx, stored.CUPSJobID)
+		},
+		OnCounterAccepted: func(value int64, index string, unit int64, observedAt time.Time) error {
+			return c.cfg.StateStore.RecordAcceptedCounterEvidence(ctx, stored.Command.JobID, value, index, unit, observedAt)
+		},
+		OnAttributionInvalid: func(reason string) {
+			_ = c.cfg.StateStore.MarkJobAttributionInvalid(context.Background(), stored.Command.JobID, reason)
+		},
+	}
+	if c.cfg.StateStore != nil {
+		ev, err := c.cfg.StateStore.GetJobEvidence(ctx, stored.Command.JobID)
+		if err != nil {
+			return printer.CounterBaseline{}, fmt.Errorf("read durable job evidence for %s: %w", stored.Command.JobID, err)
+		}
+		if ev != nil {
+			if ev.BaselineCounterSet {
+				baseline.HasBaseline = true
+				baseline.Value = ev.BaselineCounterValue
+				baseline.Index = ev.BaselineCounterIndex
+				baseline.Unit = ev.BaselineCounterUnit
+				baseline.ObservedAt = ev.BaselineObservedAt
+			}
+			if ev.HighestCounterSet {
+				baseline.HasHighestValidLife = true
+				baseline.HighestValidLife = ev.HighestCounterValue
+			}
+			baseline.AttributionInvalid = ev.AttributionInvalid
+			baseline.AttributionInvalidReason = ev.AttributionInvalidReason
+		}
+	}
+	return baseline, nil
+}
+
+func (c *Client) monitorCUPSWithPendingRetry(
+	jobCtx context.Context,
+	job *state.StoredJob,
+	onPage func(sheetsCompleted int),
+	poller func(ctx context.Context) printer.HardwareTelemetry,
+) error {
+	const maxPendingVerifyAttempts = 6
+	retryInterval := 500 * time.Millisecond
+	if c.cfg.HealthPollInterval > 0 && c.cfg.HealthPollInterval < retryInterval {
+		retryInterval = c.cfg.HealthPollInterval
+	}
+	for attempt := 0; attempt < maxPendingVerifyAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-jobCtx.Done():
+				return &printer.CompletionPendingError{
+					Reason: fmt.Sprintf("completion verification interrupted by context for job %s: %v", job.Command.JobID, jobCtx.Err()),
+				}
+			case <-time.After(retryInterval):
+			}
+		}
+		baseline, bErr := c.buildCounterBaseline(jobCtx, job)
+		if bErr != nil {
+			return bErr
+		}
+		err := printer.MonitorCUPSJobWithTelemetryBaselineCustom(
+			jobCtx,
+			c.cfg.CUPSRunner,
+			c.cfg.CUPSQueue,
+			job.Command,
+			job.CUPSJobID,
+			onPage,
+			500*time.Millisecond,
+			poller,
+			baseline,
+		)
+		var pendingErr *printer.CompletionPendingError
+		if err == nil || !errors.As(err, &pendingErr) {
+			return err
+		}
+		if jobCtx.Err() != nil || c.isHardwareFaultActive() {
+			return err
+		}
+		if attempt == maxPendingVerifyAttempts-1 {
+			return err
+		}
+		log.Printf("[SPOOLER] Completion verification still pending for job %s (attempt %d/%d); continuing evidence-only verification",
+			job.Command.JobID, attempt+1, maxPendingVerifyAttempts)
+	}
+	return nil
+}
+
 // reconcileSubmittedOrInterruptedJob is the single canonical reconciliation path for
 // submitted or ambiguous jobs across runtime failure, startup recovery, and printer recovery.
 // It serializes against active monitoring/submission, re-reads durable state, stops active CUPS work,
-// requires distinct fresh post-termination quiescent hardware telemetry, reuses Package 6A's canonical
-// verifier and accounting for completed CUPS jobs when allowed, finalizes to FAILED_REFUNDABLE only
-// when further physical output is ruled out, preserves PAUSED_ERROR otherwise, stops unsubmitted order
-// siblings, and atomically invalidates inventory calibration when physical consumption is uncertain.
+// requires distinct fresh post-termination quiescent hardware telemetry and empty local/native queues,
+// runs the canonical completion verifier for CUPS-completed jobs, finalizes to FAILED_REFUNDABLE only
+// when unsuccessful termination and cessation of physical output are established, preserves PAUSED_ERROR
+// otherwise, stops unsubmitted order siblings, and invalidates inventory when consumption is uncertain.
 func (c *Client) reconcileSubmittedOrInterruptedJob(
 	ctx context.Context,
 	stored *state.StoredJob,
 	baseReason string,
-	allowCompletionVerify bool,
 ) contracts.JobStatus {
 	if stored == nil {
 		return ""
@@ -3728,7 +3919,10 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 				termTime := time.Now().UTC()
 
 				if cancelRes.ConfirmedStopped {
-					if ok, _ := c.verifyPostTerminationQuiescence(reconcileCtx, termTime); ok {
+					if qErr := c.verifyQueuesEmpty(reconcileCtx, ""); qErr != nil {
+						reason = appendReasonOnce(reason, fmt.Sprintf("CUPS job %s confirmed %s, awaiting empty queues before finalization (%v)",
+							stored.CUPSJobID, cancelRes.State, qErr))
+					} else if ok, _ := c.verifyPostTerminationQuiescence(reconcileCtx, termTime); ok {
 						targetStatus = contracts.JobStatusFailedRefundable
 						reason = appendReasonOnce(reason, fmt.Sprintf("CUPS job %s confirmed %s and hardware quiescent (%d/%d sheets verified)",
 							stored.CUPSJobID, cancelRes.State, reconciledSheets, stored.Command.TotalSheets))
@@ -3745,7 +3939,7 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 				}
 
 			case printer.CUPSJobStateCanceled, printer.CUPSJobStateAborted:
-				qCheckErr := printer.VerifyNoUnrelatedActiveCUPSJob(reconcileCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, "")
+				qCheckErr := c.verifyQueuesEmpty(reconcileCtx, "")
 				termTime := time.Now().UTC()
 				if qCheckErr != nil {
 					reason = appendReasonOnce(reason, fmt.Sprintf("CUPS job %s is %s but active queue verification failed (%v), manual reconciliation required",
@@ -3760,17 +3954,15 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 				}
 
 			case printer.CUPSJobStateCompleted:
-				// Every COMPLETED outcome must pass the complete canonical Package 6A evidence verifier
+				// Every COMPLETED outcome must pass the complete canonical completion verifier
 				// and canonical recordPhysicalSheetProgress accounting (no full-sheets shortcut).
-				if allowCompletionVerify && !c.isHardwareFaultActive() && stored.BaselineCounterSet && (c.snmpPoller != nil || c.getSNMPConfig() != nil) {
-					baseline := printer.CounterBaseline{
-						HasBaseline:     stored.BaselineCounterSet,
-						Value:           stored.BaselineCounterValue,
-						Index:           stored.BaselineCounterIndex,
-						Unit:            stored.BaselineCounterUnit,
-						ObservedAt:      stored.BaselineObservedAt,
-						PersistedSheets: stored.SheetsPrinted,
-					}
+				baseline, bErr := c.buildCounterBaseline(reconcileCtx, stored)
+				if bErr != nil {
+					reason = appendReasonOnce(reason, fmt.Sprintf("failed reading durable evidence for completed CUPS job %s (%v), manual reconciliation required",
+						stored.CUPSJobID, bErr))
+					break
+				}
+				if !c.isHardwareFaultActive() && baseline.HasBaseline && !baseline.AttributionInvalid && (c.snmpPoller != nil || c.getSNMPConfig() != nil) {
 					poller := c.snmpPoller
 					if poller == nil {
 						if snmpCfg := c.getSNMPConfig(); snmpCfg != nil {
@@ -3819,21 +4011,15 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 						}
 						reconciledSheets = finalSheets
 						reconciledPages = finalPages
+						if verifyErr != nil {
+							reason = appendReasonOnce(reason, verifyErr.Error())
+						}
 					}
+				} else if baseline.AttributionInvalid {
+					reason = appendReasonOnce(reason, fmt.Sprintf("physical attribution invalidated (%s), manual reconciliation required", baseline.AttributionInvalidReason))
 				}
-				// When a completed CUPS job lacks successful physical-output proof, never mark it COMPLETED.
-				// If exact terminal state, empty active queue, and fresh quiescent hardware evidence establish
-				// that further output cannot occur, finalize unsuccessfully using only verified physical progress.
-				qCheckErr := printer.VerifyNoUnrelatedActiveCUPSJob(reconcileCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, "")
-				termTime := time.Now().UTC()
-				if qCheckErr == nil {
-					if ok, _ := c.verifyPostTerminationQuiescence(reconcileCtx, termTime); ok {
-						targetStatus = contracts.JobStatusFailedRefundable
-						reason = appendReasonOnce(reason, fmt.Sprintf("CUPS job %s completed without full physical proof and hardware is quiescent (%d/%d sheets verified)",
-							stored.CUPSJobID, reconciledSheets, stored.Command.TotalSheets))
-						break
-					}
-				}
+				// For a positively completed CUPS job lacking verified physical proof, never mark COMPLETED
+				// and never infer FAILED_REFUNDABLE merely from an empty queue and healthy printer.
 				reason = appendReasonOnce(reason, fmt.Sprintf("CUPS completed job without physical proof (CUPS counter: %d sheets, verified physical: %d/%d), physical output uncertain, manual reconciliation required",
 					cupsInfo.SheetsCompleted, reconciledSheets, stored.Command.TotalSheets))
 
@@ -4279,7 +4465,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 		}
 
 	default:
-		acqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		acqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
 		cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
@@ -4391,6 +4577,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 			nativeIPP.AcceptingJobs == printer.AcceptingJobsAccepting &&
 			snmpObs.Available && snmpObs.Health.Online && snmpObs.Health.State == "IDLE" &&
 			snmpObs.AlertTableVerified {
+			qCtx, qCancel := context.WithTimeout(ctx, 3*time.Second)
 			var qe printer.QueueQuiescenceEvidence
 			var qwg sync.WaitGroup
 			if cupsQ != "" {
@@ -4398,7 +4585,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 				go func() {
 					defer qwg.Done()
 					qe.CUPSQueueChecked = true
-					if err := printer.VerifyNoUnrelatedActiveCUPSJob(acqCtx, c.cfg.CUPSRunner, cupsQ, ""); err != nil {
+					if err := printer.VerifyNoUnrelatedActiveCUPSJob(qCtx, c.cfg.CUPSRunner, cupsQ, ""); err != nil {
 						qe.CUPSQueueError = err.Error()
 					} else {
 						qe.CUPSQueueEmpty = true
@@ -4415,7 +4602,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 			go func() {
 				defer qwg.Done()
 				qe.NativeIPPChecked = true
-				jobsRes := printer.QueryNativeIPPActiveJobs(acqCtx, c.cfg.CUPSRunner, nativeURI)
+				jobsRes := printer.QueryNativeIPPActiveJobs(qCtx, c.cfg.CUPSRunner, nativeURI)
 				if !jobsRes.Verified {
 					qe.NativeIPPError = jobsRes.Error
 				} else if len(jobsRes.OutstandingJobIDs) > 0 {
@@ -4425,6 +4612,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context) (contracts.Pri
 				}
 			}()
 			qwg.Wait()
+			qCancel()
 			queueEvidence = &qe
 		}
 
@@ -4795,7 +4983,7 @@ func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.Printe
 		return contracts.PrinterHealth{}, false
 	}
 
-	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	// Serialize against canonical telemetry acquisition so no concurrent acquisition
@@ -4813,18 +5001,28 @@ func (c *Client) tryTargetedCUPSJamRepair(ctx context.Context) (contracts.Printe
 	elig := printer.EvaluateRetainedCUPSJamRepairEligibility(*canonIn)
 	if !elig.Eligible {
 		c.acqMu.Unlock()
+		now := time.Now()
+		if elig.Reason != c.lastRepairRejectReason || now.Sub(c.lastRepairRejectLogAt) >= 30*time.Second {
+			log.Printf("[CUPS-REPAIR] Retained CUPS media-jam-error repair ineligible on queue %q: %s", cupsQ, elig.Reason)
+			c.lastRepairRejectReason = elig.Reason
+			c.lastRepairRejectLogAt = now
+		}
 		return contracts.PrinterHealth{}, false
 	}
+	c.lastRepairRejectReason = ""
+	c.lastRepairRejectLogAt = time.Time{}
 
 	c.lastRepairAttempt = time.Now()
 
+	repairCtx, repairCancel := context.WithTimeout(opCtx, 3*time.Second)
 	var resp printer.CUPSRepairResponse
 	var repErr error
 	if c.cfg.CUPSRepairFunc != nil {
-		resp, repErr = c.cfg.CUPSRepairFunc(opCtx, cupsQ, canonIn.CUPSState.RawReasons)
+		resp, repErr = c.cfg.CUPSRepairFunc(repairCtx, cupsQ, canonIn.CUPSState.RawReasons)
 	} else {
-		resp, repErr = printer.RequestCUPSJamRepair(opCtx, c.cfg.CUPSRepairSocket, cupsQ, canonIn.CUPSState.RawReasons)
+		resp, repErr = printer.RequestCUPSJamRepair(repairCtx, c.cfg.CUPSRepairSocket, cupsQ, canonIn.CUPSState.RawReasons)
 	}
+	repairCancel()
 	c.acqMu.Unlock()
 
 	if repErr != nil || !resp.OK {
@@ -5272,7 +5470,7 @@ func (c *Client) reconcileInterruptedCUPSJob(ctx context.Context) {
 			continue
 		}
 		incCopy := inc
-		c.reconcileSubmittedOrInterruptedJob(ctx, &incCopy, inc.ErrorReason, true)
+		c.reconcileSubmittedOrInterruptedJob(ctx, &incCopy, inc.ErrorReason)
 	}
 }
 
