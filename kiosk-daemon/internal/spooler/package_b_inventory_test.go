@@ -235,20 +235,31 @@ func TestPackageB_ConcurrentCalibrationAndDepletion_AndSafeCalibrationGuards(t *
 
 	// Seed initial fresh non-empty sample so calibration has fresh evidence.
 	setHealthySnapshot(client, time.Now().UTC())
-	// Start telemetry cycle that observes EMPTY, pause it mid-flight, calibrate to 50, then release poller.
+	// Start telemetry cycle that observes EMPTY, pause it mid-flight, launch concurrent calibration,
+	// verify calibration serializes behind acqMu, then release poller.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, _, _ = client.refreshPrinterHealthTelemetry(ctx)
 	}()
 	<-startedPoller
-	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-conc", Sheets: ptrIntSpooler(50)})
+	refillDone := make(chan struct{})
+	go func() {
+		defer close(refillDone)
+		client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-conc", Sheets: ptrIntSpooler(50)})
+	}()
+	select {
+	case <-refillDone:
+		t.Fatal("handleRefillMessage must serialize behind active inventory observation acqMu")
+	case <-time.After(30 * time.Millisecond):
+	}
 	close(releasePoller)
 	<-done
+	<-refillDone
 
 	snap, _ := st.GetPaperSupplySnapshot(ctx)
-	if !snap.Calibrated || snap.EstimatedSheets != 50 {
-		t.Fatalf("obsolete pre-calibration EMPTY observation must not invalidate newer calibration, got %+v", snap)
+	if snap.Calibrated {
+		t.Fatalf("expected serialized EMPTY observation to invalidate calibration and block positive refill, got %+v", snap)
 	}
 
 	// Reject positive calibration against confirmed physical depletion (EMPTY), allow zero-sheet calibration.
@@ -744,6 +755,7 @@ func ptrIntSpooler(v int) *int { return &v }
 type failingInventoryGuardStore struct {
 	StateStore
 	failBegin   atomic.Bool
+	failEnd     atomic.Bool
 	failHas     atomic.Bool
 	failResolve atomic.Bool
 }
@@ -753,6 +765,13 @@ func (f *failingInventoryGuardStore) BeginInventoryObservation(ctx context.Conte
 		return errors.New("injected begin inventory observation failure")
 	}
 	return f.StateStore.BeginInventoryObservation(ctx)
+}
+
+func (f *failingInventoryGuardStore) EndInventoryObservation(ctx context.Context) error {
+	if f.failEnd.Load() {
+		return errors.New("injected end inventory observation failure")
+	}
+	return f.StateStore.EndInventoryObservation(ctx)
 }
 
 func (f *failingInventoryGuardStore) HasPendingInventoryObservation(ctx context.Context) (bool, error) {
@@ -982,5 +1001,141 @@ func TestPackageB_DurableObservationGuard_InterruptedBeginAndRecovery_AndCapacit
 	decision := contracts.EvaluateHealthAvailability(h, time.Now().UTC(), DefaultTelemetryMaxAge)
 	if !decision.Available || decision.EffectiveStock != 40 {
 		t.Fatalf("expected EvaluateHealthAvailability to cap customer-admissible EffectiveStock=40, got %+v", decision)
+	}
+}
+
+func TestPackageB_AcqMuSerializesReconciliationAndCalibrationDuringActiveAcquisition(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_acq_serial.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.CalibratePaperTraySnapshot(ctx, 30); err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+
+	startedPoller := make(chan struct{})
+	releasePoller := make(chan struct{})
+	var blockOnce sync.Once
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-acq-serial", StateStore: st, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	setHealthySnapshot(client, time.Now().UTC())
+	client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		blockOnce.Do(func() {
+			close(startedPoller)
+			<-releasePoller
+		})
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	// 1. Start active acquisition holding acqMu with inventory_observation_pending = 1.
+	acqDone := make(chan struct{})
+	go func() {
+		defer close(acqDone)
+		client.refreshPrinterHealthTelemetry(ctx)
+	}()
+	<-startedPoller
+
+	if pending, err := st.HasPendingInventoryObservation(ctx); err != nil || !pending {
+		t.Fatalf("expected active acquisition to hold durable guard=true, got pending=%v err=%v", pending, err)
+	}
+
+	// 2. Concurrent retryPendingInventoryInvalidation and handleRefillMessage must block on acqMu.
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		client.retryPendingInventoryInvalidation(ctx)
+	}()
+	refillDone := make(chan struct{})
+	go func() {
+		defer close(refillDone)
+		client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-serial-55", Sheets: ptrIntSpooler(55)})
+	}()
+
+	select {
+	case <-reconcileDone:
+		t.Fatal("retryPendingInventoryInvalidation must block on acqMu during active acquisition")
+	case <-refillDone:
+		t.Fatal("handleRefillMessage must block on acqMu during active acquisition")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Release active acquisition; all three serialize cleanly.
+	close(releasePoller)
+	<-acqDone
+	<-reconcileDone
+	<-refillDone
+
+	if pending, err := st.HasPendingInventoryObservation(ctx); err != nil || pending {
+		t.Fatalf("expected guard resolved after serialized completion, got pending=%v err=%v", pending, err)
+	}
+	snap, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil || !snap.Calibrated || snap.EstimatedSheets != 55 {
+		t.Fatalf("expected serialized calibration to 55 sheets to succeed cleanly, got %+v err=%v", snap, err)
+	}
+}
+
+func TestPackageB_EndInventoryObservationFailure_ArmsPersistenceUncertaintyAfterPriorResolution(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_end_fail.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	wrapped := &failingInventoryGuardStore{StateStore: st}
+	wrapped.failBegin.Store(true)
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-end-fail", StateStore: wrapped, CUPSQueue: "HPTank",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+			PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+			EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+		}
+	}
+
+	// 1. Prior obligation armed via failed BeginInventoryObservation.
+	client.refreshPrinterHealthTelemetry(ctx)
+	if !client.isPersistenceBlocked() {
+		t.Fatal("expected persistence blocked after failed BeginInventoryObservation")
+	}
+
+	// 2. Prior obligation resolves cleanly, then new cycle's EndInventoryObservation fails.
+	wrapped.failBegin.Store(false)
+	wrapped.failEnd.Store(true)
+	h, _, _ := client.refreshPrinterHealthTelemetry(ctx)
+
+	if !client.isPersistenceBlocked() {
+		t.Fatal("EndInventoryObservation failure must arm unresolved persistence uncertainty")
+	}
+	if h.InventoryCalibrated {
+		t.Fatal("EndInventoryObservation failure must not publish calibrated availability")
+	}
+	if pending, err := st.HasPendingInventoryObservation(ctx); err != nil || !pending {
+		t.Fatalf("expected guard to remain pending in SQLite after EndInventoryObservation failure, got pending=%v err=%v", pending, err)
 	}
 }

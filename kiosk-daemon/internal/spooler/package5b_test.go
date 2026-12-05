@@ -472,16 +472,21 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 		t.Fatalf("expected EstimatedSheets=100 when physical capacity is unknown, got %d", hUnknown.EstimatedSheets)
 	}
 
-	// 2. Smaller verified physical capacity (25) caps published health, snapshot, and physical submission without mutating SQLite.
+	// 2. Smaller verified physical capacity (25) caps customer-admissible EffectiveStock and physical submission
+	// while preserving the single authoritative durable count (100) across health and snapshot without mutating SQLite.
 	physCapKnown = true
 	physCap = 25
 	hCapped := client.CheckPrinterHealth(ctx)
-	if hCapped.EstimatedSheets != 25 {
-		t.Fatalf("expected CheckPrinterHealth EstimatedSheets capped to 25, got %d (trayCap=%d known=%v err=%q)", hCapped.EstimatedSheets, hCapped.InputTrayCapacity, hCapped.InputTrayCapacityKnown, hCapped.ErrorMessage)
+	if hCapped.EstimatedSheets != 100 {
+		t.Fatalf("expected CheckPrinterHealth to preserve authoritative EstimatedSheets=100, got %d (trayCap=%d known=%v err=%q)", hCapped.EstimatedSheets, hCapped.InputTrayCapacity, hCapped.InputTrayCapacityKnown, hCapped.ErrorMessage)
+	}
+	decision := contracts.EvaluateHealthAvailability(hCapped, time.Now().UTC(), DefaultTelemetryMaxAge)
+	if !decision.Available || decision.EffectiveStock != 25 {
+		t.Fatalf("expected EvaluateHealthAvailability EffectiveStock capped to 25, got %+v", decision)
 	}
 	snap := client.CurrentHealthSnapshot(ctx)
-	if snap.EstimatedSheets != 25 {
-		t.Fatalf("expected CurrentHealthSnapshot EstimatedSheets capped to 25, got %d", snap.EstimatedSheets)
+	if snap.EstimatedSheets != 100 {
+		t.Fatalf("expected CurrentHealthSnapshot to preserve authoritative EstimatedSheets=100, got %d", snap.EstimatedSheets)
 	}
 	rawSheets, calibrated, err := st.GetPaperSupply(ctx)
 	if err != nil || !calibrated || rawSheets != 100 {
