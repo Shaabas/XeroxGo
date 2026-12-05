@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/bcrypt"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -446,7 +447,14 @@ func TestPostgresSecurity_C1LegacyCutoverAndRollback(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Seed pre-cutover legacy schema (with admin_users and admin_sessions) + permissive defaults.
+	// Seed pre-cutover legacy schema (with admin_users and admin_sessions) + genuine bcrypt hash.
+	const adminPassword = "CutoverAdminPassword!2026"
+	bcryptBytes, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("generate bcrypt hash: %v", err)
+	}
+	expectedHash := string(bcryptBytes)
+
 	execMust(t, db, ctx, `
 DO $$
 BEGIN
@@ -464,18 +472,18 @@ CREATE TABLE public.admin_sessions (
     username TEXT NOT NULL REFERENCES public.admin_users(username) ON DELETE CASCADE,
     expires_at_ns BIGINT NOT NULL,
     created_at_ns BIGINT NOT NULL
-);
-INSERT INTO public.admin_users (username, password_hash, created_at_ns, updated_at_ns)
-VALUES ('admin', '$2a$10$legacyadminhashvalue123456789012345678901234567890', 100, 100);
-INSERT INTO public.admin_sessions (token_hash, username, expires_at_ns, created_at_ns)
-VALUES ('legacy-session-token-hash', 'admin', 999999999999999999, 100);
-`)
+);`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO public.admin_users (username, password_hash, created_at_ns, updated_at_ns) VALUES ('admin', $1, 100, 100);`, expectedHash); err != nil {
+		t.Fatalf("insert legacy admin_users: %v", err)
+	}
+	execMust(t, db, ctx, `INSERT INTO public.admin_sessions (token_hash, username, expires_at_ns, created_at_ns) VALUES ('legacy-session-token-hash', 'admin', 999999999999999999, 100);`)
 
 	// 1. Apply Package S hardening migration first.
 	sMigrationSQL := loadMigrationSQL(t, "deploy/supabase/migrations/20261205_supabase_security_hardening.sql")
 	execMust(t, db, ctx, sMigrationSQL)
 
-	// 2. Verify failed C1 cutover (conflicting row in staff_users) rolls back safely without dropping admin_users/admin_sessions.
+	// 2. Verify failed C1 cutover (conflicting row in staff_users) rolls back safely without dropping admin_users/admin_sessions
+	// or leaving any partially created target tables (staff_sessions, kiosks, attendant_kiosks).
 	execMust(t, db, ctx, `
 CREATE TABLE public.staff_users (
     username TEXT PRIMARY KEY,
@@ -492,9 +500,25 @@ VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
 	if _, err := db.ExecContext(ctx, c1MigrationSQL); err == nil {
 		t.Fatal("expected C1 cutover migration to fail and roll back on conflicting staff_users row")
 	}
-	var legacyStillExists sql.NullString
-	if err := db.QueryRowContext(ctx, "SELECT to_regclass('public.admin_users')").Scan(&legacyStillExists); err != nil || !legacyStillExists.Valid {
-		t.Fatalf("expected admin_users preserved after rolled-back cutover, got valid=%v err=%v", legacyStillExists.Valid, err)
+	for _, legacyTbl := range []string{"public.admin_users", "public.admin_sessions"} {
+		var reg sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT to_regclass($1)", legacyTbl).Scan(&reg); err != nil || !reg.Valid {
+			t.Fatalf("expected %s preserved after rolled-back cutover, got valid=%v err=%v", legacyTbl, reg.Valid, err)
+		}
+	}
+	var intactHash string
+	if err := db.QueryRowContext(ctx, "SELECT password_hash FROM public.admin_users WHERE username='admin'").Scan(&intactHash); err != nil || intactHash != expectedHash {
+		t.Fatalf("expected legacy admin_users row intact after rollback, got hash=%q err=%v", intactHash, err)
+	}
+	var intactSess string
+	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM public.admin_sessions WHERE username='admin'").Scan(&intactSess); err != nil || intactSess != "legacy-session-token-hash" {
+		t.Fatalf("expected legacy admin_sessions row intact after rollback, got token=%q err=%v", intactSess, err)
+	}
+	for _, partialTbl := range []string{"public.staff_sessions", "public.kiosks", "public.attendant_kiosks"} {
+		var reg sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT to_regclass($1)", partialTbl).Scan(&reg); err != nil || reg.Valid {
+			t.Fatalf("expected target table %s NOT to survive rolled-back cutover, got valid=%v err=%v", partialTbl, reg.Valid, err)
+		}
 	}
 
 	// Remove the artificial conflict and run the explicit S-then-C1 cutover cleanly.
@@ -507,7 +531,7 @@ VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
 	if err := db.QueryRowContext(ctx, "SELECT password_hash, role, enabled FROM public.staff_users WHERE username='admin'").Scan(&preservedHash, &preservedRole, &preservedEnabled); err != nil {
 		t.Fatalf("query preserved admin: %v", err)
 	}
-	if preservedHash != "$2a$10$legacyadminhashvalue123456789012345678901234567890" || preservedRole != "ADMIN" || preservedEnabled != 1 {
+	if preservedHash != expectedHash || preservedRole != "ADMIN" || preservedEnabled != 1 {
 		t.Fatalf("unexpected preserved admin row: hash=%q role=%q enabled=%d", preservedHash, preservedRole, preservedEnabled)
 	}
 	for _, legacyTbl := range []string{"public.admin_users", "public.admin_sessions"} {
@@ -526,14 +550,16 @@ VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
 			t.Fatalf("expected RLS enabled on %s after cutover, got rls=%v err=%v", tbl, rls, err)
 		}
 		for _, role := range []string{"anon", "authenticated", "public"} {
-			var hasSelect bool
-			if err := db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, 'SELECT')", role, "public."+tbl).Scan(&hasSelect); err != nil || hasSelect {
-				t.Fatalf("expected %s denied SELECT on public.%s, got hasSelect=%v err=%v", role, tbl, hasSelect, err)
+			for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+				var hasPriv bool
+				if err := db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+tbl, priv).Scan(&hasPriv); err != nil || hasPriv {
+					t.Fatalf("expected %s denied %s on public.%s, got hasPriv=%v err=%v", role, priv, tbl, hasPriv, err)
+				}
 			}
 		}
 	}
 
-	// 4. Subsequent Open() startup does NOT recreate legacy admin tables.
+	// 4. Subsequent Open() startup does NOT recreate legacy admin tables, and canonical LoginStaff succeeds.
 	postStore, err := Open(legacyURI)
 	if err != nil {
 		t.Fatalf("subsequent Open() after C1 cutover failed: %v", err)
@@ -544,5 +570,12 @@ VALUES ('admin', 'conflicting-hash', 'ATTENDANT', 1, 200, 200);
 		if err := postStore.db.QueryRowContext(ctx, "SELECT to_regclass($1)", legacyTbl).Scan(&reg); err != nil || reg.Valid {
 			t.Fatalf("subsequent Open() must not recreate %s, got valid=%v err=%v", legacyTbl, reg.Valid, err)
 		}
+	}
+	staffUser, token, _, err := postStore.LoginStaff(ctx, "admin", adminPassword)
+	if err != nil || staffUser == nil {
+		t.Fatalf("expected canonical LoginStaff with migrated admin credentials to succeed, got user=%+v err=%v", staffUser, err)
+	}
+	if staffUser.Role != "ADMIN" || !staffUser.Enabled || token == "" {
+		t.Fatalf("expected enabled ADMIN user and non-empty token after cutover, got user=%+v tokenEmpty=%v", staffUser, token == "")
 	}
 }
