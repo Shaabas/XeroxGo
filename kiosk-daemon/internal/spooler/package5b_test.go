@@ -146,7 +146,7 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 		MockCapabilities: &printer.PrinterCapabilities{
@@ -226,7 +226,7 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 		MockCapabilities: &printer.PrinterCapabilities{
@@ -345,13 +345,15 @@ func TestPackage5B_OldTelemetryAcquisitionOverlappingDownwardCalibration(t *test
 		DownloadDir:    tmpDir,
 		IdleQRContent:  "https://kiosk.test",
 		ScreenSink:     func(*image.RGBA) error { return nil },
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
 	})
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
+
+	setHealthySnapshot(client, time.Now().UTC())
 
 	pollerStarted := make(chan struct{})
 	releasePoller := make(chan struct{})
@@ -382,22 +384,43 @@ func TestPackage5B_OldTelemetryAcquisitionOverlappingDownwardCalibration(t *test
 	}()
 
 	<-pollerStarted
-	// Perform downward calibration while the older telemetry acquisition is in-flight
+	// Run downward calibration concurrently while telemetry acquisition is active;
+	// calibration must wait for acqMu before completing.
 	downSheets := 10
-	client.handleRefillMessage(ctx, nil, wireMessage{
-		Type:      "refill",
-		RequestID: "req-overlap-1",
-		Sheets:    &downSheets,
-	})
+	refillDone := make(chan struct{})
+	go func() {
+		defer close(refillDone)
+		client.handleRefillMessage(ctx, nil, wireMessage{
+			Type:      "refill",
+			RequestID: "req-overlap-1",
+			Sheets:    &downSheets,
+		})
+	}()
+	select {
+	case <-refillDone:
+		t.Fatal("handleRefillMessage completed while telemetry acquisition held acqMu")
+	case <-time.After(40 * time.Millisecond):
+	}
 	close(releasePoller)
 
-	published := <-healthDone
-	if published.EstimatedSheets != 10 {
-		t.Fatalf("expected CheckPrinterHealth to publish post-calibration 10 sheets, got %d", published.EstimatedSheets)
+	select {
+	case <-healthDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CheckPrinterHealth")
+	}
+	select {
+	case <-refillDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for handleRefillMessage")
+	}
+
+	durableSnap, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil || !durableSnap.Calibrated || durableSnap.EstimatedSheets != 10 {
+		t.Fatalf("expected final durable inventory calibrated=true sheets=10, got %+v err=%v", durableSnap, err)
 	}
 	snap := client.CurrentHealthSnapshot(ctx)
-	if snap.EstimatedSheets != 10 {
-		t.Fatalf("expected CurrentHealthSnapshot to reflect 10 sheets, got %d", snap.EstimatedSheets)
+	if !snap.InventoryCalibrated || snap.EstimatedSheets != 10 {
+		t.Fatalf("expected published CurrentHealthSnapshot to reflect 10 calibrated sheets, got cal=%v sheets=%d", snap.InventoryCalibrated, snap.EstimatedSheets)
 	}
 }
 
@@ -428,15 +451,15 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 	var physCap int
 	submitted := 0
 	client, err := NewClient(ClientConfig{
-		CloudURL:       "ws://127.0.0.1:8080/ws",
-		KioskID:        "kiosk-5b-bounds",
-		StateStore:     st,
-		CUPSQueue:      "HPTank1020w",
-		DownloadDir:    tmpDir,
-		IdleQRContent:  "https://kiosk.test",
-		ScreenSink:     func(*image.RGBA) error { return nil },
+		CloudURL:      "ws://127.0.0.1:8080/ws",
+		KioskID:       "kiosk-5b-bounds",
+		StateStore:    st,
+		CUPSQueue:     "HPTank1020w",
+		DownloadDir:   tmpDir,
+		IdleQRContent: "https://kiosk.test",
+		ScreenSink:    func(*image.RGBA) error { return nil },
 		MockCUPSState: testHealthyCUPSState,
-		MockIPPState:   testHealthyIPPState,
+		MockIPPState:  testHealthyIPPState,
 		MockSNMPHealth: func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth {
 			h := testHealthySNMPHealth(ctx, estimatedSheets)
 			h.InputTrayCapacityKnown = physCapKnown
@@ -470,16 +493,21 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 		t.Fatalf("expected EstimatedSheets=100 when physical capacity is unknown, got %d", hUnknown.EstimatedSheets)
 	}
 
-	// 2. Smaller verified physical capacity (25) caps published health, snapshot, and physical submission without mutating SQLite.
+	// 2. Smaller verified physical capacity (25) caps customer-admissible EffectiveStock and physical submission
+	// while preserving the single authoritative durable count (100) across health and snapshot without mutating SQLite.
 	physCapKnown = true
 	physCap = 25
 	hCapped := client.CheckPrinterHealth(ctx)
-	if hCapped.EstimatedSheets != 25 {
-		t.Fatalf("expected CheckPrinterHealth EstimatedSheets capped to 25, got %d (trayCap=%d known=%v err=%q)", hCapped.EstimatedSheets, hCapped.InputTrayCapacity, hCapped.InputTrayCapacityKnown, hCapped.ErrorMessage)
+	if hCapped.EstimatedSheets != 100 {
+		t.Fatalf("expected CheckPrinterHealth to preserve authoritative EstimatedSheets=100, got %d (trayCap=%d known=%v err=%q)", hCapped.EstimatedSheets, hCapped.InputTrayCapacity, hCapped.InputTrayCapacityKnown, hCapped.ErrorMessage)
+	}
+	decision := contracts.EvaluateHealthAvailability(hCapped, time.Now().UTC(), DefaultTelemetryMaxAge)
+	if !decision.Available || decision.EffectiveStock != 25 {
+		t.Fatalf("expected EvaluateHealthAvailability EffectiveStock capped to 25, got %+v", decision)
 	}
 	snap := client.CurrentHealthSnapshot(ctx)
-	if snap.EstimatedSheets != 25 {
-		t.Fatalf("expected CurrentHealthSnapshot EstimatedSheets capped to 25, got %d", snap.EstimatedSheets)
+	if snap.EstimatedSheets != 100 {
+		t.Fatalf("expected CurrentHealthSnapshot to preserve authoritative EstimatedSheets=100, got %d", snap.EstimatedSheets)
 	}
 	rawSheets, calibrated, err := st.GetPaperSupply(ctx)
 	if err != nil || !calibrated || rawSheets != 100 {

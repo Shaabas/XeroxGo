@@ -140,6 +140,7 @@ func TestPackage5C_AvailabilityEndpointAndDirectAdmission(t *testing.T) {
 	// 7. Recovery -> 200 available=true
 	now = time.Now().UTC()
 	hRecovered := makeHealthyHealth(45, 150, now)
+	hRecovered.InventorySeq = 1
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hRecovered})
 	time.Sleep(40 * time.Millisecond)
 

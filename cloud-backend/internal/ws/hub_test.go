@@ -101,15 +101,15 @@ func sendTestReadyHealth(ctx context.Context, t *testing.T, hub *Hub, conn *webs
 		EstimatedSheets:        250,
 		ConfiguredTrayCapacity: 250,
 		InventoryCalibrated:    true,
-		ExecutionSafe:       true,
-		TonerLevelPercent:   90,
-		TonerLevelKnown:     true,
-		DrumLifePercent:     95,
-		DrumLifeKnown:       true,
-		InputTrayLevel:      -1,
-		InputTrayCapacity:   -1,
-		UpdatedAt:           now,
-		EvidenceFreshness:   contracts.BuildUniformEvidenceFreshness(now, DefaultTelemetryFreshnessWindow),
+		ExecutionSafe:          true,
+		TonerLevelPercent:      90,
+		TonerLevelKnown:        true,
+		DrumLifePercent:        95,
+		DrumLifeKnown:          true,
+		InputTrayLevel:         -1,
+		InputTrayCapacity:      -1,
+		UpdatedAt:              now,
+		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, DefaultTelemetryFreshnessWindow),
 	}
 	if err := wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &h}); err != nil {
 		t.Fatalf("failed to write test ready health: %v", err)
@@ -216,6 +216,7 @@ func TestHubPersistsProgress(t *testing.T) {
 			Status:        contracts.JobStatusPrinting,
 			PagesPrinted:  3,
 			SheetsPrinted: 2,
+			Inventory:     &contracts.InventorySnapshot{EstimatedSheets: 48, InventoryCalibrated: true, InventorySeq: 1},
 			Timestamp:     ts,
 		},
 	}
@@ -279,6 +280,7 @@ func TestHubRejectsMismatchedKioskProgress(t *testing.T) {
 			Status:        contracts.JobStatusPrinting,
 			PagesPrinted:  1,
 			SheetsPrinted: 1,
+			Inventory:     &contracts.InventorySnapshot{EstimatedSheets: 49, InventoryCalibrated: true, InventorySeq: 1},
 			Timestamp:     ts,
 		},
 	}

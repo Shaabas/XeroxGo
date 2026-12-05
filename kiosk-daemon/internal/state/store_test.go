@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -939,8 +938,8 @@ func TestRecordSheetProgress_AtomicityAndRollbackOnInsufficientSupply(t *testing
 		t.Fatalf("unexpected job progress: sheets=%d, pages=%d", job.SheetsPrinted, job.PagesPrinted)
 	}
 
-	// 2. Attempt to progress by 2 more sheets (requires 2 sheets, but only 1 available)
-	// Must fail atomically without modifying stock or job progress!
+	// 2. Progress by 2 more sheets (requires 2 sheets, but only 1 estimated)
+	// Must preserve truthful physical progress, clamp inventory to 0, and invalidate calibration!
 	evt2 := contracts.JobProgressEvent{
 		JobID:         cmd.JobID,
 		KioskID:       cmd.KioskID,
@@ -949,19 +948,18 @@ func TestRecordSheetProgress_AtomicityAndRollbackOnInsufficientSupply(t *testing
 		SheetsPrinted: 3,
 		Timestamp:     time.Now().UTC(),
 	}
-	err := s.RecordSheetProgress(ctx, evt2)
-	if err == nil || !strings.Contains(err.Error(), "insufficient sheets") {
-		t.Fatalf("expected insufficient sheets error, got: %v", err)
+	if err := s.RecordSheetProgress(ctx, evt2); err != nil {
+		t.Fatalf("expected truthful underflow progress to succeed, got: %v", err)
 	}
 
-	// Verify rollback: stock remains 1, sheets_printed remains 1
-	stockAfter, _ := s.GetEstimatedSheets(ctx)
-	if stockAfter != 1 {
-		t.Fatalf("stock was corrupted during failed transaction: got %d, want 1", stockAfter)
+	// Verify inventory clamped to 0 and calibration invalidated, while truthful progress is preserved.
+	stockAfter, calAfter, _ := s.GetPaperSupply(ctx)
+	if stockAfter != 0 || calAfter {
+		t.Fatalf("expected stock=0 calibrated=false after underflow, got stock=%d calibrated=%v", stockAfter, calAfter)
 	}
 	jobAfter, _ := s.GetJob(ctx, cmd.JobID)
-	if jobAfter.SheetsPrinted != 1 || jobAfter.PagesPrinted != 2 {
-		t.Fatalf("job state was corrupted during failed transaction: sheets=%d, pages=%d", jobAfter.SheetsPrinted, jobAfter.PagesPrinted)
+	if jobAfter.SheetsPrinted != 3 || jobAfter.PagesPrinted != 6 {
+		t.Fatalf("expected truthful progress sheets=3, pages=6; got sheets=%d, pages=%d", jobAfter.SheetsPrinted, jobAfter.PagesPrinted)
 	}
 }
 
