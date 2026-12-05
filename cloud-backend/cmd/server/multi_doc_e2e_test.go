@@ -1367,6 +1367,17 @@ echo "IPPTOOL: $@" >> "$MOCK_CUPS_DIR/mock_cups_audit.log"
 
 for arg in "$@"; do
     case "$arg" in
+        *xeroxgo-get-jobs-*.test)
+            cat << 'EOF'
+"/tmp/xeroxgo-get-jobs.test":
+    Get all not-completed jobs                                       [PASS]
+RECEIVED: 75 bytes in response, status-code = successful-ok
+    status-code = successful-ok
+    attributes-charset (charset) = utf-8
+    attributes-natural-language (naturalLanguage) = en
+EOF
+            exit 0
+            ;;
         *printers*|*get-printer-attributes*)
             cat << 'EOF'
 status-code = successful-ok
@@ -1568,6 +1579,7 @@ func TestMultiDoc_E2E_CUPS_SequentialSubmissionAndOptions(t *testing.T) {
 	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/ws"
 	cmd := exec.Command(binPath,
 		"--cups-printer=MockQueue",
+		"--native-ipp-uri=ipp://127.0.0.1:631/ipp/print",
 		"--snmp-target=127.0.0.1",
 		"--snmp-port="+strconv.Itoa(snmpPort),
 		"--mock-printer",

@@ -49,20 +49,21 @@ type StoredJob struct {
 
 // JobEvidence stores durable per-job hardware counter attribution evidence.
 type JobEvidence struct {
-	JobID                    string
-	BaselineCounterSet       bool
-	BaselineCounterValue     int64
-	BaselineCounterIndex     string
-	BaselineCounterUnit      int64
-	BaselineObservedAt       time.Time
-	HighestCounterSet        bool
-	HighestCounterValue      int64
-	HighestCounterIndex      string
-	HighestCounterUnit       int64
-	HighestObservedAt        time.Time
-	AttributionInvalid       bool
-	AttributionInvalidReason string
-	UpdatedAt                time.Time
+	JobID                       string
+	BaselineCounterSet          bool
+	BaselineCounterValue        int64
+	BaselineCounterIndex        string
+	BaselineCounterUnit         int64
+	BaselineObservedAt          time.Time
+	HighestCounterSet           bool
+	HighestCounterValue         int64
+	HighestCounterIndex         string
+	HighestCounterUnit          int64
+	HighestObservedAt           time.Time
+	AttributionInvalid          bool
+	AttributionInvalidReason    string
+	EvidenceVerificationPending bool
+	UpdatedAt                   time.Time
 }
 
 func isValidStatus(status contracts.JobStatus) bool {
@@ -205,6 +206,7 @@ CREATE TABLE IF NOT EXISTS job_evidence (
     highest_observed_at_ns INTEGER NOT NULL DEFAULT 0,
     attribution_invalid INTEGER NOT NULL DEFAULT 0,
     attribution_invalid_reason TEXT NOT NULL DEFAULT '',
+    evidence_verification_pending INTEGER NOT NULL DEFAULT 0,
     updated_at_ns INTEGER NOT NULL
 );
 `
@@ -252,6 +254,31 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 		var dflt *string
 		if err := rowsPrinter.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
 			_ = rowsPrinter.Close()
+
+			evidenceCols := make(map[string]bool)
+			rowsEvidence, err := db.QueryContext(ctx, "PRAGMA table_info(job_evidence);")
+			if err != nil {
+				cleanup()
+				return nil, fmt.Errorf("inspect job_evidence table schema: %w", err)
+			}
+			for rowsEvidence.Next() {
+				var cid int
+				var name, ctype string
+				var notnull, pk int
+				var dflt *string
+				if err := rowsEvidence.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+					_ = rowsEvidence.Close()
+					cleanup()
+					return nil, fmt.Errorf("scan job_evidence column info: %w", err)
+				}
+				evidenceCols[name] = true
+			}
+			if err := rowsEvidence.Err(); err != nil {
+				_ = rowsEvidence.Close()
+				cleanup()
+				return nil, fmt.Errorf("iterate job_evidence column info: %w", err)
+			}
+			_ = rowsEvidence.Close()
 			cleanup()
 			return nil, fmt.Errorf("scan printer_state column info: %w", err)
 		}
@@ -259,10 +286,60 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 	}
 	if err := rowsPrinter.Err(); err != nil {
 		_ = rowsPrinter.Close()
+
+		evidenceCols := make(map[string]bool)
+		rowsEvidence, err := db.QueryContext(ctx, "PRAGMA table_info(job_evidence);")
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("inspect job_evidence table schema: %w", err)
+		}
+		for rowsEvidence.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt *string
+			if err := rowsEvidence.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				_ = rowsEvidence.Close()
+				cleanup()
+				return nil, fmt.Errorf("scan job_evidence column info: %w", err)
+			}
+			evidenceCols[name] = true
+		}
+		if err := rowsEvidence.Err(); err != nil {
+			_ = rowsEvidence.Close()
+			cleanup()
+			return nil, fmt.Errorf("iterate job_evidence column info: %w", err)
+		}
+		_ = rowsEvidence.Close()
 		cleanup()
 		return nil, fmt.Errorf("iterate printer_state column info: %w", err)
 	}
 	_ = rowsPrinter.Close()
+
+	evidenceCols := make(map[string]bool)
+	rowsEvidence, err := db.QueryContext(ctx, "PRAGMA table_info(job_evidence);")
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("inspect job_evidence table schema: %w", err)
+	}
+	for rowsEvidence.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt *string
+		if err := rowsEvidence.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rowsEvidence.Close()
+			cleanup()
+			return nil, fmt.Errorf("scan job_evidence column info: %w", err)
+		}
+		evidenceCols[name] = true
+	}
+	if err := rowsEvidence.Err(); err != nil {
+		_ = rowsEvidence.Close()
+		cleanup()
+		return nil, fmt.Errorf("iterate job_evidence column info: %w", err)
+	}
+	_ = rowsEvidence.Close()
 
 	// Execute migrations atomically in a transaction
 	tx, err := db.BeginTx(ctx, nil)
@@ -323,6 +400,12 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE printer_state ADD COLUMN is_calibrated INTEGER NOT NULL DEFAULT 0;"); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("migrate printer_state add is_calibrated: %w", err)
+		}
+	}
+	if !evidenceCols["evidence_verification_pending"] {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE job_evidence ADD COLUMN evidence_verification_pending INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("migrate job_evidence add evidence_verification_pending: %w", err)
 		}
 	}
 
@@ -996,20 +1079,20 @@ func (s *Store) GetJobEvidence(ctx context.Context, jobID string) (*JobEvidence,
 	}
 
 	var ev JobEvidence
-	var baseSetInt, highSetInt, invalidInt int
+	var baseSetInt, highSetInt, invalidInt, pendingInt int
 	var baseObsNS, highObsNS, updatedNS int64
 	err := s.db.QueryRowContext(ctx, `
 SELECT
     job_id,
     baseline_counter_set, baseline_counter_value, baseline_counter_index, baseline_counter_unit, baseline_observed_at_ns,
     highest_counter_set, highest_counter_value, highest_counter_index, highest_counter_unit, highest_observed_at_ns,
-    attribution_invalid, attribution_invalid_reason, updated_at_ns
+    attribution_invalid, attribution_invalid_reason, evidence_verification_pending, updated_at_ns
 FROM job_evidence
 WHERE job_id = ?;`, jobID).Scan(
 		&ev.JobID,
 		&baseSetInt, &ev.BaselineCounterValue, &ev.BaselineCounterIndex, &ev.BaselineCounterUnit, &baseObsNS,
 		&highSetInt, &ev.HighestCounterValue, &ev.HighestCounterIndex, &ev.HighestCounterUnit, &highObsNS,
-		&invalidInt, &ev.AttributionInvalidReason, &updatedNS,
+		&invalidInt, &ev.AttributionInvalidReason, &pendingInt, &updatedNS,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1026,6 +1109,7 @@ WHERE job_id = ?;`, jobID).Scan(
 		ev.HighestObservedAt = time.Unix(0, highObsNS).UTC()
 	}
 	ev.AttributionInvalid = invalidInt != 0
+	ev.EvidenceVerificationPending = pendingInt != 0
 	if updatedNS > 0 {
 		ev.UpdatedAt = time.Unix(0, updatedNS).UTC()
 	}
@@ -1126,6 +1210,53 @@ WHERE job_id = ?
 		return fmt.Errorf("job evidence for %s could not be updated (invalidated or missing)", jobID)
 	}
 	return tx.Commit()
+}
+
+// SetJobEvidenceVerificationPending durably sets or clears the evidence_verification_pending guard
+// in job_evidence. Establishing the guard before evaluating attribution observations ensures that
+// a crash or failed invalidation before evidence processing completes blocks automatic certification
+// after restart.
+func (s *Store) SetJobEvidenceVerificationPending(ctx context.Context, jobID string, pending bool) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is not open")
+	}
+	if ctx == nil {
+		return errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(jobID) == "" {
+		return errors.New("job_id cannot be empty")
+	}
+
+	pendingInt := 0
+	query := `
+UPDATE job_evidence
+SET evidence_verification_pending = ?,
+    updated_at_ns = ?
+WHERE job_id = ?
+  AND attribution_invalid = 0;`
+	if pending {
+		pendingInt = 1
+		query = `
+UPDATE job_evidence
+SET evidence_verification_pending = ?,
+    updated_at_ns = ?
+WHERE job_id = ?;`
+	}
+	res, err := s.db.ExecContext(ctx, query, pendingInt, time.Now().UTC().UnixNano(), jobID)
+	if err != nil {
+		return fmt.Errorf("update evidence verification guard for %s: %w", jobID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check affected rows for evidence verification guard %s: %w", jobID, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("job evidence not initialized or already invalidated for %s", jobID)
+	}
+	return nil
 }
 
 // MarkJobAttributionInvalid durably records a sticky definitive attribution-invalid state

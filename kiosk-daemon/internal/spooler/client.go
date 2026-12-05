@@ -63,6 +63,7 @@ type StateStore interface {
 	GetJobEvidence(ctx context.Context, jobID string) (*state.JobEvidence, error)
 	RecordAcceptedCounterEvidence(ctx context.Context, jobID string, value int64, index string, unit int64, observedAt time.Time) error
 	MarkJobAttributionInvalid(ctx context.Context, jobID string, reason string) error
+	SetJobEvidenceVerificationPending(ctx context.Context, jobID string, pending bool) error
 	RecordJobSubmission(ctx context.Context, jobID string, cupsJobID string) error
 	GetIncompleteJobs(ctx context.Context) ([]state.StoredJob, error)
 	GetJob(ctx context.Context, jobID string) (*state.StoredJob, error)
@@ -207,26 +208,27 @@ type Client struct {
 	ippStateMu sync.RWMutex
 	ippState   printer.IPPPrinterStateResult
 
-	snmpMonitor            *printer.SNMPHealthMonitor
-	nativeIPPMu            sync.Mutex
-	resolvedIPPURI         string
-	acqMu                  sync.Mutex
-	acqSeq                 uint64
-	calibrationSeq         uint64
-	lastRecoverySeq        uint64
-	snapshotMu             sync.RWMutex
-	latestSnap             telemetrySnapshot
-	reconcileMu            sync.Mutex
-	reconciling            atomic.Bool
-	repairMu               sync.Mutex
-	lastRepairAttempt      time.Time
-	lastRepairRejectReason string
-	lastRepairRejectLogAt  time.Time
-	persistenceMu          sync.Mutex
-	pendingFinalizations   map[string]pendingFinalizeOp
-	persistenceReadErr     string
-	startupRecoveryFailed  bool
-	outcomeSyncCh          chan struct{}
+	snmpMonitor                     *printer.SNMPHealthMonitor
+	nativeIPPMu                     sync.Mutex
+	resolvedIPPURI                  string
+	acqMu                           sync.Mutex
+	acqSeq                          uint64
+	calibrationSeq                  uint64
+	lastRecoverySeq                 uint64
+	snapshotMu                      sync.RWMutex
+	latestSnap                      telemetrySnapshot
+	reconcileMu                     sync.Mutex
+	reconciling                     atomic.Bool
+	repairMu                        sync.Mutex
+	lastRepairAttempt               time.Time
+	lastRepairRejectReason          string
+	lastRepairRejectLogAt           time.Time
+	persistenceMu                   sync.Mutex
+	pendingFinalizations            map[string]pendingFinalizeOp
+	pendingAttributionInvalidations map[string]string
+	persistenceReadErr              string
+	startupRecoveryFailed           bool
+	outcomeSyncCh                   chan struct{}
 }
 
 type pendingFinalizeOp struct {
@@ -3154,11 +3156,33 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 				OnAttributionInvalid: func(reason string) error {
 					return c.markAttributionInvalid(cmd.JobID, reason)
 				},
+				BeginEvidenceVerification: func() error {
+					if c.cfg.StateStore == nil {
+						return errors.New("state store unavailable")
+					}
+					pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer pCancel()
+					return c.cfg.StateStore.SetJobEvidenceVerificationPending(pCtx, cmd.JobID, true)
+				},
+				EndEvidenceVerification: func() error {
+					if c.cfg.StateStore == nil {
+						return errors.New("state store unavailable")
+					}
+					pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer pCancel()
+					return c.cfg.StateStore.SetJobEvidenceVerificationPending(pCtx, cmd.JobID, false)
+				},
 				OnCUPSCompleted: func() {
 					cupsCompleted.Store(true)
 				},
 				VerifyQueuesEmpty: func(qCtx context.Context) error {
-					return c.verifyQueuesEmpty(qCtx)
+					cupsJobIDMu.Lock()
+					cID := activeCUPSJobID
+					cupsJobIDMu.Unlock()
+					if cID == "" {
+						cID = c.GetCUPSJobID(cmd.JobID)
+					}
+					return c.verifyQueuesEmpty(qCtx, cID)
 				},
 			}
 			printErr = printer.PrintPDFWithCUPSHooksCustom(jobCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, streamCmd, printPath, onPage, 500*time.Millisecond, hooks)
@@ -3616,7 +3640,7 @@ func (c *Client) retryPendingFinalizations(ctx context.Context) {
 func (c *Client) isPersistenceBlocked() bool {
 	c.persistenceMu.Lock()
 	defer c.persistenceMu.Unlock()
-	return len(c.pendingFinalizations) > 0 || c.persistenceReadErr != "" || c.startupRecoveryFailed
+	return len(c.pendingFinalizations) > 0 || len(c.pendingAttributionInvalidations) > 0 || c.persistenceReadErr != "" || c.startupRecoveryFailed
 }
 
 func (c *Client) persistenceBlockReason() string {
@@ -3628,10 +3652,65 @@ func (c *Client) persistenceBlockReason() string {
 	if c.persistenceReadErr != "" {
 		return c.persistenceReadErr
 	}
+	for jobID, reason := range c.pendingAttributionInvalidations {
+		return fmt.Sprintf("pending attribution invalidation for %s: %s", jobID, reason)
+	}
 	for _, op := range c.pendingFinalizations {
 		return op.reason
 	}
 	return ""
+}
+
+func (c *Client) recordPendingAttributionInvalidation(jobID string, reason string) {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "definitive counter attribution violation"
+	}
+	c.persistenceMu.Lock()
+	if c.pendingAttributionInvalidations == nil {
+		c.pendingAttributionInvalidations = make(map[string]string)
+	}
+	if existing, ok := c.pendingAttributionInvalidations[jobID]; !ok || existing == "" {
+		c.pendingAttributionInvalidations[jobID] = reason
+	}
+	c.persistenceMu.Unlock()
+}
+
+func (c *Client) clearPendingAttributionInvalidation(jobID string) {
+	c.persistenceMu.Lock()
+	delete(c.pendingAttributionInvalidations, strings.TrimSpace(jobID))
+	c.persistenceMu.Unlock()
+}
+
+func (c *Client) pendingAttributionInvalidationReason(jobID string) (string, bool) {
+	c.persistenceMu.Lock()
+	defer c.persistenceMu.Unlock()
+	reason, ok := c.pendingAttributionInvalidations[strings.TrimSpace(jobID)]
+	return reason, ok
+}
+
+func (c *Client) retryPendingAttributionInvalidations(ctx context.Context) {
+	c.persistenceMu.Lock()
+	if len(c.pendingAttributionInvalidations) == 0 {
+		c.persistenceMu.Unlock()
+		return
+	}
+	pending := make(map[string]string, len(c.pendingAttributionInvalidations))
+	for jobID, reason := range c.pendingAttributionInvalidations {
+		pending[jobID] = reason
+	}
+	c.persistenceMu.Unlock()
+
+	for jobID, reason := range pending {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		_ = c.markAttributionInvalid(jobID, reason)
+	}
 }
 
 func appendReasonOnce(base, addition string) string {
@@ -3713,22 +3792,23 @@ func (c *Client) completionSettleWindow() time.Duration {
 func (c *Client) markAttributionInvalid(jobID string, reason string) error {
 	if c.cfg.StateStore == nil {
 		err := errors.New("state store unavailable")
-		c.setPersistenceReadBarrier(err)
+		c.recordPendingAttributionInvalidation(jobID, reason)
 		return err
 	}
 	pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer pCancel()
 	if err := c.cfg.StateStore.MarkJobAttributionInvalid(pCtx, jobID, reason); err != nil {
-		c.setPersistenceReadBarrier(err)
+		c.recordPendingAttributionInvalidation(jobID, reason)
 		return err
 	}
+	c.clearPendingAttributionInvalidation(jobID)
 	return nil
 }
 
-func (c *Client) verifyQueuesEmpty(ctx context.Context) error {
+func (c *Client) verifyQueuesEmpty(ctx context.Context, currentCUPSJobID string) error {
 	cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
 	if cupsQ != "" {
-		if err := printer.VerifyNoUnrelatedActiveCUPSJob(ctx, c.cfg.CUPSRunner, cupsQ, ""); err != nil {
+		if err := printer.VerifyLocalCUPSQueueEmpty(ctx, c.cfg.CUPSRunner, cupsQ, currentCUPSJobID); err != nil {
 			return err
 		}
 	}
@@ -3767,16 +3847,38 @@ func (c *Client) buildCounterBaseline(ctx context.Context, stored *state.StoredJ
 		return printer.CounterBaseline{}, errors.New("stored job cannot be nil")
 	}
 	baseline := printer.CounterBaseline{
-		HasBaseline:       false,
-		PersistedSheets:   stored.SheetsPrinted,
-		SettleWindow:      c.completionSettleWindow(),
-		VerifyQueuesEmpty: c.verifyQueuesEmpty,
+		HasBaseline:     false,
+		PersistedSheets: stored.SheetsPrinted,
+		SettleWindow:    c.completionSettleWindow(),
+		VerifyQueuesEmpty: func(qCtx context.Context) error {
+			return c.verifyQueuesEmpty(qCtx, stored.CUPSJobID)
+		},
 		OnCounterAccepted: func(value int64, index string, unit int64, observedAt time.Time) error {
 			return c.cfg.StateStore.RecordAcceptedCounterEvidence(ctx, stored.Command.JobID, value, index, unit, observedAt)
 		},
 		OnAttributionInvalid: func(reason string) error {
 			return c.markAttributionInvalid(stored.Command.JobID, reason)
 		},
+		BeginEvidenceVerification: func() error {
+			if c.cfg.StateStore == nil {
+				return errors.New("state store unavailable")
+			}
+			pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer pCancel()
+			return c.cfg.StateStore.SetJobEvidenceVerificationPending(pCtx, stored.Command.JobID, true)
+		},
+		EndEvidenceVerification: func() error {
+			if c.cfg.StateStore == nil {
+				return errors.New("state store unavailable")
+			}
+			pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer pCancel()
+			return c.cfg.StateStore.SetJobEvidenceVerificationPending(pCtx, stored.Command.JobID, false)
+		},
+	}
+	if pendingReason, pending := c.pendingAttributionInvalidationReason(stored.Command.JobID); pending {
+		baseline.AttributionInvalid = true
+		baseline.AttributionInvalidReason = pendingReason
 	}
 	if c.cfg.StateStore != nil {
 		ev, err := c.cfg.StateStore.GetJobEvidence(ctx, stored.Command.JobID)
@@ -3795,8 +3897,13 @@ func (c *Client) buildCounterBaseline(ctx context.Context, stored *state.StoredJ
 				baseline.HasHighestValidLife = true
 				baseline.HighestValidLife = ev.HighestCounterValue
 			}
-			baseline.AttributionInvalid = ev.AttributionInvalid
-			baseline.AttributionInvalidReason = ev.AttributionInvalidReason
+			if ev.AttributionInvalid {
+				baseline.AttributionInvalid = true
+				baseline.AttributionInvalidReason = ev.AttributionInvalidReason
+			} else if ev.EvidenceVerificationPending && !baseline.AttributionInvalid {
+				baseline.AttributionInvalid = true
+				baseline.AttributionInvalidReason = "unresolved durable evidence-verification guard after restart/interruption; manual reconciliation required"
+			}
 		}
 	}
 	return baseline, nil
@@ -3832,17 +3939,32 @@ func (c *Client) monitorCUPSWithPendingRetry(
 				cupsCompleted.Store(true)
 			}
 		}
-		err := printer.MonitorCUPSJobWithTelemetryBaselineCustom(
-			jobCtx,
-			c.cfg.CUPSRunner,
-			c.cfg.CUPSQueue,
-			job.Command,
-			job.CUPSJobID,
-			onPage,
-			500*time.Millisecond,
-			poller,
-			baseline,
-		)
+		var err error
+		if cupsCompleted != nil && cupsCompleted.Load() {
+			err = printer.SettleCompletedCUPSJobEvidence(
+				jobCtx,
+				c.cfg.CUPSRunner,
+				c.cfg.CUPSQueue,
+				job.Command,
+				job.CUPSJobID,
+				onPage,
+				500*time.Millisecond,
+				poller,
+				baseline,
+			)
+		} else {
+			err = printer.MonitorCUPSJobWithTelemetryBaselineCustom(
+				jobCtx,
+				c.cfg.CUPSRunner,
+				c.cfg.CUPSQueue,
+				job.Command,
+				job.CUPSJobID,
+				onPage,
+				500*time.Millisecond,
+				poller,
+				baseline,
+			)
+		}
 		var pendingErr *printer.CompletionPendingError
 		if err == nil || !errors.As(err, &pendingErr) {
 			return err
@@ -3934,7 +4056,7 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 				termTime := time.Now().UTC()
 
 				if cancelRes.ConfirmedStopped {
-					if qErr := c.verifyQueuesEmpty(reconcileCtx); qErr != nil {
+					if qErr := c.verifyQueuesEmpty(reconcileCtx, stored.CUPSJobID); qErr != nil {
 						reason = appendReasonOnce(reason, fmt.Sprintf("CUPS job %s confirmed %s, awaiting empty queues before finalization (%v)",
 							stored.CUPSJobID, cancelRes.State, qErr))
 					} else if ok, _ := c.verifyPostTerminationQuiescence(reconcileCtx, termTime); ok {
@@ -3954,7 +4076,7 @@ func (c *Client) reconcileSubmittedOrInterruptedJob(
 				}
 
 			case printer.CUPSJobStateCanceled, printer.CUPSJobStateAborted:
-				qCheckErr := c.verifyQueuesEmpty(reconcileCtx)
+				qCheckErr := c.verifyQueuesEmpty(reconcileCtx, stored.CUPSJobID)
 				termTime := time.Now().UTC()
 				if qCheckErr != nil {
 					reason = appendReasonOnce(reason, fmt.Sprintf("CUPS job %s is %s but active queue verification failed (%v), manual reconciliation required",
@@ -5438,6 +5560,7 @@ func (c *Client) reconcileInterruptedCUPSJob(ctx context.Context) {
 	defer c.reconciling.Store(false)
 
 	c.retryPendingFinalizations(ctx)
+	c.retryPendingAttributionInvalidations(ctx)
 
 	incList, err := c.cfg.StateStore.GetIncompleteJobs(ctx)
 	if err != nil {

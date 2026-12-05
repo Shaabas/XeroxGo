@@ -255,3 +255,55 @@ func TestPackageA_VerificationDeadlineEnforcedInQueriesAndTransientQueueFailureD
 		}
 	})
 }
+
+func TestPackageA_QueueOwnershipClassification(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("current job still present is pending, not OwnershipViolationError", func(t *testing.T) {
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				return []byte("HPTank-10 user 1024 Tue Nov 3 14:00:00 2026\n"), nil
+			}
+			return []byte(""), nil
+		}
+		err := VerifyLocalCUPSQueueEmpty(ctx, runner, "HPTank", "HPTank-10")
+		if err == nil {
+			t.Fatal("expected error when current job is still in local queue")
+		}
+		var ownErr *OwnershipViolationError
+		if errors.As(err, &ownErr) {
+			t.Fatalf("current job still present must not be OwnershipViolationError: %v", err)
+		}
+	})
+
+	t.Run("empty allowedCUPSJobID does not classify active job as unrelated", func(t *testing.T) {
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				return []byte("HPTank-10 user 1024 Tue Nov 3 14:00:00 2026\n"), nil
+			}
+			return []byte(""), nil
+		}
+		err := VerifyLocalCUPSQueueEmpty(ctx, runner, "HPTank", "")
+		if err == nil {
+			t.Fatal("expected error when queue is non-empty")
+		}
+		var ownErr *OwnershipViolationError
+		if errors.As(err, &ownErr) {
+			t.Fatalf("empty allowedCUPSJobID must not classify active job as OwnershipViolationError: %v", err)
+		}
+	})
+
+	t.Run("confirmed unrelated job returns OwnershipViolationError", func(t *testing.T) {
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				return []byte("HPTank-99 user 1024 Tue Nov 3 14:00:00 2026\n"), nil
+			}
+			return []byte(""), nil
+		}
+		err := VerifyLocalCUPSQueueEmpty(ctx, runner, "HPTank", "HPTank-10")
+		var ownErr *OwnershipViolationError
+		if !errors.As(err, &ownErr) {
+			t.Fatalf("expected OwnershipViolationError for confirmed unrelated job, got %T: %v", err, err)
+		}
+	})
+}

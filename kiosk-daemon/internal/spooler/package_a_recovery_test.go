@@ -102,6 +102,9 @@ func (f *failingEvidenceStore) RecordAcceptedCounterEvidence(ctx context.Context
 func (f *failingEvidenceStore) MarkJobAttributionInvalid(ctx context.Context, jobID string, reason string) error {
 	return f.real.MarkJobAttributionInvalid(ctx, jobID, reason)
 }
+func (f *failingEvidenceStore) SetJobEvidenceVerificationPending(ctx context.Context, jobID string, pending bool) error {
+	return f.real.SetJobEvidenceVerificationPending(ctx, jobID, pending)
+}
 func (f *failingEvidenceStore) RecordJobSubmission(ctx context.Context, jobID string, cupsJobID string) error {
 	return f.real.RecordJobSubmission(ctx, jobID, cupsJobID)
 }
@@ -724,7 +727,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			CUPSQueue: "HPTank", CUPSRunner: func(context.Context, string, ...string) ([]byte, error) { return []byte(""), nil },
 			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		})
-		if err := clientUnres.verifyQueuesEmpty(ctx); err == nil {
+		if err := clientUnres.verifyQueuesEmpty(ctx, ""); err == nil {
 			t.Fatal("expected verifyQueuesEmpty to fail when native IPP URI is unresolved")
 		}
 
@@ -740,8 +743,235 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			}),
 			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		})
-		if err := clientActive.verifyQueuesEmpty(ctx); err == nil {
+		errActive := clientActive.verifyQueuesEmpty(ctx, "HPTank-93")
+		if errActive == nil {
 			t.Fatal("expected verifyQueuesEmpty to fail when current CUPS job remains active in local queue")
+		}
+		var ownErr *printer.OwnershipViolationError
+		if errors.As(errActive, &ownErr) {
+			t.Fatalf("current CUPS job still present must not be classified as OwnershipViolationError: %v", errActive)
+		}
+	})
+
+	t.Run("pending attribution invalidation survives ordinary reads, blocks certification, retries durably, and restart guard blocks certification", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "pa_attr_barrier.db")
+		st, err := openCalibratedTestStore(t, dbPath)
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-attr-barrier", OrderID: "ord-attr-barrier", DocumentIndex: 0, TotalDocuments: 1,
+			KioskID: "kiosk-pa", DisplayCode: "6004", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
+		_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 300, "1.1", 7, time.Now().UTC())
+		_ = st.RecordJobSubmission(ctx, cmd.JobID, "HPTank-94")
+
+		wrapped := &failingAttrInvalidStore{
+			failingEvidenceStore: &failingEvidenceStore{real: st},
+			failMarkInvalid:      errors.New("sqlite write busy"),
+		}
+		var snmpCounter atomic.Int64
+		snmpCounter.Store(299) // regression triggers invalidation first
+
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: wrapped,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							return []byte("HPTank-94 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			SNMPPoller: func(context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{
+					Online: true, HasLife: true, LifeCount: snmpCounter.Load(), CounterIndex: "1.1", CounterUnit: 7,
+					HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+				}
+			},
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			CompletionSettleWindow: 100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		setHealthySnapshot(client, time.Now().UTC())
+		stored, _ := st.GetJob(ctx, cmd.JobID)
+
+		// 1. Trigger anomaly while MarkJobAttributionInvalid fails.
+		if st1 := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "reconcile-1"); st1 == contracts.JobStatusCompleted {
+			t.Fatal("must not complete when invalidation fails")
+		}
+		if !client.isPersistenceBlocked() {
+			t.Fatal("expected persistence barrier active after failed invalidation")
+		}
+
+		// 2. Ordinary successful DB reads (GetIncompleteJobs inside reconcileInterruptedCUPSJob) must NOT clear barrier.
+		// Even with subsequent apparently valid counter observations (301 = baseline + 1), certification is prohibited.
+		snmpCounter.Store(301)
+		client.reconcileInterruptedCUPSJob(ctx)
+		if !client.isPersistenceBlocked() {
+			t.Fatal("ordinary GetIncompleteJobs read must not clear pending attribution invalidation")
+		}
+		if st2 := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "reconcile-2"); st2 == contracts.JobStatusCompleted {
+			t.Fatal("must not certify completion while attribution invalidation remains pending")
+		}
+
+		// 3. Repeated reconciliation while invalidation succeeds on retry clears the obligation and persists attribution_invalid=1.
+		wrapped.failMarkInvalid = nil
+		client.reconcileInterruptedCUPSJob(ctx)
+		if client.isPersistenceBlocked() {
+			t.Fatal("expected persistence barrier to clear after durable invalidation retry succeeds")
+		}
+		evAfterRetry, err := st.GetJobEvidence(ctx, cmd.JobID)
+		if err != nil || evAfterRetry == nil || !evAfterRetry.AttributionInvalid {
+			t.Fatalf("expected durable attribution_invalid=1 after retry, got %+v (err=%v)", evAfterRetry, err)
+		}
+
+		// 4. Restart safety: unresolved evidence_verification_pending guard after restart blocks automatic certification.
+		cmdGuard := contracts.PrintJobCommand{
+			JobID: "job-guard-restart", OrderID: "ord-guard-restart", DocumentIndex: 0, TotalDocuments: 1,
+			KioskID: "kiosk-pa", DisplayCode: "6005", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("f", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmdGuard, contracts.JobStatusDispatched); err != nil {
+			t.Fatalf("SaveJob cmdGuard: %v", err)
+		}
+		if err := st.MarkJobSubmittingWithBaseline(ctx, cmdGuard.JobID, true, 400, "1.1", 7, time.Now().UTC()); err != nil {
+			t.Fatalf("MarkJobSubmittingWithBaseline cmdGuard: %v", err)
+		}
+		if err := st.RecordJobSubmission(ctx, cmdGuard.JobID, "HPTank-95"); err != nil {
+			t.Fatalf("RecordJobSubmission cmdGuard: %v", err)
+		}
+		_ = st.UpdateProgress(ctx, contracts.JobProgressEvent{
+			JobID: cmdGuard.JobID, KioskID: cmdGuard.KioskID, Status: contracts.JobStatusPausedError,
+			Timestamp: time.Now().UTC(), ErrorReason: "interrupted",
+		})
+		if err := st.SetJobEvidenceVerificationPending(ctx, cmdGuard.JobID, true); err != nil {
+			t.Fatalf("SetJobEvidenceVerificationPending: %v", err)
+		}
+		_ = st.Close()
+
+		// Reopen DB with a brand-new Store and Client (empty in-memory pending maps).
+		stReopened, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		defer stReopened.Close()
+
+		clientRestarted, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: stReopened,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							return []byte("HPTank-95 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			SNMPPoller: func(context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{
+					Online: true, HasLife: true, LifeCount: 401, CounterIndex: "1.1", CounterUnit: 7,
+					HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+				}
+			},
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			CompletionSettleWindow: 100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient restarted: %v", err)
+		}
+		setHealthySnapshot(clientRestarted, time.Now().UTC())
+		storedGuard, _ := stReopened.GetJob(ctx, cmdGuard.JobID)
+		if stRestart := clientRestarted.reconcileSubmittedOrInterruptedJob(ctx, storedGuard, "restart"); stRestart == contracts.JobStatusCompleted {
+			t.Fatal("unresolved evidence_verification_pending guard after restart must prohibit automatic certification")
+		}
+	})
+
+	t.Run("post-completion settling remains in evidence-only phase without restarting active-job monitor", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_settle_phase.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-settle-only", OrderID: "ord-settle-only", DocumentIndex: 0, TotalDocuments: 1,
+			KioskID: "kiosk-pa", DisplayCode: "6006", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+		if err := st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 500, "1.1", 7, time.Now().UTC()); err != nil {
+			t.Fatalf("MarkJobSubmittingWithBaseline: %v", err)
+		}
+		if err := st.RecordJobSubmission(ctx, cmd.JobID, "HPTank-96"); err != nil {
+			t.Fatalf("RecordJobSubmission: %v", err)
+		}
+		_ = st.UpdateProgress(ctx, contracts.JobProgressEvent{
+			JobID: cmd.JobID, KioskID: cmd.KioskID, Status: contracts.JobStatusPausedError,
+			Timestamp: time.Now().UTC(), ErrorReason: "interrupted",
+		})
+		stored, _ := st.GetJob(ctx, cmd.JobID)
+
+		var completedQueryCount atomic.Int32
+		var snmpCalls atomic.Int32
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							completedQueryCount.Add(1)
+							return []byte("HPTank-96 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			HealthPollInterval:     20 * time.Millisecond,
+			CompletionSettleWindow: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		var cupsCompleted atomic.Bool
+		poller := func(context.Context) printer.HardwareTelemetry {
+			if snmpCalls.Add(1) < 5 {
+				return printer.HardwareTelemetry{Online: false, ObservedAt: time.Now().UTC()}
+			}
+			return printer.HardwareTelemetry{
+				Online: true, HasLife: true, LifeCount: 501, CounterIndex: "1.1", CounterUnit: 7,
+				HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+			}
+		}
+		if err := client.monitorCUPSWithPendingRetry(ctx, stored, nil, poller, &cupsCompleted); err != nil {
+			t.Fatalf("expected post-completion settling to succeed, got %v", err)
+		}
+		if !cupsCompleted.Load() {
+			t.Fatal("expected cupsCompleted to be true")
+		}
+		if got := completedQueryCount.Load(); got != 1 {
+			t.Fatalf("expected active-job monitor QueryCUPSJobInfo to run once (not restart), got %d calls", got)
 		}
 	})
 }
