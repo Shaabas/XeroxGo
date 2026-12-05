@@ -46,14 +46,14 @@ test('cloud-only changes run only core + cloud', () => {
 
 test('kiosk changes trigger core + kiosk + cloud (due to multi_doc_e2e_test.go)', () => {
   const res = classifyChangedFiles(['kiosk-daemon/internal/spooler/client.go', 'deploy/rpi-os/xeroxgo-kiosk.service']);
-  assert.deepEqual({ full: res.full, core: true, cloud: res.cloud, kiosk: res.kiosk, emulator: res.emulator, frontend: res.frontend }, {
+  assert.deepEqual({ full: res.full, core: res.core, cloud: res.cloud, kiosk: res.kiosk, emulator: res.emulator, frontend: res.frontend }, {
     full: false, core: true, cloud: true, kiosk: true, emulator: false, frontend: false
   });
 });
 
 test('printer emulator changes trigger core + emulator + kiosk + cloud', () => {
   const res = classifyChangedFiles(['tools/printer-emulator/snmp_responder.go']);
-  assert.deepEqual({ full: res.full, core: res.core, cloud: true, kiosk: res.kiosk, emulator: res.emulator, frontend: res.frontend }, {
+  assert.deepEqual({ full: res.full, core: res.core, cloud: res.cloud, kiosk: res.kiosk, emulator: res.emulator, frontend: res.frontend }, {
     full: false, core: true, cloud: true, kiosk: true, emulator: true, frontend: false
   });
 });

@@ -3,7 +3,7 @@
 ## 1. Verification Policy
 - **Canonical Entry Point**: `scripts/verify_gate.sh` defines all verification gates (`core`, `cloud`, `kiosk`, `emulator`, `frontend`). Local full verification runs `./scripts/verify_gate.sh` (equivalent to `--gate=all`).
 - **Pull Requests (`pull_request` -> `main`)**:
-  - `detect-changes` diffs the immutable `git merge-base` against the PR head SHA (`git diff --name-status -M`), accounting for both paths of renames/copies and deletions.
+  - `detect-changes` checks out the GitHub-synthesized PR merge commit (`tested_sha`), records both `pr_head_sha` and `tested_sha`, computes `git merge-base "$BASE_SHA" "$TESTED_SHA"`, and runs `git diff --name-status -M "$MERGE_BASE" "$TESTED_SHA"`, accounting for both paths of renames/copies and deletions.
   - Component matrix:
     - `frontend/**` -> `core` + `frontend`
     - `cloud-backend/**`, `deploy/supabase/**` -> `core` + `cloud`
@@ -19,5 +19,5 @@
   - `Verification Gates (Gate 1 - 6)` (`verify`) evaluates `scripts/evaluate_ci_gates.js`. It fails if `detect-changes` fails, `core` is not required, `full=true` omits any component, or any required gate fails, is cancelled, or is unexpectedly skipped.
 
 ## 2. Production Deployment Gating
-- **Frontend (Vercel)**: `deploy-frontend` in `.github/workflows/ci.yml` has `needs: [ verify ]` and `if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.result == 'success'`. PRs and manual runs cannot deploy.
+- **Frontend (Vercel)**: `deploy-frontend` in `.github/workflows/ci.yml` has `needs: [ verify ]` and `if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.result == 'success' && vars.XEROXGO_DEPLOY_ENABLED == 'true'`. PRs, manual runs, and runs where repository variable `XEROXGO_DEPLOY_ENABLED` is unset or not `'true'` cannot deploy (fail-closed).
 - **Backend (Render)**: `render.yaml` `buildFilter` only filters changed paths and does **not** wait for GitHub Actions. In the Render Dashboard for `xeroxgo-cloud` (**Settings -> Build & Deploy -> Auto-Deploy**), configure **Auto-Deploy = After CI Checks Pass** (or **Off** for manual deploy after `Verification Gates (Gate 1 - 6)` succeeds on `main`).

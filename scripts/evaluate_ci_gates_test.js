@@ -88,5 +88,5 @@ test('ci.yml uses literal fetch-depth: 0 for detect-changes and --git-diff class
   assert.doesNotMatch(yml, /git fetch --no-tags --depth=0/);
   assert.match(yml, /--git-diff "\$BASE_SHA" "\$TESTED_SHA"/);
   assert.match(yml, /needs: \[ verify \]/);
-  assert.match(yml, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && needs\.verify\.result == 'success'/);
+  assert.match(yml, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && needs\.verify\.result == 'success' && vars\.XEROXGO_DEPLOY_ENABLED == 'true'/);
 });
