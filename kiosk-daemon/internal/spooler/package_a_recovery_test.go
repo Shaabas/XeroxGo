@@ -954,6 +954,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewClient: %v", err)
 		}
+		setHealthySnapshot(client, time.Now().UTC())
 		var cupsCompleted atomic.Bool
 		poller := func(context.Context) printer.HardwareTelemetry {
 			if snmpCalls.Add(1) < 5 {
@@ -972,6 +973,99 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		}
 		if got := completedQueryCount.Load(); got != 1 {
 			t.Fatalf("expected active-job monitor QueryCUPSJobInfo to run once (not restart), got %d calls", got)
+		}
+	})
+
+	t.Run("temporary final shared-health uncertainty followed by recovery preserves later documents", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_final_health.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+
+		cmd0 := contracts.PrintJobCommand{
+			JobID: "job-fh-0", OrderID: "ord-fh", DocumentIndex: 0, TotalDocuments: 2,
+			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		cmd1 := contracts.PrintJobCommand{
+			JobID: "job-fh-1", OrderID: "ord-fh", DocumentIndex: 1, TotalDocuments: 2,
+			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "http://127.0.0.1:1/b.pdf",
+			SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched); err != nil {
+			t.Fatalf("SaveJob cmd0: %v", err)
+		}
+		if err := st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched); err != nil {
+			t.Fatalf("SaveJob cmd1: %v", err)
+		}
+		if err := st.MarkJobSubmittingWithBaseline(ctx, cmd0.JobID, true, 600, "1.1", 7, time.Now().UTC()); err != nil {
+			t.Fatalf("MarkJobSubmittingWithBaseline: %v", err)
+		}
+		if err := st.RecordJobSubmission(ctx, cmd0.JobID, "HPTank-97"); err != nil {
+			t.Fatalf("RecordJobSubmission: %v", err)
+		}
+		_ = st.UpdateProgress(ctx, contracts.JobProgressEvent{
+			JobID: cmd0.JobID, KioskID: cmd0.KioskID, Status: contracts.JobStatusPausedError,
+			Timestamp: time.Now().UTC(), ErrorReason: "interrupted",
+		})
+		stored0, _ := st.GetJob(ctx, cmd0.JobID)
+
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							return []byte("HPTank-97 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			HealthPollInterval:     20 * time.Millisecond,
+			CompletionSettleWindow: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		// Start with temporarily unverified shared health snapshot; recover after 120ms (across multiple settle windows).
+		client.snapshotMu.Lock()
+		client.latestSnap = telemetrySnapshot{
+			HasSample: true, AcquiredAt: time.Now().UTC(),
+			Health: contracts.PrinterHealth{EvaluatedHealth: contracts.EvaluatedHealthUnverified, ErrorMessage: "telemetry temporarily stale"},
+		}
+		client.snapshotMu.Unlock()
+		go func() {
+			time.Sleep(120 * time.Millisecond)
+			setHealthySnapshot(client, time.Now().UTC())
+		}()
+
+		var cupsCompleted atomic.Bool
+		poller := func(context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{
+				Online: true, HasLife: true, LifeCount: 601, CounterIndex: "1.1", CounterUnit: 7,
+				HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+			}
+		}
+		if err := client.monitorCUPSWithPendingRetry(ctx, stored0, nil, poller, &cupsCompleted); err != nil {
+			t.Fatalf("expected final health recovery during settling to succeed, got %v", err)
+		}
+		// Doc 1 must remain DISPATCHED and tray inventory must remain calibrated.
+		j1, _ := st.GetJob(ctx, cmd1.JobID)
+		if j1 == nil || j1.Status != contracts.JobStatusDispatched {
+			t.Fatalf("expected later doc 1 to remain DISPATCHED, got %+v", j1)
+		}
+		if _, cal, err := st.GetPaperSupply(ctx); err != nil || !cal {
+			t.Fatalf("expected paper tray calibration preserved, got cal=%v err=%v", cal, err)
 		}
 	})
 }

@@ -1996,6 +1996,11 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 	progressMu.Unlock()
 
 	if err != nil {
+		var finalFault *printer.FinalHealthFaultError
+		if errors.As(err, &finalFault) {
+			handleJobInterruption(finalFault.Reason, true)
+			return
+		}
 		if isHw, reason, _ := faultFromPrintStreamError(err); isHw {
 			handleJobInterruption(reason, true)
 			return
@@ -3184,6 +3189,9 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 					}
 					return c.verifyQueuesEmpty(qCtx, cID)
 				},
+				VerifyFinalHealth: func(hCtx context.Context) error {
+					return c.verifyFinalCanonicalHealth(hCtx)
+				},
 			}
 			printErr = printer.PrintPDFWithCUPSHooksCustom(jobCtx, c.cfg.CUPSRunner, c.cfg.CUPSQueue, streamCmd, printPath, onPage, 500*time.Millisecond, hooks)
 			var pendingErr *printer.CompletionPendingError
@@ -3236,6 +3244,11 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	progressMu.Unlock()
 
 	if printErr != nil {
+		var finalFault *printer.FinalHealthFaultError
+		if errors.As(printErr, &finalFault) {
+			handleJobInterruption(finalFault.Reason, true)
+			return
+		}
 		if isHw, reason, _ := faultFromPrintStreamError(printErr); isHw {
 			handleJobInterruption(reason, true)
 			return
@@ -3842,6 +3855,19 @@ func (c *Client) verifyQueuesEmpty(ctx context.Context, currentCUPSJobID string)
 	return nil
 }
 
+func (c *Client) verifyFinalCanonicalHealth(ctx context.Context) error {
+	compHealth := c.CurrentHealthSnapshot(ctx)
+	if isFault, reason, _ := isBlockingHardwareFault(compHealth); isFault {
+		return &printer.FinalHealthFaultError{
+			Reason: fmt.Sprintf("printer reported hardware error on completion (%s); physical output uncertain, manual reconciliation required", reason),
+		}
+	}
+	if compHealth.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
+		return fmt.Errorf("required printer readiness unverified on completion (%s)", compHealth.ErrorMessage)
+	}
+	return nil
+}
+
 func (c *Client) buildCounterBaseline(ctx context.Context, stored *state.StoredJob) (printer.CounterBaseline, error) {
 	if stored == nil {
 		return printer.CounterBaseline{}, errors.New("stored job cannot be nil")
@@ -3852,6 +3878,9 @@ func (c *Client) buildCounterBaseline(ctx context.Context, stored *state.StoredJ
 		SettleWindow:    c.completionSettleWindow(),
 		VerifyQueuesEmpty: func(qCtx context.Context) error {
 			return c.verifyQueuesEmpty(qCtx, stored.CUPSJobID)
+		},
+		VerifyFinalHealth: func(hCtx context.Context) error {
+			return c.verifyFinalCanonicalHealth(hCtx)
 		},
 		OnCounterAccepted: func(value int64, index string, unit int64, observedAt time.Time) error {
 			return c.cfg.StateStore.RecordAcceptedCounterEvidence(ctx, stored.Command.JobID, value, index, unit, observedAt)

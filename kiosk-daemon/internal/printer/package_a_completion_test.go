@@ -306,4 +306,74 @@ func TestPackageA_QueueOwnershipClassification(t *testing.T) {
 			t.Fatalf("expected OwnershipViolationError for confirmed unrelated job, got %T: %v", err, err)
 		}
 	})
+
+	t.Run("current job first and unrelated job second returns OwnershipViolationError", func(t *testing.T) {
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				return []byte("HPTank-10 user 1024 Tue Nov 3 14:00:00 2026\nHPTank-99 otheruser 1024 Tue Nov 3 14:00:01 2026\n"), nil
+			}
+			return []byte(""), nil
+		}
+		err := VerifyLocalCUPSQueueEmpty(ctx, runner, "HPTank", "HPTank-10")
+		var ownErr *OwnershipViolationError
+		if !errors.As(err, &ownErr) {
+			t.Fatalf("expected OwnershipViolationError when unrelated job follows current job, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("current job first and malformed line second fails closed", func(t *testing.T) {
+		runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				return []byte("HPTank-10 user 1024 Tue Nov 3 14:00:00 2026\ngarbage-entry\n"), nil
+			}
+			return []byte(""), nil
+		}
+		err := VerifyLocalCUPSQueueEmpty(ctx, runner, "HPTank", "HPTank-10")
+		if err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("expected malformed active CUPS job error, got %v", err)
+		}
+	})
+}
+
+func TestPackageA_GuardFailurePreventsObservationAcquisition(t *testing.T) {
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-guard-fail", OrderID: "ord-guard-fail", KioskID: "kiosk-pa",
+		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	var lpstatCalls, pollerCalls, queueEmptyCalls atomic.Int32
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" {
+			lpstatCalls.Add(1)
+		}
+		return []byte(""), nil
+	}
+	poller := func(context.Context) HardwareTelemetry {
+		pollerCalls.Add(1)
+		return HardwareTelemetry{
+			Online: true, HasLife: true, LifeCount: 101, CounterIndex: "1.1", CounterUnit: 7,
+			HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+		}
+	}
+	err := SettleCompletedCUPSJobEvidence(
+		context.Background(), runner, "HPTank", cmd, "HPTank-30", nil,
+		10*time.Millisecond, poller,
+		CounterBaseline{
+			HasBaseline: true, Value: 100, Index: "1.1", Unit: 7, ObservedAt: time.Now().UTC().Add(-time.Second),
+			SettleWindow: 100 * time.Millisecond,
+			BeginEvidenceVerification: func() error {
+				return errors.New("sqlite guard write failed")
+			},
+			VerifyQueuesEmpty: func(context.Context) error {
+				queueEmptyCalls.Add(1)
+				return nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "sqlite guard write failed") {
+		t.Fatalf("expected guard establishment failure, got %v", err)
+	}
+	if lpstatCalls.Load() != 0 || pollerCalls.Load() != 0 || queueEmptyCalls.Load() != 0 {
+		t.Fatalf("observations must not be acquired when guard fails (lpstat=%d poller=%d queues=%d)",
+			lpstatCalls.Load(), pollerCalls.Load(), queueEmptyCalls.Load())
+	}
 }

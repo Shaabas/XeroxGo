@@ -568,6 +568,19 @@ type CounterBaseline struct {
 	EndEvidenceVerification   func() error
 	OnCUPSCompleted           func()
 	VerifyQueuesEmpty         func(ctx context.Context) error
+	VerifyFinalHealth         func(ctx context.Context) error
+}
+
+// FinalHealthFaultError indicates a confirmed blocking hardware fault observed during final health verification.
+type FinalHealthFaultError struct {
+	Reason string
+}
+
+func (e *FinalHealthFaultError) Error() string {
+	if e == nil {
+		return "hardware interruption on completion"
+	}
+	return e.Reason
 }
 
 // CompletionPendingError indicates CUPS reported job-completed-successfully, but
@@ -693,9 +706,7 @@ func hasBlockingTelemetryFlags(telem HardwareTelemetry) (bool, string) {
 	return false, ""
 }
 
-// VerifyNoUnrelatedActiveCUPSJob checks lpstat -W not-completed for unrelated active jobs on queue.
-// Fails closed on query errors, malformed lines, or any active job not matching allowedCUPSJobID.
-func VerifyNoUnrelatedActiveCUPSJob(ctx context.Context, runner CommandRunner, queue, allowedCUPSJobID string) error {
+func inspectLocalCUPSActiveQueue(ctx context.Context, runner CommandRunner, queue, currentCUPSJobID string, requireEmpty bool) error {
 	if runner == nil {
 		runner = defaultCommandRunner
 	}
@@ -710,6 +721,9 @@ func VerifyNoUnrelatedActiveCUPSJob(ctx context.Context, runner CommandRunner, q
 		return nil
 	}
 	prefix := queue + "-"
+	var unrelatedErr *OwnershipViolationError
+	var malformedErr error
+	var activeErr error
 	for _, line := range strings.Split(string(out), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -718,56 +732,52 @@ func VerifyNoUnrelatedActiveCUPSJob(ctx context.Context, runner CommandRunner, q
 		fields := strings.Fields(trimmed)
 		jid := fields[0]
 		if !strings.HasPrefix(jid, prefix) || extractJobNumber(jid) == "" {
-			return fmt.Errorf("malformed active CUPS job entry %q on queue %q", trimmed, queue)
-		}
-		if allowedCUPSJobID != "" && jid != allowedCUPSJobID {
-			return &OwnershipViolationError{
-				Reason: fmt.Sprintf("unrelated active CUPS job %s present on queue %q", jid, queue),
+			if malformedErr == nil {
+				malformedErr = fmt.Errorf("malformed active CUPS job entry %q on queue %q", trimmed, queue)
 			}
+			continue
 		}
-		if allowedCUPSJobID == "" {
-			return fmt.Errorf("unrelated active CUPS job %s present on queue %q", jid, queue)
+		if currentCUPSJobID != "" && jid != currentCUPSJobID {
+			if unrelatedErr == nil {
+				unrelatedErr = &OwnershipViolationError{
+					Reason: fmt.Sprintf("unrelated active CUPS job %s present on queue %q", jid, queue),
+				}
+			}
+			continue
 		}
+		if currentCUPSJobID == "" {
+			if activeErr == nil {
+				activeErr = fmt.Errorf("unrelated active CUPS job %s present on queue %q", jid, queue)
+			}
+			continue
+		}
+		if requireEmpty && activeErr == nil {
+			activeErr = fmt.Errorf("active CUPS job %s still present on queue %q", jid, queue)
+		}
+	}
+	if unrelatedErr != nil {
+		return unrelatedErr
+	}
+	if malformedErr != nil {
+		return malformedErr
+	}
+	if activeErr != nil {
+		return activeErr
 	}
 	return nil
 }
 
+// VerifyNoUnrelatedActiveCUPSJob checks lpstat -W not-completed for unrelated active jobs on queue.
+// Fails closed on query errors, malformed lines, or any active job not matching allowedCUPSJobID.
+func VerifyNoUnrelatedActiveCUPSJob(ctx context.Context, runner CommandRunner, queue, allowedCUPSJobID string) error {
+	return inspectLocalCUPSActiveQueue(ctx, runner, queue, allowedCUPSJobID, false)
+}
+
 // VerifyLocalCUPSQueueEmpty checks that the local CUPS queue has no active jobs.
-// Distinguishes a confirmed unrelated active job (OwnershipViolationError) from the current
-// job still draining or an empty allowed-job ID (non-fatal pending error) and from query errors.
+// Inspects the entire queue response so confirmed unrelated ownership takes precedence over
+// current-job settling, and malformed/inconclusive evidence fails closed.
 func VerifyLocalCUPSQueueEmpty(ctx context.Context, runner CommandRunner, queue, currentCUPSJobID string) error {
-	if runner == nil {
-		runner = defaultCommandRunner
-	}
-	if strings.TrimSpace(queue) == "" {
-		return errors.New("queue name cannot be empty")
-	}
-	out, err := runner(ctx, "lpstat", "-W", "not-completed", "-o", queue)
-	if err != nil {
-		return fmt.Errorf("failed to query active CUPS jobs for queue %q: %w", queue, err)
-	}
-	if strings.TrimSpace(string(out)) == "" {
-		return nil
-	}
-	prefix := queue + "-"
-	for _, line := range strings.Split(string(out), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		fields := strings.Fields(trimmed)
-		jid := fields[0]
-		if !strings.HasPrefix(jid, prefix) || extractJobNumber(jid) == "" {
-			return fmt.Errorf("malformed active CUPS job entry %q on queue %q", trimmed, queue)
-		}
-		if currentCUPSJobID != "" && jid != currentCUPSJobID {
-			return &OwnershipViolationError{
-				Reason: fmt.Sprintf("unrelated active CUPS job %s present on queue %q", jid, queue),
-			}
-		}
-		return fmt.Errorf("active CUPS job %s still present on queue %q", jid, queue)
-	}
-	return nil
+	return inspectLocalCUPSActiveQueue(ctx, runner, queue, currentCUPSJobID, true)
 }
 
 // CUPSPrintHooks provides durable persistence callbacks and SNMP configuration during CUPS submission and lifecycle.
@@ -785,6 +795,7 @@ type CUPSPrintHooks struct {
 	EndEvidenceVerification   func() error
 	OnCUPSCompleted           func()
 	VerifyQueuesEmpty         func(ctx context.Context) error
+	VerifyFinalHealth         func(ctx context.Context) error
 }
 
 // PrintPDFWithCUPS submits a PDF file to the specified CUPS queue via the lp command
@@ -923,6 +934,7 @@ func PrintPDFWithCUPSHooksCustom(
 		EndEvidenceVerification:   hooks.EndEvidenceVerification,
 		OnCUPSCompleted:           hooks.OnCUPSCompleted,
 		VerifyQueuesEmpty:         hooks.VerifyQueuesEmpty,
+		VerifyFinalHealth:         hooks.VerifyFinalHealth,
 	}
 	log.Printf("[CUPS-SNMP] Pre-submission baseline counter for job %s: %d (index=%q, unit=%d)", cmd.JobID, baseline.Value, baseline.Index, baseline.Unit)
 
@@ -1025,6 +1037,7 @@ type counterAttributionTracker struct {
 	lastValidLife     int64
 	hasAcceptedLife   bool
 	counterAnomalyErr error
+	guardPoisoned     bool
 }
 
 func validateBaselineInputs(
@@ -1079,9 +1092,39 @@ func newCounterAttributionTracker(cmd contracts.PrintJobCommand, baseline Counte
 	}
 }
 
+func (t *counterAttributionTracker) beginEvidenceVerification() error {
+	if t.baseline.BeginEvidenceVerification == nil {
+		return nil
+	}
+	if err := t.baseline.BeginEvidenceVerification(); err != nil {
+		return fmt.Errorf("failed to establish durable evidence verification guard: %w", err)
+	}
+	return nil
+}
+
+func (t *counterAttributionTracker) endEvidenceVerification() error {
+	if t.guardPoisoned {
+		return errors.New("refusing to clear unresolved durable evidence verification guard after earlier failure")
+	}
+	if t.baseline.EndEvidenceVerification == nil {
+		return nil
+	}
+	if err := t.baseline.EndEvidenceVerification(); err != nil {
+		t.guardPoisoned = true
+		return fmt.Errorf("failed to clear durable evidence verification guard: %w", err)
+	}
+	return nil
+}
+
 func (t *counterAttributionTracker) markAnomaly(reason string) error {
+	t.guardPoisoned = true
 	if t.baseline.BeginEvidenceVerification != nil {
-		_ = t.baseline.BeginEvidenceVerification()
+		if guardErr := t.baseline.BeginEvidenceVerification(); guardErr != nil {
+			t.counterAnomalyErr = &AttributionCompromisedError{
+				Reason: fmt.Sprintf("%s (failed to establish durable evidence guard: %v)", reason, guardErr),
+			}
+			return t.counterAnomalyErr
+		}
 	}
 	if t.baseline.OnAttributionInvalid != nil {
 		if persistErr := t.baseline.OnAttributionInvalid(reason); persistErr != nil {
@@ -1101,11 +1144,6 @@ func (t *counterAttributionTracker) validateAndTrackCounter(telem HardwareTeleme
 	}
 	if err := isValidPageCounterReading(telem); err != nil {
 		return 0, err
-	}
-	if t.baseline.BeginEvidenceVerification != nil {
-		if err := t.baseline.BeginEvidenceVerification(); err != nil {
-			return 0, fmt.Errorf("failed to establish durable evidence verification guard: %w", err)
-		}
 	}
 	if telem.CounterIndex != t.baseline.Index {
 		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: marker identity changed from %q to %q", t.baseline.Index, telem.CounterIndex))
@@ -1133,6 +1171,7 @@ func (t *counterAttributionTracker) validateAndTrackCounter(telem HardwareTeleme
 				obsAt = time.Now().UTC()
 			}
 			if err := t.baseline.OnCounterAccepted(telem.LifeCount, telem.CounterIndex, telem.CounterUnit, obsAt); err != nil {
+				t.guardPoisoned = true
 				return 0, fmt.Errorf("failed to persist accepted counter evidence: %w", err)
 			}
 		}
@@ -1145,11 +1184,6 @@ func (t *counterAttributionTracker) validateAndTrackCounter(telem HardwareTeleme
 		log.Printf("[CUPS-SNMP] Attributable hardware counter delta for job %s: %d/%d (%d/%d sheets)", t.cmd.JobID, delta, t.expectedDelta, curSheets, t.cmd.TotalSheets)
 		if t.onPage != nil {
 			t.onPage(curSheets)
-		}
-	}
-	if t.baseline.EndEvidenceVerification != nil {
-		if err := t.baseline.EndEvidenceVerification(); err != nil {
-			return 0, fmt.Errorf("failed to clear durable evidence verification guard: %w", err)
 		}
 	}
 	return delta, nil
@@ -1166,14 +1200,23 @@ func (t *counterAttributionTracker) settleEvidence(
 	if t.counterAnomalyErr != nil {
 		return t.counterAnomalyErr
 	}
+	if gErr := t.beginEvidenceVerification(); gErr != nil {
+		return gErr
+	}
 	if err := VerifyNoUnrelatedActiveCUPSJob(ctx, runner, queue, cupsJobID); err != nil {
 		var ownershipErr *OwnershipViolationError
 		if errors.As(err, &ownershipErr) {
 			return t.markAnomaly(fmt.Sprintf("final reconciliation printer ownership check failed for job %s: %v", t.cmd.JobID, err))
 		}
+		if gErr := t.endEvidenceVerification(); gErr != nil {
+			return gErr
+		}
 		return &CompletionPendingError{
 			Reason: fmt.Sprintf("completion verification pending for job %s (local queue check unavailable: %v)", t.cmd.JobID, err),
 		}
+	}
+	if gErr := t.endEvidenceVerification(); gErr != nil {
+		return gErr
 	}
 	terminalAt := time.Now().UTC()
 	verifyBudget := t.baseline.SettleWindow
@@ -1189,11 +1232,15 @@ func (t *counterAttributionTracker) settleEvidence(
 				Reason: fmt.Sprintf("completion verification pending for job %s: %v", t.cmd.JobID, lastVerifyErr),
 			}
 		}
+		if gErr := t.beginEvidenceVerification(); gErr != nil {
+			return gErr
+		}
 		attemptCtx, attemptCancel := context.WithDeadline(ctx, verifyDeadline)
 		// Always require a fresh post-terminal observation (never reuse pre-terminal tickTelem).
 		telem := telemetryPoller(attemptCtx)
 		if fault, reason := hasBlockingTelemetryFlags(telem); fault {
 			attemptCancel()
+			_ = t.endEvidenceVerification()
 			return fmt.Errorf("hardware interruption on completion: %s", reason)
 		}
 		if telem.ObservedAt.Before(terminalAt) {
@@ -1205,29 +1252,53 @@ func (t *counterAttributionTracker) settleEvidence(
 				return t.counterAnomalyErr
 			}
 			if cErr != nil {
+				if t.guardPoisoned {
+					attemptCancel()
+					return cErr
+				}
 				lastVerifyErr = cErr
 			} else if delta < int64(t.expectedDelta) {
 				lastVerifyErr = fmt.Errorf("physical output incomplete (attributable impressions %d/%d, verified physical: %d/%d)", delta, t.expectedDelta, t.lastOdometerSheet, t.cmd.TotalSheets)
 			} else if !isPrinterQuiescent(telem) {
 				lastVerifyErr = fmt.Errorf("completion verification incomplete: printer state %q not quiescent", telem.StatusState)
-			} else if t.baseline.VerifyQueuesEmpty != nil {
-				if qErr := t.baseline.VerifyQueuesEmpty(attemptCtx); qErr != nil {
-					var ownershipErr *OwnershipViolationError
-					if errors.As(qErr, &ownershipErr) {
-						attemptCancel()
-						return t.markAnomaly(qErr.Error())
-					}
-					lastVerifyErr = qErr
-				} else {
-					attemptCancel()
-					return nil
-				}
 			} else {
-				attemptCancel()
-				return nil
+				queueOK := true
+				if t.baseline.VerifyQueuesEmpty != nil {
+					if qErr := t.baseline.VerifyQueuesEmpty(attemptCtx); qErr != nil {
+						var ownershipErr *OwnershipViolationError
+						if errors.As(qErr, &ownershipErr) {
+							attemptCancel()
+							return t.markAnomaly(qErr.Error())
+						}
+						lastVerifyErr = qErr
+						queueOK = false
+					}
+				}
+				if queueOK {
+					healthOK := true
+					if t.baseline.VerifyFinalHealth != nil {
+						if hErr := t.baseline.VerifyFinalHealth(attemptCtx); hErr != nil {
+							var faultErr *FinalHealthFaultError
+							if errors.As(hErr, &faultErr) {
+								attemptCancel()
+								_ = t.endEvidenceVerification()
+								return hErr
+							}
+							lastVerifyErr = hErr
+							healthOK = false
+						}
+					}
+					if healthOK {
+						attemptCancel()
+						return t.endEvidenceVerification()
+					}
+				}
 			}
 		}
 		attemptCancel()
+		if gErr := t.endEvidenceVerification(); gErr != nil {
+			return gErr
+		}
 
 		remaining = time.Until(verifyDeadline)
 		if remaining <= 0 {
@@ -1303,12 +1374,19 @@ func MonitorCUPSJobWithTelemetryBaselineCustom(
 	}
 	tracker := newCounterAttributionTracker(cmd, baseline, onPage)
 
+	if gErr := tracker.beginEvidenceVerification(); gErr != nil {
+		return gErr
+	}
 	if err := VerifyNoUnrelatedActiveCUPSJob(ctx, runner, queue, cupsJobID); err != nil {
 		var ownershipErr *OwnershipViolationError
 		if errors.As(err, &ownershipErr) {
 			return tracker.markAnomaly(fmt.Sprintf("printer ownership check failed during monitoring for job %s: %v", cmd.JobID, err))
 		}
+		_ = tracker.endEvidenceVerification()
 		return fmt.Errorf("printer ownership check failed during monitoring for job %s: %w", cmd.JobID, err)
+	}
+	if gErr := tracker.endEvidenceVerification(); gErr != nil {
+		return gErr
 	}
 	if baseline.AttributionInvalid {
 		reason := strings.TrimSpace(baseline.AttributionInvalidReason)
@@ -1350,8 +1428,12 @@ func MonitorCUPSJobWithTelemetryBaselineCustom(
 			return ctx.Err()
 
 		case <-ticker.C:
+			if gErr := tracker.beginEvidenceVerification(); gErr != nil {
+				return gErr
+			}
 			tickTelem := telemetryPoller(ctx)
 			if fault, reason := hasBlockingTelemetryFlags(tickTelem); fault {
+				_ = tracker.endEvidenceVerification()
 				log.Printf("[CUPS-SNMP] Hardware fault (%s) during job %s; placing job on hold in CUPS", reason, cupsJobID)
 				holdCtx, holdTimeout := context.WithTimeout(context.Background(), 2*time.Second)
 				holdRes := HoldAndVerifyCUPSJob(holdCtx, runner, queue, cupsJobID)
@@ -1364,8 +1446,14 @@ func MonitorCUPSJobWithTelemetryBaselineCustom(
 
 			if tickTelem.Online && tickTelem.HasLife {
 				if _, cErr := tracker.validateAndTrackCounter(tickTelem); cErr != nil {
+					if !tracker.guardPoisoned {
+						_ = tracker.endEvidenceVerification()
+					}
 					return cErr
 				}
+			}
+			if gErr := tracker.endEvidenceVerification(); gErr != nil {
+				return gErr
 			}
 
 			info, err := QueryCUPSJobInfo(ctx, runner, queue, cupsJobID)
