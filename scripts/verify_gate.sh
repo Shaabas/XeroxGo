@@ -5,193 +5,288 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
+GATE="all"
+for arg in "$@"; do
+    case "$arg" in
+        --gate=*)
+            GATE="${arg#--gate=}"
+            ;;
+        all|core|cloud|kiosk|emulator|frontend)
+            GATE="$arg"
+            ;;
+        *)
+            echo "ERROR: Unknown argument '$arg'. Usage: $0 [--gate=all|core|cloud|kiosk|emulator|frontend]"
+            exit 2
+            ;;
+    esac
+done
+
+case "$GATE" in
+    all|core|cloud|kiosk|emulator|frontend) ;;
+    *)
+        echo "ERROR: Invalid gate '$GATE'. Expected one of: all, core, cloud, kiosk, emulator, frontend"
+        exit 2
+        ;;
+esac
+
 FAILED=0
 
-echo "Starting XeroxGo Monorepo Verification Gate..."
-echo "Working directory: ${REPO_ROOT}"
-echo ""
+run_timed() {
+    local label="$1"
+    shift
+    local start_ts
+    start_ts=$(date +%s)
+    "$@"
+    local rc=$?
+    local end_ts
+    end_ts=$(date +%s)
+    echo "[TIMING] ${label}: $((end_ts - start_ts))s (exit=${rc})"
+    return $rc
+}
 
-# -----------------------------------------------------------------------------
-# Gate 1 — Contract Baseline & Verification
-# -----------------------------------------------------------------------------
-echo "=== Gate 1: Contract Baseline & Verification ==="
-gate1_passed=true
+run_core_gates() {
+    echo "=== Gate 1: Contract Baseline & Verification ==="
+    local gate1_passed=true
 
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "ERROR: Git repository is not initialized."
-    gate1_passed=false
-fi
-
-if [[ ! -f "pkg/contracts/models.go" ]]; then
-    echo "ERROR: pkg/contracts/models.go does not exist."
-    gate1_passed=false
-fi
-
-if [[ ! -f "pkg/contracts/contract_baseline.sha256" ]]; then
-    echo "ERROR: pkg/contracts/contract_baseline.sha256 does not exist."
-    gate1_passed=false
-fi
-
-if [[ "$gate1_passed" == "true" ]]; then
-    CURRENT_SHA=$(sha256sum pkg/contracts/models.go | awk '{print $1}')
-    BASELINE_SHA=$(cat pkg/contracts/contract_baseline.sha256 | tr -d '[:space:]')
-
-    if [[ "$CURRENT_SHA" != "$BASELINE_SHA" ]]; then
-        echo "ERROR: pkg/contracts/models.go checksum (${CURRENT_SHA}) does not match recorded baseline (${BASELINE_SHA})."
-        echo "If this contract change is intentional, update pkg/contracts/contract_baseline.sha256 and ensure roundtrip tests pass."
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "ERROR: Git repository is not initialized."
         gate1_passed=false
     fi
 
-    if ! go vet ./pkg/contracts/... >/dev/null 2>&1; then
-        echo "ERROR: go vet ./pkg/contracts/... failed."
+    if [[ ! -f "pkg/contracts/models.go" ]]; then
+        echo "ERROR: pkg/contracts/models.go does not exist."
         gate1_passed=false
     fi
 
-    if ! go test -race ./pkg/contracts/... >/dev/null 2>&1; then
-        echo "ERROR: go test -race ./pkg/contracts/... failed."
+    if [[ ! -f "pkg/contracts/contract_baseline.sha256" ]]; then
+        echo "ERROR: pkg/contracts/contract_baseline.sha256 does not exist."
         gate1_passed=false
     fi
 
     if [[ "$gate1_passed" == "true" ]]; then
-        echo "Gate 1 PASSED: pkg/contracts/models.go verified against baseline (${CURRENT_SHA})."
+        CURRENT_SHA=$(sha256sum pkg/contracts/models.go | awk '{print $1}')
+        BASELINE_SHA=$(cat pkg/contracts/contract_baseline.sha256 | tr -d '[:space:]')
+
+        if [[ "$CURRENT_SHA" != "$BASELINE_SHA" ]]; then
+            echo "ERROR: pkg/contracts/models.go checksum (${CURRENT_SHA}) does not match recorded baseline (${BASELINE_SHA})."
+            echo "If this contract change is intentional, update pkg/contracts/contract_baseline.sha256 and ensure roundtrip tests pass."
+            gate1_passed=false
+        fi
+
+        if ! go vet ./pkg/contracts/...; then
+            echo "ERROR: go vet ./pkg/contracts/... failed."
+            gate1_passed=false
+        fi
+
+        if ! go test -v -race -timeout=2m ./pkg/contracts/...; then
+            echo "ERROR: go test -race ./pkg/contracts/... failed."
+            gate1_passed=false
+        fi
+
+        if [[ "$gate1_passed" == "true" ]]; then
+            echo "Gate 1 PASSED: pkg/contracts/models.go verified against baseline (${CURRENT_SHA})."
+        fi
     fi
-fi
 
-if [[ "$gate1_passed" != "true" ]]; then
-    echo "Gate 1 FAILED"
-    FAILED=1
-fi
-echo ""
+    if [[ "$gate1_passed" != "true" ]]; then
+        echo "Gate 1 FAILED"
+        FAILED=1
+    fi
+    echo ""
 
-# -----------------------------------------------------------------------------
-# Gate 2 — Ban the CGO SQLite Driver
-# -----------------------------------------------------------------------------
-echo "=== Gate 2: Ban CGO SQLite Driver ==="
-gate2_passed=true
+    echo "=== Gate 2: Ban CGO SQLite Driver ==="
+    local gate2_passed=true
+    mapfile -d '' go_files < <(find . -type d \( -name .git -o -name bin \) -prune -o -type f -name '*.go' -print0)
 
-mapfile -d '' go_files < <(find . -type d \( -name .git -o -name bin \) -prune -o -type f -name '*.go' -print0)
-
-if [[ ${#go_files[@]} -eq 0 ]]; then
-    echo "ERROR: No Go source files found to scan."
-    gate2_passed=false
-else
-    set +e
-    grep_output=$(grep -n "mattn/go-sqlite3" "${go_files[@]}" 2>&1)
-    grep_status=$?
-    set -uo pipefail
-
-    if [[ $grep_status -eq 0 ]]; then
-        echo "ERROR: Forbidden CGO SQLite driver 'mattn/go-sqlite3' found in Go source files:"
-        echo "$grep_output"
+    if [[ ${#go_files[@]} -eq 0 ]]; then
+        echo "ERROR: No Go source files found to scan."
         gate2_passed=false
-    elif [[ $grep_status -eq 1 ]]; then
-        echo "Gate 2 PASSED: Zero occurrences of 'mattn/go-sqlite3' across ${#go_files[@]} Go source files."
     else
-        echo "ERROR: grep failed while scanning Go source files (exit code ${grep_status}):"
-        echo "$grep_output"
-        gate2_passed=false
+        set +e
+        grep_output=$(grep -n "mattn/go-sqlite3" "${go_files[@]}" 2>&1)
+        grep_status=$?
+        set -uo pipefail
+
+        if [[ $grep_status -eq 0 ]]; then
+            echo "ERROR: Forbidden CGO SQLite driver 'mattn/go-sqlite3' found in Go source files:"
+            echo "$grep_output"
+            gate2_passed=false
+        elif [[ $grep_status -eq 1 ]]; then
+            echo "Gate 2 PASSED: Zero occurrences of 'mattn/go-sqlite3' across ${#go_files[@]} Go source files."
+        else
+            echo "ERROR: grep failed while scanning Go source files (exit code ${grep_status}):"
+            echo "$grep_output"
+            gate2_passed=false
+        fi
     fi
-fi
 
-if [[ "$gate2_passed" != "true" ]]; then
-    echo "Gate 2 FAILED"
-    FAILED=1
-fi
+    if [[ "$gate2_passed" != "true" ]]; then
+        echo "Gate 2 FAILED"
+        FAILED=1
+    fi
+    echo ""
+    if [[ "$gate1_passed" != "true" || "$gate2_passed" != "true" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+run_cloud_gate() {
+    echo "=== Cloud Backend Gate (Vet + Build + Race Tests) ==="
+    mkdir -p bin
+    local ok=true
+
+    if ! go vet ./cloud-backend/...; then
+        echo "ERROR: go vet ./cloud-backend/... failed."
+        ok=false
+    fi
+
+    echo "Building cloud backend (host, CGO_ENABLED=0)..."
+    if ! CGO_ENABLED=0 go build -o bin/xeroxgo-cloud ./cloud-backend/cmd/server; then
+        echo "ERROR: Failed to build bin/xeroxgo-cloud"
+        ok=false
+    fi
+
+    if ! go test -v -race -timeout=8m ./cloud-backend/...; then
+        echo "ERROR: cloud-backend race tests failed."
+        ok=false
+    fi
+
+    if [[ "$ok" == "true" ]]; then
+        echo "Cloud Backend Gate PASSED."
+        echo ""
+        return 0
+    else
+        echo "Cloud Backend Gate FAILED."
+        FAILED=1
+        echo ""
+        return 1
+    fi
+}
+
+run_kiosk_gate() {
+    echo "=== Kiosk Daemon Gate (Vet + ARM64 Build + Race Tests) ==="
+    mkdir -p bin
+    local ok=true
+
+    if ! go vet ./kiosk-daemon/...; then
+        echo "ERROR: go vet ./kiosk-daemon/... failed."
+        ok=false
+    fi
+
+    echo "Building kiosk daemon (linux/arm64, CGO_ENABLED=0)..."
+    if ! CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/xeroxgo-kiosk-arm64 ./kiosk-daemon/cmd/daemon; then
+        echo "ERROR: Failed to build bin/xeroxgo-kiosk-arm64"
+        ok=false
+    fi
+
+    if ! go test -v -race -timeout=8m ./kiosk-daemon/...; then
+        echo "ERROR: kiosk-daemon race tests failed."
+        ok=false
+    fi
+
+    if [[ "$ok" == "true" ]]; then
+        echo "Kiosk Daemon Gate PASSED."
+        echo ""
+        return 0
+    else
+        echo "Kiosk Daemon Gate FAILED."
+        FAILED=1
+        echo ""
+        return 1
+    fi
+}
+
+run_emulator_gate() {
+    echo "=== Printer Emulator Gate (Vet + Race Tests) ==="
+    local ok=true
+    if ! (cd tools/printer-emulator && GOWORK=off go vet ./... && GOWORK=off go test -v -race -timeout=3m -count=1 ./...); then
+        echo "ERROR: printer-emulator tests failed."
+        ok=false
+    fi
+
+    if [[ "$ok" == "true" ]]; then
+        echo "Printer Emulator Gate PASSED."
+        echo ""
+        return 0
+    else
+        echo "Printer Emulator Gate FAILED."
+        FAILED=1
+        echo ""
+        return 1
+    fi
+}
+
+run_frontend_gate() {
+    echo "=== Gate 6: Frontend Test Suite ==="
+    local gate6_passed=true
+
+    echo "Checking JavaScript syntax..."
+    if ! node --check frontend/js/admin.js; then
+        echo "ERROR: node --check frontend/js/admin.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check frontend/js/portal.js; then
+        echo "ERROR: node --check frontend/js/portal.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check frontend/js/estimator_test.js; then
+        echo "ERROR: node --check frontend/js/estimator_test.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check scripts/classify_ci_changes.js; then
+        echo "ERROR: node --check scripts/classify_ci_changes.js failed."
+        gate6_passed=false
+    fi
+
+    echo "Running frontend & CI classifier test suite..."
+    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
+        echo "ERROR: Frontend tests failed."
+        gate6_passed=false
+    fi
+
+    if [[ "$gate6_passed" == "true" ]]; then
+        echo "Gate 6 PASSED: Frontend syntax checks and tests passed."
+        echo ""
+        return 0
+    else
+        echo "Gate 6 FAILED: Frontend checks failed."
+        FAILED=1
+        echo ""
+        return 1
+    fi
+}
+
+echo "Starting XeroxGo Verification Gate (gate=${GATE})..."
+echo "Working directory: ${REPO_ROOT}"
 echo ""
 
-# -----------------------------------------------------------------------------
-# Gate 3 — Go Vet
-# -----------------------------------------------------------------------------
-echo "=== Gate 3: Go Vet ==="
-if go vet ./pkg/contracts/... ./cloud-backend/... ./kiosk-daemon/...; then
-    echo "Gate 3 PASSED: go vet reported no issues."
-else
-    echo "Gate 3 FAILED: go vet reported issues."
-    FAILED=1
-fi
-echo ""
+case "$GATE" in
+    core)
+        run_timed "core" run_core_gates
+        ;;
+    cloud)
+        run_timed "cloud" run_cloud_gate
+        ;;
+    kiosk)
+        run_timed "kiosk" run_kiosk_gate
+        ;;
+    emulator)
+        run_timed "emulator" run_emulator_gate
+        ;;
+    frontend)
+        run_timed "frontend" run_frontend_gate
+        ;;
+    all)
+        run_timed "core" run_core_gates
+        run_timed "cloud" run_cloud_gate
+        run_timed "kiosk" run_kiosk_gate
+        run_timed "emulator" run_emulator_gate
+        run_timed "frontend" run_frontend_gate
+        ;;
+esac
 
-# -----------------------------------------------------------------------------
-# Gate 4 — Required Builds
-# -----------------------------------------------------------------------------
-echo "=== Gate 4: Required Builds ==="
-mkdir -p bin
-gate4_passed=true
-
-echo "Building kiosk daemon (linux/arm64, CGO_ENABLED=0)..."
-if ! CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
-  -o bin/xeroxgo-kiosk-arm64 \
-  ./kiosk-daemon/cmd/daemon; then
-    echo "ERROR: Failed to build bin/xeroxgo-kiosk-arm64"
-    gate4_passed=false
-fi
-
-echo "Building cloud backend (host, CGO_ENABLED=0)..."
-if ! CGO_ENABLED=0 go build \
-  -o bin/xeroxgo-cloud \
-  ./cloud-backend/cmd/server; then
-    echo "ERROR: Failed to build bin/xeroxgo-cloud"
-    gate4_passed=false
-fi
-
-if [[ "$gate4_passed" == "true" ]]; then
-    echo "Gate 4 PASSED: Both required binaries built successfully."
-else
-    echo "Gate 4 FAILED"
-    FAILED=1
-fi
-echo ""
-
-# -----------------------------------------------------------------------------
-# Gate 5 — Race-Enabled Test Suite
-# -----------------------------------------------------------------------------
-echo "=== Gate 5: Race-Enabled Test Suite ==="
-if go test -v -race ./pkg/contracts/... ./cloud-backend/... ./kiosk-daemon/... && (cd tools/printer-emulator && GOWORK=off go test -race -count=1 ./...); then
-    echo "Gate 5 PASSED: All tests passed with race detector enabled."
-else
-    echo "Gate 5 FAILED: Tests failed."
-    FAILED=1
-fi
-echo ""
-
-# -----------------------------------------------------------------------------
-# Gate 6 — Frontend Test Suite
-# -----------------------------------------------------------------------------
-echo "=== Gate 6: Frontend Test Suite ==="
-gate6_passed=true
-
-echo "Checking JavaScript syntax..."
-if ! node --check frontend/js/admin.js; then
-    echo "ERROR: node --check frontend/js/admin.js failed."
-    gate6_passed=false
-fi
-if ! node --check frontend/js/portal.js; then
-    echo "ERROR: node --check frontend/js/portal.js failed."
-    gate6_passed=false
-fi
-if ! node --check frontend/js/estimator_test.js; then
-    echo "ERROR: node --check frontend/js/estimator_test.js failed."
-    gate6_passed=false
-fi
-
-echo "Running frontend test suite..."
-if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js; then
-    echo "ERROR: Frontend tests failed."
-    gate6_passed=false
-fi
-
-if [[ "$gate6_passed" == "true" ]]; then
-    echo "Gate 6 PASSED: Frontend syntax checks and tests passed."
-else
-    echo "Gate 6 FAILED: Frontend checks failed."
-    FAILED=1
-fi
-echo ""
-
-# -----------------------------------------------------------------------------
-# Final Verdict
-# -----------------------------------------------------------------------------
-echo "=== Verification Summary ==="
+echo "=== Verification Summary (gate=${GATE}) ==="
 if [[ $FAILED -eq 0 ]]; then
     echo "✅ ALL GATES PASSED"
     exit 0

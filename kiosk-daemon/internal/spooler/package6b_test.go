@@ -1389,7 +1389,14 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 
 	pdfBytes := []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
 	sum := sha256.Sum256(pdfBytes)
+	var doc0DownloadCount, doc1DownloadCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/0.pdf":
+			doc0DownloadCount.Add(1)
+		case "/1.pdf":
+			doc1DownloadCount.Add(1)
+		}
 		_, _ = w.Write(pdfBytes)
 	}))
 	defer srv.Close()
@@ -1407,8 +1414,12 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 		SHA256Checksum: hex.EncodeToString(sum[:]), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
-	_ = st.SaveJob(ctx, cmd0, contracts.JobStatusCompleted)
-	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
+	if err := st.SaveJob(ctx, cmd0, contracts.JobStatusCompleted); err != nil {
+		t.Fatalf("SaveJob cmd0: %v", err)
+	}
+	if err := st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob cmd1: %v", err)
+	}
 	_ = st.Close()
 
 	st2, err := state.Open(dbPath)
@@ -1417,15 +1428,18 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 	}
 	defer st2.Close()
 
-	var printedDoc1 atomic.Bool
+	var doc0PrintCount, doc1PrintCount atomic.Int32
 	client, err := NewClient(ClientConfig{
 		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: st2, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		TrustedOrigins: []string{srv.URL},
 		MockHealth:     testHealthyMockHealth,
 		MockCUPSPrint: func(_ context.Context, _ string, cmd contracts.PrintJobCommand, _ string, onPage func(int)) error {
-			if cmd.JobID == cmd1.JobID {
-				printedDoc1.Store(true)
+			switch cmd.JobID {
+			case cmd0.JobID:
+				doc0PrintCount.Add(1)
+			case cmd1.JobID:
+				doc1PrintCount.Add(1)
 			}
 			if onPage != nil {
 				onPage(cmd.TotalSheets)
@@ -1450,15 +1464,34 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 	}()
 
 	deadline := time.Now().Add(10 * time.Second)
+	var completed bool
 	for time.Now().Before(deadline) {
 		j1, _ := st2.GetJob(ctx, cmd1.JobID)
-		if j1 != nil && j1.Status == contracts.JobStatusCompleted && printedDoc1.Load() {
-			return
+		if j1 != nil && j1.Status == contracts.JobStatusCompleted && doc1PrintCount.Load() == 1 {
+			completed = true
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	j1, err := st2.GetJob(ctx, cmd1.JobID)
-	t.Fatalf("expected untouched DISPATCHED job to resume and complete after restart (printed=%v, job=%+v, err=%v)", printedDoc1.Load(), j1, err)
+	if !completed {
+		j1, err := st2.GetJob(ctx, cmd1.JobID)
+		t.Fatalf("expected untouched DISPATCHED job to resume and complete after restart (doc1Prints=%d, job=%+v, err=%v)", doc1PrintCount.Load(), j1, err)
+	}
+
+	runCancel()
+	<-runDone
+
+	// Assert completed-prefix preservation, no duplicate processing of doc 0, and exactly-once doc 1 processing
+	j0, err := st2.GetJob(ctx, cmd0.JobID)
+	if err != nil || j0 == nil || j0.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected doc 0 completed prefix preserved, got job=%+v err=%v", j0, err)
+	}
+	if doc0PrintCount.Load() != 0 || doc0DownloadCount.Load() != 0 {
+		t.Fatalf("expected zero duplicate download/print for doc 0, got downloads=%d prints=%d", doc0DownloadCount.Load(), doc0PrintCount.Load())
+	}
+	if doc1DownloadCount.Load() != 1 || doc1PrintCount.Load() != 1 {
+		t.Fatalf("expected exactly-once download/print for doc 1, got downloads=%d prints=%d", doc1DownloadCount.Load(), doc1PrintCount.Load())
+	}
 }
 
 func TestPackage6B_ProcessingBoundaryFailure_PreventsDownloadAndPrint(t *testing.T) {
