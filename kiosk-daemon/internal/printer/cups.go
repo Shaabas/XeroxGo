@@ -1372,6 +1372,13 @@ func MonitorCUPSJobWithTelemetryBaselineCustom(
 	if err != nil {
 		return err
 	}
+	if baseline.AttributionInvalid {
+		reason := strings.TrimSpace(baseline.AttributionInvalidReason)
+		if reason == "" {
+			reason = fmt.Sprintf("definitive counter attribution violation previously recorded for job %s", cmd.JobID)
+		}
+		return &AttributionCompromisedError{Reason: reason}
+	}
 	tracker := newCounterAttributionTracker(cmd, baseline, onPage)
 
 	if gErr := tracker.beginEvidenceVerification(); gErr != nil {
@@ -1387,13 +1394,6 @@ func MonitorCUPSJobWithTelemetryBaselineCustom(
 	}
 	if gErr := tracker.endEvidenceVerification(); gErr != nil {
 		return gErr
-	}
-	if baseline.AttributionInvalid {
-		reason := strings.TrimSpace(baseline.AttributionInvalidReason)
-		if reason == "" {
-			reason = fmt.Sprintf("definitive counter attribution violation previously recorded for job %s", cmd.JobID)
-		}
-		return &AttributionCompromisedError{Reason: reason}
 	}
 
 	log.Printf("[CUPS-SNMP] Using original pre-submission baseline counter for job %s: %d (index=%q, unit=%d, persisted_sheets=%d)", cmd.JobID, baseline.Value, baseline.Index, baseline.Unit, baseline.PersistedSheets)

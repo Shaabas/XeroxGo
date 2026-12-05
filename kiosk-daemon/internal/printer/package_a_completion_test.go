@@ -377,3 +377,52 @@ func TestPackageA_GuardFailurePreventsObservationAcquisition(t *testing.T) {
 			lpstatCalls.Load(), pollerCalls.Load(), queueEmptyCalls.Load())
 	}
 }
+
+func TestPackageA_ReenteringMonitorWithUnresolvedGuardNeverMutatesOrClearsGuard(t *testing.T) {
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-reenter-guard", OrderID: "ord-reenter-guard", KioskID: "kiosk-pa",
+		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	var beginCalls, endCalls, lpstatCalls, pollerCalls atomic.Int32
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" {
+			lpstatCalls.Add(1)
+		}
+		return []byte(""), nil
+	}
+	poller := func(context.Context) HardwareTelemetry {
+		pollerCalls.Add(1)
+		return HardwareTelemetry{
+			Online: true, HasLife: true, LifeCount: 101, CounterIndex: "1.1", CounterUnit: 7,
+			HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+		}
+	}
+	baseline := CounterBaseline{
+		HasBaseline: true, Value: 100, Index: "1.1", Unit: 7, ObservedAt: time.Now().UTC().Add(-time.Second),
+		AttributionInvalid:       true,
+		AttributionInvalidReason: "unresolved durable evidence-verification guard",
+		BeginEvidenceVerification: func() error {
+			beginCalls.Add(1)
+			return nil
+		},
+		EndEvidenceVerification: func() error {
+			endCalls.Add(1)
+			return nil
+		},
+	}
+
+	for i := 0; i < 3; i++ {
+		err := MonitorCUPSJobWithTelemetryBaselineCustom(
+			context.Background(), runner, "HPTank", cmd, "HPTank-31", nil,
+			10*time.Millisecond, poller, baseline,
+		)
+		var compErr *AttributionCompromisedError
+		if !errors.As(err, &compErr) {
+			t.Fatalf("attempt %d: expected *AttributionCompromisedError, got %T (%v)", i+1, err, err)
+		}
+	}
+	if beginCalls.Load() != 0 || endCalls.Load() != 0 || lpstatCalls.Load() != 0 || pollerCalls.Load() != 0 {
+		t.Fatalf("re-entering monitor with invalid attribution/unresolved guard must not mutate guard or acquire observations (begin=%d end=%d lpstat=%d poller=%d)",
+			beginCalls.Load(), endCalls.Load(), lpstatCalls.Load(), pollerCalls.Load())
+	}
+}

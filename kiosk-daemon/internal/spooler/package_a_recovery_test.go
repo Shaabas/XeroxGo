@@ -896,8 +896,14 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		}
 		setHealthySnapshot(clientRestarted, time.Now().UTC())
 		storedGuard, _ := stReopened.GetJob(ctx, cmdGuard.JobID)
-		if stRestart := clientRestarted.reconcileSubmittedOrInterruptedJob(ctx, storedGuard, "restart"); stRestart == contracts.JobStatusCompleted {
-			t.Fatal("unresolved evidence_verification_pending guard after restart must prohibit automatic certification")
+		for i := 0; i < 2; i++ {
+			if stRestart := clientRestarted.reconcileSubmittedOrInterruptedJob(ctx, storedGuard, "restart"); stRestart == contracts.JobStatusCompleted {
+				t.Fatalf("attempt %d: unresolved evidence_verification_pending guard after restart must prohibit automatic certification", i+1)
+			}
+			evGuard, evErr := stReopened.GetJobEvidence(ctx, cmdGuard.JobID)
+			if evErr != nil || evGuard == nil || !evGuard.EvidenceVerificationPending {
+				t.Fatalf("attempt %d: unresolved evidence_verification_pending guard must never be cleared, got %+v (err=%v)", i+1, evGuard, evErr)
+			}
 		}
 	})
 
@@ -1066,6 +1072,107 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		}
 		if _, cal, err := st.GetPaperSupply(ctx); err != nil || !cal {
 			t.Fatalf("expected paper tray calibration preserved, got cal=%v err=%v", cal, err)
+		}
+	})
+
+	t.Run("temporary health uncertainty immediately after canonical settling does not stop siblings", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_post_settle_health.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+
+		cmd0 := contracts.PrintJobCommand{
+			JobID: "job-psh-0", OrderID: "ord-psh", DocumentIndex: 0, TotalDocuments: 2,
+			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		cmd1 := contracts.PrintJobCommand{
+			JobID: "job-psh-1", OrderID: "ord-psh", DocumentIndex: 1, TotalDocuments: 2,
+			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "http://127.0.0.1:1/b.pdf",
+			SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched); err != nil {
+			t.Fatalf("SaveJob cmd0: %v", err)
+		}
+		if err := st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched); err != nil {
+			t.Fatalf("SaveJob cmd1: %v", err)
+		}
+		if err := st.MarkJobSubmittingWithBaseline(ctx, cmd0.JobID, true, 700, "1.1", 7, time.Now().UTC()); err != nil {
+			t.Fatalf("MarkJobSubmittingWithBaseline: %v", err)
+		}
+		if err := st.RecordJobSubmission(ctx, cmd0.JobID, "HPTank-98"); err != nil {
+			t.Fatalf("RecordJobSubmission: %v", err)
+		}
+		_ = st.UpdateProgress(ctx, contracts.JobProgressEvent{
+			JobID: cmd0.JobID, KioskID: cmd0.KioskID, Status: contracts.JobStatusPausedError,
+			Timestamp: time.Now().UTC(), ErrorReason: "interrupted",
+		})
+		stored0, _ := st.GetJob(ctx, cmd0.JobID)
+
+		var client *Client
+		client, err = NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							return []byte("HPTank-98 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			SNMPPoller: func(context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{
+					Online: true, HasLife: true, LifeCount: 701, CounterIndex: "1.1", CounterUnit: 7,
+					HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+				}
+			},
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			HealthPollInterval:     20 * time.Millisecond,
+			CompletionSettleWindow: 80 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		setHealthySnapshot(client, time.Now().UTC())
+		// Flip shared snapshot to UNVERIFIED right after settling's VerifyQueuesEmpty/VerifyFinalHealth
+		// by making it expire shortly after settling succeeds, before resumeInterruptedCUPSJob finishes.
+		origRunner := client.cfg.CUPSRunner
+		client.cfg.CUPSRunner = func(qCtx context.Context, name string, args ...string) ([]byte, error) {
+			out, rErr := origRunner(qCtx, name, args...)
+			if name == "ipptool" {
+				// Flip snapshot to unverified after VerifyFinalHealth/settling would observe healthy,
+				// or simulate a post-settling transient UNVERIFIED snapshot.
+				go func() {
+					time.Sleep(5 * time.Millisecond)
+					client.snapshotMu.Lock()
+					client.latestSnap = telemetrySnapshot{
+						HasSample: true, AcquiredAt: time.Now().UTC(),
+						Health: contracts.PrinterHealth{EvaluatedHealth: contracts.EvaluatedHealthUnverified, ErrorMessage: "post-settling stale"},
+					}
+					client.snapshotMu.Unlock()
+				}()
+			}
+			return out, rErr
+		}
+
+		client.resumeCUPSMonitoring(ctx, stored0)
+
+		j0, _ := st.GetJob(ctx, cmd0.JobID)
+		if j0 == nil || j0.Status != contracts.JobStatusCompleted {
+			t.Fatalf("expected doc 0 to complete after canonical settling, got %+v", j0)
+		}
+		j1, _ := st.GetJob(ctx, cmd1.JobID)
+		if j1 == nil || j1.Status != contracts.JobStatusDispatched {
+			t.Fatalf("expected later sibling doc 1 to remain DISPATCHED, got %+v", j1)
 		}
 	})
 }

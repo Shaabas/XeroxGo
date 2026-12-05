@@ -2021,10 +2021,6 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 		handleJobInterruption(fmt.Sprintf("printer reported hardware error on completion (%s); physical output uncertain, manual reconciliation required", reason), true)
 		return
 	}
-	if compHealth.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
-		handleJobInterruption(fmt.Sprintf("required printer readiness unverified on completion (%s); physical output uncertain, manual reconciliation required", compHealth.ErrorMessage), false)
-		return
-	}
 
 	if curSheets >= cmd.TotalSheets {
 		c.completeJob(ctx, cmd)
@@ -3299,7 +3295,7 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		handleJobInterruption(fmt.Sprintf("printer reported hardware error on completion (%s); physical output uncertain, manual reconciliation required", reason), true)
 		return
 	}
-	if compHealth.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
+	if strings.TrimSpace(c.cfg.CUPSQueue) == "" && compHealth.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
 		handleJobInterruption(fmt.Sprintf("required printer readiness unverified on completion (%s); physical output uncertain, manual reconciliation required", compHealth.ErrorMessage), false)
 		return
 	}
