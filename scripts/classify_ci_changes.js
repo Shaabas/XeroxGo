@@ -1,28 +1,81 @@
 #!/usr/bin/env node
 'use strict';
 
+const { execFileSync } = require('node:child_process');
+
 /**
  * Expands either plain file paths or `git diff --name-status -M` lines
  * (accounting for both old and new paths on renames/copies, plus deletions).
+ * Returns null on malformed diff records (e.g. rename/copy missing either path).
  */
 function expandDiffLines(lines) {
   const paths = [];
   for (const rawLine of lines) {
-    const line = String(rawLine || '').trim();
-    if (!line) continue;
+    const line = String(rawLine || '').trimEnd();
+    if (!line.trim()) continue;
 
-    // `git diff --name-status` format: "<STATUS>\t<path1>[\t<path2>]"
-    if (/^[AMDTRCU][0-9]*\t/.test(line)) {
-      const parts = line.split('\t').slice(1).map((p) => p.trim()).filter(Boolean);
-      if (parts.length === 0) {
-        return null; // Malformed diff line -> trigger fail-closed full run
+    if (/^[RC][0-9]*\t/.test(line)) {
+      const parts = line.split('\t');
+      if (parts.length !== 3 || !parts[1].trim() || !parts[2].trim()) {
+        return null;
       }
-      paths.push(...parts);
+      paths.push(parts[1].trim(), parts[2].trim());
+    } else if (/^[AMDTU][0-9]*\t/.test(line)) {
+      const parts = line.split('\t');
+      if (parts.length !== 2 || !parts[1].trim()) {
+        return null;
+      }
+      paths.push(parts[1].trim());
+    } else if (/^[AMDTRCU][0-9]*(\s|$)/.test(line)) {
+      // Status-like prefix without valid tab-separated path(s)
+      return null;
     } else {
-      paths.push(line);
+      paths.push(line.trim());
     }
   }
   return paths;
+}
+
+/**
+ * Classifies changes between baseSha and testedSha in a git repository,
+ * falling back to comprehensive verification if the comparison cannot be established.
+ */
+function classifyGitRevisionRange(repoDir, baseSha, testedSha, options = {}) {
+  const fullFallback = (reason) => ({
+    full: true,
+    core: true,
+    cloud: true,
+    kiosk: true,
+    emulator: true,
+    frontend: true,
+    reason
+  });
+
+  if (options.forceFull) {
+    return fullFallback('forced-full-verification');
+  }
+  if (!baseSha || !testedSha) {
+    return fullFallback('missing-base-or-tested-sha');
+  }
+
+  try {
+    execFileSync('git', ['cat-file', '-e', `${baseSha}^{commit}`], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['cat-file', '-e', `${testedSha}^{commit}`], { cwd: repoDir, stdio: 'pipe' });
+    const mergeBase = execFileSync('git', ['merge-base', baseSha, testedSha], { cwd: repoDir, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    if (!mergeBase) {
+      return fullFallback('empty-merge-base');
+    }
+    const diffOut = execFileSync('git', ['diff', '--name-status', '-M', mergeBase, testedSha], { cwd: repoDir, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    const lines = diffOut.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length === 0) {
+      return fullFallback('empty-git-diff');
+    }
+    const result = classifyChangedFiles(lines);
+    result.mergeBase = mergeBase;
+    return result;
+  } catch (_) {
+    return fullFallback('git-revision-comparison-failed');
+  }
 }
 
 /**
@@ -112,10 +165,16 @@ function classifyChangedFiles(lines, options = {}) {
 }
 
 function parseArgs(argv) {
-  const opts = { forceFull: false, files: [] };
-  for (const arg of argv) {
+  const opts = { forceFull: false, gitDiff: false, baseSha: '', testedSha: '', files: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--full') {
       opts.forceFull = true;
+    } else if (arg === '--git-diff') {
+      opts.gitDiff = true;
+      opts.baseSha = argv[i + 1] || '';
+      opts.testedSha = argv[i + 2] || '';
+      i += 2;
     } else if (arg !== '') {
       opts.files.push(arg);
     }
@@ -126,13 +185,18 @@ function parseArgs(argv) {
 if (require.main === module) {
   const fs = require('fs');
   const opts = parseArgs(process.argv.slice(2));
-  let files = opts.files;
-  if (files.length === 0 && !opts.forceFull) {
-    const stdin = fs.readFileSync(0, 'utf8');
-    files = stdin.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  let out;
+  if (opts.gitDiff) {
+    out = classifyGitRevisionRange(process.cwd(), opts.baseSha, opts.testedSha, { forceFull: opts.forceFull });
+  } else {
+    let files = opts.files;
+    if (files.length === 0 && !opts.forceFull) {
+      const stdin = fs.readFileSync(0, 'utf8');
+      files = stdin.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    }
+    out = classifyChangedFiles(files, { forceFull: opts.forceFull });
   }
-  const out = classifyChangedFiles(files, { forceFull: opts.forceFull });
   process.stdout.write(JSON.stringify(out) + '\n');
 }
 
-module.exports = { classifyChangedFiles, expandDiffLines };
+module.exports = { classifyChangedFiles, classifyGitRevisionRange, expandDiffLines };

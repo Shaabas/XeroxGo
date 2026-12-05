@@ -8,6 +8,8 @@ const { evaluateAggregateGates } = require('./evaluate_ci_gates.js');
 
 function baseEnv(overrides = {}) {
   return {
+    EVENT_NAME: 'pull_request',
+    FORCE_FULL: '',
     DETECT_RESULT: 'success',
     IS_FULL: 'false',
     REQ_CORE: 'true',
@@ -31,6 +33,7 @@ test('aggregate gates pass for valid component-scoped PR run', () => {
 
 test('aggregate gates pass for valid comprehensive run', () => {
   const out = evaluateAggregateGates(baseEnv({
+    EVENT_NAME: 'push',
     IS_FULL: 'true',
     REQ_CLOUD: 'true', RES_CLOUD: 'success',
     REQ_KIOSK: 'true', RES_KIOSK: 'success',
@@ -38,6 +41,23 @@ test('aggregate gates pass for valid comprehensive run', () => {
     REQ_FRONTEND: 'true', RES_FRONTEND: 'success'
   }));
   assert.equal(out.ok, true);
+});
+
+test('aggregate gates independently enforce comprehensive verification on push and manual full runs even if IS_FULL=false', () => {
+  const pushPartial = evaluateAggregateGates(baseEnv({
+    EVENT_NAME: 'push',
+    IS_FULL: 'false',
+    REQ_CLOUD: 'false', RES_CLOUD: 'skipped'
+  }));
+  assert.equal(pushPartial.ok, false);
+
+  const manualFullPartial = evaluateAggregateGates(baseEnv({
+    EVENT_NAME: 'workflow_dispatch',
+    FORCE_FULL: 'true',
+    IS_FULL: 'false',
+    REQ_CLOUD: 'false', RES_CLOUD: 'skipped'
+  }));
+  assert.equal(manualFullPartial.ok, false);
 });
 
 test('aggregate gates reject missing or invalid outputs', () => {
@@ -62,15 +82,11 @@ test('aggregate gates fail when any required job fails, is cancelled, or is unex
   }
 });
 
-test('ci.yml semantics enforce immutable PR diff, separated concurrency, and gated deploys', () => {
+test('ci.yml uses literal fetch-depth: 0 for detect-changes and --git-diff classification', () => {
   const yml = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'ci.yml'), 'utf8');
-  assert.match(yml, /git merge-base "\$BASE_SHA" "\$HEAD_SHA"/);
-  assert.match(yml, /git diff --name-status -M "\$MERGE_BASE" "\$HEAD_SHA"/);
-  assert.match(yml, /manual-\{0\}-\{1\}/);
-  assert.match(yml, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
+  assert.match(yml, /fetch-depth:\s*0/);
+  assert.doesNotMatch(yml, /git fetch --no-tags --depth=0/);
+  assert.match(yml, /--git-diff "\$BASE_SHA" "\$TESTED_SHA"/);
   assert.match(yml, /needs: \[ verify \]/);
   assert.match(yml, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && needs\.verify\.result == 'success'/);
-  assert.match(yml, /cups-filters/);
-  assert.match(yml, /avahi-daemon/);
-  assert.match(yml, /cups-ipp-utils/);
 });

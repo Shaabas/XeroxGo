@@ -39,12 +39,13 @@ jobs:
       emulator: ${{ steps.classify.outputs.emulator }}
       frontend: ${{ steps.classify.outputs.frontend }}
       reason: ${{ steps.classify.outputs.reason }}
+      pr_head_sha: ${{ steps.classify.outputs.pr_head_sha }}
       tested_sha: ${{ steps.classify.outputs.tested_sha }}
     steps:
       - name: Checkout Immutable Revision
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -56,40 +57,26 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CURRENT_SHA: ${{ github.sha }}
           FORCE_FULL: ${{ inputs.full_verification }}
         run: |
           set -euo pipefail
-          TESTED_SHA="${HEAD_SHA:-$CURRENT_SHA}"
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$HEAD_SHA" ]]; then
-            ACTUAL_HEAD=$(git rev-parse HEAD)
-            if [[ "$ACTUAL_HEAD" != "$HEAD_SHA" ]]; then
-              echo "Checked out merge commit ($ACTUAL_HEAD) for PR head ($HEAD_SHA); verifying immutable head revision."
-            fi
-          fi
+          TESTED_SHA=$(git rev-parse HEAD)
+          REPORTED_PR_HEAD="${PR_HEAD_SHA:-$CURRENT_SHA}"
 
           if [[ "$EVENT_NAME" == "push" ]] || [[ "$EVENT_NAME" == "workflow_dispatch" && "${FORCE_FULL:-true}" == "true" ]]; then
             RESULT=$(node scripts/classify_ci_changes.js --full)
-          elif [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
-            git fetch --no-tags --depth=0 origin "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1 || true
-            if MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) && DIFF_OUT=$(git diff --name-status -M "$MERGE_BASE" "$HEAD_SHA" 2>/dev/null); then
-              if [[ -n "$DIFF_OUT" ]]; then
-                RESULT=$(printf '%s\n' "$DIFF_OUT" | node scripts/classify_ci_changes.js)
-              else
-                echo "::warning::Empty diff between $MERGE_BASE and $HEAD_SHA; falling back to full verification."
-                RESULT=$(node scripts/classify_ci_changes.js --full)
-              fi
-            else
-              echo "::warning::Unable to compute git merge-base/diff for $BASE_SHA..$HEAD_SHA; falling back to full verification."
-              RESULT=$(node scripts/classify_ci_changes.js --full)
-            fi
+          elif [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            RESULT=$(node scripts/classify_ci_changes.js --git-diff "$BASE_SHA" "$TESTED_SHA")
           else
             RESULT=$(node scripts/classify_ci_changes.js --full)
           fi
 
-          echo "Tested Revision: $TESTED_SHA"
+          echo "PR Head SHA: $REPORTED_PR_HEAD"
+          echo "Tested Revision (HEAD): $TESTED_SHA"
           echo "Classification: $RESULT"
+          echo "pr_head_sha=${REPORTED_PR_HEAD}" >> "$GITHUB_OUTPUT"
           echo "tested_sha=${TESTED_SHA}" >> "$GITHUB_OUTPUT"
           echo "full=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.full));" "$RESULT")" >> "$GITHUB_OUTPUT"
           echo "core=$(node -e "const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.core));" "$RESULT")" >> "$GITHUB_OUTPUT"
@@ -265,6 +252,8 @@ jobs:
       - name: Evaluate Required Verification Gates
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORCE_FULL: ${{ inputs.full_verification }}
+          PR_HEAD_SHA: ${{ needs.detect-changes.outputs.pr_head_sha }}
           TESTED_SHA: ${{ needs.detect-changes.outputs.tested_sha }}
           DETECT_RESULT: ${{ needs.detect-changes.result }}
           REASON: ${{ needs.detect-changes.outputs.reason }}
@@ -285,7 +274,8 @@ jobs:
             echo "### XeroxGo CI Verification Summary"
             echo ""
             echo "- **Event:** \`${EVENT_NAME}\`"
-            echo "- **Tested Revision:** \`${TESTED_SHA:-unknown}\`"
+            echo "- **PR Head SHA:** \`${PR_HEAD_SHA:-unknown}\`"
+            echo "- **Tested Revision (HEAD):** \`${TESTED_SHA:-unknown}\`"
             echo "- **Comprehensive Run:** \`${IS_FULL:-missing}\`"
             echo "- **Trigger Reason:** \`${REASON:-missing}\`"
             echo ""

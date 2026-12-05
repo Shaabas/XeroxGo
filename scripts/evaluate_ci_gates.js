@@ -7,7 +7,9 @@
  * - detect-changes must succeed
  * - `full` and all `req_*` outputs must be strictly `'true'` or `'false'`
  * - `core` must always be required (`'true'`)
- * - when `full === 'true'`, every component must be required (`'true'`)
+ * - `push` events and manual comprehensive (`workflow_dispatch` with `FORCE_FULL != 'false'`)
+ *   independently require comprehensive verification regardless of classifier output
+ * - when comprehensive is required, every component must be required (`'true'`)
  * - every required component must have result `'success'` (not failure, cancelled, or skipped)
  * - non-required components must have result `'skipped'` or `'success'`
  */
@@ -21,6 +23,15 @@ function evaluateAggregateGates(env) {
 
   if (env.IS_FULL !== 'true' && env.IS_FULL !== 'false') {
     errors.push(`missing or invalid full output (${env.IS_FULL || '<missing>'})`);
+  }
+
+  const mustBeComprehensive =
+    env.EVENT_NAME === 'push' ||
+    (env.EVENT_NAME === 'workflow_dispatch' && env.FORCE_FULL !== 'false') ||
+    env.IS_FULL === 'true';
+
+  if (mustBeComprehensive && env.IS_FULL !== 'true') {
+    errors.push(`event '${env.EVENT_NAME}' requires comprehensive verification (IS_FULL=${env.IS_FULL || '<missing>'})`);
   }
 
   if (env.REQ_CORE !== 'true') {
@@ -37,7 +48,7 @@ function evaluateAggregateGates(env) {
       continue;
     }
 
-    if (env.IS_FULL === 'true' && req !== 'true') {
+    if (mustBeComprehensive && req !== 'true') {
       errors.push(`comprehensive run must require ${comp} (REQ_${key}=${req})`);
     }
 
