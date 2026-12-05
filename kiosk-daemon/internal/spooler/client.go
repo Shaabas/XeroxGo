@@ -5319,15 +5319,11 @@ func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.Screen
 	if state.Mode == ui_ipc.ModeError {
 		switch source {
 		case errorSourceMachine:
-			// Preserve active printing/downloading when a job actually owns execution, and preserve ModeCompleted
-			// while the completion display timer is still active. Abandoned PIN/checkout/execution screens or
-			// expired completion screens are allowed to transition to the authoritative machine error when !ready.
+			// Preserve active printing/downloading when a job actually owns execution.
+			// Abandoned PIN/checkout/execution screens or completion screens are allowed to
+			// transition to the authoritative machine error when !ready.
 			if c.activeJobCount.Load() > 0 && (currentMode == ui_ipc.ModeDownloading || currentMode == ui_ipc.ModePrinting) {
 				log.Printf("[SPOOLER] Suppressing machine ModeError render: active job owns %s", currentMode)
-				return nil
-			}
-			if currentMode == ui_ipc.ModeCompleted && c.isIdleTimerActive() {
-				log.Printf("[SPOOLER] Suppressing machine ModeError render: completion timer active")
 				return nil
 			}
 			if checkExpectedMode && currentMode != expectedMode {

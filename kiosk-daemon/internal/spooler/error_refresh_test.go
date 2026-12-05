@@ -515,7 +515,7 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 		t.Fatalf("expected scheduleResetToIdle timer when healthy to transition ModeCompleted -> ModeIdle, got %+v", h2)
 	}
 
-	// 5. Completion timer expires while unavailable -> transitions ModeCompleted -> authoritative ModeError (XG-101)
+	// 5. Authoritative machine error replaces ModeCompleted before timer expiry (and remains displayed after expiry)
 	var unavailStage atomic.Int32
 	client3, ctx3, cancel3 := newErrorRefreshTestClient(t, func(ctx context.Context, _ int) contracts.PrinterHealth {
 		now := time.Now().UTC()
@@ -532,19 +532,17 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	defer cancel3()
 	client3.refreshPrinterHealthTelemetry(ctx3)
 	_ = client3.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeCompleted, Message: "Printing Complete!"})
-	client3.scheduleResetToIdle(25 * time.Millisecond)
+	client3.scheduleResetToIdle(200 * time.Millisecond)
 	unavailStage.Store(1)
-	client3.refreshPrinterHealthTelemetry(ctx3)
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		h := client3.RenderHistory()
-		if len(h) >= 2 && h[len(h)-1].Mode == ui_ipc.ModeError {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	client3.CheckPrinterHealth(ctx3)
 	h3 := client3.RenderHistory()
 	if len(h3) < 2 || h3[len(h3)-1].Mode != ui_ipc.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
-		t.Fatalf("expected scheduleResetToIdle timer while unavailable to transition ModeCompleted -> XG-101, got %+v", h3)
+		t.Fatalf("expected authoritative machine error to replace ModeCompleted before timer expiry, got %+v", h3)
+	}
+	// Wait for completion timer expiry and verify ModeError remains displayed
+	time.Sleep(230 * time.Millisecond)
+	h3 = client3.RenderHistory()
+	if h3[len(h3)-1].Mode != ui_ipc.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
+		t.Fatalf("expected ModeError XG-101 to remain displayed after completion timer expiry, got %+v", h3)
 	}
 }
