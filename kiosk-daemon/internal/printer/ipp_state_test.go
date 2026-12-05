@@ -3,6 +3,7 @@ package printer
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -536,6 +537,86 @@ printer-state-reasons (keyword) = none
 		}
 		if res.AcceptingJobs != AcceptingJobsAccepting {
 			t.Errorf("expected AcceptingJobs ACCEPTING, got %v", res.AcceptingJobs)
+		}
+	})
+}
+
+func TestQueryNativeIPPActiveJobs_RequestFormatAndFailClosedParsing(t *testing.T) {
+	t.Run("generated request omits my-jobs and retains which-jobs not-completed", func(t *testing.T) {
+		var capturedReq string
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name != "ipptool" || len(args) < 3 {
+				t.Fatalf("unexpected command: %s %v", name, args)
+			}
+			raw, err := os.ReadFile(args[2])
+			if err != nil {
+				t.Fatalf("failed reading generated ipptool test file: %v", err)
+			}
+			capturedReq = string(raw)
+			return []byte(`
+"/tmp/req.test":
+    Get all not-completed jobs                                                 [PASS]
+        RECEIVED: 72 bytes in response
+        status-code = successful-ok
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+`), nil
+		}
+
+		res := QueryNativeIPPActiveJobs(context.Background(), runner, "ipp://192.168.1.50:631/ipp/print")
+		if !res.Verified || len(res.OutstandingJobIDs) != 0 {
+			t.Fatalf("expected Verified=true and empty OutstandingJobIDs, got %+v", res)
+		}
+		if strings.Contains(capturedReq, "my-jobs") {
+			t.Fatalf("expected Get-Jobs request to omit my-jobs, got:\n%s", capturedReq)
+		}
+		if !strings.Contains(capturedReq, "ATTR keyword which-jobs not-completed") {
+			t.Fatalf("expected Get-Jobs request to retain which-jobs not-completed, got:\n%s", capturedReq)
+		}
+	})
+
+	t.Run("returned job blocks empty-queue verification", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte(`
+"/tmp/req.test":
+    Get all not-completed jobs                                                 [PASS]
+        RECEIVED: 180 bytes in response
+        status-code = successful-ok
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+        job-id (integer) = 42
+        job-state (enum) = processing
+`), nil
+		}
+
+		res := QueryNativeIPPActiveJobs(context.Background(), runner, "ipp://192.168.1.50:631/ipp/print")
+		if !res.Verified || len(res.OutstandingJobIDs) != 1 || res.OutstandingJobIDs[0] != "42" {
+			t.Fatalf("expected Verified=true with OutstandingJobIDs=[\"42\"], got %+v", res)
+		}
+	})
+
+	t.Run("malformed, failed, or truncated responses fail closed", func(t *testing.T) {
+		cases := []struct {
+			name string
+			out  string
+			err  error
+		}{
+			{name: "runner error", out: "", err: errors.New("exit status 1")},
+			{name: "empty output", out: "   ", err: nil},
+			{name: "missing PASS", out: "RECEIVED: 72 bytes in response\nstatus-code = successful-ok\n", err: nil},
+			{name: "ipp error status", out: "[PASS]\nRECEIVED: 72 bytes in response\nstatus-code = client-error-bad-request\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\n", err: nil},
+			{name: "truncated job group", out: "[PASS]\nRECEIVED: 90 bytes in response\nstatus-code = successful-ok\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\njob-id (integer) = 42\n", err: nil},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					return []byte(tc.out), tc.err
+				}
+				res := QueryNativeIPPActiveJobs(context.Background(), runner, "ipp://192.168.1.50:631/ipp/print")
+				if res.Verified {
+					t.Fatalf("expected Verified=false for %s, got %+v", tc.name, res)
+				}
+			})
 		}
 	})
 }

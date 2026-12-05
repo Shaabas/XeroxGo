@@ -505,15 +505,16 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 		KioskID:                "kiosk-cups-presub-flip",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/flip",
 		HealthPollInterval:     15 * time.Millisecond,
 		ConfiguredTrayCapacity: 250,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:             snmpPoller,
 		CapabilityPolicy:       &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
-		MockCUPSState: testHealthyCUPSState,
+		MockCUPSState:          testHealthyCUPSState,
 		MockIPPState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {
 			acc := printer.AcceptingJobsAccepting
 			if adm.Load() == 0 {
@@ -715,12 +716,13 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 		KioskID:                "kiosk-active-notacc",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://kiosk.test/active",
 		HealthPollInterval:     15 * time.Millisecond,
 		ConfiguredTrayCapacity: 250,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:             snmpPoller,
 		CapabilityPolicy:       &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 		MockCUPSState: func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error) {

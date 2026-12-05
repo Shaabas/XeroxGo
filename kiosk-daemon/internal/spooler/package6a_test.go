@@ -114,12 +114,13 @@ func TestPackage6A_BaselineDurabilityAndResumedMonitoringIdempotency(t *testing.
 		KioskID:          "kiosk-6a",
 		StateStore:       st2,
 		CUPSQueue:        "HPTank",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://kiosk.test/ready",
 		ScreenSink:       func(*image.RGBA) error { return nil },
-		CUPSRunner:       runner,
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:       poller,
-		MockCUPSState:   testHealthyCUPSState,
+		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
 		MockSNMPHealth:   testHealthySNMPHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{RequireA4: true, AllowMultiCopy: true},
@@ -182,13 +183,14 @@ func TestPackage6A_AmbiguousSubmissionNeverReplays(t *testing.T) {
 		KioskID:          "kiosk-6a-ambig",
 		StateStore:       st,
 		CUPSQueue:        "HPTank",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://kiosk.test/ready",
 		ScreenSink:       func(*image.RGBA) error { return nil },
 		HTTPClient:       pdfSrv.Client(),
-		CUPSRunner:       runner,
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:       poller,
-		MockCUPSState:   testHealthyCUPSState,
+		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
 		MockSNMPHealth:   testHealthySNMPHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{RequireA4: true, AllowMultiCopy: true},
@@ -263,12 +265,13 @@ func TestPackage6A_StartupReconciliation_CannotBypassBaselineOrVerification(t *t
 		KioskID:          "kiosk-6a",
 		StateStore:       st,
 		CUPSQueue:        "HPTank",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://kiosk.test/ready",
 		ScreenSink:       func(*image.RGBA) error { return nil },
-		CUPSRunner:       runner,
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		SNMPPoller:       poller,
-		MockCUPSState:   testHealthyCUPSState,
+		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
 		MockSNMPHealth:   testHealthySNMPHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{RequireA4: true, AllowMultiCopy: true},
@@ -296,8 +299,8 @@ func TestPackage6A_StartupReconciliation_CannotBypassBaselineOrVerification(t *t
 	runCancel()
 
 	finalJob, err := st.GetJob(ctx, cmd.JobID)
-	if !paused || err != nil || finalJob == nil || finalJob.Status != contracts.JobStatusFailedRefundable {
-		t.Fatalf("expected FAILED_REFUNDABLE when baseline is missing on quiescent startup reconciliation, got %+v (err=%v)", finalJob, err)
+	if !paused || err != nil || finalJob == nil || finalJob.Status != contracts.JobStatusPausedError {
+		t.Fatalf("expected PAUSED_ERROR when baseline is missing on positively completed CUPS job, got %+v (err=%v)", finalJob, err)
 	}
 	if !strings.Contains(finalJob.ErrorReason, "counter baseline") {
 		t.Fatalf("expected missing counter baseline error reason, got %q", finalJob.ErrorReason)

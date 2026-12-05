@@ -92,6 +92,7 @@ func TestSpoolerCanonical_RetainedCUPSPaperReportRecoveryBarrier(t *testing.T) {
 		KioskID:                "kiosk-demo",
 		StateStore:             st,
 		CUPSQueue:              "XeroxGoHP1020wEmu",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://xeroxgo.vercel.app",
 		HealthPollInterval:     time.Hour,
@@ -187,6 +188,7 @@ func TestSpoolerCanonical_HealthyProcessingWithRetainedCUPSPaperReportsDoesNotCa
 		KioskID:                "kiosk-demo",
 		StateStore:             st,
 		CUPSQueue:              "XeroxGoHP1020wEmu",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://xeroxgo.vercel.app",
 		HealthPollInterval:     time.Hour,
@@ -368,6 +370,7 @@ func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconcil
 		KioskID:                "kiosk-hp-minus3",
 		StateStore:             st,
 		CUPSQueue:              "XeroxGoHP1020wEmu",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://xeroxgo.vercel.app",
 		HealthPollInterval:     time.Hour,
@@ -375,7 +378,7 @@ func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconcil
 		SNMPTarget:             "127.0.0.1",
 		SNMPPort:               1161,
 		ScreenSink:             func(*image.RGBA) error { return nil },
-		CUPSRunner:             runner,
+		CUPSRunner:             withEmptyNativeIPPEvidence(runner),
 		MockCUPSPrint: func(ctx context.Context, queue string, c contracts.PrintJobCommand, pdfPath string, onPage func(int)) error {
 			cupsPrints.Add(1)
 			return nil
@@ -479,8 +482,8 @@ func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconcil
 }
 
 type mockRetainedJamSNMPSession struct {
-	jamActive   *atomic.Bool
-	alertFail   *atomic.Bool
+	jamActive *atomic.Bool
+	alertFail *atomic.Bool
 }
 
 func (m *mockRetainedJamSNMPSession) Close() error { return nil }
@@ -680,6 +683,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 		KioskID:                "kiosk-hp-jam",
 		StateStore:             st,
 		CUPSQueue:              "HPTankTest",
+		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:            tmpDir,
 		IdleQRContent:          "https://xeroxgo.vercel.app",
 		HealthPollInterval:     time.Hour,
@@ -924,6 +928,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_NegativeAndRestartCases(t *testing.T) 
 			KioskID:                "kiosk-no-helper",
 			StateStore:             st,
 			CUPSQueue:              "HPTankTest",
+			NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
 			DownloadDir:            tmpDir,
 			IdleQRContent:          "https://xeroxgo.vercel.app",
 			HealthPollInterval:     time.Hour,
@@ -994,10 +999,10 @@ func TestSpoolerCanonical_RetainedCUPSJam_NegativeAndRestartCases(t *testing.T) 
 		var jamActive atomic.Bool
 		client2, err := NewClient(ClientConfig{
 			CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-restart", StateStore: st2,
-			CUPSQueue: "HPTankTest", DownloadDir: tmpDir, IdleQRContent: "https://xeroxgo.vercel.app", HealthPollInterval: time.Hour,
+			CUPSQueue: "HPTankTest", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print", DownloadDir: tmpDir, IdleQRContent: "https://xeroxgo.vercel.app", HealthPollInterval: time.Hour,
 			ConfiguredTrayCapacity: 150, SNMPTarget: "127.0.0.1", SNMPPort: 1161,
 			ScreenSink: func(*image.RGBA) error { return nil },
-			CUPSRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			CUPSRunner: withEmptyNativeIPPEvidence(func(ctx context.Context, name string, args ...string) ([]byte, error) {
 				if name == "ipptool" {
 					return []byte("job-state (enum) = canceled\njob-impressions-completed (integer) = 0\n"), nil
 				}
@@ -1010,7 +1015,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_NegativeAndRestartCases(t *testing.T) 
 					return []byte(""), nil
 				}
 				return []byte(""), nil
-			},
+			}),
 			SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
 				return &mockRetainedJamSNMPSession{jamActive: &jamActive}, nil
 			},

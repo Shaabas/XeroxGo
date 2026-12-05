@@ -528,7 +528,6 @@ const controlledGetJobsTest = `{
 	ATTR uri printer-uri $uri
 	ATTR name requesting-user-name "xeroxgo"
 	ATTR keyword which-jobs not-completed
-	ATTR boolean my-jobs false
 	ATTR keyword requested-attributes job-id,job-uri,job-state,job-state-reasons,job-name,job-originating-user-name
 	STATUS successful-ok
 	DISPLAY job-id
