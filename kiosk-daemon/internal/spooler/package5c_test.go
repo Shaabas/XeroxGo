@@ -85,8 +85,17 @@ func TestPackage5C_DisconnectWhileHealthy_AndRecoveryTransitions(t *testing.T) {
 	// Calibrate while hardware is already healthy -> must automatically recover without fault cycle
 	sheets := 100
 	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "rec-calib", Sheets: &sheets})
-	if !waitCondition(3*time.Second, func() bool { return !client.PINController().IsBlocked() }) {
-		t.Fatal("expected automatic recovery after calibration while hardware already healthy")
+	if !waitCondition(3*time.Second, func() bool {
+		client.currentModeMu.Lock()
+		m := client.currentMode
+		client.currentModeMu.Unlock()
+		return !client.PINController().IsBlocked() && m == ui_ipc.ModeIdle
+	}) {
+		client.currentModeMu.Lock()
+		m := client.currentMode
+		client.currentModeMu.Unlock()
+		t.Fatalf("expected automatic recovery to unblocked ModeIdle after calibration while hardware already healthy (blocked=%v, mode=%s)",
+			client.PINController().IsBlocked(), m)
 	}
 
 	// 2. Disconnect while hardware remains healthy -> must block PIN controller and render ModeError
@@ -100,14 +109,19 @@ func TestPackage5C_DisconnectWhileHealthy_AndRecoveryTransitions(t *testing.T) {
 	}
 	client.connMu.Unlock()
 
-	if !waitCondition(3*time.Second, func() bool { return client.PINController().IsBlocked() }) {
-		t.Fatal("expected pinController blocked on cloud disconnect even while hardware is healthy")
-	}
-	client.currentModeMu.Lock()
-	modeOnDrop := client.currentMode
-	client.currentModeMu.Unlock()
-	if modeOnDrop != ui_ipc.ModeError {
-		t.Fatalf("expected ModeError on cloud disconnect, got %s", modeOnDrop)
+	if !waitCondition(3*time.Second, func() bool {
+		client.currentModeMu.Lock()
+		m := client.currentMode
+		code := client.lastErrorCode
+		client.currentModeMu.Unlock()
+		return client.PINController().IsBlocked() && m == ui_ipc.ModeError && code == ErrCodeCloudDisconnected
+	}) {
+		client.currentModeMu.Lock()
+		m := client.currentMode
+		code := client.lastErrorCode
+		client.currentModeMu.Unlock()
+		t.Fatalf("expected blocked PIN controller and ModeError (%s) on cloud disconnect (blocked=%v, mode=%s, code=%q)",
+			ErrCodeCloudDisconnected, client.PINController().IsBlocked(), m, code)
 	}
 
 	// 3. Reconnect while hardware is already healthy -> automatically recovers to ModeIdle
