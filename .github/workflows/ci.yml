@@ -72,6 +72,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]] || [[ "$EVENT_NAME" == "workflow_dispatch" && "${FORCE_FULL:-true}" == "true" ]]; then
             RESULT=$(node scripts/classify_ci_changes.js --full)
           elif [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
+            git fetch --no-tags --depth=0 origin "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1 || true
             if MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) && DIFF_OUT=$(git diff --name-status -M "$MERGE_BASE" "$HEAD_SHA" 2>/dev/null); then
               if [[ -n "$DIFF_OUT" ]]; then
                 RESULT=$(printf '%s\n' "$DIFF_OUT" | node scripts/classify_ci_changes.js)
