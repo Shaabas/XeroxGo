@@ -65,9 +65,9 @@ func setupAcceptanceTestServer(t *testing.T) (*appServer, *http.ServeMux, string
 		t.Fatalf("BootstrapStaffAdmin failed: %v", err)
 	}
 
-	token, _, err := s.CreateStaffSession(context.Background(), "admin")
+	_, token, _, err := s.LoginStaff(context.Background(), "admin", "adminpassword123")
 	if err != nil {
-		t.Fatalf("CreateStaffSession failed: %v", err)
+		t.Fatalf("LoginStaff failed: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -248,6 +248,8 @@ func TestCanonicalPricing_AdminPersistenceAndAuthorization(t *testing.T) {
 		"color_enabled": true
 	}`)
 	badReq := httptest.NewRequest(http.MethodPut, "/api/admin/pricing", bytes.NewReader(invalidPayload))
+	badReq.Host = "localhost:8080"
+	badReq.Header.Set("Origin", "http://localhost:8080")
 	badReq.AddCookie(&http.Cookie{Name: staffSessionCookieName, Value: adminToken})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, badReq)
@@ -264,6 +266,8 @@ func TestCanonicalPricing_AdminPersistenceAndAuthorization(t *testing.T) {
 		"color_enabled": true
 	}`)
 	goodReq := httptest.NewRequest(http.MethodPut, "/api/admin/pricing", bytes.NewReader(validPayload))
+	goodReq.Host = "localhost:8080"
+	goodReq.Header.Set("Origin", "http://localhost:8080")
 	goodReq.AddCookie(&http.Cookie{Name: staffSessionCookieName, Value: adminToken})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, goodReq)

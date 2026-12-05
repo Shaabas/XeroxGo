@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,5 +339,162 @@ func TestStaffAuthHTTP_AdminOperationsAndExistingEndpoints(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s as ADMIN: expected 200, got %d: %s", ep, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestStaffAuthHTTP_ConcurrentRateLimitAndBoundedAccounting(t *testing.T) {
+	app, mux := setupStaffAuthTestServer(t, true, "")
+
+	// 1. Concurrent login requests from same IP must not bypass maxIPAttempts (5)
+	const totalConcurrent = 15
+	var wg sync.WaitGroup
+	codes := make(chan int, totalConcurrent)
+
+	for i := 0; i < totalConcurrent; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+				"username": fmt.Sprintf("user-%d", idx),
+				"password": "wrongpassword123",
+			}, nil, nil)
+			codes <- rec.Code
+		}(i)
+	}
+	wg.Wait()
+	close(codes)
+
+	var unauthCount, limitedCount int
+	for c := range codes {
+		switch c {
+		case http.StatusUnauthorized:
+			unauthCount++
+		case http.StatusTooManyRequests:
+			limitedCount++
+		default:
+			t.Fatalf("unexpected status code: %d", c)
+		}
+	}
+	if unauthCount != maxIPAttempts {
+		t.Fatalf("expected exactly %d admitted attempts before rate limit, got %d", maxIPAttempts, unauthCount)
+	}
+	if limitedCount != totalConcurrent-maxIPAttempts {
+		t.Fatalf("expected %d rate-limited responses, got %d", totalConcurrent-maxIPAttempts, limitedCount)
+	}
+
+	// 2. Bounded accounting: filling maxRateLimitKeys with blocked IPs must not evict active blocked entries
+	lim := newLoginRateLimiter()
+	for i := 0; i < maxRateLimitKeys; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", i/256, i%256)
+		for a := 0; a < maxIPAttempts; a++ {
+			if !lim.admit(ip, "") {
+				t.Fatalf("expected ip %s attempt %d to be admitted", ip, a)
+			}
+		}
+	}
+	// New IP beyond capacity must fail closed when all tracked keys are actively blocked
+	if lim.admit("203.0.113.250", "") {
+		t.Fatalf("expected new IP to be rejected when all %d keys are actively blocked", maxRateLimitKeys)
+	}
+	// Existing blocked IP must still be blocked (not evicted)
+	if lim.admit("198.51.0.0", "") {
+		t.Fatalf("expected existing blocked IP 198.51.0.0 to remain blocked")
+	}
+	_ = app
+}
+
+func TestStaffAuthHTTP_LogoutRevocationFailure(t *testing.T) {
+	app, mux := setupStaffAuthTestServer(t, true, "")
+	cookie := loginAndGetCookie(t, mux, "admin", "AdminStrongPass123!")
+
+	// Force DB failure on session revocation
+	_ = app.db.Close()
+
+	rec := doJSONReq(mux, http.MethodPost, "/api/staff/logout", nil, cookie, nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when session revocation fails on logout, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("logout must not report ok:true when revocation failed")
+	}
+}
+
+func TestStaffAuthHTTP_MissingAndInvalidOriginEvidence(t *testing.T) {
+	_, mux := setupStaffAuthTestServer(t, false, "")
+
+	// 1. Missing Origin and Referer on POST /api/staff/login -> 403
+	req := httptest.NewRequest(http.MethodPost, "/api/staff/login", bytes.NewReader([]byte(`{"username":"admin","password":"AdminStrongPass123!"}`)))
+	req.Host = "admin.xeroxgo.test"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing Origin/Referer, got %d", rec.Code)
+	}
+
+	// 2. Invalid Referer when Origin is absent -> 403
+	reqRef := httptest.NewRequest(http.MethodPost, "/api/staff/login", bytes.NewReader([]byte(`{"username":"admin","password":"AdminStrongPass123!"}`)))
+	reqRef.Host = "admin.xeroxgo.test"
+	reqRef.Header.Set("Content-Type", "application/json")
+	reqRef.Header.Set("Referer", "https://attacker.example/csrf.html")
+	recRef := httptest.NewRecorder()
+	mux.ServeHTTP(recRef, reqRef)
+	if recRef.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin Referer, got %d", recRef.Code)
+	}
+
+	// 3. Sec-Fetch-Site: none on POST -> 403
+	reqSFS := httptest.NewRequest(http.MethodPost, "/api/staff/login", bytes.NewReader([]byte(`{"username":"admin","password":"AdminStrongPass123!"}`)))
+	reqSFS.Host = "admin.xeroxgo.test"
+	reqSFS.Header.Set("Content-Type", "application/json")
+	reqSFS.Header.Set("Origin", "http://admin.xeroxgo.test")
+	reqSFS.Header.Set("Sec-Fetch-Site", "none")
+	recSFS := httptest.NewRecorder()
+	mux.ServeHTTP(recSFS, reqSFS)
+	if recSFS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: none on POST, got %d", recSFS.Code)
+	}
+}
+
+func TestStaffAuthHTTP_TrustedIngressForwardingHeaders(t *testing.T) {
+	const proxySecret = "trusted-vercel-secret"
+	_, mux := setupStaffAuthTestServer(t, true, proxySecret)
+
+	// 1. Trusted ingress: X-Forwarded-For separates client IP buckets
+	for i := 0; i < maxIPAttempts; i++ {
+		rec := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+			"username": "admin",
+			"password": "wrongpassword123",
+		}, nil, map[string]string{
+			"X-XeroxGo-Proxy-Secret": proxySecret,
+			"X-Forwarded-For":        "203.0.113.10",
+		})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("trusted IP1 attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	// IP1 is now rate-limited
+	limitedIP1 := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+		"username": "admin",
+		"password": "AdminStrongPass123!",
+	}, nil, map[string]string{
+		"X-XeroxGo-Proxy-Secret": proxySecret,
+		"X-Forwarded-For":        "203.0.113.10",
+	})
+	if limitedIP1.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected IP1 to be rate-limited (429), got %d", limitedIP1.Code)
+	}
+
+	// Different X-Forwarded-For via trusted ingress has its own bucket and succeeds
+	okIP2 := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+		"username": "admin",
+		"password": "AdminStrongPass123!",
+	}, nil, map[string]string{
+		"X-XeroxGo-Proxy-Secret": proxySecret,
+		"X-Forwarded-For":        "203.0.113.11",
+	})
+	if okIP2.Code != http.StatusOK {
+		t.Fatalf("expected different trusted X-Forwarded-For IP2 to succeed (200), got %d", okIP2.Code)
 	}
 }

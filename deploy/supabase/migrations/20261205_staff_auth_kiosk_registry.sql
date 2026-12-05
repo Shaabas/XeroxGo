@@ -2,7 +2,8 @@
 -- Controlled one-time cutover from admin_users / admin_sessions to
 -- staff_users, staff_sessions, kiosks, and attendant_kiosks.
 --
--- IMPORTANT: Do NOT run automatically against production without review.
+-- IMPORTANT: Review and execute explicitly against production PostgreSQL.
+-- Normal backend startup does NOT drop legacy authentication tables.
 
 BEGIN;
 
@@ -41,21 +42,56 @@ CREATE TABLE IF NOT EXISTS attendant_kiosks (
 );
 CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
--- Preserve existing administrator account(s) and password hash(es)
+-- Preserve existing administrator account(s) and password hash(es).
+-- Reject conflicting target rows rather than silently skipping account preservation.
 DO $$
+DECLARE
+    conflict_count INTEGER;
+    enabled_admin_count INTEGER;
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.tables
         WHERE table_schema = current_schema() AND table_name = 'admin_users'
     ) THEN
+        SELECT COUNT(1) INTO conflict_count
+        FROM admin_users a
+        JOIN staff_users s ON s.username = a.username
+        WHERE s.password_hash <> a.password_hash
+           OR s.role <> 'ADMIN'
+           OR s.enabled <> 1;
+
+        IF conflict_count > 0 THEN
+            RAISE EXCEPTION 'staff_auth cutover aborted: % conflicting row(s) already exist in staff_users', conflict_count;
+        END IF;
+
         INSERT INTO staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
-        SELECT username, password_hash, 'ADMIN', 1, created_at_ns, updated_at_ns
-        FROM admin_users
-        ON CONFLICT (username) DO NOTHING;
+        SELECT a.username, a.password_hash, 'ADMIN', 1, a.created_at_ns, a.updated_at_ns
+        FROM admin_users a
+        WHERE NOT EXISTS (
+            SELECT 1 FROM staff_users s WHERE s.username = a.username
+        );
+
+        SELECT COUNT(1) INTO enabled_admin_count
+        FROM staff_users
+        WHERE role = 'ADMIN' AND enabled = 1;
+
+        IF enabled_admin_count = 0 THEN
+            RAISE EXCEPTION 'staff_auth cutover aborted: no enabled ADMIN account exists after preservation';
+        END IF;
     END IF;
 END $$;
 
--- Revoke all old sessions and drop superseded authentication tables
+-- Revoke all old sessions and drop superseded authentication tables only after preservation succeeds
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = current_schema() AND table_name = 'admin_sessions'
+    ) THEN
+        DELETE FROM admin_sessions;
+    END IF;
+END $$;
+
 DROP TABLE IF EXISTS admin_sessions;
 DROP TABLE IF EXISTS admin_users;
 

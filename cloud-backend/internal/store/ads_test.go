@@ -43,23 +43,18 @@ func TestAdsAndAdminAuth(t *testing.T) {
 		t.Errorf("expected first ad to be 'Quick & Easy', got %q", ads[0].Title)
 	}
 
-	// 2. Test BootstrapStaffAdmin & AuthenticateStaff
+	// 2. Test BootstrapStaffAdmin & LoginStaff
 	if err := s.BootstrapStaffAdmin(ctx, "admin", "secret123456"); err != nil {
 		t.Fatalf("BootstrapStaffAdmin failed: %v", err)
 	}
-	staffUser, ok, err := s.AuthenticateStaff(ctx, "admin", "secret123456")
-	if err != nil || !ok || staffUser == nil || staffUser.Role != StaffRoleAdmin {
-		t.Fatalf("AuthenticateStaff with correct password failed: ok=%v, err=%v", ok, err)
-	}
-	_, badOk, err := s.AuthenticateStaff(ctx, "admin", "wrongpassword")
-	if err != nil || badOk {
-		t.Fatalf("AuthenticateStaff with wrong password should fail: ok=%v, err=%v", badOk, err)
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "wrongpassword"); err == nil {
+		t.Fatalf("LoginStaff with wrong password should fail")
 	}
 
-	// 3. Test Sessions
-	token, expiresAt, err := s.CreateStaffSession(ctx, "admin")
-	if err != nil || token == "" {
-		t.Fatalf("CreateStaffSession failed: %v", err)
+	// 3. Test Sessions via LoginStaff
+	staffUser, token, expiresAt, err := s.LoginStaff(ctx, "admin", "secret123456")
+	if err != nil || token == "" || staffUser == nil || staffUser.Role != StaffRoleAdmin {
+		t.Fatalf("LoginStaff failed: err=%v, user=%+v", err, staffUser)
 	}
 	if expiresAt.Before(time.Now()) {
 		t.Fatalf("session already expired")
@@ -202,10 +197,10 @@ func TestUpdateStaffPasswordRevokesSessions(t *testing.T) {
 		t.Fatalf("BootstrapStaffAdmin failed: %v", err)
 	}
 
-	// Create session
-	token, _, err := s.CreateStaffSession(ctx, "admin")
+	// Create session via LoginStaff
+	_, token, _, err := s.LoginStaff(ctx, "admin", "initialpwd12")
 	if err != nil {
-		t.Fatalf("CreateStaffSession failed: %v", err)
+		t.Fatalf("LoginStaff failed: %v", err)
 	}
 	if user, ok := s.ValidateStaffSession(ctx, token); !ok || user.Username != "admin" {
 		t.Fatalf("session should be valid initially")
@@ -227,15 +222,13 @@ func TestUpdateStaffPasswordRevokesSessions(t *testing.T) {
 	}
 
 	// Old password must fail
-	_, oldOk, err := s.AuthenticateStaff(ctx, "admin", "initialpwd12")
-	if err != nil || oldOk {
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "initialpwd12"); err == nil {
 		t.Fatalf("old password should fail")
 	}
 
 	// New password must succeed
-	_, newOk, err := s.AuthenticateStaff(ctx, "admin", "newstrongpwd123")
-	if err != nil || !newOk {
-		t.Fatalf("new password should succeed")
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "newstrongpwd123"); err != nil {
+		t.Fatalf("new password should succeed: %v", err)
 	}
 }
 

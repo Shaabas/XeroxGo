@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,6 +51,7 @@ type appServer struct {
 	convWake              chan struct{}
 	pinLimiter            *PINRateLimiter
 	loginLimiter          *loginRateLimiter
+	loginLimiterOnce      sync.Once
 	beforeReserveCommitFn func()
 }
 
@@ -1082,7 +1084,7 @@ func main() {
 
 	storeDB, err := store.Open(dbPath)
 	if err != nil {
-		log.Fatalf("failed to open cloud database at %s: %v", dbPath, err)
+		log.Fatalf("failed to open cloud database: %v", err)
 	}
 	defer storeDB.Close()
 

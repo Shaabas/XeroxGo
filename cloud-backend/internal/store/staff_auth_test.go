@@ -72,9 +72,9 @@ func TestStaffAuth_CutoverFromLegacyAdminTables(t *testing.T) {
 	defer s.Close()
 
 	// 3. Existing admin account & password hash must be preserved as enabled ADMIN
-	u, ok, err := s.AuthenticateStaff(ctx, "legacyadmin", "legacyStrongPass123")
-	if err != nil || !ok || u == nil {
-		t.Fatalf("expected legacyadmin to authenticate after cutover, ok=%v err=%v", ok, err)
+	u, _, _, err := s.LoginStaff(ctx, "legacyadmin", "legacyStrongPass123")
+	if err != nil || u == nil {
+		t.Fatalf("expected legacyadmin to authenticate after cutover, err=%v", err)
 	}
 	if u.Role != StaffRoleAdmin || !u.Enabled {
 		t.Fatalf("expected role=ADMIN enabled=true, got role=%s enabled=%v", u.Role, u.Enabled)
@@ -118,11 +118,11 @@ func TestStaffAuth_PasswordPolicyAndBootstrap(t *testing.T) {
 	if err := s.BootstrapStaffAdmin(ctx, "otheradmin", "AnotherValidPass123"); err != nil {
 		t.Fatalf("second BootstrapStaffAdmin should be a no-op, got: %v", err)
 	}
-	if _, ok, _ := s.AuthenticateStaff(ctx, "otheradmin", "AnotherValidPass123"); ok {
+	if _, _, _, err := s.LoginStaff(ctx, "otheradmin", "AnotherValidPass123"); err == nil {
 		t.Fatalf("existing admin should not be overwritten or supplemented by bootstrap")
 	}
-	if _, ok, _ := s.AuthenticateStaff(ctx, "admin", "ValidAdminPass123"); !ok {
-		t.Fatalf("original admin password should remain intact")
+	if _, _, _, err := s.LoginStaff(ctx, "admin", "ValidAdminPass123"); err != nil {
+		t.Fatalf("original admin password should remain intact: %v", err)
 	}
 }
 
@@ -146,9 +146,9 @@ func TestStaffAuth_FinalAdminProtectionAndSessionRevocation(t *testing.T) {
 	if _, err := s.CreateStaffUser(ctx, "admin2", "AdminTwoPass123!", StaffRoleAdmin); err != nil {
 		t.Fatalf("CreateStaffUser admin2: %v", err)
 	}
-	tok1, _, err := s.CreateStaffSession(ctx, "admin1")
+	_, tok1, _, err := s.LoginStaff(ctx, "admin1", "AdminOnePass123!")
 	if err != nil {
-		t.Fatalf("CreateStaffSession: %v", err)
+		t.Fatalf("LoginStaff admin1: %v", err)
 	}
 	if _, ok := s.ValidateStaffSession(ctx, tok1); !ok {
 		t.Fatalf("expected tok1 to be valid")
@@ -160,7 +160,7 @@ func TestStaffAuth_FinalAdminProtectionAndSessionRevocation(t *testing.T) {
 	if _, ok := s.ValidateStaffSession(ctx, tok1); ok {
 		t.Fatalf("expected tok1 to be revoked when admin1 disabled")
 	}
-	if _, ok, _ := s.AuthenticateStaff(ctx, "admin1", "AdminOnePass123!"); ok {
+	if _, _, _, err := s.LoginStaff(ctx, "admin1", "AdminOnePass123!"); err == nil {
 		t.Fatalf("disabled user should not authenticate")
 	}
 
@@ -174,9 +174,9 @@ func TestStaffAuth_FinalAdminProtectionAndSessionRevocation(t *testing.T) {
 	if err != nil || att.Role != StaffRoleAttendant {
 		t.Fatalf("CreateStaffUser att1: %v", err)
 	}
-	attTok, _, err := s.CreateStaffSession(ctx, "att1")
+	_, attTok, _, err := s.LoginStaff(ctx, "att1", "AttendantPass123!")
 	if err != nil {
-		t.Fatalf("CreateStaffSession att1: %v", err)
+		t.Fatalf("LoginStaff att1: %v", err)
 	}
 	if err := s.AdminResetStaffPassword(ctx, "att1", "NewAttendantPass123!"); err != nil {
 		t.Fatalf("AdminResetStaffPassword: %v", err)
@@ -241,5 +241,175 @@ func TestStaffAuth_KioskRegistryConstraintsAndTransactions(t *testing.T) {
 	assignedAfterDisable, err := s.IsKioskAssignedToStaff(ctx, "att1", "kiosk-01")
 	if err != nil || assignedAfterDisable {
 		t.Fatalf("expected disabled kiosk not to be returned as active assignment")
+	}
+}
+
+func TestStaffAuth_ConcurrentLoginAndPasswordReset(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "InitialAdminPass123!"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin: %v", err)
+	}
+
+	// Simulate an admin password reset occurring after bcrypt verification but before session insertion
+	s.beforeLoginLockFn = func() {
+		if err := s.AdminResetStaffPassword(ctx, "admin", "ResetAdminPass123!"); err != nil {
+			t.Fatalf("concurrent AdminResetStaffPassword: %v", err)
+		}
+	}
+
+	if _, token, _, err := s.LoginStaff(ctx, "admin", "InitialAdminPass123!"); !errors.Is(err, ErrInvalidCredentials) || token != "" {
+		t.Fatalf("expected ErrInvalidCredentials when password reset races login, got err=%v token=%q", err, token)
+	}
+	s.beforeLoginLockFn = nil
+
+	// New password must succeed
+	if _, token, _, err := s.LoginStaff(ctx, "admin", "ResetAdminPass123!"); err != nil || token == "" {
+		t.Fatalf("expected login with new password to succeed, got err=%v", err)
+	}
+}
+
+func TestStaffAuth_ConcurrentLoginAndDisableEnable(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "AdminPass12345!"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin: %v", err)
+	}
+	if _, err := s.CreateStaffUser(ctx, "att1", "AttendantPass123!", StaffRoleAttendant); err != nil {
+		t.Fatalf("CreateStaffUser: %v", err)
+	}
+
+	// Account disabled between bcrypt verification and session insertion
+	s.beforeLoginLockFn = func() {
+		if err := s.SetStaffEnabled(ctx, "att1", false); err != nil {
+			t.Fatalf("concurrent SetStaffEnabled(false): %v", err)
+		}
+	}
+	if _, token, _, err := s.LoginStaff(ctx, "att1", "AttendantPass123!"); !errors.Is(err, ErrInvalidCredentials) || token != "" {
+		t.Fatalf("expected ErrInvalidCredentials when account disabled during login, got err=%v", err)
+	}
+	s.beforeLoginLockFn = nil
+
+	// Re-enable -> login succeeds
+	if err := s.SetStaffEnabled(ctx, "att1", true); err != nil {
+		t.Fatalf("SetStaffEnabled(true): %v", err)
+	}
+	if _, token, _, err := s.LoginStaff(ctx, "att1", "AttendantPass123!"); err != nil || token == "" {
+		t.Fatalf("expected login to succeed after re-enable, got err=%v", err)
+	}
+}
+
+func TestStaffAuth_ConcurrentSelfPasswordChangeAndAdminReset(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "AdminPass12345!"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin: %v", err)
+	}
+	if _, err := s.CreateStaffUser(ctx, "att1", "OldAttendantPass123!", StaffRoleAttendant); err != nil {
+		t.Fatalf("CreateStaffUser: %v", err)
+	}
+
+	// Admin resets password after self-service verifies old password, before self-service writes
+	s.beforeSelfPwdLockFn = func() {
+		if err := s.AdminResetStaffPassword(ctx, "att1", "AdminResetPass123!"); err != nil {
+			t.Fatalf("concurrent AdminResetStaffPassword: %v", err)
+		}
+	}
+
+	if err := s.UpdateStaffPassword(ctx, "att1", "OldAttendantPass123!", "SelfNewPass123!"); !errors.Is(err, ErrConcurrentUpdate) {
+		t.Fatalf("expected ErrConcurrentUpdate, got %v", err)
+	}
+	s.beforeSelfPwdLockFn = nil
+
+	// Admin-reset password must remain intact; self-service password must NOT overwrite it
+	if _, _, _, err := s.LoginStaff(ctx, "att1", "SelfNewPass123!"); err == nil {
+		t.Fatalf("self-service password must not have overwritten admin reset")
+	}
+	if _, _, _, err := s.LoginStaff(ctx, "att1", "AdminResetPass123!"); err != nil {
+		t.Fatalf("admin-reset password should remain valid, got %v", err)
+	}
+}
+
+func TestStaffAuth_BootstrapUsernameConflict(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if _, err := s.CreateStaffUser(ctx, "admin", "AttendantPass123!", StaffRoleAttendant); err != nil {
+		t.Fatalf("CreateStaffUser: %v", err)
+	}
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "BootstrapAdminPass123!"); !errors.Is(err, ErrStaffExists) {
+		t.Fatalf("expected ErrStaffExists when bootstrap username conflicts with attendant, got %v", err)
+	}
+}
+
+func TestStaffAuth_RoleChangeRevokesSessions(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if err := s.BootstrapStaffAdmin(ctx, "admin", "AdminPass12345!"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin: %v", err)
+	}
+	if _, err := s.CreateStaffUser(ctx, "user1", "UserStrongPass123!", StaffRoleAttendant); err != nil {
+		t.Fatalf("CreateStaffUser: %v", err)
+	}
+
+	_, tok, _, err := s.LoginStaff(ctx, "user1", "UserStrongPass123!")
+	if err != nil {
+		t.Fatalf("LoginStaff: %v", err)
+	}
+	if _, ok := s.ValidateStaffSession(ctx, tok); !ok {
+		t.Fatalf("expected session valid before role change")
+	}
+
+	if err := s.UpdateStaffRole(ctx, "user1", StaffRoleAdmin); err != nil {
+		t.Fatalf("UpdateStaffRole: %v", err)
+	}
+	if _, ok := s.ValidateStaffSession(ctx, tok); ok {
+		t.Fatalf("expected session to be revoked after role change")
+	}
+}
+
+func TestStaffAuth_CutoverConflictAbortsTransactionally(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cutover_conflict.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+
+	hash1, _ := hashPassword("PasswordOne123!")
+	hash2, _ := hashPassword("PasswordTwo123!")
+	nowNs := time.Now().UTC().UnixNano()
+
+	_, err = rawDB.Exec(`
+		CREATE TABLE admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);
+		CREATE TABLE admin_sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at_ns BIGINT NOT NULL, created_at_ns BIGINT NOT NULL);
+		CREATE TABLE staff_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('ADMIN', 'ATTENDANT')), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);
+	`)
+	if err != nil {
+		t.Fatalf("create tables: %v", err)
+	}
+	_, _ = rawDB.Exec("INSERT INTO admin_users VALUES ('admin', ?, ?, ?)", hash1, nowNs, nowNs)
+	_, _ = rawDB.Exec("INSERT INTO staff_users VALUES ('admin', ?, 'ATTENDANT', 1, ?, ?)", hash2, nowNs, nowNs)
+	_ = rawDB.Close()
+
+	// Open must fail closed due to conflicting target row
+	if s, err := Open(dbPath); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected Open to fail on conflicting cutover target row")
+	}
+
+	// Verify transaction rolled back cleanly (admin_users still intact)
+	verifyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen raw sqlite: %v", err)
+	}
+	defer verifyDB.Close()
+
+	var cnt int
+	if err := verifyDB.QueryRow("SELECT COUNT(1) FROM admin_users").Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected admin_users to remain intact after rollback, cnt=%d err=%v", cnt, err)
 	}
 }

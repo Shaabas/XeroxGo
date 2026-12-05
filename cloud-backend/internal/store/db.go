@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"xeroxgo/pkg/contracts"
@@ -50,6 +51,9 @@ type Store struct {
 	db                         *sql.DB
 	dialect                    string
 	FaultInjectCommitmentQuery error
+	staffMu                    sync.Mutex
+	beforeLoginLockFn          func()
+	beforeSelfPwdLockFn        func()
 }
 
 // DB returns the underlying *sql.DB handle.
@@ -521,11 +525,6 @@ SELECT COUNT(1) FROM (
 				_ = db.Close()
 				return nil, fmt.Errorf("open store: postgres migration: %w", err)
 			}
-		}
-
-		if err := cutoverPostgresStaffAuth(ctx, db); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("open store: postgres staff auth cutover: %w", err)
 		}
 
 		return &Store{db: db, dialect: "postgres"}, nil

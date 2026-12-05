@@ -4,7 +4,6 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -16,7 +15,15 @@ import (
 	"xeroxgo/cloud-backend/internal/store"
 )
 
-const staffSessionCookieName = "xeroxgo_staff_session"
+const (
+	staffSessionCookieName = "xeroxgo_staff_session"
+
+	maxLoginRequestBytes = 8 * 1024
+	rateLimitWindow      = 15 * time.Minute
+	maxIPAttempts        = 5
+	maxUserAttempts      = 10
+	maxRateLimitKeys     = 2000
+)
 
 type loginRateLimiter struct {
 	mu           sync.Mutex
@@ -31,7 +38,7 @@ func newLoginRateLimiter() *loginRateLimiter {
 	}
 }
 
-func (l *loginRateLimiter) pruneMap(m map[string][]time.Time, cutoff time.Time, maxEntries int) {
+func pruneExpiredEntries(m map[string][]time.Time, cutoff time.Time) {
 	for k, times := range m {
 		var valid []time.Time
 		for _, t := range times {
@@ -45,84 +52,86 @@ func (l *loginRateLimiter) pruneMap(m map[string][]time.Time, cutoff time.Time, 
 			m[k] = valid
 		}
 	}
-	// Hard bound map size to prevent unbounded memory growth under attack
-	for len(m) > maxEntries {
-		for k := range m {
-			delete(m, k)
-			break
-		}
-	}
 }
 
-func (l *loginRateLimiter) isLimited(ip, username string) bool {
+func ensureMapCapacity(m map[string][]time.Time, key string, limit int, cutoff time.Time) bool {
+	if _, exists := m[key]; exists {
+		return true
+	}
+	if len(m) < maxRateLimitKeys {
+		return true
+	}
+	pruneExpiredEntries(m, cutoff)
+	if len(m) < maxRateLimitKeys {
+		return true
+	}
+	// Evict only unblocked entries (below threshold); never evict actively blocked keys.
+	for k, times := range m {
+		if len(times) < limit {
+			delete(m, k)
+			if len(m) < maxRateLimitKeys {
+				return true
+			}
+		}
+	}
+	return len(m) < maxRateLimitKeys
+}
+
+func filterRecent(times []time.Time, cutoff time.Time) []time.Time {
+	var recent []time.Time
+	for _, t := range times {
+		if t.After(cutoff) {
+			recent = append(recent, t)
+		}
+	}
+	return recent
+}
+
+// admit atomically checks and reserves a login attempt slot before bcrypt verification.
+// Concurrent requests cannot bypass the configured limits.
+func (l *loginRateLimiter) admit(ip, username string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := time.Now()
-	cutoff := now.Add(-15 * time.Minute)
+	cutoff := now.Add(-rateLimitWindow)
 
-	// Clean & check IP attempts (max 5 per 15m)
-	var recentIP []time.Time
-	for _, t := range l.ipAttempts[ip] {
-		if t.After(cutoff) {
-			recentIP = append(recentIP, t)
-		}
-	}
+	recentIP := filterRecent(l.ipAttempts[ip], cutoff)
 	if len(recentIP) > 0 {
 		l.ipAttempts[ip] = recentIP
 	} else {
 		delete(l.ipAttempts, ip)
 	}
-	if len(l.ipAttempts) > 2000 {
-		l.pruneMap(l.ipAttempts, cutoff, 2000)
-	}
-	if len(recentIP) >= 5 {
-		return true
+	if len(recentIP) >= maxIPAttempts {
+		return false
 	}
 
-	// Clean & check username attempts (max 10 per 15m across IPs)
 	normUser := strings.ToLower(strings.TrimSpace(username))
+	var recentUser []time.Time
 	if normUser != "" {
-		var recentUser []time.Time
-		for _, t := range l.userAttempts[normUser] {
-			if t.After(cutoff) {
-				recentUser = append(recentUser, t)
-			}
-		}
+		recentUser = filterRecent(l.userAttempts[normUser], cutoff)
 		if len(recentUser) > 0 {
 			l.userAttempts[normUser] = recentUser
 		} else {
 			delete(l.userAttempts, normUser)
 		}
-		if len(l.userAttempts) > 2000 {
-			l.pruneMap(l.userAttempts, cutoff, 2000)
-		}
-		if len(recentUser) >= 10 {
-			return true
+		if len(recentUser) >= maxUserAttempts {
+			return false
 		}
 	}
 
-	return false
-}
-
-func (l *loginRateLimiter) recordFailure(ip, username string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	now := time.Now()
-	cutoff := now.Add(-15 * time.Minute)
-	if len(l.ipAttempts) >= 2000 {
-		l.pruneMap(l.ipAttempts, cutoff, 1999)
+	if !ensureMapCapacity(l.ipAttempts, ip, maxIPAttempts, cutoff) {
+		return false
 	}
-	l.ipAttempts[ip] = append(l.ipAttempts[ip], now)
+	if normUser != "" && !ensureMapCapacity(l.userAttempts, normUser, maxUserAttempts, cutoff) {
+		return false
+	}
 
-	normUser := strings.ToLower(strings.TrimSpace(username))
+	l.ipAttempts[ip] = append(recentIP, now)
 	if normUser != "" {
-		if len(l.userAttempts) >= 2000 {
-			l.pruneMap(l.userAttempts, cutoff, 1999)
-		}
-		l.userAttempts[normUser] = append(l.userAttempts[normUser], now)
+		l.userAttempts[normUser] = append(recentUser, now)
 	}
+	return true
 }
 
 func (l *loginRateLimiter) clear(ip, username string) {
@@ -136,9 +145,11 @@ func (l *loginRateLimiter) clear(ip, username string) {
 }
 
 func (app *appServer) limiter() *loginRateLimiter {
-	if app.loginLimiter == nil {
-		app.loginLimiter = newLoginRateLimiter()
-	}
+	app.loginLimiterOnce.Do(func() {
+		if app.loginLimiter == nil {
+			app.loginLimiter = newLoginRateLimiter()
+		}
+	})
 	return app.loginLimiter
 }
 
@@ -213,9 +224,10 @@ func (app *appServer) isSameOriginURL(rawURL string, r *http.Request) bool {
 }
 
 // requireSameOrigin enforces explicit same-origin validation for state-changing staff/admin requests.
+// Missing or ambiguous origin evidence is rejected.
 func (app *appServer) requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
 	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-		if strings.EqualFold(sfs, "cross-site") {
+		if !strings.EqualFold(sfs, "same-origin") {
 			writeJSONError(w, http.StatusForbidden, "forbidden cross-site request")
 			return false
 		}
@@ -237,14 +249,8 @@ func (app *appServer) requireSameOrigin(w http.ResponseWriter, r *http.Request) 
 		return true
 	}
 
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
-			writeJSONError(w, http.StatusForbidden, "forbidden fetch site")
-			return false
-		}
-	}
-
-	return true
+	writeJSONError(w, http.StatusForbidden, "missing origin header")
+	return false
 }
 
 func isStateChangingMethod(method string) bool {
@@ -325,6 +331,7 @@ func (app *appServer) handleStaffLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -334,33 +341,31 @@ func (app *appServer) handleStaffLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	username := strings.TrimSpace(req.Username)
+	if username == "" || len(username) > 64 || req.Password == "" || len([]byte(req.Password)) > store.MaxStaffPasswordBytes {
+		writeJSONError(w, http.StatusBadRequest, "invalid credentials format")
+		return
+	}
+
 	ip := app.getClientIP(r)
 	lim := app.limiter()
-	if lim.isLimited(ip, req.Username) {
+	if !lim.admit(ip, username) {
 		writeJSONError(w, http.StatusTooManyRequests, "too many failed login attempts, please try again in 15 minutes")
 		return
 	}
 
-	user, ok, err := app.db.AuthenticateStaff(r.Context(), req.Username, req.Password)
+	user, token, expiresAt, err := app.db.LoginStaff(r.Context(), username, req.Password)
 	if err != nil {
-		log.Printf("[ERROR] AuthenticateStaff failed for %s: %v", req.Username, err)
-		writeJSONError(w, http.StatusInternalServerError, "authentication database error")
-		return
-	}
-	if !ok || user == nil {
-		lim.recordFailure(ip, req.Username)
-		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
-		return
-	}
-
-	lim.clear(ip, req.Username)
-
-	token, expiresAt, err := app.db.CreateStaffSession(r.Context(), user.Username)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create session: %v", err))
+		if errors.Is(err, store.ErrInvalidCredentials) {
+			writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
+		log.Printf("[ERROR] LoginStaff failed: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "authentication service unavailable")
 		return
 	}
 
+	lim.clear(ip, username)
 	app.setStaffSessionCookie(w, r, token, expiresAt)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -384,8 +389,13 @@ func (app *appServer) handleStaffLogout(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if cookie, err := r.Cookie(staffSessionCookieName); err == nil && cookie.Value != "" {
-		_ = app.db.RevokeStaffSession(r.Context(), cookie.Value)
+	if cookie, err := r.Cookie(staffSessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		if err := app.db.RevokeStaffSession(r.Context(), cookie.Value); err != nil {
+			log.Printf("[ERROR] RevokeStaffSession failed: %v", err)
+			app.clearStaffSessionCookie(w, r)
+			writeJSONError(w, http.StatusInternalServerError, "failed to revoke session")
+			return
+		}
 	}
 
 	app.clearStaffSessionCookie(w, r)
@@ -414,6 +424,7 @@ func (app *appServer) handleStaffMe(w http.ResponseWriter, r *http.Request) {
 
 	assignedKiosks, err := app.db.GetStaffAssignedKiosks(r.Context(), user.Username)
 	if err != nil {
+		log.Printf("[ERROR] GetStaffAssignedKiosks failed: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, "failed to load assigned kiosks")
 		return
 	}
@@ -440,6 +451,7 @@ func (app *appServer) handleStaffPassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
@@ -450,11 +462,17 @@ func (app *appServer) handleStaffPassword(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := app.db.UpdateStaffPassword(r.Context(), user.Username, req.CurrentPassword, req.NewPassword); err != nil {
-		if errors.Is(err, store.ErrInvalidCredentials) {
-			writeJSONError(w, http.StatusUnauthorized, err.Error())
-			return
+		switch {
+		case errors.Is(err, store.ErrInvalidCredentials):
+			writeJSONError(w, http.StatusUnauthorized, "invalid current password")
+		case errors.Is(err, store.ErrInvalidPassword):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, store.ErrConcurrentUpdate):
+			writeJSONError(w, http.StatusConflict, err.Error())
+		default:
+			log.Printf("[ERROR] UpdateStaffPassword failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to update password")
 		}
-		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -478,13 +496,15 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			users, err := app.db.ListStaffUsers(r.Context())
 			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to list staff: %v", err))
+				log.Printf("[ERROR] ListStaffUsers failed: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to list staff")
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"staff": users})
 
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 			var req struct {
 				Username string `json:"username"`
 				Password string `json:"password"`
@@ -499,11 +519,15 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			}
 			created, err := app.db.CreateStaffUser(r.Context(), req.Username, req.Password, req.Role)
 			if err != nil {
-				if errors.Is(err, store.ErrStaffExists) {
+				switch {
+				case errors.Is(err, store.ErrStaffExists):
 					writeJSONError(w, http.StatusConflict, err.Error())
-					return
+				case errors.Is(err, store.ErrInvalidUsername), errors.Is(err, store.ErrInvalidPassword), errors.Is(err, store.ErrInvalidRole):
+					writeJSONError(w, http.StatusBadRequest, err.Error())
+				default:
+					log.Printf("[ERROR] CreateStaffUser failed: %v", err)
+					writeJSONError(w, http.StatusInternalServerError, "failed to create staff user")
 				}
-				writeJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -524,6 +548,7 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 		var req struct {
 			Enabled bool `json:"enabled"`
 		}
@@ -538,7 +563,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, store.ErrLastEnabledAdmin):
 				writeJSONError(w, http.StatusConflict, err.Error())
 			default:
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				log.Printf("[ERROR] SetStaffEnabled failed: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to update staff status")
 			}
 			return
 		}
@@ -556,6 +582,7 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 		var req struct {
 			Role string `json:"role"`
 		}
@@ -572,7 +599,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, store.ErrInvalidRole):
 				writeJSONError(w, http.StatusBadRequest, err.Error())
 			default:
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				log.Printf("[ERROR] UpdateStaffRole failed: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to update staff role")
 			}
 			return
 		}
@@ -586,6 +614,7 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 		var req struct {
 			NewPassword string `json:"new_password"`
 		}
@@ -600,7 +629,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, store.ErrInvalidPassword):
 				writeJSONError(w, http.StatusBadRequest, err.Error())
 			default:
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				log.Printf("[ERROR] AdminResetStaffPassword failed: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to reset password")
 			}
 			return
 		}
@@ -614,7 +644,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			kiosks, err := app.db.GetStaffAssignedKiosks(r.Context(), targetUsername)
 			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				log.Printf("[ERROR] GetStaffAssignedKiosks failed: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to load assigned kiosks")
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -624,6 +655,7 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case http.MethodPut:
+			r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 			var req struct {
 				KioskIDs []string `json:"kiosk_ids"`
 			}
@@ -636,7 +668,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 				case errors.Is(err, store.ErrStaffNotFound), errors.Is(err, store.ErrKioskNotFound):
 					writeJSONError(w, http.StatusNotFound, err.Error())
 				default:
-					writeJSONError(w, http.StatusInternalServerError, err.Error())
+					log.Printf("[ERROR] SetStaffKiosks failed: %v", err)
+					writeJSONError(w, http.StatusInternalServerError, "failed to update kiosk assignments")
 				}
 				return
 			}
@@ -644,6 +677,7 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 			var req struct {
 				KioskID string `json:"kiosk_id"`
 			}
@@ -656,7 +690,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 				case errors.Is(err, store.ErrStaffNotFound), errors.Is(err, store.ErrKioskNotFound):
 					writeJSONError(w, http.StatusNotFound, err.Error())
 				default:
-					writeJSONError(w, http.StatusInternalServerError, err.Error())
+					log.Printf("[ERROR] AssignKioskToStaff failed: %v", err)
+					writeJSONError(w, http.StatusInternalServerError, "failed to assign kiosk")
 				}
 				return
 			}
@@ -680,7 +715,8 @@ func (app *appServer) handleAdminStaff(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusNotFound, "assignment not found")
 				return
 			}
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			log.Printf("[ERROR] UnassignKioskFromStaff failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to unassign kiosk")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -706,13 +742,15 @@ func (app *appServer) handleAdminKiosks(w http.ResponseWriter, r *http.Request) 
 		case http.MethodGet:
 			kiosks, err := app.db.ListKiosks(r.Context())
 			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to list kiosks: %v", err))
+				log.Printf("[ERROR] ListKiosks failed: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to list kiosks")
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"kiosks": kiosks})
 
 		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 			var req struct {
 				KioskID     string `json:"kiosk_id"`
 				DisplayName string `json:"display_name"`
@@ -729,11 +767,15 @@ func (app *appServer) handleAdminKiosks(w http.ResponseWriter, r *http.Request) 
 			}
 			created, err := app.db.CreateKiosk(r.Context(), req.KioskID, req.DisplayName, req.Location, enabled)
 			if err != nil {
-				if errors.Is(err, store.ErrKioskExists) {
+				switch {
+				case errors.Is(err, store.ErrKioskExists):
 					writeJSONError(w, http.StatusConflict, err.Error())
-					return
+				case errors.Is(err, store.ErrInvalidKioskID):
+					writeJSONError(w, http.StatusBadRequest, err.Error())
+				default:
+					log.Printf("[ERROR] CreateKiosk failed: %v", err)
+					writeJSONError(w, http.StatusBadRequest, "invalid kiosk details")
 				}
-				writeJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -757,6 +799,7 @@ func (app *appServer) handleAdminKiosks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginRequestBytes)
 	var req struct {
 		DisplayName string `json:"display_name"`
 		Location    string `json:"location"`
@@ -777,7 +820,8 @@ func (app *appServer) handleAdminKiosks(w http.ResponseWriter, r *http.Request) 
 			writeJSONError(w, http.StatusNotFound, err.Error())
 			return
 		}
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		log.Printf("[ERROR] UpdateKiosk failed: %v", err)
+		writeJSONError(w, http.StatusBadRequest, "invalid kiosk details")
 		return
 	}
 

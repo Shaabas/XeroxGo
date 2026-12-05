@@ -24,6 +24,10 @@ const (
 	MinStaffPasswordRunes = 12
 	MaxStaffPasswordBytes = 72
 	StaffSessionTTL       = 24 * time.Hour
+
+	// Advisory lock key for serializing PostgreSQL operations that affect
+	// the enabled-administrator invariant and staff credential state.
+	pgStaffAdvisoryLockID int64 = 72839104
 )
 
 var (
@@ -31,12 +35,13 @@ var (
 	ErrStaffExists        = errors.New("staff user already exists")
 	ErrLastEnabledAdmin   = errors.New("cannot disable or demote the final enabled administrator")
 	ErrInvalidPassword    = errors.New("invalid password")
-	ErrInvalidCredentials = errors.New("invalid current password")
+	ErrInvalidCredentials = errors.New("invalid username or password")
 	ErrInvalidRole        = errors.New("invalid staff role")
 	ErrInvalidUsername    = errors.New("invalid username")
 	ErrKioskNotFound      = errors.New("kiosk not found")
 	ErrKioskExists        = errors.New("kiosk already exists")
 	ErrInvalidKioskID     = errors.New("invalid kiosk id")
+	ErrConcurrentUpdate   = errors.New("credentials changed concurrently; please retry")
 )
 
 var (
@@ -92,7 +97,8 @@ func verifyPassword(password, storedHash string) bool {
 		return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)) == nil
 	}
 
-	// Legacy $sha256$ hash support for existing migrated admin records
+	// Legacy $sha256$ hash support for existing migrated admin records.
+	// Retain until existing production administrator hash format is independently verified.
 	parts := strings.Split(storedHash, "$")
 	if len(parts) == 5 && parts[1] == "sha256" {
 		var iterations int
@@ -154,48 +160,56 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// cutoverPostgresStaffAuth performs a controlled one-time cutover from admin_users/admin_sessions
-// to staff_users/staff_sessions, preserving existing admin accounts and revoking old sessions.
-func cutoverPostgresStaffAuth(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
+func monotonicNowNs(prevNs int64) int64 {
+	nowNs := time.Now().UTC().UnixNano()
+	if nowNs <= prevNs {
+		return prevNs + 1
+	}
+	return nowNs
+}
+
+// beginSerializedStaffTx starts a transaction serialized across all staff-invariant mutations.
+// On SQLite it acquires s.staffMu; on PostgreSQL it acquires a transaction-scoped advisory lock.
+func (s *Store) beginSerializedStaffTx(ctx context.Context) (*sql.Tx, func(), error) {
+	var unlock func()
+	if s.dialect == "sqlite" {
+		s.staffMu.Lock()
+		unlock = func() { s.staffMu.Unlock() }
+	} else {
+		unlock = func() {}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var hasOldUsers bool
-	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM information_schema.tables
-			WHERE table_schema = current_schema() AND table_name = 'admin_users'
-		)
-	`).Scan(&hasOldUsers); err != nil {
-		return err
+		unlock()
+		return nil, nil, err
 	}
 
-	if hasOldUsers {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
-			SELECT username, password_hash, 'ADMIN', 1, created_at_ns, updated_at_ns
-			FROM admin_users
-			ON CONFLICT (username) DO NOTHING
-		`); err != nil {
-			return fmt.Errorf("copy admin_users: %w", err)
+	if s.dialect == "postgres" {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", pgStaffAdvisoryLockID); err != nil {
+			_ = tx.Rollback()
+			unlock()
+			return nil, nil, fmt.Errorf("acquire staff advisory lock: %w", err)
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, "DROP TABLE IF EXISTS admin_sessions"); err != nil {
-		return fmt.Errorf("drop admin_sessions: %w", err)
+	cleanup := func() {
+		_ = tx.Rollback()
+		unlock()
 	}
-	if _, err := tx.ExecContext(ctx, "DROP TABLE IF EXISTS admin_users"); err != nil {
-		return fmt.Errorf("drop admin_users: %w", err)
-	}
-
-	return tx.Commit()
+	return tx, cleanup, nil
 }
 
-// cutoverSQLiteStaffAuth performs a controlled one-time cutover from admin_users/admin_sessions
-// to staff_users/staff_sessions, preserving existing admin accounts and revoking old sessions.
+func (s *Store) staffRowLockSuffix() string {
+	if s.dialect == "postgres" {
+		return " FOR UPDATE"
+	}
+	return ""
+}
+
+// cutoverSQLiteStaffAuth performs a controlled one-time cutover for development SQLite databases.
+// It rejects conflicting target rows, verifies an enabled ADMIN exists, revokes old sessions,
+// and drops superseded tables only after preservation succeeds.
 func cutoverSQLiteStaffAuth(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -209,12 +223,46 @@ func cutoverSQLiteStaffAuth(db *sql.DB) error {
 	}
 
 	if count > 0 {
+		var conflicts int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM admin_users a
+			JOIN staff_users s ON s.username = a.username
+			WHERE s.password_hash != a.password_hash
+			   OR s.role != 'ADMIN'
+			   OR s.enabled != 1
+		`).Scan(&conflicts); err != nil {
+			return fmt.Errorf("check cutover conflicts: %w", err)
+		}
+		if conflicts > 0 {
+			return fmt.Errorf("staff_auth cutover aborted: %d conflicting row(s) already exist in staff_users", conflicts)
+		}
+
 		if _, err := tx.Exec(`
-			INSERT OR IGNORE INTO staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
-			SELECT username, password_hash, 'ADMIN', 1, created_at_ns, updated_at_ns
-			FROM admin_users
+			INSERT INTO staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
+			SELECT a.username, a.password_hash, 'ADMIN', 1, a.created_at_ns, a.updated_at_ns
+			FROM admin_users a
+			WHERE NOT EXISTS (SELECT 1 FROM staff_users s WHERE s.username = a.username)
 		`); err != nil {
 			return fmt.Errorf("copy admin_users: %w", err)
+		}
+
+		var enabledAdmins int
+		if err := tx.QueryRow("SELECT COUNT(1) FROM staff_users WHERE role = 'ADMIN' AND enabled = 1").Scan(&enabledAdmins); err != nil {
+			return fmt.Errorf("verify enabled admin: %w", err)
+		}
+		if enabledAdmins == 0 {
+			return fmt.Errorf("staff_auth cutover aborted: no enabled ADMIN account exists after preservation")
+		}
+	}
+
+	var hasOldSessions int
+	if err := tx.QueryRow("SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='admin_sessions'").Scan(&hasOldSessions); err != nil {
+		return err
+	}
+	if hasOldSessions > 0 {
+		if _, err := tx.Exec("DELETE FROM admin_sessions"); err != nil {
+			return fmt.Errorf("revoke admin_sessions: %w", err)
 		}
 	}
 
@@ -241,18 +289,11 @@ func (s *Store) HasAnyAdmin(ctx context.Context) (bool, error) {
 }
 
 // BootstrapStaffAdmin creates the initial ADMIN user if no ADMIN exists yet.
-// Existing administrators are never overwritten.
+// Existing administrators are never overwritten, and username conflicts with
+// non-administrator accounts fail closed.
 func (s *Store) BootstrapStaffAdmin(ctx context.Context, username, initialPassword string) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("bootstrap admin: store is closed or nil")
-	}
-
-	hasAdmin, err := s.HasAnyAdmin(ctx)
-	if err != nil {
-		return fmt.Errorf("bootstrap admin: %w", err)
-	}
-	if hasAdmin {
-		return nil
 	}
 
 	cleanUser, err := validateUsername(username)
@@ -268,71 +309,115 @@ func (s *Store) BootstrapStaffAdmin(ctx context.Context, username, initialPasswo
 		return fmt.Errorf("bootstrap admin: %w", err)
 	}
 
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
+	if err != nil {
+		return fmt.Errorf("bootstrap admin: begin tx: %w", err)
+	}
+	defer cleanup()
+
+	var adminCount int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM staff_users WHERE role = 'ADMIN'").Scan(&adminCount); err != nil {
+		return fmt.Errorf("bootstrap admin: count admins: %w", err)
+	}
+	if adminCount > 0 {
+		return nil
+	}
+
+	var existingRole string
+	err = tx.QueryRowContext(ctx, s.rebind("SELECT role FROM staff_users WHERE username = ?"+s.staffRowLockSuffix()), cleanUser).Scan(&existingRole)
+	if err == nil {
+		return fmt.Errorf("%w: username %q already exists with role %s", ErrStaffExists, cleanUser, existingRole)
+	}
+	if err != sql.ErrNoRows {
+		return fmt.Errorf("bootstrap admin: check existing user: %w", err)
+	}
+
 	nowNs := time.Now().UTC().UnixNano()
-	q := s.rebind(`
+	insQ := s.rebind(`
 		INSERT INTO staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
 		VALUES (?, ?, ?, 1, ?, ?)
-		ON CONFLICT(username) DO NOTHING
 	`)
-	if _, err := s.db.ExecContext(ctx, q, cleanUser, pwdHash, StaffRoleAdmin, nowNs, nowNs); err != nil {
+	if _, err := tx.ExecContext(ctx, insQ, cleanUser, pwdHash, StaffRoleAdmin, nowNs, nowNs); err != nil {
 		return fmt.Errorf("bootstrap admin: insert: %w", err)
 	}
-	return nil
+
+	if s.dialect == "sqlite" {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		return nil
+	}
+	return tx.Commit()
 }
 
-// AuthenticateStaff verifies credentials against staff_users and requires the account to be enabled.
-func (s *Store) AuthenticateStaff(ctx context.Context, username, password string) (*StaffUser, bool, error) {
+// LoginStaff atomically verifies staff credentials and issues a 24-hour session.
+// Bcrypt verification runs outside the write transaction, and the exact credential
+// version and enabled state are revalidated under a row lock before session insertion.
+func (s *Store) LoginStaff(ctx context.Context, username, password string) (*StaffUser, string, time.Time, error) {
 	if s == nil || s.db == nil {
-		return nil, false, fmt.Errorf("authenticate staff: store is closed or nil")
+		return nil, "", time.Time{}, fmt.Errorf("login staff: store is closed or nil")
 	}
 
+	cleanUser := strings.TrimSpace(username)
+	if cleanUser == "" || password == "" {
+		return nil, "", time.Time{}, ErrInvalidCredentials
+	}
+
+	var initialHash string
+	var initialEnabled int
+	var initialUpdatedAtNs int64
+	readQ := s.rebind("SELECT password_hash, enabled, updated_at_ns FROM staff_users WHERE username = ?")
+	err := s.db.QueryRowContext(ctx, readQ, cleanUser).Scan(&initialHash, &initialEnabled, &initialUpdatedAtNs)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, "", time.Time{}, ErrInvalidCredentials
+		}
+		return nil, "", time.Time{}, fmt.Errorf("login staff: query: %w", err)
+	}
+
+	if initialEnabled != 1 {
+		return nil, "", time.Time{}, ErrInvalidCredentials
+	}
+
+	if !verifyPassword(password, initialHash) {
+		return nil, "", time.Time{}, ErrInvalidCredentials
+	}
+
+	if s.beforeLoginLockFn != nil {
+		s.beforeLoginLockFn()
+	}
+
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
+	if err != nil {
+		return nil, "", time.Time{}, fmt.Errorf("login staff: begin tx: %w", err)
+	}
+	defer cleanup()
+
 	var u StaffUser
-	var storedHash string
-	var enabledInt int
-	q := s.rebind("SELECT username, password_hash, role, enabled, created_at_ns, updated_at_ns FROM staff_users WHERE username = ?")
-	err := s.db.QueryRowContext(ctx, q, strings.TrimSpace(username)).Scan(
-		&u.Username, &storedHash, &u.Role, &enabledInt, &u.CreatedAtNs, &u.UpdatedAtNs,
+	var lockedHash string
+	var lockedEnabled int
+	lockQ := s.rebind("SELECT username, password_hash, role, enabled, created_at_ns, updated_at_ns FROM staff_users WHERE username = ?" + s.staffRowLockSuffix())
+	err = tx.QueryRowContext(ctx, lockQ, cleanUser).Scan(
+		&u.Username, &lockedHash, &u.Role, &lockedEnabled, &u.CreatedAtNs, &u.UpdatedAtNs,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return nil, false, nil
+			return nil, "", time.Time{}, ErrInvalidCredentials
 		}
-		return nil, false, fmt.Errorf("authenticate staff: query: %w", err)
+		return nil, "", time.Time{}, fmt.Errorf("login staff: lock row: %w", err)
 	}
 
-	u.Enabled = enabledInt == 1
-	if !u.Enabled {
-		return nil, false, nil
+	// Revalidate that account is still enabled and credentials did not change during bcrypt
+	if lockedEnabled != 1 ||
+		subtle.ConstantTimeCompare([]byte(lockedHash), []byte(initialHash)) != 1 ||
+		u.UpdatedAtNs != initialUpdatedAtNs {
+		return nil, "", time.Time{}, ErrInvalidCredentials
 	}
-
-	if !verifyPassword(password, storedHash) {
-		return nil, false, nil
-	}
-
-	return &u, true, nil
-}
-
-// CreateStaffSession creates a cryptographically random 24-hour session for an enabled staff user.
-func (s *Store) CreateStaffSession(ctx context.Context, username string) (string, time.Time, error) {
-	if s == nil || s.db == nil {
-		return "", time.Time{}, fmt.Errorf("create session: store is closed or nil")
-	}
-
-	var enabledInt int
-	checkQ := s.rebind("SELECT enabled FROM staff_users WHERE username = ?")
-	if err := s.db.QueryRowContext(ctx, checkQ, username).Scan(&enabledInt); err != nil {
-		if err == sql.ErrNoRows {
-			return "", time.Time{}, ErrStaffNotFound
-		}
-		return "", time.Time{}, fmt.Errorf("create session: lookup user: %w", err)
-	}
-	if enabledInt != 1 {
-		return "", time.Time{}, fmt.Errorf("create session: account is disabled")
-	}
+	u.Enabled = true
 
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
-		return "", time.Time{}, fmt.Errorf("create session: rand: %w", err)
+		return nil, "", time.Time{}, fmt.Errorf("login staff: rand: %w", err)
 	}
 	rawToken := hex.EncodeToString(tokenBytes)
 	tokenH := hashToken(rawToken)
@@ -340,12 +425,16 @@ func (s *Store) CreateStaffSession(ctx context.Context, username string) (string
 	now := time.Now().UTC()
 	expiresAt := now.Add(StaffSessionTTL)
 
-	q := s.rebind("INSERT INTO staff_sessions (token_hash, username, expires_at_ns, created_at_ns) VALUES (?, ?, ?, ?)")
-	if _, err := s.db.ExecContext(ctx, q, tokenH, username, expiresAt.UnixNano(), now.UnixNano()); err != nil {
-		return "", time.Time{}, fmt.Errorf("create session: insert: %w", err)
+	insQ := s.rebind("INSERT INTO staff_sessions (token_hash, username, expires_at_ns, created_at_ns) VALUES (?, ?, ?, ?)")
+	if _, err := tx.ExecContext(ctx, insQ, tokenH, u.Username, expiresAt.UnixNano(), now.UnixNano()); err != nil {
+		return nil, "", time.Time{}, fmt.Errorf("login staff: insert session: %w", err)
 	}
 
-	return rawToken, expiresAt, nil
+	if err := tx.Commit(); err != nil {
+		return nil, "", time.Time{}, fmt.Errorf("login staff: commit: %w", err)
+	}
+
+	return &u, rawToken, expiresAt, nil
 }
 
 // ValidateStaffSession verifies a raw session token against staff_sessions and current staff_users state.
@@ -388,7 +477,8 @@ func (s *Store) RevokeStaffSession(ctx context.Context, rawToken string) error {
 }
 
 // UpdateStaffPassword updates the password for an enabled staff user after verifying currentPassword,
-// and atomically revokes all active sessions for that user.
+// revalidating the credential version under lock to prevent overwriting a concurrent reset,
+// and atomically revoking all active sessions for that user.
 func (s *Store) UpdateStaffPassword(ctx context.Context, username, currentPassword, newPassword string) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("update password: store is closed or nil")
@@ -397,34 +487,56 @@ func (s *Store) UpdateStaffPassword(ctx context.Context, username, currentPasswo
 		return err
 	}
 
-	newHash, err := hashPassword(newPassword)
-	if err != nil {
-		return fmt.Errorf("update password: %w", err)
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("update password: begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var storedHash string
-	var enabledInt int
-	selQ := s.rebind("SELECT password_hash, enabled FROM staff_users WHERE username = ?")
-	if err := tx.QueryRowContext(ctx, selQ, username).Scan(&storedHash, &enabledInt); err != nil {
+	var initialHash string
+	var initialEnabled int
+	var initialUpdatedAtNs int64
+	readQ := s.rebind("SELECT password_hash, enabled, updated_at_ns FROM staff_users WHERE username = ?")
+	if err := s.db.QueryRowContext(ctx, readQ, username).Scan(&initialHash, &initialEnabled, &initialUpdatedAtNs); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrStaffNotFound
 		}
 		return fmt.Errorf("update password: query: %w", err)
 	}
-	if enabledInt != 1 {
+	if initialEnabled != 1 {
 		return fmt.Errorf("account is disabled")
 	}
-	if !verifyPassword(currentPassword, storedHash) {
+	if !verifyPassword(currentPassword, initialHash) {
 		return ErrInvalidCredentials
 	}
 
-	nowNs := time.Now().UTC().UnixNano()
+	newHash, err := hashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("update password: %w", err)
+	}
+
+	if s.beforeSelfPwdLockFn != nil {
+		s.beforeSelfPwdLockFn()
+	}
+
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
+	if err != nil {
+		return fmt.Errorf("update password: begin tx: %w", err)
+	}
+	defer cleanup()
+
+	var lockedHash string
+	var lockedEnabled int
+	var lockedUpdatedAtNs int64
+	lockQ := s.rebind("SELECT password_hash, enabled, updated_at_ns FROM staff_users WHERE username = ?" + s.staffRowLockSuffix())
+	if err := tx.QueryRowContext(ctx, lockQ, username).Scan(&lockedHash, &lockedEnabled, &lockedUpdatedAtNs); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrStaffNotFound
+		}
+		return fmt.Errorf("update password: lock query: %w", err)
+	}
+	if lockedEnabled != 1 {
+		return fmt.Errorf("account is disabled")
+	}
+	if subtle.ConstantTimeCompare([]byte(lockedHash), []byte(initialHash)) != 1 || lockedUpdatedAtNs != initialUpdatedAtNs {
+		return ErrConcurrentUpdate
+	}
+
+	nowNs := monotonicNowNs(lockedUpdatedAtNs)
 	updQ := s.rebind("UPDATE staff_users SET password_hash = ?, updated_at_ns = ? WHERE username = ?")
 	if _, err := tx.ExecContext(ctx, updQ, newHash, nowNs, username); err != nil {
 		return fmt.Errorf("update password: update: %w", err)
@@ -452,21 +564,25 @@ func (s *Store) AdminResetStaffPassword(ctx context.Context, targetUsername, new
 		return fmt.Errorf("reset password: %w", err)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
 	if err != nil {
 		return fmt.Errorf("reset password: begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer cleanup()
 
-	nowNs := time.Now().UTC().UnixNano()
-	updQ := s.rebind("UPDATE staff_users SET password_hash = ?, updated_at_ns = ? WHERE username = ?")
-	res, err := tx.ExecContext(ctx, updQ, newHash, nowNs, targetUsername)
-	if err != nil {
-		return fmt.Errorf("reset password: update: %w", err)
+	var prevUpdatedAtNs int64
+	selQ := s.rebind("SELECT updated_at_ns FROM staff_users WHERE username = ?" + s.staffRowLockSuffix())
+	if err := tx.QueryRowContext(ctx, selQ, targetUsername).Scan(&prevUpdatedAtNs); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrStaffNotFound
+		}
+		return fmt.Errorf("reset password: query: %w", err)
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return ErrStaffNotFound
+
+	nowNs := monotonicNowNs(prevUpdatedAtNs)
+	updQ := s.rebind("UPDATE staff_users SET password_hash = ?, updated_at_ns = ? WHERE username = ?")
+	if _, err := tx.ExecContext(ctx, updQ, newHash, nowNs, targetUsername); err != nil {
+		return fmt.Errorf("reset password: update: %w", err)
 	}
 
 	revQ := s.rebind("DELETE FROM staff_sessions WHERE username = ?")
@@ -500,19 +616,31 @@ func (s *Store) CreateStaffUser(ctx context.Context, username, password, role st
 		return nil, fmt.Errorf("create staff: %w", err)
 	}
 
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("create staff: begin tx: %w", err)
+	}
+	defer cleanup()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, s.rebind("SELECT COUNT(1) FROM staff_users WHERE username = ?"), cleanUser).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("create staff: check existing: %w", err)
+	}
+	if exists > 0 {
+		return nil, ErrStaffExists
+	}
+
 	nowNs := time.Now().UTC().UnixNano()
 	q := s.rebind(`
 		INSERT INTO staff_users (username, password_hash, role, enabled, created_at_ns, updated_at_ns)
 		VALUES (?, ?, ?, 1, ?, ?)
-		ON CONFLICT(username) DO NOTHING
 	`)
-	res, err := s.db.ExecContext(ctx, q, cleanUser, pwdHash, cleanRole, nowNs, nowNs)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, q, cleanUser, pwdHash, cleanRole, nowNs, nowNs); err != nil {
 		return nil, fmt.Errorf("create staff: insert: %w", err)
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return nil, ErrStaffExists
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("create staff: commit: %w", err)
 	}
 
 	return &StaffUser{
@@ -532,16 +660,17 @@ func (s *Store) SetStaffEnabled(ctx context.Context, targetUsername string, enab
 		return fmt.Errorf("set staff enabled: store is closed or nil")
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
 	if err != nil {
 		return fmt.Errorf("set staff enabled: begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer cleanup()
 
 	var role string
 	var currentEnabledInt int
-	selQ := s.rebind("SELECT role, enabled FROM staff_users WHERE username = ?")
-	if err := tx.QueryRowContext(ctx, selQ, targetUsername).Scan(&role, &currentEnabledInt); err != nil {
+	var prevUpdatedAtNs int64
+	selQ := s.rebind("SELECT role, enabled, updated_at_ns FROM staff_users WHERE username = ?" + s.staffRowLockSuffix())
+	if err := tx.QueryRowContext(ctx, selQ, targetUsername).Scan(&role, &currentEnabledInt, &prevUpdatedAtNs); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrStaffNotFound
 		}
@@ -559,7 +688,7 @@ func (s *Store) SetStaffEnabled(ctx context.Context, targetUsername string, enab
 		}
 	}
 
-	nowNs := time.Now().UTC().UnixNano()
+	nowNs := monotonicNowNs(prevUpdatedAtNs)
 	updQ := s.rebind("UPDATE staff_users SET enabled = ?, updated_at_ns = ? WHERE username = ?")
 	if _, err := tx.ExecContext(ctx, updQ, boolToInt(enabled), nowNs, targetUsername); err != nil {
 		return fmt.Errorf("set staff enabled: update: %w", err)
@@ -575,7 +704,8 @@ func (s *Store) SetStaffEnabled(ctx context.Context, targetUsername string, enab
 	return tx.Commit()
 }
 
-// UpdateStaffRole changes a staff user's role, preventing demotion of the final enabled ADMIN.
+// UpdateStaffRole changes a staff user's role, preventing demotion of the final enabled ADMIN,
+// and atomically revokes all active sessions for the user when the role changes.
 func (s *Store) UpdateStaffRole(ctx context.Context, targetUsername, newRole string) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("update staff role: store is closed or nil")
@@ -585,16 +715,17 @@ func (s *Store) UpdateStaffRole(ctx context.Context, targetUsername, newRole str
 		return err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, cleanup, err := s.beginSerializedStaffTx(ctx)
 	if err != nil {
 		return fmt.Errorf("update staff role: begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer cleanup()
 
 	var currentRole string
 	var enabledInt int
-	selQ := s.rebind("SELECT role, enabled FROM staff_users WHERE username = ?")
-	if err := tx.QueryRowContext(ctx, selQ, targetUsername).Scan(&currentRole, &enabledInt); err != nil {
+	var prevUpdatedAtNs int64
+	selQ := s.rebind("SELECT role, enabled, updated_at_ns FROM staff_users WHERE username = ?" + s.staffRowLockSuffix())
+	if err := tx.QueryRowContext(ctx, selQ, targetUsername).Scan(&currentRole, &enabledInt, &prevUpdatedAtNs); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrStaffNotFound
 		}
@@ -612,10 +743,17 @@ func (s *Store) UpdateStaffRole(ctx context.Context, targetUsername, newRole str
 		}
 	}
 
-	nowNs := time.Now().UTC().UnixNano()
+	nowNs := monotonicNowNs(prevUpdatedAtNs)
 	updQ := s.rebind("UPDATE staff_users SET role = ?, updated_at_ns = ? WHERE username = ?")
 	if _, err := tx.ExecContext(ctx, updQ, cleanRole, nowNs, targetUsername); err != nil {
 		return fmt.Errorf("update staff role: update: %w", err)
+	}
+
+	if cleanRole != currentRole {
+		revQ := s.rebind("DELETE FROM staff_sessions WHERE username = ?")
+		if _, err := tx.ExecContext(ctx, revQ, targetUsername); err != nil {
+			return fmt.Errorf("update staff role: revoke sessions: %w", err)
+		}
 	}
 
 	return tx.Commit()
