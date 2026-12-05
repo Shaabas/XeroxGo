@@ -49,8 +49,7 @@ func (app *appServer) handlePublicPricing(w http.ResponseWriter, r *http.Request
 
 // handleAdminPricing handles GET and PUT /api/admin/pricing
 func (app *appServer) handleAdminPricing(w http.ResponseWriter, r *http.Request) {
-	if _, ok := app.authenticateAdminRequest(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := app.requireAdmin(w, r); !ok {
 		return
 	}
 
@@ -106,8 +105,7 @@ func (app *appServer) handleAdminPricing(w http.ResponseWriter, r *http.Request)
 
 // handleAdminAnalytics handles GET /api/admin/analytics
 func (app *appServer) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {
-	if _, ok := app.authenticateAdminRequest(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := app.requireAdmin(w, r); !ok {
 		return
 	}
 
@@ -133,8 +131,7 @@ func (app *appServer) handleAdminAnalytics(w http.ResponseWriter, r *http.Reques
 
 // handleAdminOrders handles GET /api/admin/orders
 func (app *appServer) handleAdminOrders(w http.ResponseWriter, r *http.Request) {
-	if _, ok := app.authenticateAdminRequest(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := app.requireAdmin(w, r); !ok {
 		return
 	}
 
@@ -169,8 +166,7 @@ func (app *appServer) handleAdminOrders(w http.ResponseWriter, r *http.Request) 
 
 // handleAdminOrdersExport handles GET /api/admin/orders/export (CSV download)
 func (app *appServer) handleAdminOrdersExport(w http.ResponseWriter, r *http.Request) {
-	if _, ok := app.authenticateAdminRequest(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := app.requireAdmin(w, r); !ok {
 		return
 	}
 

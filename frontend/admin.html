@@ -68,6 +68,7 @@
         <button id="tab-nav-orders" class="nav-tab-item" type="button">Orders</button>
         <button id="tab-nav-pricing" class="nav-tab-item" type="button">Pricing</button>
         <button id="tab-nav-ads" class="nav-tab-item" type="button">Ads</button>
+        <button id="tab-nav-staff" class="nav-tab-item" type="button">Staff &amp; Kiosks</button>
       </div>
     </nav>
 
@@ -382,7 +383,158 @@
         </div>
       </section>
 
+      <!-- 5. STAFF & KIOSKS VIEW -->
+      <section id="view-staff" class="admin-view hidden">
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:1.5rem; margin-bottom:1.5rem;">
+          <!-- Register / Edit Kiosk -->
+          <div class="panel-card">
+            <div class="panel-header" style="margin-bottom:1rem;">
+              <h2 id="kiosk-form-heading" class="panel-title">Register Kiosk</h2>
+              <button id="kiosk-cancel-edit-btn" class="btn-secondary hidden" type="button" style="font-size:0.8rem; padding:0.35rem 0.75rem;">Cancel Edit</button>
+            </div>
+            <form id="kiosk-form">
+              <div class="form-group">
+                <label class="form-label" for="kiosk-id-input">Kiosk ID</label>
+                <input id="kiosk-id-input" class="form-input" type="text" placeholder="e.g. kiosk-lib-01" required pattern="[A-Za-z0-9._-]{1,64}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="kiosk-name-input">Display Name</label>
+                <input id="kiosk-name-input" class="form-input" type="text" placeholder="e.g. Central Library Ground Floor" required />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="kiosk-location-input">Location</label>
+                <input id="kiosk-location-input" class="form-input" type="text" placeholder="e.g. Building A, Lobby" />
+              </div>
+              <div class="form-group" style="display:flex; align-items:center; justify-content:space-between;">
+                <span style="font-weight:600; font-size:0.9rem;">Enabled</span>
+                <label class="switch">
+                  <input type="checkbox" id="kiosk-enabled-toggle" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <button id="kiosk-save-btn" class="btn-primary" type="submit">Register Kiosk</button>
+            </form>
+          </div>
+
+          <!-- Create Staff Account -->
+          <div class="panel-card">
+            <div class="panel-header" style="margin-bottom:1rem;">
+              <h2 class="panel-title">Create Staff Account</h2>
+            </div>
+            <form id="staff-create-form">
+              <div class="form-group">
+                <label class="form-label" for="staff-username-input">Username</label>
+                <input id="staff-username-input" class="form-input" type="text" placeholder="e.g. attendant-01" required minlength="2" maxlength="64" pattern="[A-Za-z0-9._-]{2,64}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="staff-password-input">Initial Password (min 12 chars)</label>
+                <input id="staff-password-input" class="form-input" type="password" placeholder="Minimum 12 characters" required minlength="12" maxlength="72" autocomplete="new-password" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="staff-role-select">Role</label>
+                <select id="staff-role-select" class="form-input">
+                  <option value="ATTENDANT" selected>ATTENDANT</option>
+                  <option value="ADMIN">ADMIN</option>
+                </select>
+              </div>
+              <button id="staff-create-btn" class="btn-primary" type="submit">Create Account</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Kiosk Registry Table -->
+        <div class="panel-card" style="margin-bottom:1.5rem;">
+          <div class="panel-header" style="margin-bottom:1rem;">
+            <h2 class="panel-title">Registered Kiosks</h2>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Kiosk ID</th>
+                  <th>Display Name</th>
+                  <th>Location</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="kiosks-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Staff Accounts Table -->
+        <div class="panel-card">
+          <div class="panel-header" style="margin-bottom:1rem;">
+            <h2 class="panel-title">Staff Accounts</h2>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Assigned Kiosks</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="staff-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
     </main>
+
+    <!-- Staff Password Reset Modal -->
+    <div id="staff-reset-modal" class="modal-overlay hidden">
+      <div class="modal-card" style="max-width:420px;">
+        <div class="panel-header" style="margin-bottom:1rem;">
+          <h2 class="panel-title">Reset Staff Password</h2>
+          <button id="staff-reset-close-btn" class="btn-icon" type="button" aria-label="Close">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <form id="staff-reset-form">
+          <input type="hidden" id="staff-reset-username" value="" />
+          <p style="font-size:0.875rem; color:var(--text-muted); margin-bottom:1rem;">
+            Resetting password for <strong id="staff-reset-username-label"></strong> will immediately revoke all active sessions.
+          </p>
+          <div class="form-group">
+            <label class="form-label" for="staff-reset-password-input">New Password (min 12 chars)</label>
+            <input id="staff-reset-password-input" class="form-input" type="password" required minlength="12" maxlength="72" autocomplete="new-password" />
+          </div>
+          <div class="modal-actions">
+            <button id="staff-reset-cancel-btn" class="btn-secondary" type="button">Cancel</button>
+            <button id="staff-reset-save-btn" class="btn-primary" type="submit">Reset Password</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Staff Kiosk Assignment Modal -->
+    <div id="staff-kiosks-modal" class="modal-overlay hidden">
+      <div class="modal-card" style="max-width:460px;">
+        <div class="panel-header" style="margin-bottom:1rem;">
+          <h2 class="panel-title">Assign Kiosks</h2>
+          <button id="staff-kiosks-close-btn" class="btn-icon" type="button" aria-label="Close">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <form id="staff-kiosks-form">
+          <input type="hidden" id="staff-kiosks-username" value="" />
+          <p style="font-size:0.875rem; color:var(--text-muted); margin-bottom:0.75rem;">
+            Select kiosks assigned to <strong id="staff-kiosks-username-label"></strong>:
+          </p>
+          <div id="staff-kiosks-checklist" style="display:flex; flex-direction:column; gap:0.5rem; max-height:240px; overflow-y:auto; margin-bottom:1rem;"></div>
+          <div class="modal-actions">
+            <button id="staff-kiosks-cancel-btn" class="btn-secondary" type="button">Cancel</button>
+            <button id="staff-kiosks-save-btn" class="btn-primary" type="submit">Save Assignments</button>
+          </div>
+        </form>
+      </div>
+    </div>
 
     <!-- Order Details Modal -->
     <div id="order-modal" class="modal-overlay hidden">

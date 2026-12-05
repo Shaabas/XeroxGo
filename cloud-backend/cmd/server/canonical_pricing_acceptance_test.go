@@ -61,13 +61,13 @@ func setupAcceptanceTestServer(t *testing.T) (*appServer, *http.ServeMux, string
 	// Canonical rates: B&W simplex 300, duplex 500; Color simplex 800, duplex 1000
 	_ = s.SetDetailedPricing(context.Background(), 300, 500, 800, 1000, true)
 
-	if err := s.BootstrapAdmin(context.Background(), "admin", "adminpassword123"); err != nil {
-		t.Fatalf("BootstrapAdmin failed: %v", err)
+	if err := s.BootstrapStaffAdmin(context.Background(), "admin", "adminpassword123"); err != nil {
+		t.Fatalf("BootstrapStaffAdmin failed: %v", err)
 	}
 
-	token, _, err := s.CreateAdminSession(context.Background(), "admin")
+	token, _, err := s.CreateStaffSession(context.Background(), "admin")
 	if err != nil {
-		t.Fatalf("CreateAdminSession failed: %v", err)
+		t.Fatalf("CreateStaffSession failed: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -248,7 +248,7 @@ func TestCanonicalPricing_AdminPersistenceAndAuthorization(t *testing.T) {
 		"color_enabled": true
 	}`)
 	badReq := httptest.NewRequest(http.MethodPut, "/api/admin/pricing", bytes.NewReader(invalidPayload))
-	badReq.Header.Set("Authorization", "Bearer "+adminToken)
+	badReq.AddCookie(&http.Cookie{Name: staffSessionCookieName, Value: adminToken})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, badReq)
 	if rec.Code != http.StatusBadRequest {
@@ -264,7 +264,7 @@ func TestCanonicalPricing_AdminPersistenceAndAuthorization(t *testing.T) {
 		"color_enabled": true
 	}`)
 	goodReq := httptest.NewRequest(http.MethodPut, "/api/admin/pricing", bytes.NewReader(validPayload))
-	goodReq.Header.Set("Authorization", "Bearer "+adminToken)
+	goodReq.AddCookie(&http.Cookie{Name: staffSessionCookieName, Value: adminToken})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, goodReq)
 	if rec.Code != http.StatusOK {
@@ -273,7 +273,7 @@ func TestCanonicalPricing_AdminPersistenceAndAuthorization(t *testing.T) {
 
 	// 5. GET with auth -> verifies persistence
 	authGet := httptest.NewRequest(http.MethodGet, "/api/admin/pricing", nil)
-	authGet.Header.Set("Authorization", "Bearer "+adminToken)
+	authGet.AddCookie(&http.Cookie{Name: staffSessionCookieName, Value: adminToken})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, authGet)
 	if rec.Code != http.StatusOK {
