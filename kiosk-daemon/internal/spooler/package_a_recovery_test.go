@@ -15,6 +15,29 @@ import (
 	"xeroxgo/pkg/contracts"
 )
 
+func withEmptyNativeIPPEvidence(base printer.CommandRunner) printer.CommandRunner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "ipptool" {
+			for _, a := range args {
+				if strings.Contains(a, "xeroxgo-get-jobs-") {
+					return []byte(`
+"/tmp/req.test":
+    Get all not-completed jobs                                                 [PASS]
+        RECEIVED: 72 bytes in response
+        status-code = successful-ok
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+`), nil
+				}
+			}
+		}
+		if base != nil {
+			return base(ctx, name, args...)
+		}
+		return []byte(""), nil
+	}
+}
+
 func setHealthySnapshot(client *Client, now time.Time) {
 	client.snapshotMu.Lock()
 	client.latestSnap = telemetrySnapshot{
@@ -154,7 +177,7 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 		}
 	}
 	c1, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
 		CUPSRunner: runner, SNMPPoller: pollerRegress, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
 		ScreenSink: noopSink, CompletionSettleWindow: 150 * time.Millisecond,
 	})
@@ -185,7 +208,7 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 		}
 	}
 	c2, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st2, CUPSQueue: "HPTank",
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st2, CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
 		CUPSRunner: runner, SNMPPoller: pollerHealthy, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
 		ScreenSink: noopSink, CompletionSettleWindow: 150 * time.Millisecond,
 	})
@@ -215,7 +238,7 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 		failRecordEvidence: errors.New("sqlite disk full on evidence"),
 	}
 	c3, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: failStore, CUPSQueue: "HPTank",
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: failStore, CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
 		CUPSRunner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if name == "lpstat" {
 				for i, a := range args {
@@ -381,8 +404,8 @@ func TestPackageA_VerifiedProgressNeverDoubleDeductedAcrossResume(t *testing.T) 
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
-		CUPSRunner: runner, SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
 		ScreenSink: noopSink, CompletionSettleWindow: 200 * time.Millisecond,
 	})
 	if err != nil {
@@ -464,8 +487,8 @@ func TestPackageA_MultiDocCompletionDelay_SettlesAndPrintsNextDocument(t *testin
 	life.Store(201)
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank",
-		CUPSRunner: runner, SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st, CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
 		ScreenSink: func(*image.RGBA) error { return nil }, CompletionSettleWindow: 80 * time.Millisecond,
 		HealthPollInterval: 50 * time.Millisecond,
 		MockCUPSState:      testHealthyCUPSState,
@@ -490,4 +513,235 @@ func TestPackageA_MultiDocCompletionDelay_SettlesAndPrintsNextDocument(t *testin
 	if j1.Status != contracts.JobStatusDispatched {
 		t.Fatalf("expected doc 1 to remain DISPATCHED (not failed) while doc 0 settled, got %+v", j1)
 	}
+}
+
+type failingAttrInvalidStore struct {
+	*failingEvidenceStore
+	failMarkInvalid error
+}
+
+func (f *failingAttrInvalidStore) MarkJobAttributionInvalid(ctx context.Context, jobID string, reason string) error {
+	if f.failMarkInvalid != nil {
+		return f.failMarkInvalid
+	}
+	return f.failingEvidenceStore.MarkJobAttributionInvalid(ctx, jobID, reason)
+}
+
+func TestPackageA_PR52_Corrections(t *testing.T) {
+	t.Run("more than 6 settling attempts and transient shared unverified telemetry do not stop order", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_gt6.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+
+		cmd0 := contracts.PrintJobCommand{
+			JobID: "job-gt6-0", OrderID: "ord-gt6", DocumentIndex: 0, TotalDocuments: 2,
+			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "http://127.0.0.1:1/0.pdf",
+			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		cmd1 := contracts.PrintJobCommand{
+			JobID: "job-gt6-1", OrderID: "ord-gt6", DocumentIndex: 1, TotalDocuments: 2,
+			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "http://127.0.0.1:1/1.pdf",
+			SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		_ = st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
+		_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
+		_ = st.MarkJobSubmittingWithBaseline(ctx, cmd0.JobID, true, 100, "1.1", 7, time.Now().UTC().Add(-time.Second))
+		_ = st.RecordJobSubmission(ctx, cmd0.JobID, "HPTank-91")
+
+		var polls atomic.Int32
+		runner := withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				for i, a := range args {
+					if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+						return []byte("HPTank-91 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+					}
+				}
+			}
+			return []byte(""), nil
+		})
+		poller := func(context.Context) printer.HardwareTelemetry {
+			n := polls.Add(1)
+			stState := "PRINTING"
+			if n >= 10 {
+				stState = "IDLE"
+			}
+			return printer.HardwareTelemetry{
+				Online: true, HasLife: true, LifeCount: 101, CounterIndex: "1.1", CounterUnit: 7,
+				HasCounterMeta: true, HasFlags: true, StatusState: stState, ObservedAt: time.Now().UTC(),
+			}
+		}
+
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: runner, SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+			ScreenSink: noopSink, CompletionSettleWindow: 25 * time.Millisecond, HealthPollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		// Start with healthy snapshot, then inject temporary UNVERIFIED snapshot during settling!
+		setHealthySnapshot(client, time.Now().UTC())
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			client.snapshotMu.Lock()
+			client.latestSnap.Health.EvaluatedHealth = contracts.EvaluatedHealthUnverified
+			client.latestSnap.Health.Online = false
+			client.snapshotMu.Unlock()
+			time.Sleep(60 * time.Millisecond)
+			setHealthySnapshot(client, time.Now().UTC())
+		}()
+
+		stored0, _ := st.GetJob(ctx, cmd0.JobID)
+		client.resumeCUPSMonitoring(ctx, stored0)
+
+		j0, _ := st.GetJob(ctx, cmd0.JobID)
+		if j0.Status != contracts.JobStatusCompleted {
+			t.Fatalf("expected doc 0 COMPLETED after >6 settling attempts + transient UNVERIFIED telemetry, got %+v", j0)
+		}
+		j1, _ := st.GetJob(ctx, cmd1.JobID)
+		if j1.Status != contracts.JobStatusDispatched {
+			t.Fatalf("expected doc 1 to remain DISPATCHED, got %+v", j1)
+		}
+	})
+
+	t.Run("attribution invalidation persistence failure activates barrier and blocks later certification", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_attr_fail.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-attr-pfail", OrderID: "ord-attr-pfail", DocumentIndex: 0, TotalDocuments: 1,
+			KioskID: "kiosk-pa", DisplayCode: "6002", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
+		_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 300, "1.1", 7, time.Now().UTC().Add(-time.Second))
+		_ = st.RecordJobSubmission(ctx, cmd.JobID, "HPTank-92")
+
+		wrapped := &failingAttrInvalidStore{
+			failingEvidenceStore: &failingEvidenceStore{real: st},
+			failMarkInvalid:      errors.New("sqlite readonly on attribution invalidation"),
+		}
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: wrapped,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							return []byte("HPTank-92 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			SNMPPoller: func(context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{
+					Online: true, HasLife: true, LifeCount: 299, CounterIndex: "1.1", CounterUnit: 7,
+					HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+				}
+			},
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			CompletionSettleWindow: 100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		setHealthySnapshot(client, time.Now().UTC())
+		stored, _ := st.GetJob(ctx, cmd.JobID)
+		status := client.reconcileSubmittedOrInterruptedJob(ctx, stored, "reconcile")
+		if status == contracts.JobStatusCompleted {
+			t.Fatal("must not complete when attribution invalidation fails to persist")
+		}
+		if !client.isPersistenceBlocked() {
+			t.Fatal("expected persistence barrier active after MarkJobAttributionInvalid failure")
+		}
+	})
+
+	t.Run("missing job_evidence row, unresolved native URI, and active current CUPS job block completion/termination", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pa_guards.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+
+		// Case 1: Missing job_evidence row (via MarkJobSubmitting without baseline) cannot certify completion
+		cmdNoEv := contracts.PrintJobCommand{
+			JobID: "job-no-ev", OrderID: "ord-no-ev", DocumentIndex: 0, TotalDocuments: 1,
+			KioskID: "kiosk-pa", DisplayCode: "6003", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		}
+		_ = st.SaveJob(ctx, cmdNoEv, contracts.JobStatusDispatched)
+		_ = st.MarkJobSubmitting(ctx, cmdNoEv.JobID)
+		_ = st.RecordJobSubmission(ctx, cmdNoEv.JobID, "HPTank-93")
+
+		clientNoEv, _ := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					for i, a := range args {
+						if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+							return []byte("HPTank-93 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+						}
+					}
+				}
+				return []byte(""), nil
+			}),
+			SNMPPoller: func(context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{
+					Online: true, HasLife: true, LifeCount: 101, CounterIndex: "1.1", CounterUnit: 7,
+					HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+				}
+			},
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		setHealthySnapshot(clientNoEv, time.Now().UTC())
+		storedNoEv, _ := st.GetJob(ctx, cmdNoEv.JobID)
+		if stNoEv := clientNoEv.reconcileSubmittedOrInterruptedJob(ctx, storedNoEv, "reconcile"); stNoEv == contracts.JobStatusCompleted {
+			t.Fatalf("missing job_evidence row must not certify completion, got %s", stNoEv)
+		}
+
+		// Case 2: Unresolved native URI blocks verifyQueuesEmpty (and thus completion/termination)
+		clientUnres, _ := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", CUPSRunner: func(context.Context, string, ...string) ([]byte, error) { return []byte(""), nil },
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err := clientUnres.verifyQueuesEmpty(ctx); err == nil {
+			t.Fatal("expected verifyQueuesEmpty to fail when native IPP URI is unresolved")
+		}
+
+		// Case 3: Current CUPS job remaining active in lpstat -W not-completed -o blocks verifyQueuesEmpty
+		clientActive, _ := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
+			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "lpstat" {
+					return []byte("HPTank-93 user 1024 Tue Nov 3 14:00:00 2026\n"), nil
+				}
+				return []byte(""), nil
+			}),
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err := clientActive.verifyQueuesEmpty(ctx); err == nil {
+			t.Fatal("expected verifyQueuesEmpty to fail when current CUPS job remains active in local queue")
+		}
+	})
 }

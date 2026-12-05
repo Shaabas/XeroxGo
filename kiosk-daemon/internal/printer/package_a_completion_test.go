@@ -133,3 +133,125 @@ func TestPackageA_CompletionBudgetIndependentOfPollInterval_DelayedQuiescenceAnd
 		}
 	})
 }
+
+func TestPackageA_VerificationDeadlineEnforcedInQueriesAndTransientQueueFailureDoesNotInvalidate(t *testing.T) {
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-pa-ctx", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+
+	t.Run("queries receive bounded verification deadline and transient lpstat error does not invalidate attribution", func(t *testing.T) {
+		var sawDeadline atomic.Bool
+		var invalidCalled atomic.Bool
+		var lpstatCalls atomic.Int32
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				for i, a := range args {
+					if a == "-W" && i+1 < len(args) && args[i+1] == "completed" {
+						return []byte("HPTank-21 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully\n"), nil
+					}
+				}
+				if lpstatCalls.Add(1) == 3 {
+					return nil, errors.New("transient lpstat IPC error")
+				}
+				return []byte(""), nil
+			}
+			return []byte(""), nil
+		}
+		poller := func(pCtx context.Context) HardwareTelemetry {
+			if dl, ok := pCtx.Deadline(); ok && time.Until(dl) <= 300*time.Millisecond {
+				sawDeadline.Store(true)
+			}
+			return HardwareTelemetry{
+				Online: true, HasLife: true, LifeCount: 201, CounterIndex: "1.1", CounterUnit: 7,
+				HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := MonitorCUPSJobWithTelemetryBaselineCustom(
+			ctx, runner, "HPTank", cmd, "HPTank-21", nil,
+			20*time.Millisecond, poller,
+			CounterBaseline{
+				HasBaseline:  true,
+				Value:        200,
+				Index:        "1.1",
+				Unit:         7,
+				ObservedAt:   time.Now().UTC().Add(-time.Second),
+				SettleWindow: 200 * time.Millisecond,
+				OnAttributionInvalid: func(reason string) error {
+					invalidCalled.Store(true)
+					return nil
+				},
+			},
+		)
+		var pendingErr *CompletionPendingError
+		if !errors.As(err, &pendingErr) {
+			t.Fatalf("expected *CompletionPendingError on transient lpstat error, got %T (%v)", err, err)
+		}
+		if invalidCalled.Load() {
+			t.Fatal("transient lpstat error must NOT invoke OnAttributionInvalid")
+		}
+		// Run once more with VerifyQueuesEmpty observing bounded deadline
+		err2 := MonitorCUPSJobWithTelemetryBaselineCustom(
+			ctx, runner, "HPTank", cmd, "HPTank-21", nil,
+			20*time.Millisecond, poller,
+			CounterBaseline{
+				HasBaseline:  true,
+				Value:        200,
+				Index:        "1.1",
+				Unit:         7,
+				ObservedAt:   time.Now().UTC().Add(-time.Second),
+				SettleWindow: 200 * time.Millisecond,
+				VerifyQueuesEmpty: func(qCtx context.Context) error {
+					dl, ok := qCtx.Deadline()
+					if !ok || time.Until(dl) > 250*time.Millisecond {
+						t.Fatalf("expected bounded VerifyQueuesEmpty deadline <= 250ms, got ok=%v rem=%v", ok, time.Until(dl))
+					}
+					sawDeadline.Store(true)
+					return nil
+				},
+			},
+		)
+		if err2 != nil {
+			t.Fatalf("expected clean completion with bounded deadline, got %v", err2)
+		}
+		if !sawDeadline.Load() {
+			t.Fatal("expected bounded deadline on settling queries")
+		}
+	})
+
+	t.Run("confirmed unrelated active CUPS job invokes OnAttributionInvalid", func(t *testing.T) {
+		var invalidReason string
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" {
+				return []byte("HPTank-999 other 1024 Tue Nov 3 14:00:00 2026\n"), nil
+			}
+			return []byte(""), nil
+		}
+		poller := func(context.Context) HardwareTelemetry {
+			return HardwareTelemetry{
+				Online: true, HasLife: true, LifeCount: 200, CounterIndex: "1.1", CounterUnit: 7,
+				HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC(),
+			}
+		}
+		err := MonitorCUPSJobWithTelemetryBaselineCustom(
+			context.Background(), runner, "HPTank", cmd, "HPTank-21", nil,
+			20*time.Millisecond, poller,
+			CounterBaseline{
+				HasBaseline: true, Value: 200, Index: "1.1", Unit: 7, ObservedAt: time.Now().UTC().Add(-time.Second),
+				OnAttributionInvalid: func(reason string) error {
+					invalidReason = reason
+					return nil
+				},
+			},
+		)
+		var compErr *AttributionCompromisedError
+		if !errors.As(err, &compErr) {
+			t.Fatalf("expected *AttributionCompromisedError on unrelated active job, got %T (%v)", err, err)
+		}
+		if !strings.Contains(invalidReason, "HPTank-999") {
+			t.Fatalf("expected OnAttributionInvalid reason to mention HPTank-999, got %q", invalidReason)
+		}
+	})
+}

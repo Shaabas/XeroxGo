@@ -56,6 +56,7 @@ func TestPackage6B_DefinitelyUnsubmittedFailure_FinalizesWithoutInventoryInvalid
 		KioskID:          "kiosk-1",
 		StateStore:       st,
 		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://example.com/qr",
 		ScreenSink:       noopSink,
@@ -149,7 +150,8 @@ func TestPackage6B_SubmittedFailure_ActiveFaultPausesAndInvalidatesInventory_The
 		KioskID:          "kiosk-1",
 		StateStore:       st,
 		CUPSQueue:        "DCPT310",
-		CUPSRunner:       runner,
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(runner),
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://example.com/qr",
 		ScreenSink:       noopSink,
@@ -296,6 +298,7 @@ func TestPackage6B_OutcomeSyncRetransmitsOnReconnectWithOriginalTimestamp(t *tes
 		KioskID:          cmd.KioskID,
 		StateStore:       st,
 		CUPSQueue:        "DCPT310",
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
 		DownloadDir:      tmpDir,
 		IdleQRContent:    "https://example.com/qr",
 		ScreenSink:       noopSink,
@@ -380,8 +383,8 @@ func TestPackage6B_HealthyButPrinting_And_PreCancellationTelemetry_CannotFinaliz
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -471,8 +474,8 @@ func TestPackage6B_ActiveFaultWithResumedProcessingCUPS_AttemptsSafeTermination(
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -521,8 +524,8 @@ func TestPackage6B_CompletedCUPSWithFullVerifiedSheets_WithoutCounterEvidence_Ca
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
 	})
 	if err != nil {
@@ -602,8 +605,8 @@ func TestPackage6B_InterruptedCUPS_WithValidCounterEvidence_CompletesAndFinalize
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		SNMPPoller: func(_ context.Context) printer.HardwareTelemetry {
 			return printer.HardwareTelemetry{
 				Online: true, HasLife: true, LifeCount: 102, CounterIndex: "1.1", CounterUnit: 8,
@@ -1120,8 +1123,8 @@ func TestPackage6B_VerifyPostTerminationQuiescence_NoRecursiveDeadlock(t *testin
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
-		CUPSRunner: runner, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner: withEmptyNativeIPPEvidence(runner), DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		MockHealth: func(_ context.Context, sheets int) contracts.PrinterHealth {
 			now := time.Now().UTC()
 			return contracts.PrinterHealth{

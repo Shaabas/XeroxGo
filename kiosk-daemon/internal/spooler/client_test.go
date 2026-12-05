@@ -3610,6 +3610,9 @@ job-media-sheets-completed (integer) = 1
 						return []byte("DCPT310-202 user 1024 Tue Nov 3 14:00:00 2026\n\tjob-completed-successfully"), nil
 					}
 				}
+				if pollCount.Load() >= 2 {
+					return []byte(""), nil
+				}
 				return []byte("DCPT310-202 user 1024 Tue Nov 3 14:00:00 2026"), nil
 			}
 			return []byte(""), nil
@@ -3636,12 +3639,13 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:   "ws://127.0.0.1:8080/ws",
-			KioskID:    "kiosk-b",
-			StateStore: store,
-			CUPSQueue:  "DCPT310",
-			CUPSRunner: runner,
-			SNMPPoller: snmpPoller,
+			CloudURL:      "ws://127.0.0.1:8080/ws",
+			KioskID:       "kiosk-b",
+			StateStore:    store,
+			CUPSQueue:     "DCPT310",
+			NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner:    withEmptyNativeIPPEvidence(runner),
+			SNMPPoller:    snmpPoller,
 			MockHealth:    testHealthyMockHealth,
 			DownloadDir:   tmpDir,
 			IdleQRContent: "https://kiosk-b",
@@ -3731,12 +3735,14 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskID:       "kiosk-c",
-			StateStore:    store,
-			CUPSQueue:     "DCPT310",
-			CUPSRunner:    runner,
-			SNMPPoller:    func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
+			CloudURL:   "ws://127.0.0.1:8080/ws",
+			KioskID:    "kiosk-c",
+			StateStore: store,
+			CUPSQueue:  "DCPT310",
+			CUPSRunner: runner,
+			SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+			},
 			MockHealth:    testHealthyMockHealth,
 			DownloadDir:   tmpDir,
 			IdleQRContent: "https://kiosk-c",
@@ -3812,12 +3818,14 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskID:       "kiosk-d",
-			StateStore:    store,
-			CUPSQueue:     "DCPT310",
-			CUPSRunner:    runner,
-			SNMPPoller:    func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
+			CloudURL:   "ws://127.0.0.1:8080/ws",
+			KioskID:    "kiosk-d",
+			StateStore: store,
+			CUPSQueue:  "DCPT310",
+			CUPSRunner: runner,
+			SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+			},
 			MockHealth:    testHealthyMockHealth,
 			DownloadDir:   tmpDir,
 			IdleQRContent: "https://kiosk-d",
@@ -3891,12 +3899,14 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskID:       "kiosk-e",
-			StateStore:    store,
-			CUPSQueue:     "DCPT310",
-			CUPSRunner:    runner,
-			SNMPPoller:    func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
+			CloudURL:   "ws://127.0.0.1:8080/ws",
+			KioskID:    "kiosk-e",
+			StateStore: store,
+			CUPSQueue:  "DCPT310",
+			CUPSRunner: runner,
+			SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+				return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+			},
 			MockHealth:    testHealthyMockHealth,
 			DownloadDir:   tmpDir,
 			IdleQRContent: "https://kiosk-e",
@@ -4310,12 +4320,14 @@ func TestCUPSHoldOutcomeHandling(t *testing.T) {
 			}
 
 			client, err := NewClient(ClientConfig{
-				CloudURL:      "ws://127.0.0.1:8080/ws",
-				KioskID:       "kiosk-hold-test",
-				StateStore:    store,
-				CUPSQueue:     "DCPT310",
-				CUPSRunner:    runner,
-				SNMPPoller:    func(ctx context.Context) printer.HardwareTelemetry { return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()} },
+				CloudURL:   "ws://127.0.0.1:8080/ws",
+				KioskID:    "kiosk-hold-test",
+				StateStore: store,
+				CUPSQueue:  "DCPT310",
+				CUPSRunner: runner,
+				SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+					return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
+				},
 				MockHealth:    testHealthyMockHealth,
 				DownloadDir:   tmpDir,
 				IdleQRContent: "https://kiosk-hold-test",

@@ -1349,7 +1349,8 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 		ScreenSink:     func(*image.RGBA) error { return nil },
 		HTTPClient:     fileServer.Client(),
 		CUPSQueue:      "TestQueue",
-		CUPSRunner:     runner,
+		NativeIPPURI:   "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:     withEmptyNativeIPPEvidence(runner),
 		MockCUPSState:  testHealthyCUPSState,
 		MockIPPState:   testHealthyIPPState,
 		MockSNMPHealth: testHealthySNMPHealth,
@@ -1877,7 +1878,8 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2016,7 +2018,8 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			ScreenSink:    func(*image.RGBA) error { return nil },
 			HTTPClient:    fileServer.Client(),
 			CUPSQueue:     "MockQueue",
-			CUPSRunner:    mockRunner,
+			NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 			MockCUPSPrint: mockCUPS,
 		})
 		if err != nil {
@@ -2109,7 +2112,8 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			ScreenSink:    func(*image.RGBA) error { return nil },
 			HTTPClient:    fileServer.Client(),
 			CUPSQueue:     "MockQueue",
-			CUPSRunner:    mockRunner,
+			NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+			CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 			MockCUPSPrint: mockCUPS,
 		})
 		if err != nil {
@@ -2199,7 +2203,8 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2314,7 +2319,8 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2509,7 +2515,8 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 		ScreenSink:    func(*image.RGBA) error { return nil },
 		HTTPClient:    fileServer.Client(),
 		CUPSQueue:     "MockQueue",
-		CUPSRunner:    mockRunner,
+		NativeIPPURI:  "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:    withEmptyNativeIPPEvidence(mockRunner),
 		MockCUPSPrint: mockCUPS,
 		MockHealth:    testHealthyMockHealth,
 	})
@@ -2665,7 +2672,8 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 		ScreenSink:       func(*image.RGBA) error { return nil },
 		HTTPClient:       fileServer.Client(),
 		CUPSQueue:        "MockQueue",
-		CUPSRunner:       mockRunner,
+		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
+		CUPSRunner:       withEmptyNativeIPPEvidence(mockRunner),
 		SNMPPoller:       snmpPoller,
 		MockCUPSState:    testHealthyCUPSState,
 		MockIPPState:     testHealthyIPPState,
