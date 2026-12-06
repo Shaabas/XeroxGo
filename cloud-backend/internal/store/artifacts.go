@@ -490,27 +490,28 @@ WHERE job_id = ?;
 		return nil, nil, fmt.Errorf("%w: dispatch intent status %s not authorized", ErrDownloadForbidden, intentStatus)
 	}
 
-	if intentSessionID = strings.TrimSpace(intentSessionID); intentSessionID != "" {
-		var sessOrderID, sessKioskID, sessStatus string
-		err = tx.QueryRowContext(ctx, s.rebind(`
+	intentSessionID = strings.TrimSpace(intentSessionID)
+	if intentSessionID == "" {
+		return nil, nil, fmt.Errorf("%w: dispatch intent missing session_id", ErrDownloadForbidden)
+	}
+
+	var sessOrderID, sessKioskID, sessStatus string
+	err = tx.QueryRowContext(ctx, s.rebind(`
 SELECT order_id, kiosk_id, status
 FROM kiosk_sessions
 WHERE session_id = ?;
 `), intentSessionID).Scan(&sessOrderID, &sessKioskID, &sessStatus)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, nil, fmt.Errorf("%w: dispatch session %s not found", ErrDownloadForbidden, intentSessionID)
-			}
-			return nil, nil, fmt.Errorf("authorize download: query dispatch session: %w", err)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, fmt.Errorf("%w: dispatch session %s not found", ErrDownloadForbidden, intentSessionID)
 		}
-		if sessOrderID != orderID || sessKioskID != kioskID {
-			return nil, nil, fmt.Errorf("%w: dispatch session ownership mismatch", ErrDownloadForbidden)
-		}
-		switch sessStatus {
-		case "COMPLETED", "PAYMENT_PENDING", "PAID", "ACTIVE":
-		default:
-			return nil, nil, fmt.Errorf("%w: dispatch session status %s is not valid", ErrDownloadForbidden, sessStatus)
-		}
+		return nil, nil, fmt.Errorf("authorize download: query dispatch session: %w", err)
+	}
+	if sessOrderID != orderID || sessKioskID != kioskID {
+		return nil, nil, fmt.Errorf("%w: dispatch session ownership mismatch", ErrDownloadForbidden)
+	}
+	if sessStatus != string(KioskSessionCompleted) {
+		return nil, nil, fmt.Errorf("%w: dispatch session status %s is not completed", ErrDownloadForbidden, sessStatus)
 	}
 
 	now = s.authoritativeNow(now)

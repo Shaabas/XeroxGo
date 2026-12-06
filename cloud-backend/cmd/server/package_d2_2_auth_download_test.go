@@ -161,17 +161,55 @@ func TestD22_AuthenticatedDownload_AuthOwnershipStatesAndRetention(t *testing.T)
 		}
 	}
 
-	// 4b. Invalidated dispatch sessions (CANCELED / EXPIRED) cannot authorize downloads (403).
-	for _, badSessStatus := range []string{"CANCELED", "EXPIRED"} {
+	// 4b. Missing, empty, mismatched, pending, canceled, expired, and unknown dispatch sessions are denied (403).
+	if _, err := st.DB().ExecContext(ctx, `UPDATE dispatch_intents SET session_id = '' WHERE job_id = ?;`, jobID); err != nil {
+		t.Fatalf("clear intent session_id: %v", err)
+	}
+	if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("empty dispatch session_id: got %d, want 403", rec.Code)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE dispatch_intents SET session_id = 'sess_missing' WHERE job_id = ?;`, jobID); err != nil {
+		t.Fatalf("set missing intent session_id: %v", err)
+	}
+	if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing dispatch session: got %d, want 403", rec.Code)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE dispatch_intents SET session_id = ? WHERE job_id = ?;`, sess.SessionID, jobID); err != nil {
+		t.Fatalf("restore intent session_id: %v", err)
+	}
+
+	// Mismatched order_id or kiosk_id on kiosk_sessions denied (403).
+	if _, err := st.DB().ExecContext(ctx, `
+INSERT INTO kiosk_sessions (session_id, kiosk_id, order_id, status, price_paise, expires_at_ns, created_at_ns, updated_at_ns)
+VALUES ('sess_wrong_kiosk', 'kiosk-other', ?, 'COMPLETED', 500, ?, ?, ?);`,
+		orderID, now.Add(5*time.Minute).UnixNano(), now.UnixNano(), now.UnixNano()); err != nil {
+		t.Fatalf("insert mismatched kiosk session: %v", err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE dispatch_intents SET session_id = 'sess_wrong_kiosk' WHERE job_id = ?;`, jobID); err != nil {
+		t.Fatalf("point intent to mismatched kiosk session: %v", err)
+	}
+	if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("mismatched kiosk session: got %d, want 403", rec.Code)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE dispatch_intents SET session_id = ? WHERE job_id = ?;`, sess.SessionID, jobID); err != nil {
+		t.Fatalf("restore intent session_id: %v", err)
+	}
+
+	for _, badSessStatus := range []string{"PAYMENT_PENDING", "PAID", "ACTIVE", "CANCELED", "EXPIRED", "UNKNOWN_STATUS"} {
 		if _, err := st.DB().ExecContext(ctx, `UPDATE kiosk_sessions SET status = ? WHERE session_id = ?;`, badSessStatus, sess.SessionID); err != nil {
 			t.Fatalf("set session %s: %v", badSessStatus, err)
 		}
 		if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
-			t.Fatalf("invalidated session (%s): got %d, want 403", badSessStatus, rec.Code)
+			t.Fatalf("invalidated/non-completed session (%s): got %d, want 403", badSessStatus, rec.Code)
 		}
 	}
-	if _, err := st.DB().ExecContext(ctx, `UPDATE kiosk_sessions SET status = 'COMPLETED' WHERE session_id = ?;`, sess.SessionID); err != nil {
-		t.Fatalf("restore session COMPLETED: %v", err)
+	// Completed session remains downloadable even after its original checkout deadline has passed.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE kiosk_sessions SET status = ?, expires_at_ns = ? WHERE session_id = ?;`,
+		string(store.KioskSessionCompleted), now.Add(-1*time.Hour).UnixNano(), sess.SessionID); err != nil {
+		t.Fatalf("restore session COMPLETED past checkout deadline: %v", err)
+	}
+	if rec := doAuthGet(dlPath); rec.Code != http.StatusOK {
+		t.Fatalf("completed session past checkout deadline: got %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 
 	// 4c. Terminal document status is denied even if order status is still active (403).

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -20,7 +21,7 @@ import (
 )
 
 func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "c2_api.db"))
@@ -75,12 +76,22 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 			UpdatedAt:         now,
 		}
 	}
-	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": healthy(30, 1, contracts.MaintenanceNone, "", true)})
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
-		if _, _, _, dec := hub.EvaluateKioskAvailability("kiosk-assigned"); dec.Available {
+	if err := wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": healthy(30, 1, contracts.MaintenanceNone, "", true)}); err != nil {
+		t.Fatalf("write initial health: %v", err)
+	}
+	ready := false
+	var lastDec contracts.AvailabilityDecision
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		_, _, _, dec := hub.EvaluateKioskAvailability("kiosk-assigned")
+		lastDec = dec
+		if dec.Available {
+			ready = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("kiosk-assigned never became available: %+v", lastDec)
 	}
 
 	go func() {
@@ -189,7 +200,9 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 	// 3. Full maintenance lifecycle: start -> refill -> end.
 	startRes := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/maintenance/start", "{}", ts.URL)
 	if startRes.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on maintenance start, got %d", startRes.StatusCode)
+		bodyBytes, _ := io.ReadAll(startRes.Body)
+		startRes.Body.Close()
+		t.Fatalf("expected 200 on maintenance start, got %d: %s", startRes.StatusCode, string(bodyBytes))
 	}
 	startRes.Body.Close()
 
