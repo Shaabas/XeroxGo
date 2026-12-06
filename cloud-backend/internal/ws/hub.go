@@ -501,20 +501,16 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 		// extend freshness, restore previously revoked eligibility, or allow a downgrade in one
 		// readiness dimension to inadvertently restore another.
 		if snapshot.UpdatedAt.Equal(prev.health.UpdatedAt) {
-			if fromMaintAck {
-				// Correlated maintenance acknowledgments may share the underlying hardware observation
-				// timestamp when inventory/lifecycle state changes without a new SNMP poll; preserve
-				// prev.receivedAt so hardware observation freshness is never artificially extended.
-				recvAt = prev.receivedAt
-			} else {
-				clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
-				if !downgraded {
-					sess.healthMu.Unlock()
-					return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
-				}
-				snapshot = clamped
-				recvAt = prev.receivedAt
+			clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
+			if !fromMaintAck && !downgraded {
+				sess.healthMu.Unlock()
+				return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
 			}
+			// For correlated maintenance acknowledgments, retain conservative hardware clamping
+			// (never restoring revoked safety/faults/freshness/admission) and preserve prev.receivedAt,
+			// while allowing session-correlated maintenance lifecycle and inventory revision updates.
+			snapshot = clamped
+			recvAt = prev.receivedAt
 		}
 	}
 	// Canonical inventory reconciliation: retain authoritative count, calibration, and revision

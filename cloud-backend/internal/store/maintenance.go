@@ -744,22 +744,13 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		cur.UpdatedAtNS = nowNS
 		changed = true
 
-	case cur.State == contracts.MaintenanceEndUncertain &&
-		piState == contracts.MaintenanceActive && piSessionID == cur.SessionID && cur.SessionID != "":
-		// EndMaintenance timed out/disconnected and Pi is still ACTIVE; restore ACTIVE so operator can retry.
-		// (Do NOT revert while cur.State == ENDING; an in-flight EndMaintenance may just be racing older telemetry.)
-		cur.State = contracts.MaintenanceActive
-		cur.OpID = ""
-		cur.LastCalibratedSeq = 0
-		cur.LastError = ""
-		cur.UpdatedAtNS = nowNS
-		changed = true
-
 	case cur.State == contracts.MaintenanceReleasePending &&
 		piState == contracts.MaintenanceActive && piSessionID == cur.SessionID && cur.SessionID != "" &&
 		!piCalibrated:
 		// Pi calibration was invalidated during RELEASE_PENDING and reverted to ACTIVE;
 		// invalidate prior release authorization so operator can recalibrate.
+		// Note: Ordinary ACTIVE telemetry while END_UNCERTAIN MUST preserve END_UNCERTAIN
+		// until correlated rejection, RELEASE_PENDING evidence, or explicit retry resolves it.
 		cur.State = contracts.MaintenanceActive
 		cur.OpID = ""
 		cur.LastCalibratedSeq = 0

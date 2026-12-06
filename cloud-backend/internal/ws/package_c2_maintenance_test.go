@@ -1206,3 +1206,301 @@ func TestPackageC2_InFlightEndMaintenanceIgnoresOlderActiveTelemetry_AndInvalida
 		t.Fatalf("expected kiosk available with 65 sheets, got %+v", dec)
 	}
 }
+
+
+func TestPackageC2_EqualTimestampMaintAckPreservesHardwareSafetyDowngrade(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "c2_eq_clamp.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-c2-eqclamp"
+	if _, err := st.CreateKiosk(ctx, kioskID, "Clamp Kiosk", "Lobby", true); err != nil {
+		t.Fatalf("CreateKiosk: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	hwTS := time.Now().UTC().Add(-1 * time.Second)
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(hwTS, 20, 1))})
+	waitCondition(t, "kiosk ready", func() bool {
+		_, _, _, dec := hub.EvaluateKioskAvailability(kioskID)
+		return dec.Available
+	})
+
+	// Responder: start -> refill -> end (RELEASE_PENDING at hwTS) -> release (at same hwTS, claiming ExecutionSafe=true).
+	releaseTriggered := make(chan struct{})
+	go func() {
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) != nil {
+				continue
+			}
+			switch m.Type {
+			case "maintenance_start":
+				h := healthyKioskFrame(hwTS, 0, 2)
+				h.InventoryCalibrated = false
+				h.PaperTrayStatus = "UNKNOWN"
+				h.MaintenanceActive = true
+				h.MaintenanceSessionID = m.MaintenanceSessionID
+				h.MaintenanceState = contracts.MaintenanceActive
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_start_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceActive,
+					OK: true, InventorySeq: 2, Health: &h,
+				})
+			case "refill":
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "refill_ack", RequestID: m.RequestID, OK: true, Calibrated: true, Sheets: ptrInt(55), InventorySeq: 3,
+				})
+			case "maintenance_end":
+				hRel := healthyKioskFrame(hwTS, 55, 3)
+				hRel.MaintenanceActive = true
+				hRel.MaintenanceSessionID = m.MaintenanceSessionID
+				hRel.MaintenanceState = contracts.MaintenanceReleasePending
+				hRel.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+				hRel.LastCompletedMaintenanceInvSeq = 3
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_end_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceReleasePending,
+					OK: true, InventorySeq: 3, Health: &hRel,
+				})
+			case "maintenance_release":
+				close(releaseTriggered)
+				// Wait until the test has injected the equal-timestamp hardware safety downgrade.
+				hDone := healthyKioskFrame(hwTS, 55, 3)
+				hDone.MaintenanceState = contracts.MaintenanceNone
+				hDone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+				hDone.LastCompletedMaintenanceInvSeq = 3
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_release_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceNone,
+					OK: true, InventorySeq: 3, Health: &hDone,
+				})
+				return
+			}
+		}
+	}()
+
+	mActive, err := hub.StartMaintenance(ctx, kioskID, "att1")
+	if err != nil {
+		t.Fatalf("StartMaintenance: %v", err)
+	}
+	if err := hub.SendRefillForMaintenance(ctx, kioskID, 55, mActive.SessionID); err != nil {
+		t.Fatalf("SendRefillForMaintenance: %v", err)
+	}
+
+	// Inject a hardware safety downgrade at hwTS BEFORE EndMaintenance runs.
+	hDowngrade := healthyKioskFrame(hwTS, 55, 3)
+	hDowngrade.ExecutionSafe = false
+	hDowngrade.ExecutionSafetyReason = "safety barrier tripped"
+	hDowngrade.PaperJam = true
+	hDowngrade.EvaluatedHealth = contracts.EvaluatedHealthFault
+	hDowngrade.MaintenanceActive = true
+	hDowngrade.MaintenanceSessionID = mActive.SessionID
+	hDowngrade.MaintenanceState = contracts.MaintenanceActive
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hDowngrade})
+	waitCondition(t, "hardware downgrade recorded", func() bool {
+		hub.mu.RLock()
+		s := hub.sessions[kioskID]
+		hub.mu.RUnlock()
+		if s == nil {
+			return false
+		}
+		s.healthMu.Lock()
+		defer s.healthMu.Unlock()
+		return s.latestHealth != nil && !s.latestHealth.health.ExecutionSafe && s.latestHealth.health.PaperJam
+	})
+
+	// Directly exercise EndMaintenance -> RELEASE_PENDING -> maintenance_release_ack at the SAME hwTS
+	// (bypassing EndMaintenance's pre-check by authorizing RELEASE_PENDING and calling sendAndAwaitMaintenanceRelease).
+	if _, err := st.BeginMaintenanceEnd(ctx, kioskID, mActive.SessionID, "op-clamp-1"); err != nil {
+		t.Fatalf("BeginMaintenanceEnd: %v", err)
+	}
+	if _, err := st.AuthorizeMaintenanceRelease(ctx, kioskID, mActive.SessionID, "op-clamp-1", 3); err != nil {
+		t.Fatalf("AuthorizeMaintenanceRelease: %v", err)
+	}
+	hub.mu.RLock()
+	sess := hub.sessions[kioskID]
+	hub.mu.RUnlock()
+	if _, err := hub.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, mActive.SessionID); err != nil {
+		t.Fatalf("sendAndAwaitMaintenanceRelease: %v", err)
+	}
+	<-releaseTriggered
+
+	// Maintenance finalized to NONE, BUT revoked ExecutionSafe and PaperJam at hwTS MUST be preserved!
+	if mDone, _ := st.GetKioskMaintenance(ctx, kioskID); mDone == nil || mDone.State != contracts.MaintenanceNone {
+		t.Fatalf("expected maintenance NONE, got %+v", mDone)
+	}
+	if _, hCur, _, dec := hub.EvaluateKioskAvailability(kioskID); dec.Available || hCur.ExecutionSafe || !hCur.PaperJam {
+		t.Fatalf("equal-timestamp maintenance ack must NOT erase hardware downgrade; dec=%+v health=%+v", dec, hCur)
+	}
+
+	// Fresh verified telemetry (hwTS + 500ms) subsequently restores readiness.
+	hFresh := healthyKioskFrame(hwTS.Add(500*time.Millisecond), 55, 3)
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hFresh})
+	waitCondition(t, "fresh telemetry restores availability", func() bool {
+		_, _, _, dec := hub.EvaluateKioskAvailability(kioskID)
+		return dec.Available && dec.EffectiveStock == 55
+	})
+}
+
+func TestPackageC2_EndUncertainPreservedAgainstActiveTelemetryAndResolvedByDelayedExecution(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "c2_end_uncertain_delayed.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-c2-delayed-end"
+	if _, err := st.CreateKiosk(ctx, kioskID, "Delayed End Kiosk", "Lobby", true); err != nil {
+		t.Fatalf("CreateKiosk: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	baseTS := time.Now().UTC().Add(-1 * time.Second)
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(baseTS, 20, 1))})
+	waitCondition(t, "kiosk ready", func() bool {
+		_, _, _, dec := hub.EvaluateKioskAvailability(kioskID)
+		return dec.Available
+	})
+
+	endCmdSeen := make(chan string, 1)
+	go func() {
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) != nil {
+				continue
+			}
+			switch m.Type {
+			case "maintenance_start":
+				h := healthyKioskFrame(baseTS.Add(100*time.Millisecond), 0, 2)
+				h.InventoryCalibrated = false
+				h.PaperTrayStatus = "UNKNOWN"
+				h.MaintenanceActive = true
+				h.MaintenanceSessionID = m.MaintenanceSessionID
+				h.MaintenanceState = contracts.MaintenanceActive
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_start_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceActive,
+					OK: true, InventorySeq: 2, Health: &h,
+				})
+			case "refill":
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "refill_ack", RequestID: m.RequestID, OK: true, Calibrated: true, Sheets: ptrInt(80), InventorySeq: 3,
+				})
+			case "maintenance_end":
+				// Drop ack so cloud times out to END_UNCERTAIN, then test sends ACTIVE telemetry followed by delayed RELEASE_PENDING.
+				select {
+				case endCmdSeen <- m.MaintenanceSessionID:
+				default:
+				}
+			case "maintenance_release":
+				hDone := healthyKioskFrame(baseTS.Add(400*time.Millisecond), 80, 3)
+				hDone.MaintenanceState = contracts.MaintenanceNone
+				hDone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+				hDone.LastCompletedMaintenanceInvSeq = 3
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_release_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceNone,
+					OK: true, InventorySeq: 3, Health: &hDone,
+				})
+				return
+			}
+		}
+	}()
+
+	mActive, err := hub.StartMaintenance(ctx, kioskID, "att1")
+	if err != nil {
+		t.Fatalf("StartMaintenance: %v", err)
+	}
+	if err := hub.SendRefillForMaintenance(ctx, kioskID, 80, mActive.SessionID); err != nil {
+		t.Fatalf("SendRefillForMaintenance: %v", err)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer shortCancel()
+	if _, err := hub.EndMaintenance(shortCtx, kioskID, mActive.SessionID); err == nil {
+		t.Fatal("expected EndMaintenance timeout")
+	}
+	<-endCmdSeen
+	if mUnc, _ := st.GetKioskMaintenance(ctx, kioskID); mUnc == nil || mUnc.State != contracts.MaintenanceEndUncertain {
+		t.Fatalf("expected END_UNCERTAIN after timeout, got %+v", mUnc)
+	}
+
+	// Ordinary ACTIVE telemetry arrives after timeout -> MUST preserve END_UNCERTAIN!
+	hActive := healthyKioskFrame(baseTS.Add(200*time.Millisecond), 80, 3)
+	hActive.MaintenanceActive = true
+	hActive.MaintenanceSessionID = mActive.SessionID
+	hActive.MaintenanceState = contracts.MaintenanceActive
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hActive})
+	waitCondition(t, "ordinary ACTIVE health processed while END_UNCERTAIN preserved", func() bool {
+		hub.mu.RLock()
+		s := hub.sessions[kioskID]
+		hub.mu.RUnlock()
+		if s == nil {
+			return false
+		}
+		s.healthMu.Lock()
+		ts := time.Time{}
+		if s.latestHealth != nil {
+			ts = s.latestHealth.health.UpdatedAt
+		}
+		s.healthMu.Unlock()
+		return ts.Equal(baseTS.Add(200 * time.Millisecond))
+	})
+	if mStill, _ := st.GetKioskMaintenance(ctx, kioskID); mStill == nil || mStill.State != contracts.MaintenanceEndUncertain {
+		t.Fatalf("ordinary ACTIVE telemetry must NOT revert END_UNCERTAIN, got %+v", mStill)
+	}
+
+	// Delayed maintenance_end execution completes on Pi -> RELEASE_PENDING health resolves END_UNCERTAIN -> RELEASE_PENDING -> maintenance_release -> NONE!
+	hDelayedRel := healthyKioskFrame(baseTS.Add(300*time.Millisecond), 80, 3)
+	hDelayedRel.MaintenanceActive = true
+	hDelayedRel.MaintenanceSessionID = mActive.SessionID
+	hDelayedRel.MaintenanceState = contracts.MaintenanceReleasePending
+	hDelayedRel.LastCompletedMaintenanceSession = mActive.SessionID
+	hDelayedRel.LastCompletedMaintenanceInvSeq = 3
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hDelayedRel})
+
+	waitCondition(t, "delayed execution resolved END_UNCERTAIN to NONE", func() bool {
+		m, _ := st.GetKioskMaintenance(ctx, kioskID)
+		_, _, _, dec := hub.EvaluateKioskAvailability(kioskID)
+		return m != nil && m.State == contracts.MaintenanceNone && dec.Available && dec.EffectiveStock == 80
+	})
+}
