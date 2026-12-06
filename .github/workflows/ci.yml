@@ -227,7 +227,10 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
+
+      - name: Install Frontend Dependencies
+        run: npm --prefix frontend ci
 
       - name: Run Frontend Verification Gate
         run: ./scripts/verify_gate.sh --gate=frontend
@@ -303,6 +306,14 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Frontend Dependencies
+        run: npm --prefix frontend ci
+
       - name: Cache Busting Asset Tagging
         run: |
           BUILD_TAG="${GITHUB_SHA::8}"
@@ -316,7 +327,7 @@ jobs:
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
         run: |
           if [ -n "$VERCEL_TOKEN" ]; then
-            npx vercel deploy frontend --prod --yes --token="$VERCEL_TOKEN" --scope=team_oAAV8253FapfKa0b93unTxt7
+            ./frontend/node_modules/.bin/vercel deploy frontend --prod --yes --token="$VERCEL_TOKEN" --scope=team_oAAV8253FapfKa0b93unTxt7
           else
             echo "VERCEL_TOKEN secret not configured; skipping automated Vercel deploy."
           fi

@@ -247,8 +247,22 @@ run_frontend_gate() {
         gate6_passed=false
     fi
 
+    if ! node --check frontend/js/vercel_test.js; then
+        echo "ERROR: node --check frontend/js/vercel_test.js failed."
+        gate6_passed=false
+    fi
+
+    echo "Validating frontend/vercel.ts configuration..."
+    if [[ ! -x frontend/node_modules/.bin/config ]]; then
+        echo "ERROR: frontend/node_modules/.bin/config not found. Run 'npm --prefix frontend ci' first."
+        gate6_passed=false
+    elif ! (cd frontend && XEROXGO_PROXY_SECRET="${XEROXGO_PROXY_SECRET:-ci-dummy-proxy-secret}" ./node_modules/.bin/config validate); then
+        echo "ERROR: frontend/vercel.ts validation failed."
+        gate6_passed=false
+    fi
+
     echo "Running frontend & CI classifier test suite..."
-    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js frontend/js/attendant_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
+    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js frontend/js/attendant_test.js frontend/js/vercel_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
         echo "ERROR: Frontend tests failed."
         gate6_passed=false
     fi

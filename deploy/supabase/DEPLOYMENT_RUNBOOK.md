@@ -3,7 +3,12 @@
 ## Prerequisites & Unverified Production Settings
 Before executing any production change, the project owner must verify:
 1. **Render `DATABASE_URL` role**: Confirm the exact PostgreSQL role used by Render (`postgres` vs. custom role). Note that Package S's migration targets `postgres` as the verified owner of all 20 `public` tables.
-2. **Trusted Ingress / Proxy**: Confirm whether `XEROXGO_PROXY_SECRET` is configured identically in Vercel Edge and Render, and whether `XEROXGO_DEV_MODE` should be set to `"0"` in Render (currently `"1"` in `render.yaml`) so `xeroxgo_staff_session` cookies are marked `Secure`.
+2. **Trusted Ingress / Proxy & Required Production Configuration**:
+   - Configure `XEROXGO_DEV_MODE="0"` on Render (production fails closed on missing secrets; local development must opt into `XEROXGO_DEV_MODE=1` explicitly).
+   - Configure identical `XEROXGO_PROXY_SECRET` in both Vercel Edge project environment variables and Render (`sync: false`). `frontend/vercel.ts` injects `X-XeroxGo-Proxy-Secret` into `/api/*` and `/pay/*` rewrites.
+   - Configure `XEROXGO_PUBLIC_URL="https://xeroxgo.vercel.app"` on Render so Pi-initiated demo checkout URLs (`/pay/{token}`) target the canonical Vercel origin rather than Render's direct host.
+   - Configure `XEROXGO_KIOSK_SECRET` and `XEROXGO_DOWNLOAD_SECRET` on Render. If bootstrapping a brand-new database with zero administrator accounts, also provide `XEROXGO_ADMIN_USER` (defaults to `admin`) and `XEROXGO_ADMIN_PASSWORD` for initial bootstrap only.
+   - **Rate-limiting limitation**: Staff login throttling keys on direct `RemoteAddr` (ignoring unverified `X-Forwarded-For` / `X-Real-IP` headers). Behind a shared proxy/NAT, multiple users may share a peer-IP bucket; do not restore trust in unverified forwarded headers.
 3. **Supabase Data API**: Confirm in Supabase Dashboard -> **Settings -> API** whether Data API (PostgREST) is unused and disable it if not needed.
 
 ---

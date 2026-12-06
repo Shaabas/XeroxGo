@@ -486,16 +486,16 @@ func TestStaffAuthHTTP_TrustedIngressForwardingHeaders(t *testing.T) {
 		t.Fatalf("expected IP1 to be rate-limited (429), got %d", limitedIP1.Code)
 	}
 
-	// Different X-Forwarded-For via trusted ingress has its own bucket and succeeds
-	okIP2 := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
+	// Rotating X-Forwarded-For even with matching X-XeroxGo-Proxy-Secret must NOT bypass the peer IP bucket
+	spoofedIP2 := doJSONReq(mux, http.MethodPost, "/api/staff/login", map[string]string{
 		"username": "admin",
 		"password": "AdminStrongPass123!",
 	}, nil, map[string]string{
 		"X-XeroxGo-Proxy-Secret": proxySecret,
 		"X-Forwarded-For":        "203.0.113.11",
 	})
-	if okIP2.Code != http.StatusOK {
-		t.Fatalf("expected different trusted X-Forwarded-For IP2 to succeed (200), got %d", okIP2.Code)
+	if spoofedIP2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected rotated X-Forwarded-For IP2 to remain rate-limited (429), got %d", spoofedIP2.Code)
 	}
 }
 

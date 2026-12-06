@@ -13,15 +13,28 @@ services:
         - go.work*
         - render.yaml
     envVars:
+      # Private secrets below must be configured in the Render dashboard (sync: false).
+      # Never commit production credentials or proxy secrets to version control.
       - key: DATABASE_URL
         sync: false
       - key: PORT
         value: 10000
+      # Production default: fail closed on missing secrets (XEROXGO_PROXY_SECRET,
+      # XEROXGO_KIOSK_SECRET, XEROXGO_DOWNLOAD_SECRET, etc.).
       - key: XEROXGO_DEV_MODE
-        value: "1"
+        value: "0"
       - key: XEROXGO_DOWNLOAD_SECRET
         generateValue: true
       - key: XEROXGO_KIOSK_SECRET
         sync: false
+      # Must match Vercel project env var XEROXGO_PROXY_SECRET for /api/* and /pay/* rewrites.
       - key: XEROXGO_PROXY_SECRET
         sync: false
+      # Canonical public frontend origin used for customer checkout URLs (/pay/{token}).
+      - key: XEROXGO_PUBLIC_URL
+        value: https://xeroxgo.vercel.app
+      # Optional initial admin bootstrap variables, used ONLY when no administrator exists in DB:
+      # - key: XEROXGO_ADMIN_USER
+      #   sync: false
+      # - key: XEROXGO_ADMIN_PASSWORD
+      #   sync: false

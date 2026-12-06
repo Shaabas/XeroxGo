@@ -165,14 +165,14 @@ func TestIngressHandlerProxySecret(t *testing.T) {
 		}
 	})
 
-	t.Run("Unconfigured proxy secret allows requests", func(t *testing.T) {
+	t.Run("Unconfigured proxy secret fails closed in production mode", func(t *testing.T) {
 		h := createIngressHandler(dummyMux, "", false) // empty secret
 		req := httptest.NewRequest(http.MethodPost, "/api/k/demo/upload", nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 OK when secret is unconfigured, got %d", rec.Code)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 Not Found when secret is unconfigured in production mode, got %d", rec.Code)
 		}
 	})
 }
