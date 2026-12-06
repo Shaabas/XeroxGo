@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1253,25 +1254,41 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 	orderID := "ord-restart-unsub"
 	cmd0 := contracts.PrintJobCommand{
 		JobID: "job-ru-0", OrderID: orderID, DocumentIndex: 0, TotalDocuments: 2,
-		KioskID: "kiosk-1", DisplayCode: "2323", DownloadURL: "/api/k/kiosk-1/orders/job-ru-0/jobs/job-ru-0/pdf",
+		KioskID: "kiosk-1", DisplayCode: "2323", DownloadURL: "/api/k/kiosk-1/orders/ord-restart-unsub/jobs/job-ru-0/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-ru-1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 2,
-		KioskID: "kiosk-1", DisplayCode: "2323", DownloadURL: "/api/k/kiosk-1/orders/job-ru-1/jobs/job-ru-1/pdf",
+		KioskID: "kiosk-1", DisplayCode: "2323", DownloadURL: "/api/k/kiosk-1/orders/ord-restart-unsub/jobs/job-ru-1/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
-	_ = st1.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
-	_ = st1.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
+	if err := st1.SaveJob(ctx, cmd0, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob(cmd0): %v", err)
+	}
+	if err := st1.SaveJob(ctx, cmd1, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob(cmd1): %v", err)
+	}
+
+	const testKioskSecret = "test-kiosk-secret"
+	var downloadRequested atomic.Bool
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/k/kiosk-1/orders/ord-restart-unsub/jobs/job-ru-0/pdf" &&
+			r.Header.Get("Authorization") == "Bearer "+testKioskSecret {
+			downloadRequested.Store(true)
+		}
+		http.Error(w, "simulated download failure", http.StatusInternalServerError)
+	}))
+	defer dlSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(dlSrv.URL, "http") + "/ws"
 
 	wrapped1 := &failAllFailurePersistenceStore{
 		StateStore: st1,
 		failJobID:  cmd0.JobID,
 	}
 	client1, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: wrapped1, CUPSQueue: "DCPT310",
+		CloudURL: wsURL, KioskID: "kiosk-1", KioskSecret: testKioskSecret, StateStore: wrapped1, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		MockHealth:       testHealthyMockHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
@@ -1282,6 +1299,9 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 
 	// Processing starts (DISPATCHED -> SPOOLING), download fails, and all failure persistence writes fail.
 	client1.processJob(ctx, cmd0)
+	if !downloadRequested.Load() {
+		t.Fatalf("expected authenticated download request to reach test server")
+	}
 	if !wrapped1.recordedSpool.Load() {
 		t.Fatalf("expected BeginJobSpooling to durably record SPOOLING before failure")
 	}
@@ -1298,10 +1318,22 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 	defer st2.Close()
 
 	var printed atomic.Bool
+	var healthChecked atomic.Bool
+	var startupScreenSynced atomic.Bool
 	client2, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: st2, CUPSQueue: "DCPT310",
-		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
-		MockHealth:     testHealthyMockHealth,
+		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", KioskSecret: testKioskSecret, StateStore: st2, CUPSQueue: "DCPT310",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
+		HealthPollInterval: 10 * time.Second,
+		ScreenSink: func(img *image.RGBA) error {
+			if healthChecked.Load() {
+				startupScreenSynced.Store(true)
+			}
+			return noopSink(img)
+		},
+		MockHealth: func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth {
+			healthChecked.Store(true)
+			return testHealthyMockHealth(ctx, estimatedSheets)
+		},
 		MockCUPSPrint: func(_ context.Context, _ string, _ contracts.PrintJobCommand, _ string, _ func(int)) error {
 			printed.Store(true)
 			return nil
@@ -1314,35 +1346,63 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 
 	runCtx, runCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer runCancel()
+	runDone := make(chan error, 1)
 	go func() {
-		_ = client2.Run(runCtx)
+		runDone <- client2.Run(runCtx)
 	}()
 
 	deadline := time.Now().Add(2500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		j0, _ := st2.GetJob(ctx, cmd0.JobID)
-		j1, _ := st2.GetJob(ctx, cmd1.JobID)
+		j0, err0 := st2.GetJob(ctx, cmd0.JobID)
+		if err0 != nil {
+			t.Fatalf("poll GetJob(%s): %v", cmd0.JobID, err0)
+		}
+		j1, err1 := st2.GetJob(ctx, cmd1.JobID)
+		if err1 != nil {
+			t.Fatalf("poll GetJob(%s): %v", cmd1.JobID, err1)
+		}
 		if j0 != nil && j1 != nil &&
 			j0.Status == contracts.JobStatusFailedRefundable &&
-			j1.Status == contracts.JobStatusFailedRefundable {
+			j1.Status == contracts.JobStatusFailedRefundable &&
+			startupScreenSynced.Load() {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	if !startupScreenSynced.Load() {
+		t.Fatalf("expected startupScreenSynced before intentional cancellation")
+	}
 	runCancel()
+	select {
+	case runErr := <-runDone:
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("client2.Run returned unexpected error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for client2.Run shutdown")
+	}
 	if printed.Load() {
 		t.Fatalf("unresolved failed order must NEVER be printed again after restart")
 	}
 
-	j0, _ := st2.GetJob(ctx, cmd0.JobID)
-	j1, _ := st2.GetJob(ctx, cmd1.JobID)
+	j0, err := st2.GetJob(ctx, cmd0.JobID)
+	if err != nil {
+		t.Fatalf("GetJob(%s): %v", cmd0.JobID, err)
+	}
+	j1, err := st2.GetJob(ctx, cmd1.JobID)
+	if err != nil {
+		t.Fatalf("GetJob(%s): %v", cmd1.JobID, err)
+	}
 	if j0 == nil || j0.Status != contracts.JobStatusFailedRefundable || j0.SubmittedToPrinter {
 		t.Fatalf("expected job-ru-0 FAILED_REFUNDABLE and unsubmitted after restart, got %+v", j0)
 	}
 	if j1 == nil || j1.Status != contracts.JobStatusFailedRefundable || j1.SubmittedToPrinter {
 		t.Fatalf("expected sibling job-ru-1 FAILED_REFUNDABLE and unsubmitted after restart, got %+v", j1)
 	}
-	_, cal, _ := st2.GetPaperSupply(ctx)
+	_, cal, err := st2.GetPaperSupply(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupply: %v", err)
+	}
 	if !cal {
 		t.Fatalf("expected paper calibration preserved for definitely unsubmitted failure")
 	}
