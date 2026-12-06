@@ -443,10 +443,10 @@ func TestD23a_IngressExemptionsFailedUploadDeletionAndReconciliation(t *testing.
 	}); err != nil {
 		t.Fatalf("StageArtifact(delKey): %v", err)
 	}
-	if err := st.PublishArtifact(ctx, delKey, store.ArtifactKindAdImage, "b", "op_b", 64, strings.Repeat("b", 64), time.Now().UTC().Add(-2*time.Hour)); err != nil {
+	if err := st.PublishArtifact(ctx, delKey, store.ArtifactKindAdImage, "b", "op_b", 64, strings.Repeat("b", 64), time.Now().UTC()); err != nil {
 		t.Fatalf("PublishArtifact(delKey): %v", err)
 	}
-	if n, err := st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC(), 10); err != nil || n != 1 {
+	if n, err := st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC().Add(2*time.Hour), 10); err != nil || n != 1 {
 		t.Fatalf("AuthorizeAbandonedAdImagesCleanup: n=%d err=%v", n, err)
 	}
 
@@ -467,7 +467,7 @@ func TestD23a_IngressExemptionsFailedUploadDeletionAndReconciliation(t *testing.
 
 	// Clear delete error and advance clock past retry backoff -> deletion completes.
 	assetsObj.OnDelete = nil
-	base := time.Now().UTC().Add(2 * time.Minute)
+	base := time.Now().UTC().Add(3 * time.Hour)
 	st.SetNowFunc(func() time.Time { return base })
 	defer st.SetNowFunc(nil)
 	app.runRetentionAndReconciliationOnce(ctx)
@@ -771,6 +771,51 @@ func TestD23a_PublishArtifact_LeaseExpiryUnderLockContention(t *testing.T) {
 	art, err := st.GetArtifact(ctx, key)
 	if err != nil || art == nil || art.State != store.ArtifactStateStaging {
 		t.Fatalf("expected artifact to remain STAGING after rejected publish, got %+v (err=%v)", art, err)
+	}
+}
+
+func TestD23a_PublishArtifact_ProductionClockLeaseExpiryUnderLockContention(t *testing.T) {
+	docsObj := objectstore.NewFakeStore()
+	assetsObj := objectstore.NewFakeStore()
+	_, st, _, _ := setupD23aAppServer(t, docsObj, assetsObj)
+	ctx := context.Background()
+
+	// Do NOT inject a clock (production clock path: s.AuthoritativeNow() -> time.Now().UTC()).
+	st.SetNowFunc(nil)
+	start := time.Now().UTC()
+	key := "ads/55555555555555555555555555555555.png"
+	owner := "55555555555555555555555555555555"
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: key, Kind: store.ArtifactKindAdImage, OwnerID: owner,
+		SizeBytes: 64, SHA256Checksum: strings.Repeat("5", 64), OperationID: "op_prod_clock",
+		LeaseExpiresAt: start.Add(80 * time.Millisecond),
+	}); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+
+	blockerTx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := blockerTx.ExecContext(ctx, `UPDATE ads SET sort_order = sort_order WHERE 1 = 0;`); err != nil {
+		_ = blockerTx.Rollback()
+		t.Fatalf("acquire writer lock: %v", err)
+	}
+
+	pubErrCh := make(chan error, 1)
+	go func() {
+		// Pass the earlier start timestamp; production PublishArtifact must evaluate AuthoritativeNow() after acquiring lock.
+		pubErrCh <- st.PublishArtifact(ctx, key, store.ArtifactKindAdImage, owner, "op_prod_clock", 64, strings.Repeat("5", 64), start)
+	}()
+
+	time.Sleep(130 * time.Millisecond)
+	if err := blockerTx.Commit(); err != nil {
+		t.Fatalf("commit blockerTx: %v", err)
+	}
+
+	pubErr := <-pubErrCh
+	if !errors.Is(pubErr, store.ErrArtifactConflict) {
+		t.Fatalf("expected ErrArtifactConflict using production AuthoritativeNow() after lock wait, got %v", pubErr)
 	}
 }
 

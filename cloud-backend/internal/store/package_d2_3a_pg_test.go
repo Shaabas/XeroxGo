@@ -112,3 +112,51 @@ func TestD23a_PG_AdLifecycleLockAndCleanupSerialization(t *testing.T) {
 		}
 	}
 }
+
+func TestD23a_PG_PublishArtifact_ProductionClockContention(t *testing.T) {
+	s := getTestPostgresStore(t)
+	s.SetNowFunc(nil)
+	ctx := context.Background()
+	suffix := time.Now().UTC().UnixNano()
+
+	hexID := fmt.Sprintf("%032x", suffix+99)
+	key := "ads/" + hexID + ".png"
+	opID := fmt.Sprintf("op-pg-prod-%d", suffix)
+	start := time.Now().UTC()
+
+	if err := s.StageArtifact(ctx, DocumentArtifact{
+		ObjectKey:      key,
+		Kind:           ArtifactKindAdImage,
+		OwnerID:        hexID,
+		SizeBytes:      128,
+		SHA256Checksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		OperationID:    opID,
+		LeaseExpiresAt: start.Add(80 * time.Millisecond),
+	}); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+
+	blockerTx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := blockerTx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1, hashtext('ad_lifecycle'));", pgAdLifecycleAdvisoryLockID); err != nil {
+		_ = blockerTx.Rollback()
+		t.Fatalf("acquire advisory lock: %v", err)
+	}
+
+	pubErrCh := make(chan error, 1)
+	go func() {
+		pubErrCh <- s.PublishArtifact(ctx, key, ArtifactKindAdImage, hexID, opID, 128, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", start)
+	}()
+
+	time.Sleep(130 * time.Millisecond)
+	if err := blockerTx.Commit(); err != nil {
+		t.Fatalf("commit blockerTx: %v", err)
+	}
+
+	pubErr := <-pubErrCh
+	if !errors.Is(pubErr, ErrArtifactConflict) {
+		t.Fatalf("expected ErrArtifactConflict on PG when lease expires under advisory lock contention, got %v", pubErr)
+	}
+}

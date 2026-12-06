@@ -156,7 +156,7 @@ func (s *Store) PublishArtifact(ctx context.Context, objectKey, kind, ownerID, e
 		}
 	}
 
-	now = s.authoritativeNow(now)
+	now = s.AuthoritativeNow()
 	nowNS := now.UTC().UnixNano()
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE document_artifacts

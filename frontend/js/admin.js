@@ -30,14 +30,24 @@
       },
       beginUpload() {
         inFlightUploads += 1;
-        return modalSessionToken;
+        return { token: modalSessionToken, finalized: false };
       },
-      finishUpload(token) {
-        if (token !== modalSessionToken) {
-          return { stale: true, inFlight: inFlightUploads };
+      isCurrentSession(token) {
+        return token === modalSessionToken;
+      },
+      finishUpload(uploadRec) {
+        if (!uploadRec || typeof uploadRec !== 'object') {
+          return { stale: true, alreadyFinalized: true, inFlight: inFlightUploads };
         }
-        inFlightUploads = Math.max(0, inFlightUploads - 1);
-        return { stale: false, inFlight: inFlightUploads };
+        const stale = uploadRec.token !== modalSessionToken;
+        if (uploadRec.finalized) {
+          return { stale, alreadyFinalized: true, inFlight: inFlightUploads };
+        }
+        uploadRec.finalized = true;
+        if (!stale) {
+          inFlightUploads = Math.max(0, inFlightUploads - 1);
+        }
+        return { stale, alreadyFinalized: false, inFlight: inFlightUploads };
       },
       canSave() {
         return inFlightUploads === 0;
@@ -60,6 +70,38 @@
         return payload;
       }
     };
+  }
+
+  async function executeAdArtworkUpload({ editorState, uploadFn, parseJSON, onSuccess, onError, onStateChange }) {
+    const parse = parseJSON || (async (res) => {
+      const text = await res.text();
+      if (!text) return {};
+      return JSON.parse(text);
+    });
+    const uploadRec = editorState.beginUpload();
+    if (onStateChange) onStateChange();
+    try {
+      const res = await uploadFn();
+      const data = await parse(res);
+      const done = editorState.finishUpload(uploadRec);
+      if (done.stale) {
+        return { stale: true };
+      }
+      if (!res.ok) {
+        throw new Error((data && data.error) || 'Upload failed');
+      }
+      if (onSuccess) onSuccess(data);
+      return { stale: false, ok: true, data };
+    } catch (err) {
+      const done = editorState.finishUpload(uploadRec);
+      if (!done.stale && onError) {
+        onError(err);
+      }
+      return { stale: done.stale, ok: false, error: err };
+    } finally {
+      editorState.finishUpload(uploadRec);
+      if (onStateChange) onStateChange();
+    }
   }
 
   // --- Estimator Math & Parsing Helpers ---
@@ -1516,44 +1558,29 @@
         const formData = new FormData();
         formData.append('image', file);
 
-        const uploadToken = adEditorState.beginUpload();
-        let uploadFinished = false;
-        const completeUploadOnce = () => {
-          if (uploadFinished) return { stale: true };
-          uploadFinished = true;
-          return adEditorState.finishUpload(uploadToken);
-        };
-        syncSaveButtonUploadLock();
         btn.disabled = true;
         btn.textContent = 'Uploading...';
 
-        try {
-          const res = await apiRequest('/api/admin/upload-image', {
+        await executeAdArtworkUpload({
+          editorState: adEditorState,
+          uploadFn: () => apiRequest('/api/admin/upload-image', {
             method: 'POST',
             body: formData
-          });
-
-          const data = await parseResponseJSON(res);
-          const done = completeUploadOnce();
-          if (done.stale) {
-            return;
-          }
-          if (!res.ok) throw new Error(data.error || 'Upload failed');
-
-          setArtworkThumb(urlInput, thumbEl, data.image_url);
-          syncFormToLivePreview();
-          showToast('Image uploaded');
-        } catch (err) {
-          const done = completeUploadOnce();
-          if (!done.stale) {
+          }),
+          parseJSON: parseResponseJSON,
+          onStateChange: syncSaveButtonUploadLock,
+          onSuccess: (data) => {
+            setArtworkThumb(urlInput, thumbEl, data.image_url);
+            syncFormToLivePreview();
+            showToast('Image uploaded');
+          },
+          onError: (err) => {
             alert('Upload error: ' + err.message);
           }
-        } finally {
-          completeUploadOnce();
-          syncSaveButtonUploadLock();
-          btn.disabled = false;
-          btn.textContent = defaultLabel;
-        }
+        });
+
+        btn.disabled = false;
+        btn.textContent = defaultLabel;
       });
     }
 
@@ -1939,7 +1966,8 @@
       parseRupeesToPaise,
       calculateEstimate,
       initPricingController,
-      createAdEditorState
+      createAdEditorState,
+      executeAdArtworkUpload
     };
   }
   if (typeof window !== 'undefined') {
