@@ -254,19 +254,41 @@ func (c *Client) adPrepWorker(ctx context.Context) {
 			c.adPrepMu.Unlock()
 
 			slides := c.prepareManifestSlides(prepCtx, manifest)
+			prepErr := prepCtx.Err()
 			prepCancel()
+			if prepErr != nil || ctx.Err() != nil {
+				c.adPrepMu.Lock()
+				c.adPrepCancel = nil
+				c.adPrepMu.Unlock()
+				continue
+			}
+
+			// Complete target-resolution scaling outside the publication boundary.
+			prepared := ui_ipc.PreparePreparedAds(slides)
+
+			if c.onBeforeAdPublish != nil {
+				c.onBeforeAdPublish()
+			}
 
 			c.adPrepMu.Lock()
 			c.adPrepCancel = nil
 			superseded := (gen != c.adPrepGen) || c.adPrepHasPending
+			var publishedGen uint64
+			if !superseded && ctx.Err() == nil {
+				c.currentModeMu.Lock()
+				ui_ipc.PublishPreparedAds(prepared)
+				c.adSlideIndex = 0
+				c.adSlideGen++
+				publishedGen = c.adSlideGen
+				c.currentModeMu.Unlock()
+			}
 			c.adPrepMu.Unlock()
 
 			if superseded || ctx.Err() != nil {
 				continue
 			}
 
-			ui_ipc.ConfigurePreparedAds(slides)
-			c.onAdSlidesUpdated(ctx)
+			c.onAdSlidesUpdated(ctx, publishedGen)
 		}
 	}
 }
@@ -303,35 +325,13 @@ func (c *Client) prepareManifestSlides(ctx context.Context, manifest []contracts
 	return prepared
 }
 
-func (c *Client) onAdSlidesUpdated(ctx context.Context) {
-	c.currentModeMu.Lock()
-	c.adSlideIndex = 0
-	c.adSlideGen++
-	isIdle := (c.currentMode == ui_ipc.ModeIdle)
-	c.currentModeMu.Unlock()
-
-	if !isIdle {
-		return
-	}
-	c.activeMu.Lock()
-	hasActiveJobs := len(c.activeJobs) > 0
-	c.activeMu.Unlock()
-	if hasActiveJobs {
-		return
-	}
-	if c.pinController != nil && c.pinController.HasActiveTransaction() {
-		return
-	}
-	if ready, _, _ := c.isServiceReadyForIdle(ctx); !ready {
-		return
-	}
-
-	_ = c.renderScreen(ui_ipc.ScreenState{
+func (c *Client) onAdSlidesUpdated(ctx context.Context, expectedAdGen uint64) {
+	_ = c.renderIdleAdFrame(ctx, ui_ipc.ScreenState{
 		Mode:           ui_ipc.ModeIdle,
 		QRContent:      c.cfg.IdleQRContent,
 		Message:        "Ready to print",
 		AdSlideIndex:   0,
 		TransitionFrom: -1,
 		TransitionProg: 1.0,
-	})
+	}, expectedAdGen)
 }

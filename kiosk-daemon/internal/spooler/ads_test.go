@@ -379,7 +379,10 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 		before := len(client.renderHistory)
 		client.renderHistoryMu.Unlock()
 
-		client.onAdSlidesUpdated(context.Background())
+		client.currentModeMu.Lock()
+		gen := client.adSlideGen
+		client.currentModeMu.Unlock()
+		client.onAdSlidesUpdated(context.Background(), gen)
 
 		client.renderHistoryMu.Lock()
 		after := len(client.renderHistory)
@@ -426,4 +429,194 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 	checkNoIdleRender("hardware_fault")
 
 	_ = fmt.Sprintf("checked %d modes", len(renderedModes))
+}
+
+func TestD23b_KioskAdWorker_UpdateBetweenPreparationAndPublication(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	p1 := "/api/ads/images/" + testAdHash1 + ".png"
+	p2 := "/api/ads/images/" + testAdHash2 + ".jpg"
+	png1 := encodeSolidPNG(t, 400, 300, color.RGBA{R: 220, G: 20, B: 20, A: 255})
+	jpg2 := encodeSolidJPEG(t, 400, 300, color.RGBA{R: 20, G: 200, B: 40, A: 255})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case p1:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png1)
+		case p2:
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(jpg2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_race_pub.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	client, err := NewClient(ClientConfig{
+		CloudURL:             wsURL,
+		KioskID:              "kiosk-pub-race",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	var injected atomic.Bool
+	hookDone := make(chan struct{})
+	client.onBeforeAdPublish = func() {
+		if injected.CompareAndSwap(false, true) {
+			client.handleSyncAds([]contracts.AdItem{
+				{ID: "ad-2", KioskImageURL: p2, IsActive: true},
+			})
+			close(hookDone)
+		}
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(runCtx)
+	}()
+
+	client.handleSyncAds([]contracts.AdItem{
+		{ID: "ad-1", KioskImageURL: p1, IsActive: true},
+	})
+
+	select {
+	case <-hookDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for onBeforeAdPublish hook")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ui_ipc.GetAdSlideCount() == 1 {
+			img := ui_ipc.GetAdSlideImage(0)
+			if img != nil && img.RGBAAt(610, 465).G > 150 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	img := ui_ipc.GetAdSlideImage(0)
+	if ui_ipc.GetAdSlideCount() != 1 || img == nil || img.RGBAAt(610, 465).G <= 150 {
+		t.Fatalf("expected green slide from ad-2 to win over superseded ad-1")
+	}
+
+	runCancel()
+	<-runDone
+}
+
+func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_concurrent_guard.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:             "ws://127.0.0.1:1/ws",
+		KioskID:              "kiosk-conc-guard",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Put screen into active PIN mode and race concurrent ad refreshes & carousel frames
+	// against mode transitions (PIN -> Payment -> Printing -> Error).
+	protectedModes := []ui_ipc.ScreenMode{
+		ui_ipc.ModePINEntry,
+		ui_ipc.ModePaymentPending,
+		ui_ipc.ModePrinting,
+		ui_ipc.ModeError,
+	}
+
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		i := 0
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			m := protectedModes[i%len(protectedModes)]
+			_ = client.renderScreen(ui_ipc.ScreenState{Mode: m, Message: "Protected"})
+			i++
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			client.currentModeMu.Lock()
+			gen := client.adSlideGen
+			client.currentModeMu.Unlock()
+
+			client.onAdSlidesUpdated(context.Background(), gen)
+			_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
+				Mode:           ui_ipc.ModeIdle,
+				QRContent:      client.cfg.IdleQRContent,
+				Message:        "Ready to print",
+				AdSlideIndex:   0,
+				TransitionFrom: 1,
+				TransitionProg: 0.5,
+			}, gen)
+			_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
+				Mode:           ui_ipc.ModeIdle,
+				QRContent:      client.cfg.IdleQRContent,
+				Message:        "Ready to print",
+				AdSlideIndex:   0,
+				TransitionFrom: -1,
+				TransitionProg: 1.0,
+			}, gen)
+		}
+		close(stopCh)
+	}()
+
+	wg.Wait()
+
+	client.renderHistoryMu.Lock()
+	defer client.renderHistoryMu.Unlock()
+	for _, s := range client.renderHistory {
+		if s.Mode == ui_ipc.ModeIdle {
+			t.Fatalf("guarded ad refresh/carousel rendered ModeIdle over active protected modes")
+		}
+	}
 }

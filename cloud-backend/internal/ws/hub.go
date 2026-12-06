@@ -339,10 +339,15 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// verified healthy and execution-safe telemetry arrives on this exact session.
 	if h.db != nil {
 		h.adSyncMu.Lock()
-		if activeAds, err := h.db.GetActiveAds(ctx); err == nil && len(activeAds) > 0 {
+		adDBCtx, adDBCancel := context.WithTimeout(ctx, 2*time.Second)
+		activeAds, err := h.db.GetActiveAds(adDBCtx)
+		adDBCancel()
+		if err == nil && len(activeAds) > 0 {
+			adWriteCtx, adWriteCancel := context.WithTimeout(ctx, 2*time.Second)
 			sess.sendMu.Lock()
-			_ = wsjson.Write(ctx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
+			_ = wsjson.Write(adWriteCtx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
 			sess.sendMu.Unlock()
+			adWriteCancel()
 		}
 		h.adSyncMu.Unlock()
 	}
@@ -1244,16 +1249,25 @@ func isValidJobStatus(s contracts.JobStatus) bool {
 	}
 }
 
-// BroadcastSyncAds broadcasts updated ads to all currently connected kiosks in real time.
+// BroadcastSyncAds broadcasts the authoritative active ads to all currently connected kiosks in real time.
+// When a store is attached, it reads the latest active manifest under adSyncMu and never falls back to stale caller snapshots.
 func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	h.adSyncMu.Lock()
 	defer h.adSyncMu.Unlock()
 
 	effectiveAds := ads
 	if h.db != nil {
-		if latestAds, err := h.db.GetActiveAds(ctx); err == nil {
-			effectiveAds = latestAds
+		dbCtx, dbCancel := context.WithTimeout(ctx, 2*time.Second)
+		latestAds, err := h.db.GetActiveAds(dbCtx)
+		dbCancel()
+		if err != nil {
+			log.Printf("[HUB] BroadcastSyncAds skipped: failed to read authoritative active ads: %v", err)
+			return
 		}
+		effectiveAds = latestAds
 	}
 
 	h.mu.RLock()
@@ -1265,9 +1279,11 @@ func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
 
 	msg := wireMessage{Type: "sync_ads", Ads: effectiveAds}
 	for _, sess := range sessions {
+		writeCtx, writeCancel := context.WithTimeout(ctx, 2*time.Second)
 		sess.sendMu.Lock()
-		_ = wsjson.Write(ctx, sess.conn, msg)
+		_ = wsjson.Write(writeCtx, sess.conn, msg)
 		sess.sendMu.Unlock()
+		writeCancel()
 	}
 }
 

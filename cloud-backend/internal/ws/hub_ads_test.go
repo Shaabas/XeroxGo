@@ -85,7 +85,8 @@ func TestD23b_HubSyncAds_ConnectAndBroadcastSerialized(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		hub.BroadcastSyncAds(ctx, []contracts.AdItem{updatedAd})
+		// Pass a stale caller snapshot; Hub must read authoritative updatedAd from DB.
+		hub.BroadcastSyncAds(ctx, []contracts.AdItem{initialAd})
 	}()
 
 	var lastAds []contracts.AdItem
@@ -107,5 +108,29 @@ func TestD23b_HubSyncAds_ConnectAndBroadcastSerialized(t *testing.T) {
 
 	if len(lastAds) != 1 || lastAds[0].ID != updatedAd.ID {
 		t.Fatalf("expected final sync_ads to reflect latest DB state (%s), got %+v", updatedAd.ID, lastAds)
+	}
+
+	// Drain any second sync_ads message if both connect and broadcast sent updatedAd.
+	drainCtx, drainCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer drainCancel()
+	for {
+		var msg wireMessage
+		if err := wsjson.Read(drainCtx, conn, &msg); err != nil {
+			break
+		}
+		if msg.Type == "sync_ads" && (len(msg.Ads) != 1 || msg.Ads[0].ID != updatedAd.ID) {
+			t.Fatalf("expected no stale sync_ads (%s) after updatedAd, got %+v", initialAd.ID, msg.Ads)
+		}
+	}
+
+	// Close store so GetActiveAds fails; BroadcastSyncAds must NOT fall back to stale caller snapshot.
+	_ = st.Close()
+	hub.BroadcastSyncAds(ctx, []contracts.AdItem{initialAd})
+
+	shortCtx, shortCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer shortCancel()
+	var unexpected wireMessage
+	if err := wsjson.Read(shortCtx, conn, &unexpected); err == nil && unexpected.Type == "sync_ads" {
+		t.Fatalf("expected no sync_ads broadcast when authoritative GetActiveAds fails, got %+v", unexpected)
 	}
 }

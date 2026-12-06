@@ -338,3 +338,97 @@ test('Portal Banner — dismissal during async loading stops timer and prevents 
   assert.equal(dom.bannerTrack.children[0].dataset.fallback, '0');
   assert.equal(timers.count(), 0);
 });
+
+test('Portal Banner — bounds candidates to 20, limits concurrency, requires is_active===true, and reuses loaded img elements', async () => {
+  const doc = createMockDoc();
+  const dom = createInitialBannerDOM(doc);
+  const timers = createFakeTimers();
+
+  const manifest = [];
+  manifest.push({ id: 'missing-active', title: 'No Flag', mobile_image_url: `/api/ads/images/${HASH_1}.png` });
+  for (let i = 0; i < 25; i += 1) {
+    const hex = i.toString(16).padStart(32, '0');
+    manifest.push({
+      id: `ad-${i}`,
+      title: `Promo ${i}`,
+      mobile_image_url: `/api/ads/images/${hex}.png`,
+      is_active: true
+    });
+  }
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const createdImgs = new Map();
+
+  const ctrl = createBannerController({
+    ...dom,
+    doc,
+    fetchImpl: async () => ({ ok: true, json: async () => manifest }),
+    loadImageImpl: async (src) => {
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      const imgEl = doc.createElement('img');
+      imgEl.src = src;
+      createdImgs.set(src, imgEl);
+      return { ok: true, img: imgEl };
+    },
+    setIntervalImpl: timers.setIntervalImpl,
+    clearIntervalImpl: timers.clearIntervalImpl
+  });
+
+  await ctrl.loadPromise;
+  assert.equal(dom.bannerTrack.children.length, 20);
+  assert.equal(dom.bannerDots.children.length, 20);
+  assert.ok(maxInFlight <= 4, `expected <= 4 concurrent image loads, got ${maxInFlight}`);
+  const firstSrc = `/api/ads/images/${(0).toString(16).padStart(32, '0')}.png`;
+  assert.equal(dom.bannerTrack.children[0].children[0], createdImgs.get(firstSrc));
+});
+
+test('Portal Banner — dismissal while images are being prepared prevents slide replacement', async () => {
+  const doc = createMockDoc();
+  const dom = createInitialBannerDOM(doc);
+  const timers = createFakeTimers();
+
+  let resolveImage;
+  const imageGate = new Promise((resolve) => {
+    resolveImage = resolve;
+  });
+  let loadCalls = 0;
+
+  const ctrl = createBannerController({
+    ...dom,
+    doc,
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => [
+        { id: 'ad-1', title: 'Prep 1', mobile_image_url: `/api/ads/images/${HASH_1}.png`, is_active: true },
+        { id: 'ad-2', title: 'Prep 2', mobile_image_url: `/api/ads/images/${HASH_2}.png`, is_active: true }
+      ]
+    }),
+    loadImageImpl: async () => {
+      loadCalls += 1;
+      await imageGate;
+      return { ok: true, img: doc.createElement('img') };
+    },
+    setIntervalImpl: timers.setIntervalImpl,
+    clearIntervalImpl: timers.clearIntervalImpl
+  });
+
+  while (loadCalls === 0) {
+    await new Promise((r) => setTimeout(r, 1));
+  }
+
+  dom.bannerCloseBtn.dispatchEvent('click');
+  assert.equal(ctrl.isDismissed(), true);
+  assert.equal(timers.count(), 0);
+
+  resolveImage();
+  await ctrl.loadPromise;
+
+  assert.equal(dom.promoBanner.style.display, 'none');
+  assert.equal(dom.bannerTrack.children.length, 3);
+  assert.equal(dom.bannerTrack.children[0].dataset.fallback, '0');
+  assert.equal(timers.count(), 0);
+});

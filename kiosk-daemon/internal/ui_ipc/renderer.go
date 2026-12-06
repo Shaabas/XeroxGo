@@ -583,9 +583,16 @@ func GetAdSlideImage(idx int) *image.RGBA {
 	return adSlideImgs[idx]
 }
 
-// ConfigurePreparedAds atomically swaps pre-rendered 1220x930 promotional ad slide buffers.
-// Passing an empty slice restores the built-in default gradient fallback cards.
-func ConfigurePreparedAds(slides []*image.RGBA) {
+// PreparedAdSet holds pre-rendered canonical 1220x930 and target-resolution slide buffers
+// prepared outside the adSlidesMu publication lock.
+type PreparedAdSet struct {
+	slides []*image.RGBA
+	scaled []*image.RGBA
+}
+
+// PreparePreparedAds prepares immutable 1220x930 and target-resolution slide buffers
+// without acquiring adSlidesMu. Passing an empty slice prepares the built-in default cards.
+func PreparePreparedAds(slides []*image.RGBA) PreparedAdSet {
 	initUIAssets()
 
 	var valid []*image.RGBA
@@ -600,8 +607,7 @@ func ConfigurePreparedAds(slides []*image.RGBA) {
 		valid = append(valid, s)
 	}
 	if len(valid) == 0 {
-		configureAdsInternal(defaultAdItems)
-		return
+		valid = renderAdSlideItems(defaultAdItems)
 	}
 
 	targetGeomMu.RLock()
@@ -614,10 +620,24 @@ func ConfigurePreparedAds(slides []*image.RGBA) {
 		newScaled = scaleAdSlides(valid, adCard.Dx(), adCard.Dy())
 	}
 
+	return PreparedAdSet{
+		slides: valid,
+		scaled: newScaled,
+	}
+}
+
+// PublishPreparedAds atomically swaps pre-prepared slide buffers under adSlidesMu.
+func PublishPreparedAds(prepared PreparedAdSet) {
 	adSlidesMu.Lock()
-	adSlideImgs = valid
-	scaledAdSlideImgs = newScaled
+	adSlideImgs = prepared.slides
+	scaledAdSlideImgs = prepared.scaled
 	adSlidesMu.Unlock()
+}
+
+// ConfigurePreparedAds atomically swaps pre-rendered 1220x930 promotional ad slide buffers.
+// Passing an empty slice restores the built-in default gradient fallback cards.
+func ConfigurePreparedAds(slides []*image.RGBA) {
+	PublishPreparedAds(PreparePreparedAds(slides))
 }
 
 // ConfigureAds updates the promotional ad slides dynamically in real-time.
@@ -628,7 +648,7 @@ func ConfigureAds(items []contracts.AdItem) {
 	configureAdsInternal(items)
 }
 
-func configureAdsInternal(items []contracts.AdItem) {
+func renderAdSlideItems(items []contracts.AdItem) []*image.RGBA {
 	var active []contracts.AdItem
 	for _, it := range items {
 		if it.IsActive {
@@ -649,6 +669,11 @@ func configureAdsInternal(items []contracts.AdItem) {
 	for i, it := range active {
 		newImgs[i] = renderSingleAdSlide(it, adTitleFace, adDescFace)
 	}
+	return newImgs
+}
+
+func configureAdsInternal(items []contracts.AdItem) {
+	newImgs := renderAdSlideItems(items)
 
 	targetGeomMu.RLock()
 	geom := targetGeom

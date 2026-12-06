@@ -2399,7 +2399,7 @@
   function defaultBrowserImageLoader(src, timeoutMs) {
     return new Promise((resolve) => {
       if (typeof Image !== 'function') {
-        resolve(false);
+        resolve({ ok: false, img: null });
         return;
       }
       const img = new Image();
@@ -2409,7 +2409,7 @@
         settled = true;
         img.onload = null;
         img.onerror = null;
-        resolve(false);
+        resolve({ ok: false, img: null });
       }, timeoutMs);
 
       img.onload = () => {
@@ -2418,19 +2418,21 @@
         clearTimeout(timer);
         const w = typeof img.naturalWidth === 'number' ? img.naturalWidth : img.width;
         const h = typeof img.naturalHeight === 'number' ? img.naturalHeight : img.height;
-        resolve(w > 0 && h > 0);
+        resolve((w > 0 && h > 0) ? { ok: true, img } : { ok: false, img: null });
       };
       img.onerror = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(false);
+        resolve({ ok: false, img: null });
       };
       img.src = src;
     });
   }
 
   function createBannerController(options) {
+    const MAX_AD_SLIDES = 20;
+    const MAX_CONCURRENT_AD_IMAGE_LOADS = 4;
     const opts = options || {};
     const trackEl = opts.bannerTrack;
     const dotsEl = opts.bannerDots;
@@ -2495,7 +2497,7 @@
       }, 5000);
     }
 
-    function buildCustomSlideElement(ad) {
+    function buildCustomSlideElement(ad, preloadedImg) {
       const safeLink = parseSafeAdLinkUrl(ad.link_url);
       const slideEl = doc.createElement(safeLink ? 'a' : 'div');
       slideEl.className = 'banner-slide banner-slide--image';
@@ -2505,12 +2507,42 @@
         slideEl.rel = 'noopener noreferrer';
       }
 
-      const imgEl = doc.createElement('img');
+      let imgEl = preloadedImg;
+      if (!imgEl) {
+        imgEl = doc.createElement('img');
+        imgEl.src = ad.mobile_image_url;
+      }
       imgEl.className = 'banner-image';
-      imgEl.src = ad.mobile_image_url;
       imgEl.alt = (typeof ad.title === 'string' && ad.title.trim()) ? ad.title.trim() : 'Advertisement';
       slideEl.appendChild(imgEl);
       return slideEl;
+    }
+
+    async function loadImagesBounded(candidates) {
+      const results = new Array(candidates.length).fill(null);
+      let nextIdx = 0;
+      const workerCount = Math.min(MAX_CONCURRENT_AD_IMAGE_LOADS, candidates.length);
+
+      async function worker() {
+        while (!dismissed) {
+          const idx = nextIdx;
+          nextIdx += 1;
+          if (idx >= candidates.length) return;
+          try {
+            const res = await Promise.resolve(loadImageFn(candidates[idx].mobile_image_url));
+            if (res === true) {
+              results[idx] = { ok: true, img: null };
+            } else if (res && res.ok === true) {
+              results[idx] = { ok: true, img: res.img || null };
+            }
+          } catch (_) {
+            results[idx] = null;
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      return results;
     }
 
     async function loadCustomAds() {
@@ -2526,25 +2558,28 @@
         if (dismissed || !Array.isArray(manifest)) return;
 
         const candidates = manifest.filter((ad) => {
-          return ad && ad.is_active !== false && isValidMobileAdImagePath(ad.mobile_image_url);
-        });
+          return ad && ad.is_active === true && isValidMobileAdImagePath(ad.mobile_image_url);
+        }).slice(0, MAX_AD_SLIDES);
         if (candidates.length === 0 || dismissed) return;
 
-        const loadedFlags = await Promise.all(
-          candidates.map((ad) => Promise.resolve(loadImageFn(ad.mobile_image_url)).catch(() => false))
-        );
+        const loadedResults = await loadImagesBounded(candidates);
         if (dismissed) return;
 
-        const validAds = candidates.filter((_, idx) => loadedFlags[idx] === true);
-        if (validAds.length === 0) return;
+        const validEntries = [];
+        for (let i = 0; i < candidates.length; i += 1) {
+          if (loadedResults[i] && loadedResults[i].ok) {
+            validEntries.push({ ad: candidates[i], img: loadedResults[i].img });
+          }
+        }
+        if (validEntries.length === 0) return;
 
         while (trackEl.firstChild) {
           trackEl.removeChild(trackEl.firstChild);
         }
-        validAds.forEach((ad) => {
-          trackEl.appendChild(buildCustomSlideElement(ad));
+        validEntries.forEach(({ ad, img }) => {
+          trackEl.appendChild(buildCustomSlideElement(ad, img));
         });
-        rebuildIndicators(validAds.length);
+        rebuildIndicators(validEntries.length);
         setSlide(0);
         startTimerIfNeeded();
       } catch (_) {

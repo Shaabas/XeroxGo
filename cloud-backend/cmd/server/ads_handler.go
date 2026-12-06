@@ -117,8 +117,8 @@ func (app *appServer) handleAdminAds(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			if activeAds, err := app.db.GetActiveAds(r.Context()); err == nil && app.hub != nil {
-				app.hub.BroadcastSyncAds(r.Context(), activeAds)
+			if app.hub != nil {
+				app.hub.BroadcastSyncAds(r.Context(), nil)
 			}
 
 			w.Header().Set("Content-Type", "application/json")
@@ -144,8 +144,8 @@ func (app *appServer) handleAdminAds(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if activeAds, err := app.db.GetActiveAds(r.Context()); err == nil && app.hub != nil {
-			app.hub.BroadcastSyncAds(r.Context(), activeAds)
+		if app.hub != nil {
+			app.hub.BroadcastSyncAds(r.Context(), nil)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -167,8 +167,8 @@ func (app *appServer) handleAdminAds(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			if activeAds, err := app.db.GetActiveAds(r.Context()); err == nil && app.hub != nil {
-				app.hub.BroadcastSyncAds(r.Context(), activeAds)
+			if app.hub != nil {
+				app.hub.BroadcastSyncAds(r.Context(), nil)
 			}
 
 			w.Header().Set("Content-Type", "application/json")
@@ -180,8 +180,8 @@ func (app *appServer) handleAdminAds(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			if activeAds, err := app.db.GetActiveAds(r.Context()); err == nil && app.hub != nil {
-				app.hub.BroadcastSyncAds(r.Context(), activeAds)
+			if app.hub != nil {
+				app.hub.BroadcastSyncAds(r.Context(), nil)
 			}
 
 			w.Header().Set("Content-Type", "application/json")

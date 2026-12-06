@@ -204,12 +204,13 @@ type Client struct {
 	adSlideIndex   int
 	adSlideGen     uint64
 
-	adPrepMu         sync.Mutex
-	adPrepGen        uint64
-	adPrepPending    []contracts.AdItem
-	adPrepHasPending bool
-	adPrepCancel     context.CancelFunc
-	adPrepWake       chan struct{}
+	adPrepMu          sync.Mutex
+	adPrepGen         uint64
+	adPrepPending     []contracts.AdItem
+	adPrepHasPending  bool
+	adPrepCancel      context.CancelFunc
+	adPrepWake        chan struct{}
+	onBeforeAdPublish func()
 
 	faultMu               sync.Mutex
 	hardwareFault         bool
@@ -6076,10 +6077,18 @@ func (c *Client) renderJobErrorScreen(ctx context.Context, jobSubmitted, isDownl
 }
 
 func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
-	return c.renderScreenWithSource(context.Background(), state, errorSourceDirect, "", false, false, false)
+	return c.renderScreenWithSourceAndAdGuard(context.Background(), state, errorSourceDirect, "", false, false, 0, false, false)
+}
+
+func (c *Client) renderIdleAdFrame(ctx context.Context, state ui_ipc.ScreenState, expectedAdGen uint64) error {
+	return c.renderScreenWithSourceAndAdGuard(ctx, state, errorSourceDirect, ui_ipc.ModeIdle, true, true, expectedAdGen, false, false)
 }
 
 func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, expectedMode ui_ipc.ScreenMode, checkExpectedMode, jobSubmitted, isDownloadFailure bool) error {
+	return c.renderScreenWithSourceAndAdGuard(ctx, state, source, expectedMode, checkExpectedMode, false, 0, jobSubmitted, isDownloadFailure)
+}
+
+func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, expectedMode ui_ipc.ScreenMode, checkExpectedMode, checkAdGen bool, expectedAdGen uint64, jobSubmitted, isDownloadFailure bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -6092,6 +6101,7 @@ func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.Screen
 
 	c.currentModeMu.Lock()
 	currentMode := c.currentMode
+	adSlideGen := c.adSlideGen
 	lastErrMsg := c.lastErrorMsg
 	lastErrDetail := c.lastErrorDetail
 	lastErrCode := c.lastErrorCode
@@ -6099,6 +6109,21 @@ func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.Screen
 	c.currentModeMu.Unlock()
 
 	isFault := c.isHardwareFaultActive()
+
+	if state.Mode == ui_ipc.ModeIdle && checkExpectedMode {
+		if currentMode != expectedMode {
+			return nil
+		}
+		if checkAdGen && adSlideGen != expectedAdGen {
+			return nil
+		}
+		if c.activeJobCount.Load() > 0 {
+			return nil
+		}
+		if c.pinController != nil && c.pinController.HasActiveTransaction() {
+			return nil
+		}
+	}
 
 	// Prevent printing/downloading progress updates from overwriting an active hardware fault screen or existing error
 	if (state.Mode == ui_ipc.ModePrinting || state.Mode == ui_ipc.ModeDownloading) && (isFault || currentMode == ui_ipc.ModeError) {
@@ -6285,31 +6310,26 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 				elapsed := time.Since(startTime)
 				if elapsed >= animDuration {
 					// Final static frame
-					c.currentModeMu.Lock()
-					sameGen := (c.currentMode == ui_ipc.ModeIdle) && (c.adSlideGen == gen)
-					c.currentModeMu.Unlock()
-					if sameGen {
-						_ = c.renderScreen(ui_ipc.ScreenState{
-							Mode:           ui_ipc.ModeIdle,
-							QRContent:      c.cfg.IdleQRContent,
-							Message:        "Ready to print",
-							AdSlideIndex:   toIdx,
-							TransitionFrom: -1,
-							TransitionProg: 1.0,
-						})
-					}
+					_ = c.renderIdleAdFrame(ctx, ui_ipc.ScreenState{
+						Mode:           ui_ipc.ModeIdle,
+						QRContent:      c.cfg.IdleQRContent,
+						Message:        "Ready to print",
+						AdSlideIndex:   toIdx,
+						TransitionFrom: -1,
+						TransitionProg: 1.0,
+					}, gen)
 					break
 				}
 
 				prog := float64(elapsed) / float64(animDuration)
-				_ = c.renderScreen(ui_ipc.ScreenState{
+				_ = c.renderIdleAdFrame(ctx, ui_ipc.ScreenState{
 					Mode:           ui_ipc.ModeIdle,
 					QRContent:      c.cfg.IdleQRContent,
 					Message:        "Ready to print",
 					AdSlideIndex:   toIdx,
 					TransitionFrom: fromIdx,
 					TransitionProg: prog,
-				})
+				}, gen)
 
 				// Sleep precisely until next frame boundary based on wall-clock time
 				nextFrameTime := startTime.Add(time.Duration((elapsed/frameDuration)+1) * frameDuration)
