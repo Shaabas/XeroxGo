@@ -23,7 +23,7 @@ func TestPackage6A_UpdateJobProgressRejectsInconsistentCompletionAndRegression(t
 			OriginalFilename: "doc.pdf", Duplex: contracts.DuplexSimplex, ColorMode: "BW",
 			TotalPages: 2, TotalSheets: 2, Copies: 1, PricePaise: 300,
 		}},
-		Command:   PrintJobCommandCompat("job-6a-prog", "ord-6a-prog", "kiosk-6a-cloud"),
+		Command: PrintJobCommandCompat("job-6a-prog", "ord-6a-prog", "kiosk-6a-cloud"),
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.CreateOrder(ctx, ord); err != nil {
@@ -79,7 +79,7 @@ func TestPackage6A_UpdateJobProgressRejectsMonotonicCountRegressionWithNewerTime
 			OriginalFilename: "doc.pdf", Duplex: contracts.DuplexSimplex, ColorMode: "BW",
 			TotalPages: 5, TotalSheets: 5, Copies: 1, PricePaise: 500,
 		}},
-		Command:   PrintJobCommandCompat("job-6a-mono", "ord-6a-mono", "kiosk-6a-mono"),
+		Command: PrintJobCommandCompat("job-6a-mono", "ord-6a-mono", "kiosk-6a-mono"),
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.CreateOrder(ctx, ord); err != nil {

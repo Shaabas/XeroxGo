@@ -87,7 +87,7 @@ type StateStore interface {
 	ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error)
 	GetMaintenanceState(ctx context.Context) (state.MaintenanceState, error)
 	ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (state.MaintenanceState, state.PaperSupplySnapshot, error)
-	ClearMaintenance(ctx context.Context, sessionID string) (state.MaintenanceState, error)
+	ClearMaintenance(ctx context.Context, sessionID string, finalInvSeq uint64) (state.MaintenanceState, error)
 	TrayCapacity() int
 }
 
@@ -141,6 +141,7 @@ type ClientConfig struct {
 	MinBackoff                   time.Duration
 	MaxBackoff                   time.Duration
 	CompletionSettleWindow       time.Duration
+	MockPrinter                  bool
 }
 
 // Client connects to the cloud WebSocket hub, handles heartbeats, downloads and verifies PDFs,
@@ -161,6 +162,7 @@ type Client struct {
 	monitoredMu   sync.Mutex
 	monitoredJobs map[string]bool
 	calibrationMu sync.Mutex
+	maintGateMu   sync.RWMutex
 
 	deferredMu   sync.Mutex
 	deferredJobs []contracts.PrintJobCommand
@@ -1729,6 +1731,8 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 	if strings.TrimSpace(cmd.JobID) == "" {
 		return
 	}
+	c.maintGateMu.RLock()
+	defer c.maintGateMu.RUnlock()
 	if maintActive, _ := c.isMaintenanceActive(context.Background()); maintActive {
 		log.Printf("[SPOOLER] Rejecting incoming job %s: kiosk is in preventative maintenance mode", cmd.JobID)
 		return
@@ -2579,7 +2583,6 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	}
 	if maintActive, _ := c.isMaintenanceActive(ctx); maintActive {
 		log.Printf("[SPOOLER] Blocking execution of job %s: kiosk is in preventative maintenance", cmd.JobID)
-		c.handleJobError(ctx, cmd, 0, 0, "kiosk is in preventative maintenance mode")
 		return
 	}
 
@@ -2641,12 +2644,20 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 			}
 		}
 	}
+	c.maintGateMu.RLock()
+	if maintActive, _ := c.isMaintenanceActive(ctx); maintActive {
+		c.maintGateMu.RUnlock()
+		log.Printf("[SPOOLER] Blocking BeginJobSpooling for job %s: kiosk is in preventative maintenance", cmd.JobID)
+		return
+	}
 	if err := c.cfg.StateStore.BeginJobSpooling(ctx, cmd.JobID); err != nil {
+		c.maintGateMu.RUnlock()
 		log.Printf("[SPOOLER] Failed to transition job %s DISPATCHED -> SPOOLING: %v; failing closed", cmd.JobID, err)
 		c.setPersistenceReadBarrier(fmt.Errorf("processing boundary persistence failed for %s: %w", cmd.JobID, err))
 		c.syncCustomerServiceState(ctx)
 		return
 	}
+	c.maintGateMu.RUnlock()
 
 	// 0. Printer Capability Validation
 	caps := c.Capabilities()
@@ -3797,6 +3808,8 @@ func (c *Client) retryPendingInventoryInvalidationLocked(ctx context.Context) (s
 }
 
 func (c *Client) retryPendingInventoryInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool) {
+	c.maintGateMu.Lock()
+	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
@@ -3813,6 +3826,8 @@ func (c *Client) reconcileStartupInventoryGuard(ctx context.Context) {
 		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 	}
+	c.maintGateMu.Lock()
+	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
@@ -5220,6 +5235,8 @@ func (c *Client) handleRefillMessage(ctx context.Context, conn *websocket.Conn, 
 	}
 	sheets := *msg.Sheets
 
+	c.maintGateMu.Lock()
+	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
@@ -5255,17 +5272,34 @@ func (c *Client) handleRefillMessage(ctx context.Context, conn *websocket.Conn, 
 		sendAck(false, 0, 0, errMsg)
 		return
 	}
-	if msg.MaintenanceSessionID != "" {
-		maint, mErr := c.cfg.StateStore.GetMaintenanceState(ctx)
-		if mErr != nil || maint.State != contracts.MaintenanceActive || maint.SessionID != strings.TrimSpace(msg.MaintenanceSessionID) {
+	maint, mErr := c.cfg.StateStore.GetMaintenanceState(ctx)
+	if mErr != nil {
+		errMsg := fmt.Sprintf("failed to verify maintenance state for calibration: %v", mErr)
+		log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
+		sendAck(false, 0, 0, errMsg)
+		return
+	}
+	reqSess := strings.TrimSpace(msg.MaintenanceSessionID)
+	switch maint.State {
+	case "", contracts.MaintenanceNone:
+		if reqSess != "" {
 			errMsg := "calibration maintenance session mismatch or maintenance inactive"
-			if mErr != nil {
-				errMsg = fmt.Sprintf("failed to verify maintenance state for calibration: %v", mErr)
-			}
 			log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
 			sendAck(false, 0, 0, errMsg)
 			return
 		}
+	case contracts.MaintenanceActive:
+		if reqSess == "" || reqSess != maint.SessionID {
+			errMsg := "exact maintenance session ID required for calibration during active maintenance"
+			log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
+			sendAck(false, 0, 0, errMsg)
+			return
+		}
+	default:
+		errMsg := fmt.Sprintf("cannot calibrate during unresolved maintenance state %s", maint.State)
+		log.Printf("[SPOOLER] Rejecting refill message: %s", errMsg)
+		sendAck(false, 0, 0, errMsg)
+		return
 	}
 
 	now := time.Now().UTC()

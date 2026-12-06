@@ -196,3 +196,133 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 		t.Fatalf("expected maintenance cleared after calibrated end, got %+v", m)
 	}
 }
+
+
+func TestPackageC2_PiMaintenance_UnboundRefillQueueEvidenceAndNoRefundableFabrication(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "c2_pi_guards.db")
+
+	st, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	var ackMu sync.Mutex
+	var acks []wireMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil {
+				ackMu.Lock()
+				acks = append(acks, m)
+				ackMu.Unlock()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	waitAck := func(wantLen int) wireMessage {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			ackMu.Lock()
+			if len(acks) >= wantLen {
+				m := acks[wantLen-1]
+				ackMu.Unlock()
+				return m
+			}
+			ackMu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+		}
+		ackMu.Lock()
+		defer ackMu.Unlock()
+		t.Fatalf("timed out waiting for %d ack(s), got %+v", wantLen, acks)
+		return wireMessage{}
+	}
+
+	// 1. Unconfigured CUPSQueue (without MockPrinter) must reject maintenance_start.
+	noQueueClient, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-c2-noqueue", StateStore: st, PrinterAddr: "192.168.1.50:9100", CUPSQueue: "",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(noQueue): %v", err)
+	}
+	noQueueClient.connMu.Lock()
+	noQueueClient.conn = conn
+	noQueueClient.connMu.Unlock()
+	setHealthySnapshot(noQueueClient, time.Now().UTC())
+	noQueueClient.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-noqueue", MaintenanceSessionID: "maint-nq", StartedBy: "att1",
+	})
+	if m := waitAck(1); m.OK || !strings.Contains(m.Error, "CUPS queue is not configured") {
+		t.Fatalf("expected unconfigured CUPS queue rejection, got %+v", m)
+	}
+
+	// 2. Activate maintenance on configured client, then verify unbound refill (no session ID) is rejected
+	// and processJob does NOT fabricate FAILED_REFUNDABLE when blocked by maintenance.
+	client, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-c2-guards", StateStore: st, CUPSQueue: "HPTank",
+		CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://192.168.1.50/ipp/print\n"), nil
+			}
+			return []byte(""), nil
+		}),
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.connMu.Lock()
+	client.conn = conn
+	client.connMu.Unlock()
+	setHealthySnapshot(client, time.Now().UTC())
+
+	client.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-start", MaintenanceSessionID: "maint-g1", StartedBy: "att1",
+	})
+	if m := waitAck(2); !m.OK {
+		t.Fatalf("expected maintenance_start OK, got %+v", m)
+	}
+
+	sheets := 50
+	client.handleRefillMessage(ctx, conn, wireMessage{
+		Type: "refill", RequestID: "req-refill-unbound", Sheets: &sheets,
+	})
+	if m := waitAck(3); m.OK || !strings.Contains(m.Error, "exact maintenance session ID required") {
+		t.Fatalf("expected unbound refill rejected during active maintenance, got %+v", m)
+	}
+
+	// Verify processJob blocked by maintenance never emits or persists FAILED_REFUNDABLE.
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-no-fab", OrderID: "ord-no-fab", KioskID: "kiosk-c2-guards", DisplayCode: "1234",
+		DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("a", 64),
+		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	client.processJob(ctx, cmd)
+	j, err := st.GetJob(ctx, "job-no-fab")
+	if err != nil || j == nil || j.Status != contracts.JobStatusDispatched {
+		t.Fatalf("expected job to remain DISPATCHED (never FAILED_REFUNDABLE) when blocked by maintenance, got %+v err=%v", j, err)
+	}
+}

@@ -312,3 +312,4 @@ func TestStore_ConcurrentKioskClaims(t *testing.T) {
 		}
 	}
 }
+

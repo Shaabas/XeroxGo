@@ -56,11 +56,13 @@ type PaperSupplySnapshot struct {
 
 // MaintenanceState captures durable preventative maintenance interlock state on the Pi.
 type MaintenanceState struct {
-	SessionID   string
-	State       string
-	StartSeq    uint64
-	StartedBy   string
-	UpdatedAtNS int64
+	SessionID              string
+	State                  string
+	StartSeq               uint64
+	StartedBy              string
+	UpdatedAtNS            int64
+	LastCompletedSessionID string
+	LastCompletedInvSeq    uint64
 }
 
 // ToContract converts PaperSupplySnapshot to the wire-level contracts.InventorySnapshot.
@@ -221,7 +223,9 @@ CREATE TABLE IF NOT EXISTS printer_state (
     maintenance_state TEXT NOT NULL DEFAULT 'NONE',
     maintenance_start_seq INTEGER NOT NULL DEFAULT 0,
     maintenance_started_by TEXT NOT NULL DEFAULT '',
-    maintenance_updated_at_ns INTEGER NOT NULL DEFAULT 0
+    maintenance_updated_at_ns INTEGER NOT NULL DEFAULT 0,
+    last_completed_maintenance_session TEXT NOT NULL DEFAULT '',
+    last_completed_maintenance_inv_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS job_evidence (
@@ -455,6 +459,8 @@ CREATE TABLE IF NOT EXISTS job_evidence (
 		{"maintenance_start_seq", "ALTER TABLE printer_state ADD COLUMN maintenance_start_seq INTEGER NOT NULL DEFAULT 0;"},
 		{"maintenance_started_by", "ALTER TABLE printer_state ADD COLUMN maintenance_started_by TEXT NOT NULL DEFAULT '';"},
 		{"maintenance_updated_at_ns", "ALTER TABLE printer_state ADD COLUMN maintenance_updated_at_ns INTEGER NOT NULL DEFAULT 0;"},
+		{"last_completed_maintenance_session", "ALTER TABLE printer_state ADD COLUMN last_completed_maintenance_session TEXT NOT NULL DEFAULT '';"},
+		{"last_completed_maintenance_inv_seq", "ALTER TABLE printer_state ADD COLUMN last_completed_maintenance_inv_seq INTEGER NOT NULL DEFAULT 0;"},
 	} {
 		if !printerCols[col.name] {
 			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
@@ -2137,11 +2143,12 @@ func (s *Store) GetMaintenanceState(ctx context.Context) (MaintenanceState, erro
 		return MaintenanceState{}, err
 	}
 	var st MaintenanceState
-	var startSeq int64
+	var startSeq, lastCompletedSeq int64
 	if err := s.db.QueryRowContext(ctx, `
-		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns,
+		       last_completed_maintenance_session, last_completed_maintenance_inv_seq
 		FROM printer_state WHERE id = 1;
-	`).Scan(&st.SessionID, &st.State, &startSeq, &st.StartedBy, &st.UpdatedAtNS); err != nil {
+	`).Scan(&st.SessionID, &st.State, &startSeq, &st.StartedBy, &st.UpdatedAtNS, &st.LastCompletedSessionID, &lastCompletedSeq); err != nil {
 		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
 	}
 	if strings.TrimSpace(st.State) == "" {
@@ -2149,6 +2156,9 @@ func (s *Store) GetMaintenanceState(ctx context.Context) (MaintenanceState, erro
 	}
 	if startSeq > 0 {
 		st.StartSeq = uint64(startSeq)
+	}
+	if lastCompletedSeq > 0 {
+		st.LastCompletedInvSeq = uint64(lastCompletedSeq)
 	}
 	return st, nil
 }
@@ -2242,8 +2252,9 @@ func (s *Store) ActivateMaintenance(ctx context.Context, sessionID, startedBy st
 	}, snap, nil
 }
 
-// ClearMaintenance atomically clears the durable maintenance interlock for the matching session ID.
-func (s *Store) ClearMaintenance(ctx context.Context, sessionID string) (MaintenanceState, error) {
+// ClearMaintenance atomically clears the durable maintenance interlock for the matching session ID
+// and records durable session-specific completion evidence (session ID and final calibrated revision).
+func (s *Store) ClearMaintenance(ctx context.Context, sessionID string, finalInvSeq uint64) (MaintenanceState, error) {
 	if s == nil || s.db == nil {
 		return MaintenanceState{}, errors.New("store is not open")
 	}
@@ -2264,18 +2275,31 @@ func (s *Store) ClearMaintenance(ctx context.Context, sessionID string) (Mainten
 	}
 	defer tx.Rollback()
 
-	var curSessID, curState string
+	var curSessID, curState, lastCompletedSess string
+	var curStartSeq, lastCompletedSeq int64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT maintenance_session_id, maintenance_state
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq,
+		       last_completed_maintenance_session, last_completed_maintenance_inv_seq
 		FROM printer_state WHERE id = 1;
-	`).Scan(&curSessID, &curState); err != nil {
+	`).Scan(&curSessID, &curState, &curStartSeq, &lastCompletedSess, &lastCompletedSeq); err != nil {
 		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
 	}
 	if curState == "" || curState == contracts.MaintenanceNone {
-		return MaintenanceState{State: contracts.MaintenanceNone}, nil
+		var seq uint64
+		if lastCompletedSeq > 0 {
+			seq = uint64(lastCompletedSeq)
+		}
+		return MaintenanceState{
+			State:                  contracts.MaintenanceNone,
+			LastCompletedSessionID: lastCompletedSess,
+			LastCompletedInvSeq:    seq,
+		}, nil
 	}
 	if curSessID != sessionID {
 		return MaintenanceState{}, fmt.Errorf("maintenance session mismatch: active=%q requested=%q", curSessID, sessionID)
+	}
+	if finalInvSeq == 0 || int64(finalInvSeq) <= curStartSeq {
+		return MaintenanceState{}, fmt.Errorf("maintenance end requires calibrated inventory seq (%d) > start seq (%d)", finalInvSeq, curStartSeq)
 	}
 	nowNS := time.Now().UTC().UnixNano()
 	if _, err := tx.ExecContext(ctx, `
@@ -2284,15 +2308,22 @@ func (s *Store) ClearMaintenance(ctx context.Context, sessionID string) (Mainten
 			maintenance_state = ?,
 			maintenance_start_seq = 0,
 			maintenance_started_by = '',
-			maintenance_updated_at_ns = ?
+			maintenance_updated_at_ns = ?,
+			last_completed_maintenance_session = ?,
+			last_completed_maintenance_inv_seq = ?
 		WHERE id = 1;
-	`, contracts.MaintenanceNone, nowNS); err != nil {
+	`, contracts.MaintenanceNone, nowNS, sessionID, int64(finalInvSeq)); err != nil {
 		return MaintenanceState{}, fmt.Errorf("clear maintenance state: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return MaintenanceState{}, fmt.Errorf("commit clear maintenance tx: %w", err)
 	}
-	return MaintenanceState{State: contracts.MaintenanceNone, UpdatedAtNS: nowNS}, nil
+	return MaintenanceState{
+		State:                  contracts.MaintenanceNone,
+		UpdatedAtNS:            nowNS,
+		LastCompletedSessionID: sessionID,
+		LastCompletedInvSeq:    finalInvSeq,
+	}, nil
 }
 
 func maxInt64(a, b int64) int64 {

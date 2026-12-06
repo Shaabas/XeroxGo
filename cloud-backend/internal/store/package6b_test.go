@@ -258,6 +258,7 @@ func TestPackage6B_CloudAggregationUnresolvedSiblingsAndRetention(t *testing.T) 
 	}
 }
 
+
 func TestPackage6B_ConcurrentDispatchAuthorizationAndFailureFinalization(t *testing.T) {
 	ctx := context.Background()
 	st, cleanup := openConcurrencyTestStore(t, "pkg6b_conc_auth")
@@ -347,6 +348,7 @@ func TestPackage6B_ConcurrentDispatchAuthorizationAndFailureFinalization(t *test
 		t.Fatalf("expected MarkDispatchIntentSent on canceled/stopped order to fail")
 	}
 }
+
 
 func TestPackage6B_AuthorizeAndMarkDispatchSent_FastAckAndSendFailure_Postgres(t *testing.T) {
 	ctx := context.Background()

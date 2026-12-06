@@ -37,12 +37,12 @@ type pinLookupResponse struct {
 // Endpoint: POST /api/k/{kiosk_id}/orders/lookup (and alias /api/k/{kiosk_id}/pin/lookup)
 //
 // Security & Hardening Invariants:
-//  1. Strictly requires Authorization: Bearer <secret> when kioskSecret is configured (no query params).
-//  2. Uniform error responses: unknown, expired, completed, or cross-kiosk lookups all return 404 "invalid or expired PIN",
-//     preventing PIN enumeration or order existence oracles.
-//  3. Durable rate limiting backed by database store to prevent brute-force attacks across server restarts.
-//  4. Authoritative cloud expiration checks, strictly evaluated against server UTC time.
-//  5. Strictly read-only: never marks orders paid, never dispatches print jobs, never exposes download URLs.
+// 1. Strictly requires Authorization: Bearer <secret> when kioskSecret is configured (no query params).
+// 2. Uniform error responses: unknown, expired, completed, or cross-kiosk lookups all return 404 "invalid or expired PIN",
+//    preventing PIN enumeration or order existence oracles.
+// 3. Durable rate limiting backed by database store to prevent brute-force attacks across server restarts.
+// 4. Authoritative cloud expiration checks, strictly evaluated against server UTC time.
+// 5. Strictly read-only: never marks orders paid, never dispatches print jobs, never exposes download URLs.
 func (s *appServer) handlePINLookup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

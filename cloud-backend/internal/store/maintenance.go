@@ -88,6 +88,30 @@ func (s *Store) getKioskMaintenanceTx(ctx context.Context, tx *sql.Tx, kioskID s
 	return scanKioskMaintenanceRow(tx.QueryRowContext(ctx, q, kioskID), kioskID)
 }
 
+// requireNoActiveMaintenanceTx enforces durable maintenance blocking inside any
+// reservation, session creation, payment capture, paid release, or dispatch transaction.
+// It fails closed on any non-NONE maintenance state or DB read error.
+func (s *Store) requireNoActiveMaintenanceTx(ctx context.Context, tx *sql.Tx, kioskID string) error {
+	kioskID = strings.TrimSpace(kioskID)
+	if kioskID == "" {
+		return nil
+	}
+	var state string
+	err := tx.QueryRowContext(ctx, s.rebind(`
+		SELECT state FROM kiosk_maintenance WHERE kiosk_id = ?`+s.staffRowLockSuffix()+`;`), kioskID).Scan(&state)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("verify durable maintenance state: %w", err)
+	}
+	state = strings.TrimSpace(state)
+	if state != "" && state != contracts.MaintenanceNone {
+		return fmt.Errorf("%w: kiosk is in preventative maintenance (%s)", ErrMaintenanceConflict, state)
+	}
+	return nil
+}
+
 // GetKioskMaintenance returns the durable maintenance state for a kiosk.
 func (s *Store) GetKioskMaintenance(ctx context.Context, kioskID string) (*KioskMaintenance, error) {
 	if s == nil || s.db == nil {
@@ -352,8 +376,9 @@ func (s *Store) BeginMaintenanceStart(ctx context.Context, kioskID, sessionID, o
 	return cur, nil
 }
 
-// ConfirmMaintenanceActive transitions a STARTING or START_UNCERTAIN session to ACTIVE.
-func (s *Store) ConfirmMaintenanceActive(ctx context.Context, kioskID, sessionID string, startSeq uint64) (*KioskMaintenance, error) {
+// ConfirmMaintenanceActive transitions a STARTING or START_UNCERTAIN session to ACTIVE,
+// requiring exact session_id and op_id correlation so late acks cannot overwrite newer operations.
+func (s *Store) ConfirmMaintenanceActive(ctx context.Context, kioskID, sessionID, opID string, startSeq uint64) (*KioskMaintenance, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -364,8 +389,15 @@ func (s *Store) ConfirmMaintenanceActive(ctx context.Context, kioskID, sessionID
 	if err != nil {
 		return nil, err
 	}
-	if cur.SessionID != sessionID {
-		return nil, fmt.Errorf("%w: session mismatch (cur=%q, ack=%q)", ErrMaintenanceConflict, cur.SessionID, sessionID)
+	if cur.State == contracts.MaintenanceActive && cur.SessionID == sessionID {
+		// Already confirmed ACTIVE for this exact session (e.g. via canonical health frame).
+		return cur, nil
+	}
+	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
+		return nil, fmt.Errorf("%w: operation/session mismatch (cur=%q/%q, ack=%q/%q)", ErrMaintenanceConflict, cur.SessionID, cur.OpID, sessionID, opID)
+	}
+	if cur.State != contracts.MaintenanceStarting && cur.State != contracts.MaintenanceStartUncertain {
+		return nil, fmt.Errorf("%w: cannot confirm active from state %s", ErrMaintenanceConflict, cur.State)
 	}
 	cur.State = contracts.MaintenanceActive
 	if startSeq > cur.StartInventorySeq {
@@ -382,8 +414,9 @@ func (s *Store) ConfirmMaintenanceActive(ctx context.Context, kioskID, sessionID
 	return cur, nil
 }
 
-// AbortMaintenanceStart reverts a STARTING/START_UNCERTAIN session to NONE only after explicit Pi rejection.
-func (s *Store) AbortMaintenanceStart(ctx context.Context, kioskID, sessionID, reason string) error {
+// AbortMaintenanceStart reverts a STARTING/START_UNCERTAIN session to NONE only after explicit Pi rejection
+// for the matching session_id and op_id.
+func (s *Store) AbortMaintenanceStart(ctx context.Context, kioskID, sessionID, opID, reason string) error {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return err
@@ -394,7 +427,8 @@ func (s *Store) AbortMaintenanceStart(ctx context.Context, kioskID, sessionID, r
 	if err != nil {
 		return err
 	}
-	if cur.SessionID != sessionID || (cur.State != contracts.MaintenanceStarting && cur.State != contracts.MaintenanceStartUncertain) {
+	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) ||
+		(cur.State != contracts.MaintenanceStarting && cur.State != contracts.MaintenanceStartUncertain) {
 		return nil
 	}
 	cur.State = contracts.MaintenanceNone
@@ -408,8 +442,9 @@ func (s *Store) AbortMaintenanceStart(ctx context.Context, kioskID, sessionID, r
 	return tx.Commit()
 }
 
-// MarkMaintenanceUncertain transitions an in-flight start/end to START_UNCERTAIN or END_UNCERTAIN.
-func (s *Store) MarkMaintenanceUncertain(ctx context.Context, kioskID, sessionID, uncertainState, reason string) (*KioskMaintenance, error) {
+// MarkMaintenanceUncertain transitions an in-flight start/end to START_UNCERTAIN or END_UNCERTAIN
+// only when session_id and op_id match the current operation.
+func (s *Store) MarkMaintenanceUncertain(ctx context.Context, kioskID, sessionID, opID, uncertainState, reason string) (*KioskMaintenance, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -420,7 +455,7 @@ func (s *Store) MarkMaintenanceUncertain(ctx context.Context, kioskID, sessionID
 	if err != nil {
 		return nil, err
 	}
-	if cur.SessionID != sessionID {
+	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
 		return cur, nil
 	}
 	cur.State = uncertainState
@@ -463,8 +498,13 @@ func (s *Store) UpdateMaintenanceCalibratedSeq(ctx context.Context, kioskID, ses
 	return tx.Commit()
 }
 
-// BeginMaintenanceEnd transitions an ACTIVE or END_UNCERTAIN session to ENDING before transmitting maintenance_end.
-func (s *Store) BeginMaintenanceEnd(ctx context.Context, kioskID, opID string) (*KioskMaintenance, error) {
+// BeginMaintenanceEnd transitions an ACTIVE, ENDING, or END_UNCERTAIN session to ENDING
+// before transmitting maintenance_end, requiring exact expectedSessionID correlation.
+func (s *Store) BeginMaintenanceEnd(ctx context.Context, kioskID, expectedSessionID, opID string) (*KioskMaintenance, error) {
+	expectedSessionID = strings.TrimSpace(expectedSessionID)
+	if expectedSessionID == "" {
+		return nil, fmt.Errorf("%w: maintenance session_id is required to end maintenance", ErrMaintenanceConflict)
+	}
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -477,6 +517,9 @@ func (s *Store) BeginMaintenanceEnd(ctx context.Context, kioskID, opID string) (
 	}
 	if cur.State != contracts.MaintenanceActive && cur.State != contracts.MaintenanceEndUncertain && cur.State != contracts.MaintenanceEnding {
 		return nil, fmt.Errorf("%w: kiosk is not in an endable maintenance state (%s)", ErrMaintenanceConflict, cur.State)
+	}
+	if cur.SessionID != expectedSessionID {
+		return nil, fmt.Errorf("%w: stale maintenance session %q != active %q", ErrMaintenanceConflict, expectedSessionID, cur.SessionID)
 	}
 	cur.State = contracts.MaintenanceEnding
 	cur.OpID = opID
@@ -491,8 +534,8 @@ func (s *Store) BeginMaintenanceEnd(ctx context.Context, kioskID, opID string) (
 	return cur, nil
 }
 
-// CompleteMaintenanceEnd transitions an ENDING/END_UNCERTAIN session with matching sessionID to NONE.
-func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID string) (*KioskMaintenance, error) {
+// CompleteMaintenanceEnd transitions an ENDING/END_UNCERTAIN session with matching sessionID and opID to NONE.
+func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, opID string) (*KioskMaintenance, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -506,8 +549,11 @@ func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID s
 	if cur.State == contracts.MaintenanceNone {
 		return cur, nil
 	}
-	if cur.SessionID != sessionID {
-		return nil, fmt.Errorf("%w: stale maintenance end session %q != active %q", ErrMaintenanceConflict, sessionID, cur.SessionID)
+	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
+		return nil, fmt.Errorf("%w: stale maintenance end session/op (%q/%q != %q/%q)", ErrMaintenanceConflict, sessionID, opID, cur.SessionID, cur.OpID)
+	}
+	if cur.State != contracts.MaintenanceEnding && cur.State != contracts.MaintenanceEndUncertain {
+		return nil, fmt.Errorf("%w: cannot complete maintenance end from state %s", ErrMaintenanceConflict, cur.State)
 	}
 	cur.State = contracts.MaintenanceNone
 	cur.SessionID = ""
@@ -527,8 +573,9 @@ func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID s
 	return cur, nil
 }
 
-// RevertMaintenanceEndToActive restores ACTIVE when Pi explicitly rejects maintenance_end.
-func (s *Store) RevertMaintenanceEndToActive(ctx context.Context, kioskID, sessionID, reason string) error {
+// RevertMaintenanceEndToActive restores ACTIVE when Pi explicitly rejects maintenance_end
+// for the matching session_id and op_id.
+func (s *Store) RevertMaintenanceEndToActive(ctx context.Context, kioskID, sessionID, opID, reason string) error {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return err
@@ -539,7 +586,8 @@ func (s *Store) RevertMaintenanceEndToActive(ctx context.Context, kioskID, sessi
 	if err != nil {
 		return err
 	}
-	if cur.SessionID != sessionID {
+	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) ||
+		(cur.State != contracts.MaintenanceEnding && cur.State != contracts.MaintenanceEndUncertain) {
 		return nil
 	}
 	cur.State = contracts.MaintenanceActive
@@ -553,8 +601,8 @@ func (s *Store) RevertMaintenanceEndToActive(ctx context.Context, kioskID, sessi
 }
 
 // ReconcileMaintenanceFromPi safely reconciles durable cloud maintenance state with authoritative
-// Pi telemetry on reconnect without ever auto-releasing on mismatch or missing state.
-func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState, piSessionID string, piInvSeq uint64) (*KioskMaintenance, error) {
+// Pi telemetry on reconnect without ever auto-releasing on uncorrelated NONE telemetry.
+func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState, piSessionID string, piInvSeq uint64, piLastCompletedSess string, piLastCompletedInvSeq uint64) (*KioskMaintenance, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -570,6 +618,7 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		piState = contracts.MaintenanceNone
 	}
 	piSessionID = strings.TrimSpace(piSessionID)
+	piLastCompletedSess = strings.TrimSpace(piLastCompletedSess)
 	nowNS := time.Now().UTC().UnixNano()
 
 	changed := false
@@ -580,12 +629,17 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		if piInvSeq > cur.StartInventorySeq {
 			cur.StartInventorySeq = piInvSeq
 		}
+		cur.OpID = ""
 		cur.LastError = ""
 		cur.UpdatedAtNS = nowNS
 		changed = true
 
-	case cur.State == contracts.MaintenanceEndUncertain && piState == contracts.MaintenanceNone:
-		// Pi durably completed maintenance_end before its ack was lost.
+	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain) &&
+		piState == contracts.MaintenanceNone &&
+		cur.SessionID != "" &&
+		piLastCompletedSess == cur.SessionID &&
+		piLastCompletedInvSeq > cur.StartInventorySeq:
+		// Pi durably recorded session-specific maintenance completion with post-start calibration before its ack was lost.
 		cur.State = contracts.MaintenanceNone
 		cur.SessionID = ""
 		cur.OpID = ""
@@ -597,9 +651,11 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		cur.UpdatedAtNS = nowNS
 		changed = true
 
-	case cur.State == contracts.MaintenanceEndUncertain && piState == contracts.MaintenanceActive && piSessionID == cur.SessionID:
+	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain) &&
+		piState == contracts.MaintenanceActive && piSessionID == cur.SessionID && cur.SessionID != "":
 		// Pi never cleared maintenance; restore ACTIVE so operator can retry EndMaintenance.
 		cur.State = contracts.MaintenanceActive
+		cur.OpID = ""
 		cur.LastError = ""
 		cur.UpdatedAtNS = nowNS
 		changed = true

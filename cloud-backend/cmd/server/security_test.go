@@ -229,3 +229,4 @@ func TestResolveDownloadSecret_ProductionValidation(t *testing.T) {
 		t.Fatalf("expected default dev download secret, got sec=%q err=%v", string(sec), err)
 	}
 }
+

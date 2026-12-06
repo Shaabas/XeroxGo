@@ -105,6 +105,8 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 			case "maintenance_end":
 				sessID, _ := msg["maintenance_session_id"].(string)
 				h := healthy(80, curSeq, contracts.MaintenanceNone, "", true)
+				h.LastCompletedMaintenanceSession = sessID
+				h.LastCompletedMaintenanceInvSeq = curSeq
 				_ = wsjson.Write(ctx, conn, map[string]interface{}{
 					"type": "maintenance_end_ack", "request_id": msg["request_id"],
 					"maintenance_session_id": sessID, "maintenance_state": contracts.MaintenanceNone,
@@ -192,25 +194,46 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 		Kiosk struct {
 			AvailabilityCode string `json:"availability_code"`
 			Maintenance      struct {
-				State string `json:"state"`
+				SessionID string `json:"session_id"`
+				State     string `json:"state"`
 			} `json:"maintenance"`
 		} `json:"kiosk"`
 	}
 	_ = json.NewDecoder(detRes.Body).Decode(&detWrap)
 	detRes.Body.Close()
-	if detWrap.Kiosk.AvailabilityCode != "MAINTENANCE_ACTIVE" || detWrap.Kiosk.Maintenance.State != contracts.MaintenanceActive {
-		t.Fatalf("expected MAINTENANCE_ACTIVE/ACTIVE during maintenance, got %+v", detWrap.Kiosk)
+	if detWrap.Kiosk.AvailabilityCode != "MAINTENANCE_ACTIVE" || detWrap.Kiosk.Maintenance.State != contracts.MaintenanceActive || detWrap.Kiosk.Maintenance.SessionID == "" {
+		t.Fatalf("expected MAINTENANCE_ACTIVE/ACTIVE with session_id during maintenance, got %+v", detWrap.Kiosk)
+	}
+	activeSessID := detWrap.Kiosk.Maintenance.SessionID
+
+	// Unbound refill during active maintenance must be rejected.
+	if unboundRes := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/refill", `{"sheets":80}`, ts.URL); unboundRes.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on unbound refill during active maintenance, got %d", unboundRes.StatusCode)
+	} else {
+		unboundRes.Body.Close()
 	}
 
-	// Calibrate 80 sheets.
-	refillRes := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/refill", `{"sheets":80}`, ts.URL)
+	// Bound calibration of 80 sheets succeeds.
+	refillRes := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/refill", `{"sheets":80,"maintenance_session_id":"`+activeSessID+`"}`, ts.URL)
 	if refillRes.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on attendant refill, got %d", refillRes.StatusCode)
 	}
 	refillRes.Body.Close()
 
-	// End maintenance.
-	endRes := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/maintenance/end", "{}", ts.URL)
+	// Missing or stale session ID on maintenance end must be rejected.
+	if badEnd := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/maintenance/end", `{}`, ts.URL); badEnd.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on maintenance end without session_id, got %d", badEnd.StatusCode)
+	} else {
+		badEnd.Body.Close()
+	}
+	if staleEnd := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/maintenance/end", `{"maintenance_session_id":"stale-session"}`, ts.URL); staleEnd.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on stale maintenance end session_id, got %d", staleEnd.StatusCode)
+	} else {
+		staleEnd.Body.Close()
+	}
+
+	// End maintenance with matching session ID succeeds.
+	endRes := doAuth(http.MethodPost, "/api/attendant/kiosks/kiosk-assigned/maintenance/end", `{"maintenance_session_id":"`+activeSessID+`"}`, ts.URL)
 	if endRes.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on maintenance end, got %d", endRes.StatusCode)
 	}

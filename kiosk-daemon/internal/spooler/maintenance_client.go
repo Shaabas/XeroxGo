@@ -52,6 +52,8 @@ func (c *Client) attachMaintenanceToHealth(ctx context.Context, h *contracts.Pri
 		h.MaintenanceSessionID = ""
 		h.MaintenanceState = contracts.MaintenanceNone
 	}
+	h.LastCompletedMaintenanceSession = maint.LastCompletedSessionID
+	h.LastCompletedMaintenanceInvSeq = maint.LastCompletedInvSeq
 }
 
 func (c *Client) hasAnyLocalWorkLocked(ctx context.Context) (string, error) {
@@ -64,8 +66,10 @@ func (c *Client) hasAnyLocalWorkLocked(ctx context.Context) (string, error) {
 	if activeCount > 0 || monitoredCount > 0 {
 		return "active or monitored print job is in progress", nil
 	}
-	c.queueMu.Lock()
+	c.deferredMu.Lock()
 	deferredCount := len(c.deferredJobs)
+	c.deferredMu.Unlock()
+	c.queueMu.Lock()
 	pendingQueueCount := len(c.pendingQueue)
 	c.queueMu.Unlock()
 	if deferredCount > 0 || pendingQueueCount > 0 || len(c.jobQueue) > 0 {
@@ -78,15 +82,22 @@ func (c *Client) hasAnyLocalWorkLocked(ctx context.Context) (string, error) {
 	if len(incJobs) > 0 {
 		return fmt.Sprintf("%d incomplete or unresolved physical print job(s) exist", len(incJobs)), nil
 	}
+	pendingOutcomes, err := c.cfg.StateStore.GetPendingOutcomeSyncJobs(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to inspect pending safety-critical outcomes: %w", err)
+	}
+	if len(pendingOutcomes) > 0 {
+		return fmt.Sprintf("%d pending safety-critical job outcome(s) await cloud sync", len(pendingOutcomes)), nil
+	}
 	return "", nil
 }
 
 func (c *Client) verifyBothQueuesEmptyForMaintenance(ctx context.Context) error {
-	if c.cfg.CUPSRunner == nil && strings.TrimSpace(c.cfg.CUPSQueue) == "" {
+	if c.cfg.MockPrinter {
 		return nil
 	}
 	if strings.TrimSpace(c.cfg.CUPSQueue) == "" {
-		return nil
+		return fmt.Errorf("CUPS queue is not configured; cannot verify empty printer queues for maintenance")
 	}
 	return c.verifyQueuesEmpty(ctx, "")
 }
@@ -114,6 +125,8 @@ func (c *Client) handleMaintenanceStartMessage(ctx context.Context, conn *websoc
 		return
 	}
 
+	c.maintGateMu.Lock()
+	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
@@ -135,8 +148,8 @@ func (c *Client) handleMaintenanceStartMessage(ctx context.Context, conn *websoc
 		return
 	}
 
-	if c.isPersistenceBlocked() {
-		sendAck(false, contracts.MaintenanceNone, 0, nil, firstNonEmptyString(c.persistenceBlockReason(), "durable persistence barrier active"))
+	if safe, safeReason := c.computeExecutionSafety(ctx, ""); !safe {
+		sendAck(false, contracts.MaintenanceNone, 0, nil, safeReason)
 		return
 	}
 
@@ -216,6 +229,8 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 		return
 	}
 
+	c.maintGateMu.Lock()
+	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
@@ -227,6 +242,16 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 		return
 	}
 	if curMaint.State == contracts.MaintenanceNone {
+		if curMaint.LastCompletedSessionID == sessID && curMaint.LastCompletedInvSeq > 0 {
+			h := c.CurrentHealthSnapshot(ctx)
+			h.MaintenanceActive = false
+			h.MaintenanceSessionID = ""
+			h.MaintenanceState = contracts.MaintenanceNone
+			h.LastCompletedMaintenanceSession = sessID
+			h.LastCompletedMaintenanceInvSeq = curMaint.LastCompletedInvSeq
+			sendAck(true, contracts.MaintenanceNone, curMaint.LastCompletedInvSeq, &h, "")
+			return
+		}
 		sendAck(false, contracts.MaintenanceNone, 0, nil, "no maintenance session is active")
 		return
 	}
@@ -235,7 +260,7 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 		return
 	}
 	if c.isPersistenceBlocked() {
-		sendAck(false, contracts.MaintenanceActive, 0, nil, firstNonEmptyString(c.persistenceBlockReason(), "durable persistence barrier active"))
+		sendAck(false, contracts.MaintenanceActive, 0, nil, firstNonEmptyString(c.persistenceBlockReason(), "durable persistence or startup recovery barrier active"))
 		return
 	}
 	if reason, err := c.hasAnyLocalWorkLocked(ctx); err != nil {
@@ -283,7 +308,8 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 		return
 	}
 
-	if _, err := c.cfg.StateStore.ClearMaintenance(ctx, sessID); err != nil {
+	cleared, err := c.cfg.StateStore.ClearMaintenance(ctx, sessID, invSnap.InventorySeq)
+	if err != nil {
 		sendAck(false, contracts.MaintenanceEndUncertain, invSnap.InventorySeq, nil, fmt.Sprintf("failed to clear durable maintenance: %v", err))
 		return
 	}
@@ -293,6 +319,8 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 	h.MaintenanceActive = false
 	h.MaintenanceSessionID = ""
 	h.MaintenanceState = contracts.MaintenanceNone
+	h.LastCompletedMaintenanceSession = cleared.LastCompletedSessionID
+	h.LastCompletedMaintenanceInvSeq = cleared.LastCompletedInvSeq
 
 	c.snapshotMu.Lock()
 	if c.latestSnap.HasSample {

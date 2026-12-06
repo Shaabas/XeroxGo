@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -136,13 +135,15 @@ func (app *appServer) buildAttendantKioskDTO(ctx context.Context, k store.Kiosk,
 
 	blockingReason, _, blockErr := app.db.HasBlockingWorkForMaintenance(ctx, k.KioskID)
 	if blockErr != nil {
-		blockingReason = fmt.Sprintf("failed to verify active work: %v", blockErr)
+		blockingReason = "failed to verify active work"
 	}
 
 	// Start eligibility
 	switch {
 	case dto.Maintenance.State == contracts.MaintenanceActive:
 		dto.Eligibility.StartReason = "maintenance is already active"
+	case dto.Maintenance.State == contracts.MaintenanceStarting:
+		dto.Eligibility.StartReason = "maintenance start is already in progress"
 	case dto.Maintenance.State == contracts.MaintenanceEnding || dto.Maintenance.State == contracts.MaintenanceEndUncertain:
 		dto.Eligibility.StartReason = "maintenance end is unresolved"
 	case !connected:
@@ -157,6 +158,11 @@ func (app *appServer) buildAttendantKioskDTO(ctx context.Context, k store.Kiosk,
 
 	// Refill eligibility
 	switch {
+	case dto.Maintenance.State == contracts.MaintenanceStarting ||
+		dto.Maintenance.State == contracts.MaintenanceEnding ||
+		dto.Maintenance.State == contracts.MaintenanceStartUncertain ||
+		dto.Maintenance.State == contracts.MaintenanceEndUncertain:
+		dto.Eligibility.RefillReason = "maintenance transition is unresolved"
 	case !connected:
 		dto.Eligibility.RefillReason = "kiosk is offline"
 	case !hasHealth || !dto.TelemetryFresh:
@@ -232,7 +238,7 @@ func (app *appServer) handleAttendantKiosks(w http.ResponseWriter, r *http.Reque
 		}
 		items, err := app.db.ListAuthorizedKiosksWithMaintenance(r.Context(), user)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to list kiosks: %v", err))
+			writeJSONError(w, http.StatusInternalServerError, "failed to list kiosks")
 			return
 		}
 		dtos := make([]attendantKioskDTO, 0, len(items))
@@ -253,7 +259,7 @@ func (app *appServer) handleAttendantKiosks(w http.ResponseWriter, r *http.Reque
 
 	kiosk, authorized, err := app.db.IsStaffAuthorizedForKiosk(r.Context(), user, kioskID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("authorization check failed: %v", err))
+		writeJSONError(w, http.StatusInternalServerError, "authorization check failed")
 		return
 	}
 	if kiosk == nil {
@@ -272,7 +278,7 @@ func (app *appServer) handleAttendantKiosks(w http.ResponseWriter, r *http.Reque
 		}
 		maint, err := app.db.GetKioskMaintenance(r.Context(), kioskID)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to load maintenance state: %v", err))
+			writeJSONError(w, http.StatusInternalServerError, "failed to load maintenance state")
 			return
 		}
 		writeAttendantJSON(w, http.StatusOK, map[string]interface{}{
@@ -317,9 +323,27 @@ func (app *appServer) handleAttendantKiosks(w http.ResponseWriter, r *http.Reque
 			writeJSONError(w, http.StatusInternalServerError, "communication hub unavailable")
 			return
 		}
+		var reqBody struct {
+			MaintenanceSessionID string `json:"maintenance_session_id"`
+			SessionID            string `json:"session_id"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "malformed maintenance_end JSON payload")
+				return
+			}
+		}
+		expectedSessID := strings.TrimSpace(reqBody.MaintenanceSessionID)
+		if expectedSessID == "" {
+			expectedSessID = strings.TrimSpace(reqBody.SessionID)
+		}
+		if expectedSessID == "" {
+			writeJSONError(w, http.StatusBadRequest, "maintenance_session_id is required to end maintenance")
+			return
+		}
 		opCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		maint, err := app.hub.EndMaintenance(opCtx, kioskID)
+		maint, err := app.hub.EndMaintenance(opCtx, kioskID, expectedSessID)
 		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
@@ -337,22 +361,13 @@ func (app *appServer) handleAttendantKiosks(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		if blockingReason, _, err := app.db.HasBlockingWorkForMaintenance(r.Context(), kioskID); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to verify active work: %v", err))
+			writeJSONError(w, http.StatusInternalServerError, "failed to verify active work")
 			return
 		} else if blockingReason != "" {
 			writeJSONError(w, http.StatusConflict, blockingReason)
 			return
 		}
-		maint, err := app.db.GetKioskMaintenance(r.Context(), kioskID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to load maintenance state: %v", err))
-			return
-		}
-		maintSessionID := ""
-		if maint.State == contracts.MaintenanceActive {
-			maintSessionID = maint.SessionID
-		}
-		app.executeKioskRefill(w, r, kioskID, maintSessionID)
+		app.executeKioskRefill(w, r, kioskID, "")
 		return
 	}
 

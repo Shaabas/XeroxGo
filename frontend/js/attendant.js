@@ -377,10 +377,14 @@
       showBanner(els.detailFeedback, check.error, "error");
       return;
     }
+    const maintSessID = (k.maintenance && k.maintenance.state === "ACTIVE") ? (k.maintenance.session_id || "") : "";
     await runMutation(
       () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/refill`, {
         method: "POST",
-        body: JSON.stringify({ sheets: check.sheets }),
+        body: JSON.stringify({
+          sheets: check.sheets,
+          maintenance_session_id: maintSessID,
+        }),
       }),
       `Exact paper count calibrated to ${check.sheets} sheets.`
     );
@@ -389,10 +393,18 @@
   els.endBtn.addEventListener("click", async () => {
     const k = state.kiosks.find((item) => item.kiosk_id === state.selectedKioskID);
     if (!k) return;
+    const maintSessID = (k.maintenance && k.maintenance.session_id) ? k.maintenance.session_id : "";
+    if (!maintSessID) {
+      showBanner(els.detailFeedback, "Maintenance session ID is missing; refresh kiosk state.", "error");
+      return;
+    }
     const ok = await confirmDialog("End Maintenance", `Re-open customer service on ${k.display_name || k.kiosk_id}?`);
     if (!ok) return;
     await runMutation(
-      () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/maintenance/end`, { method: "POST", body: "{}" }),
+      () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/maintenance/end`, {
+        method: "POST",
+        body: JSON.stringify({ maintenance_session_id: maintSessID }),
+      }),
       "Maintenance ended and kiosk returned to service."
     );
   });

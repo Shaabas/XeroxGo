@@ -1466,14 +1466,17 @@ func (s *Store) createOrder(ctx context.Context, order Order, availableStock int
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialize competing mobile reservations and kiosk session claims per kiosk.
-	// The stock check and order/PIN insert share this transaction.
-	if availableStock >= 0 {
-		if s.dialect == "postgres" {
-			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", order.Command.KioskID); err != nil {
-				return fmt.Errorf("create order: acquire kiosk paper lock: %w", err)
-			}
+	// Serialize competing mobile reservations, kiosk session claims, and maintenance per kiosk.
+	// The maintenance check, stock check, and order/PIN insert share this transaction.
+	if s.dialect == "postgres" && order.Command.KioskID != "" {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", order.Command.KioskID); err != nil {
+			return fmt.Errorf("create order: acquire kiosk paper lock: %w", err)
 		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, order.Command.KioskID); err != nil {
+		return err
+	}
+	if availableStock >= 0 {
 		committed, err := s.getCommittedPaperSheetsTx(ctx, tx, order.Command.KioskID, "", createdNS)
 		if err != nil {
 			return fmt.Errorf("create order: calculate paper commitments: %w", err)
@@ -2832,11 +2835,14 @@ func (s *Store) CreateOrGetKioskSessionWithPaperCheck(ctx context.Context, kiosk
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialize paper commitment checks and session creation per kiosk in PostgreSQL
+	// Serialize paper commitment checks, session creation, and maintenance per kiosk in PostgreSQL
 	if s.dialect == "postgres" {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
 			return nil, fmt.Errorf("create kiosk session: acquire kiosk advisory lock: %w", err)
 		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
+		return nil, err
 	}
 
 	// 1. Verify order existence, kiosk ownership, status, and expiry
@@ -3470,6 +3476,9 @@ WHERE order_id = ?;
 			return nil, fmt.Errorf("capture payment: acquire kiosk advisory lock: %w", err)
 		}
 	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, targetKiosk); err != nil {
+		return nil, err
+	}
 
 	// Verify session within transaction:
 	// A canceled/expired demo QR must not create a new captured payment.
@@ -3921,6 +3930,12 @@ func (s *Store) ReleasePaidOrder(ctx context.Context, kioskID, orderID, sessionI
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", orderID); err != nil {
 			return nil, fmt.Errorf("release paid order: acquire order lock: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
+			return nil, fmt.Errorf("release paid order: acquire kiosk lock: %w", err)
+		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
+		return nil, err
 	}
 
 	// 1. Verify order exists, belongs to kiosk, and is in PAID_WAITING status
@@ -4270,6 +4285,12 @@ func (s *Store) AuthorizeAndMarkDispatchSent(ctx context.Context, orderID, jobID
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", orderID); err != nil {
 			return fmt.Errorf("acquire order dispatch lock: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
+			return fmt.Errorf("acquire kiosk maintenance dispatch lock: %w", err)
+		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
+		return err
 	}
 
 	var ordStatus, ordKioskID string

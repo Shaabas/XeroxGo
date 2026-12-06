@@ -497,12 +497,12 @@ func TestConcurrencyBaseline_RollbackIntegrity(t *testing.T) {
 // two concurrent claims can simultaneously observe 0 active sessions and both execute INSERT.
 //
 // This test deterministically proves:
-//  1. Under the current schema, duplicate active sessions (status='PAYMENT_PENDING') can coexist
-//     for the same order_id because idx_kiosk_sessions_order_status is NOT unique.
-//  2. Applying the recommended partial unique index:
-//     CREATE UNIQUE INDEX idx_kiosk_sessions_active_order ON kiosk_sessions (order_id) WHERE status = 'PAYMENT_PENDING';
-//     guarantees that the database engine rejects duplicate active sessions with a unique constraint violation,
-//     while still allowing historical (EXPIRED, CANCELED, COMPLETED) rows.
+// 1. Under the current schema, duplicate active sessions (status='PAYMENT_PENDING') can coexist
+//    for the same order_id because idx_kiosk_sessions_order_status is NOT unique.
+// 2. Applying the recommended partial unique index:
+//    CREATE UNIQUE INDEX idx_kiosk_sessions_active_order ON kiosk_sessions (order_id) WHERE status = 'PAYMENT_PENDING';
+//    guarantees that the database engine rejects duplicate active sessions with a unique constraint violation,
+//    while still allowing historical (EXPIRED, CANCELED, COMPLETED) rows.
 func TestConcurrencyBaseline_PostgresPhantomRead_VulnerabilityDemonstration(t *testing.T) {
 	tempDir := t.TempDir()
 	dbPath := filepath.Join(tempDir, "phantom_demo.db")

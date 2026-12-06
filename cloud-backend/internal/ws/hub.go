@@ -280,6 +280,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.sessions[kioskID] = sess
 	h.mu.Unlock()
 	h.resetMu.Unlock()
+	if h.db != nil {
+		if m, mErr := h.db.GetKioskMaintenance(context.Background(), kioskID); mErr != nil {
+			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
+		} else if m != nil {
+			h.setKioskMaintenanceMem(kioskID, m.State)
+		}
+	}
 	if replacedOld != nil {
 		replacedOld.healthMu.Lock()
 		replacedOld.expiryTimerGen++
@@ -512,11 +519,22 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		h.retryPendingInvalidationIfIdle(kioskID)
 	}
 
-	if h.db != nil && snapshot.MaintenanceState != "" {
-		if m, recErr := h.db.ReconcileMaintenanceFromPi(ctx, kioskID, snapshot.MaintenanceState, snapshot.MaintenanceSessionID, snapshot.InventorySeq); recErr != nil {
-			log.Printf("[HUB] Failed reconciling maintenance state from Pi %s: %v", kioskID, recErr)
-		} else if m != nil {
+	if h.db != nil {
+		m, recErr := h.db.ReconcileMaintenanceFromPi(
+			ctx, kioskID,
+			snapshot.MaintenanceState, snapshot.MaintenanceSessionID, snapshot.InventorySeq,
+			snapshot.LastCompletedMaintenanceSession, snapshot.LastCompletedMaintenanceInvSeq,
+		)
+		if recErr != nil {
+			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
+			log.Printf("[HUB] Failed reconciling maintenance state from Pi %s (failing closed): %v", kioskID, recErr)
+			return
+		}
+		if m != nil {
 			h.setKioskMaintenanceMem(kioskID, m.State)
+			if m.State != contracts.MaintenanceNone {
+				return
+			}
 		}
 	}
 
@@ -1436,6 +1454,29 @@ func (h *Hub) SendRefillForMaintenance(ctx context.Context, kioskID string, shee
 	// Holding sendMu across pendingRefill establishment and refill write serializes against
 	// sendJobToSessionWithAuth's final readiness check and job write.
 	unlockReserve := h.LockKioskReservation(kioskID)
+	if h.db != nil {
+		curMaint, mErr := h.db.GetKioskMaintenance(ctx, kioskID)
+		if mErr != nil {
+			unlockReserve()
+			return fmt.Errorf("failed to verify maintenance state before calibration: %w", mErr)
+		}
+		reqSess := strings.TrimSpace(maintSessionID)
+		switch curMaint.State {
+		case contracts.MaintenanceStarting, contracts.MaintenanceEnding, contracts.MaintenanceStartUncertain, contracts.MaintenanceEndUncertain:
+			unlockReserve()
+			return fmt.Errorf("%w: cannot calibrate while maintenance transition is %s", store.ErrMaintenanceConflict, curMaint.State)
+		case contracts.MaintenanceActive:
+			if reqSess == "" || reqSess != curMaint.SessionID {
+				unlockReserve()
+				return fmt.Errorf("%w: exact maintenance session_id is required for calibration during active maintenance", store.ErrMaintenanceConflict)
+			}
+		default:
+			if reqSess != "" {
+				unlockReserve()
+				return fmt.Errorf("%w: maintenance is not active for session %q", store.ErrMaintenanceConflict, reqSess)
+			}
+		}
+	}
 	sess.sendMu.Lock()
 	sess.healthMu.Lock()
 	if !h.isActiveSession(kioskID, sess) {

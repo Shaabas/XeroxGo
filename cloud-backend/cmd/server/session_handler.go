@@ -948,7 +948,9 @@ func (s *appServer) executeKioskRefill(w http.ResponseWriter, r *http.Request, k
 	}
 
 	var raw struct {
-		Sheets json.RawMessage `json:"sheets"`
+		Sheets               json.RawMessage `json:"sheets"`
+		MaintenanceSessionID string          `json:"maintenance_session_id"`
+		SessionID            string          `json:"session_id"`
 	}
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&raw); err != nil {
@@ -959,6 +961,12 @@ func (s *appServer) executeKioskRefill(w http.ResponseWriter, r *http.Request, k
 			"code":  "INVALID_REFILL_COUNT",
 		})
 		return
+	}
+	if strings.TrimSpace(maintSessionID) == "" {
+		maintSessionID = strings.TrimSpace(raw.MaintenanceSessionID)
+		if maintSessionID == "" {
+			maintSessionID = strings.TrimSpace(raw.SessionID)
+		}
 	}
 
 	sheetsStr := strings.TrimSpace(string(raw.Sheets))
