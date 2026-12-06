@@ -1032,6 +1032,17 @@ func resolveKioskSecret(kioskSecretEnv string, devMode bool) ([]byte, error) {
 	return []byte(kioskSecretEnv), nil
 }
 
+func resolveProxySecret(proxySecretEnv string, devMode bool) (string, error) {
+	trimmed := strings.TrimSpace(proxySecretEnv)
+	if trimmed == "" {
+		if devMode {
+			return "", nil
+		}
+		return "", errors.New("XEROXGO_PROXY_SECRET required in production mode")
+	}
+	return trimmed, nil
+}
+
 func main() {
 	addrFlag := flag.String("addr", "", "Server listen address (overrides XEROXGO_CLOUD_ADDR / PORT)")
 	flag.Parse()
@@ -1126,7 +1137,10 @@ func main() {
 		hub.SetKioskSecret(kioskSecretBytes)
 	}
 
-	proxySecret := strings.TrimSpace(os.Getenv("XEROXGO_PROXY_SECRET"))
+	proxySecret, err := resolveProxySecret(os.Getenv("XEROXGO_PROXY_SECRET"), devMode)
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
 
 	cfg := &serverConfig{
 		addr:           addr,
@@ -1283,16 +1297,16 @@ func createIngressHandler(mux http.Handler, proxySecret string, devMode bool) ht
 		// must carry the secret header injected by Vercel Edge.
 		// Excluded routes: /healthz, /ws (has kiosk auth),
 		// and /api/orders/:id/pdf (has HMAC download signature).
-		if proxySecret != "" && !devMode {
+		if !devMode {
 			path := r.URL.Path
 			isExempt := path == "/healthz" ||
 				path == "/ws" ||
 				(strings.HasPrefix(path, "/api/orders/") && (strings.HasSuffix(path, "/pdf") || strings.HasSuffix(path, "/recovery-pin"))) ||
 				(strings.HasPrefix(path, "/api/k/") && (strings.HasSuffix(path, "/orders/lookup") || strings.HasSuffix(path, "/pin/lookup") || strings.HasSuffix(path, "/claim") || strings.HasSuffix(path, "/confirm") || strings.HasSuffix(path, "/release") || strings.HasSuffix(path, "/recovery-pin") || strings.Contains(path, "/sessions/")))
 
-			if !isExempt && strings.HasPrefix(path, "/api/") {
+			if !isExempt && (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/pay/")) {
 				reqSecret := strings.TrimSpace(r.Header.Get("X-XeroxGo-Proxy-Secret"))
-				if !hmac.Equal([]byte(reqSecret), []byte(proxySecret)) {
+				if proxySecret == "" || !hmac.Equal([]byte(reqSecret), []byte(proxySecret)) {
 					http.NotFound(w, r)
 					return
 				}

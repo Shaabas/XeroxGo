@@ -156,23 +156,10 @@ func (app *appServer) isSecureCookieRequest(r *http.Request) bool {
 }
 
 func (app *appServer) getClientIP(r *http.Request) string {
-	if app.isTrustedIngress(r) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			if len(parts) > 0 {
-				candidate := strings.TrimSpace(parts[0])
-				if ip := net.ParseIP(candidate); ip != nil {
-					return ip.String()
-				}
-			}
-		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if ip := net.ParseIP(xri); ip != nil {
-				return ip.String()
-			}
-		}
-	}
-
+	// Never trust arbitrary client-supplied X-Forwarded-For / X-Real-IP headers
+	// even when X-XeroxGo-Proxy-Secret matches: a client can still send spoofed
+	// forwarding headers through a rewrite proxy, and Render's outer proxy is not
+	// verified with trusted proxy CIDR hops here. Use the direct peer address.
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {
 		return host
