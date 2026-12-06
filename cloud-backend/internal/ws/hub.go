@@ -123,6 +123,7 @@ type Hub struct {
 	refillSeq      atomic.Uint64
 	maintSeq       atomic.Uint64
 	maintMu        sync.RWMutex
+	adSyncMu       sync.Mutex
 	maintStates    map[string]string
 	staleSentGrace time.Duration
 }
@@ -337,11 +338,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Sync active ads on connection; pending dispatch intents intentionally wait until
 	// verified healthy and execution-safe telemetry arrives on this exact session.
 	if h.db != nil {
+		h.adSyncMu.Lock()
 		if activeAds, err := h.db.GetActiveAds(ctx); err == nil && len(activeAds) > 0 {
 			sess.sendMu.Lock()
 			_ = wsjson.Write(ctx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
 			sess.sendMu.Unlock()
 		}
+		h.adSyncMu.Unlock()
 	}
 
 	for {
@@ -1243,6 +1246,16 @@ func isValidJobStatus(s contracts.JobStatus) bool {
 
 // BroadcastSyncAds broadcasts updated ads to all currently connected kiosks in real time.
 func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
+	h.adSyncMu.Lock()
+	defer h.adSyncMu.Unlock()
+
+	effectiveAds := ads
+	if h.db != nil {
+		if latestAds, err := h.db.GetActiveAds(ctx); err == nil {
+			effectiveAds = latestAds
+		}
+	}
+
 	h.mu.RLock()
 	sessions := make([]*kioskSession, 0, len(h.sessions))
 	for _, sess := range h.sessions {
@@ -1250,7 +1263,7 @@ func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
 	}
 	h.mu.RUnlock()
 
-	msg := wireMessage{Type: "sync_ads", Ads: ads}
+	msg := wireMessage{Type: "sync_ads", Ads: effectiveAds}
 	for _, sess := range sessions {
 		sess.sendMu.Lock()
 		_ = wsjson.Write(ctx, sess.conn, msg)

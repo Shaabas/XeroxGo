@@ -92,6 +92,10 @@
     };
   }
 
+  function isValidMobileAdImagePath(rawPath) {
+    return typeof rawPath === 'string' && /^\/api\/ads\/images\/[0-9a-f]{32}\.(png|jpg|webp)$/.test(rawPath);
+  }
+
   // --- Configuration from DOM ---
   let kioskID = 'kiosk-demo';
   const container = (typeof document !== 'undefined') ? (document.getElementById('app-container') || document.querySelector('.app-container')) : null;
@@ -104,7 +108,10 @@
         setPricingConfig,
         formatRupees,
         getDocSelectedPages,
-        createAvailabilityController
+        createAvailabilityController,
+        isValidMobileAdImagePath,
+        parseSafeAdLinkUrl,
+        createBannerController
       };
     }
     return;
@@ -2374,35 +2381,216 @@
     });
   }
 
-  // --- Banner & PWA Setup ---
-  function setupBanner() {
-    if (!bannerTrack || !bannerDots) return;
+  function parseSafeAdLinkUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (!parsed.hostname) return null;
+      if (parsed.username || parsed.password) return null;
+      return parsed.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function defaultBrowserImageLoader(src, timeoutMs) {
+    return new Promise((resolve) => {
+      if (typeof Image !== 'function') {
+        resolve(false);
+        return;
+      }
+      const img = new Image();
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        img.onload = null;
+        img.onerror = null;
+        resolve(false);
+      }, timeoutMs);
+
+      img.onload = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const w = typeof img.naturalWidth === 'number' ? img.naturalWidth : img.width;
+        const h = typeof img.naturalHeight === 'number' ? img.naturalHeight : img.height;
+        resolve(w > 0 && h > 0);
+      };
+      img.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(false);
+      };
+      img.src = src;
+    });
+  }
+
+  function createBannerController(options) {
+    const opts = options || {};
+    const trackEl = opts.bannerTrack;
+    const dotsEl = opts.bannerDots;
+    const closeBtnEl = opts.bannerCloseBtn;
+    const containerEl = opts.promoBanner;
+    const doc = opts.doc || (typeof document !== 'undefined' ? document : null);
+    const fetchFn = opts.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+    const setIntervalFn = opts.setIntervalImpl || setInterval;
+    const clearIntervalFn = opts.clearIntervalImpl || clearInterval;
+    const timeoutMs = (typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0) ? opts.timeoutMs : 5000;
+    const loadImageFn = opts.loadImageImpl || ((src) => defaultBrowserImageLoader(src, timeoutMs));
+
+    if (!trackEl || !dotsEl || !doc) return null;
+
     let currentSlide = 0;
-    const slides = bannerTrack.children;
-    const dots = bannerDots.children;
-    if (slides.length === 0) return;
+    let carouselTimer = null;
+    let dismissed = false;
+    let activeAbortController = null;
+
+    function stopTimer() {
+      if (carouselTimer !== null) {
+        clearIntervalFn(carouselTimer);
+        carouselTimer = null;
+      }
+    }
 
     function setSlide(idx) {
-      currentSlide = idx % slides.length;
-      bannerTrack.style.transform = `translateX(-${currentSlide * 100}%)`;
+      const slides = trackEl.children;
+      const dots = dotsEl.children;
+      if (!slides || slides.length === 0) return;
+      currentSlide = ((idx % slides.length) + slides.length) % slides.length;
+      trackEl.style.transform = `translateX(-${currentSlide * 100}%)`;
       Array.from(dots).forEach((dot, i) => {
         dot.classList.toggle('active', i === currentSlide);
       });
     }
 
-    Array.from(dots).forEach((dot, idx) => {
-      dot.addEventListener('click', () => setSlide(idx));
-    });
-
-    setInterval(() => {
-      setSlide(currentSlide + 1);
-    }, 5000);
-
-    if (bannerCloseBtn && promoBanner) {
-      bannerCloseBtn.addEventListener('click', () => {
-        promoBanner.style.display = 'none';
+    function bindDots() {
+      Array.from(dotsEl.children).forEach((dot, idx) => {
+        dot.addEventListener('click', () => setSlide(idx));
       });
     }
+
+    function rebuildIndicators(count) {
+      while (dotsEl.firstChild) {
+        dotsEl.removeChild(dotsEl.firstChild);
+      }
+      for (let i = 0; i < count; i += 1) {
+        const dot = doc.createElement('span');
+        dot.className = i === 0 ? 'indicator active' : 'indicator';
+        dotsEl.appendChild(dot);
+      }
+      bindDots();
+    }
+
+    function startTimerIfNeeded() {
+      stopTimer();
+      if (dismissed) return;
+      if (!trackEl.children || trackEl.children.length <= 1) return;
+      carouselTimer = setIntervalFn(() => {
+        setSlide(currentSlide + 1);
+      }, 5000);
+    }
+
+    function buildCustomSlideElement(ad) {
+      const safeLink = parseSafeAdLinkUrl(ad.link_url);
+      const slideEl = doc.createElement(safeLink ? 'a' : 'div');
+      slideEl.className = 'banner-slide banner-slide--image';
+      if (safeLink) {
+        slideEl.href = safeLink;
+        slideEl.target = '_blank';
+        slideEl.rel = 'noopener noreferrer';
+      }
+
+      const imgEl = doc.createElement('img');
+      imgEl.className = 'banner-image';
+      imgEl.src = ad.mobile_image_url;
+      imgEl.alt = (typeof ad.title === 'string' && ad.title.trim()) ? ad.title.trim() : 'Advertisement';
+      slideEl.appendChild(imgEl);
+      return slideEl;
+    }
+
+    async function loadCustomAds() {
+      if (!fetchFn || dismissed) return;
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      activeAbortController = ctrl;
+      const timeoutHandle = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+
+      try {
+        const resp = await fetchFn('/api/ads', ctrl ? { signal: ctrl.signal } : undefined);
+        if (dismissed || !resp || !resp.ok) return;
+        const manifest = await resp.json();
+        if (dismissed || !Array.isArray(manifest)) return;
+
+        const candidates = manifest.filter((ad) => {
+          return ad && ad.is_active !== false && isValidMobileAdImagePath(ad.mobile_image_url);
+        });
+        if (candidates.length === 0 || dismissed) return;
+
+        const loadedFlags = await Promise.all(
+          candidates.map((ad) => Promise.resolve(loadImageFn(ad.mobile_image_url)).catch(() => false))
+        );
+        if (dismissed) return;
+
+        const validAds = candidates.filter((_, idx) => loadedFlags[idx] === true);
+        if (validAds.length === 0) return;
+
+        while (trackEl.firstChild) {
+          trackEl.removeChild(trackEl.firstChild);
+        }
+        validAds.forEach((ad) => {
+          trackEl.appendChild(buildCustomSlideElement(ad));
+        });
+        rebuildIndicators(validAds.length);
+        setSlide(0);
+        startTimerIfNeeded();
+      } catch (_) {
+        // Keep existing static gradient slides when manifest fetch or parsing fails.
+      } finally {
+        if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+        if (activeAbortController === ctrl) activeAbortController = null;
+      }
+    }
+
+    setSlide(0);
+    bindDots();
+    startTimerIfNeeded();
+
+    if (closeBtnEl && containerEl) {
+      closeBtnEl.addEventListener('click', () => {
+        dismissed = true;
+        stopTimer();
+        if (activeAbortController) {
+          activeAbortController.abort();
+          activeAbortController = null;
+        }
+        containerEl.style.display = 'none';
+      });
+    }
+
+    const loadPromise = loadCustomAds();
+
+    return {
+      loadPromise,
+      setSlide,
+      isDismissed: () => dismissed,
+      hasActiveTimer: () => carouselTimer !== null
+    };
+  }
+
+  // --- Banner & PWA Setup ---
+  function setupBanner() {
+    if (!bannerTrack || !bannerDots) return null;
+    if (bannerTrack.children.length === 0) return null;
+    return createBannerController({
+      bannerTrack,
+      bannerDots,
+      bannerCloseBtn,
+      promoBanner
+    });
   }
 
   function setupPwa() {
@@ -2576,9 +2764,11 @@
     }
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
   }
 })();

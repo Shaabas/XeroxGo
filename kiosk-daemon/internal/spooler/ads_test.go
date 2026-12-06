@@ -1,0 +1,429 @@
+package spooler
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"xeroxgo/kiosk-daemon/internal/printer"
+	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/pkg/contracts"
+)
+
+const (
+	testAdHash1 = "0123456789abcdef0123456789abcdef"
+	testAdHash2 = "fedcba9876543210fedcba9876543210"
+)
+
+func encodeSolidPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func encodeSolidJPEG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildMinimalSyntheticPNGHeader(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{137, 80, 78, 71, 13, 10, 26, 10}) // PNG signature
+	var ihdr bytes.Buffer
+	_ = binary.Write(&ihdr, binary.BigEndian, w)
+	_ = binary.Write(&ihdr, binary.BigEndian, h)
+	ihdr.Write([]byte{8, 2, 0, 0, 0}) // 8-bit RGB
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.WriteString("IHDR")
+	buf.Write(ihdr.Bytes())
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // dummy CRC (not checked by png.DecodeConfig)
+	return buf.Bytes()
+}
+
+func TestD23b_ResolveAdImageURL_AndUnsafeRejection(t *testing.T) {
+	p1 := "/api/ads/images/" + testAdHash1 + ".png"
+	p2 := "/api/ads/images/" + testAdHash2 + ".webp"
+
+	got, err := resolveAdImageURL("wss://cloud.xeroxgo.test/ws", p1)
+	if err != nil {
+		t.Fatalf("wss resolution failed: %v", err)
+	}
+	if got != "https://cloud.xeroxgo.test"+p1 {
+		t.Fatalf("unexpected wss resolved URL: %s", got)
+	}
+
+	gotLoop, err := resolveAdImageURL("ws://127.0.0.1:8080/ws", p2)
+	if err != nil {
+		t.Fatalf("loopback ws resolution failed: %v", err)
+	}
+	if gotLoop != "http://127.0.0.1:8080"+p2 {
+		t.Fatalf("unexpected loopback resolved URL: %s", gotLoop)
+	}
+
+	if _, err := resolveAdImageURL("ws://remote.example.com:8080/ws", p1); err == nil {
+		t.Fatalf("expected non-loopback ws:// cloud URL to be rejected")
+	}
+
+	unsafePaths := []string{
+		"",
+		"https://evil.test" + p1,
+		"//" + "evil.test" + p1,
+		"/api/ads/images/../secret.png",
+		"/api/ads/images/" + testAdHash1 + ".png?x=1",
+		"/api/ads/images/" + testAdHash1 + ".png#frag",
+		"/api/ads/images/%30123456789abcdef0123456789abcdef.png",
+		"/api/ads/images/" + testAdHash1 + ".gif",
+		"/api/ads/images/short.png",
+	}
+	for _, bad := range unsafePaths {
+		if _, err := resolveAdImageURL("wss://cloud.xeroxgo.test/ws", bad); err == nil {
+			t.Fatalf("expected unsafe path %q to be rejected", bad)
+		}
+	}
+}
+
+func TestD23b_AdImageValidation_RedirectsSecretsAndLimits(t *testing.T) {
+	p1 := "/api/ads/images/" + testAdHash1 + ".png"
+
+	var sawAuthHeader atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Kiosk-Secret") != "" {
+			sawAuthHeader.Store(true)
+		}
+		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, p1, http.StatusFound)
+		case "/fail":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "/oversized":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(bytes.Repeat([]byte("A"), maxAdImageBytes+10))
+		case "/bad-dims":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(buildMinimalSyntheticPNGHeader(5000, 100))
+		case "/too-many-pixels":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(buildMinimalSyntheticPNGHeader(3000, 3000)) // 9M > 8M
+		case "/malformed":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("not an image"))
+		case p1:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(encodeSolidPNG(t, 200, 150, color.RGBA{R: 10, G: 120, B: 220, A: 255}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	httpClient := newPublicAdHTTPClient(nil)
+	ctx := context.Background()
+
+	// Valid public fetch must not carry auth headers.
+	img, err := downloadAndPrepareAdImage(ctx, httpClient, srv.URL+p1)
+	if err != nil {
+		t.Fatalf("expected valid PNG to succeed: %v", err)
+	}
+	if img.Bounds().Dx() != ui_ipc.AdCardWidth || img.Bounds().Dy() != ui_ipc.AdCardHeight {
+		t.Fatalf("unexpected prepared dimensions: %v", img.Bounds())
+	}
+	if sawAuthHeader.Load() {
+		t.Fatalf("public ad image request must not include Authorization or X-Kiosk-Secret")
+	}
+
+	for _, ep := range []string{"/redirect", "/fail", "/oversized", "/bad-dims", "/too-many-pixels", "/malformed"} {
+		if _, err := downloadAndPrepareAdImage(ctx, httpClient, srv.URL+ep); err == nil {
+			t.Fatalf("expected %s to fail validation", ep)
+		}
+	}
+}
+
+func TestD23b_CoverCropWithoutDistortion(t *testing.T) {
+	// Wide 2440x930 image: center 1220x930 is green, left/right wings are red.
+	wide := image.NewRGBA(image.Rect(0, 0, 2440, 930))
+	for y := 0; y < 930; y++ {
+		for x := 0; x < 2440; x++ {
+			if x >= 610 && x < 1830 {
+				wide.SetRGBA(x, y, color.RGBA{R: 0, G: 200, B: 0, A: 255})
+			} else {
+				wide.SetRGBA(x, y, color.RGBA{R: 220, G: 0, B: 0, A: 255})
+			}
+		}
+	}
+	croppedWide := coverCropAdImage(wide, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight)
+	if croppedWide.Bounds().Dx() != ui_ipc.AdCardWidth || croppedWide.Bounds().Dy() != ui_ipc.AdCardHeight {
+		t.Fatalf("unexpected wide crop bounds: %v", croppedWide.Bounds())
+	}
+	edgePix := croppedWide.RGBAAt(10, 465)
+	if edgePix.G < 180 || edgePix.R > 20 {
+		t.Fatalf("expected center green region preserved without red wings, got %+v", edgePix)
+	}
+
+	// Tall 1220x1860 image: center 1220x930 is blue, top/bottom bands are red.
+	tall := image.NewRGBA(image.Rect(0, 0, 1220, 1860))
+	for y := 0; y < 1860; y++ {
+		for x := 0; x < 1220; x++ {
+			if y >= 465 && y < 1395 {
+				tall.SetRGBA(x, y, color.RGBA{R: 0, G: 0, B: 220, A: 255})
+			} else {
+				tall.SetRGBA(x, y, color.RGBA{R: 220, G: 0, B: 0, A: 255})
+			}
+		}
+	}
+	croppedTall := coverCropAdImage(tall, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight)
+	if croppedTall.Bounds().Dx() != ui_ipc.AdCardWidth || croppedTall.Bounds().Dy() != ui_ipc.AdCardHeight {
+		t.Fatalf("unexpected tall crop bounds: %v", croppedTall.Bounds())
+	}
+	topPix := croppedTall.RGBAAt(610, 10)
+	if topPix.B < 180 || topPix.R > 20 {
+		t.Fatalf("expected center blue region preserved without red bands, got %+v", topPix)
+	}
+}
+
+func TestD23b_KioskAdWorker_NonBlockingLatestWinsAndEmptyReset(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	pSlow := "/api/ads/images/" + testAdHash1 + ".png"
+	pFast := "/api/ads/images/" + testAdHash2 + ".jpg"
+	slowPNG := encodeSolidPNG(t, 400, 300, color.RGBA{R: 200, G: 20, B: 20, A: 255})
+	fastJPG := encodeSolidJPEG(t, 400, 300, color.RGBA{R: 20, G: 40, B: 220, A: 255})
+
+	slowStarted := make(chan struct{}, 1)
+	releaseSlow := make(chan struct{})
+	var sawSecretHeader atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/ads/images/") && r.Header.Get("Authorization") != "" {
+			sawSecretHeader.Store(true)
+		}
+		switch r.URL.Path {
+		case pSlow:
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(slowPNG)
+		case pFast:
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(fastJPG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer close(releaseSlow)
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_worker.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	client, err := NewClient(ClientConfig{
+		CloudURL:             wsURL,
+		KioskID:              "kiosk-ads",
+		KioskSecret:          "super-secret-token",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(runCtx)
+	}()
+
+	// Enqueue slow manifest #1: handleSyncAds must return immediately without blocking.
+	start := time.Now()
+	client.handleSyncAds([]contracts.AdItem{
+		{ID: "slow-1", KioskImageURL: pSlow, MobileImageURL: pFast, IsActive: true},
+	})
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("handleSyncAds blocked for %v; expected immediate return", elapsed)
+	}
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for slow ad download to start")
+	}
+
+	// Supersede with manifest #2 (uses KioskImageURL pFast, ignoring MobileImageURL pSlow).
+	client.handleSyncAds([]contracts.AdItem{
+		{ID: "fast-2", KioskImageURL: pFast, MobileImageURL: pSlow, IsActive: true},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ui_ipc.GetAdSlideCount() == 1 {
+			img := ui_ipc.GetAdSlideImage(0)
+			if img != nil && img.RGBAAt(610, 465).B > 150 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ui_ipc.GetAdSlideCount() != 1 {
+		t.Fatalf("expected 1 prepared slide from superseding manifest, got %d", ui_ipc.GetAdSlideCount())
+	}
+	if pix := ui_ipc.GetAdSlideImage(0).RGBAAt(610, 465); pix.B <= 150 {
+		t.Fatalf("expected blue JPEG from KioskImageURL, got %+v", pix)
+	}
+	if sawSecretHeader.Load() {
+		t.Fatalf("advertisement request leaked Authorization header")
+	}
+
+	// Empty manifest resets custom advertisements back to the 3 default gradient cards.
+	client.handleSyncAds(nil)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ui_ipc.GetAdSlideCount() == 3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ui_ipc.GetAdSlideCount() != 3 {
+		t.Fatalf("expected empty manifest to restore 3 default gradient cards, got %d", ui_ipc.GetAdSlideCount())
+	}
+
+	runCancel()
+	<-runDone
+}
+
+func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_barrier.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	var renderedMu sync.Mutex
+	var renderedModes []ui_ipc.ScreenMode
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:             "ws://127.0.0.1:1/ws",
+		KioskID:              "kiosk-barrier",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.cfg.ScreenSink = nil // prevent ScreenSink writes, inspect renderHistory instead
+	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, Message: "Printing"})
+
+	checkNoIdleRender := func(label string) {
+		t.Helper()
+		client.renderHistoryMu.Lock()
+		before := len(client.renderHistory)
+		client.renderHistoryMu.Unlock()
+
+		client.onAdSlidesUpdated(context.Background())
+
+		client.renderHistoryMu.Lock()
+		after := len(client.renderHistory)
+		if after > before {
+			for _, s := range client.renderHistory[before:] {
+				renderedMu.Lock()
+				renderedModes = append(renderedModes, s.Mode)
+				renderedMu.Unlock()
+				if s.Mode == ui_ipc.ModeIdle {
+					client.renderHistoryMu.Unlock()
+					t.Fatalf("%s: ad update must not render ModeIdle", label)
+				}
+			}
+		}
+		client.renderHistoryMu.Unlock()
+	}
+
+	// 1. Printing mode
+	checkNoIdleRender("printing_mode")
+
+	// 2. PIN / payment mode
+	client.currentModeMu.Lock()
+	client.currentMode = ui_ipc.ModePINEntry
+	client.currentModeMu.Unlock()
+	checkNoIdleRender("pin_mode")
+
+	// 3. Idle mode WITH active job
+	client.currentModeMu.Lock()
+	client.currentMode = ui_ipc.ModeIdle
+	client.currentModeMu.Unlock()
+	client.activeMu.Lock()
+	client.activeJobs["job-active"] = true
+	client.activeMu.Unlock()
+	checkNoIdleRender("active_job")
+	client.activeMu.Lock()
+	delete(client.activeJobs, "job-active")
+	client.activeMu.Unlock()
+
+	// 4. Idle mode WITH hardware fault
+	client.faultMu.Lock()
+	client.hardwareFault = true
+	client.faultReason = "paper jam"
+	client.faultMu.Unlock()
+	checkNoIdleRender("hardware_fault")
+
+	_ = fmt.Sprintf("checked %d modes", len(renderedModes))
+}

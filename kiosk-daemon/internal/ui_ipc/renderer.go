@@ -9,7 +9,6 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,6 +28,8 @@ import (
 const (
 	ScreenWidth  = 1920
 	ScreenHeight = 1080
+	AdCardWidth  = 1220
+	AdCardHeight = 930
 )
 
 type ScreenMode string
@@ -582,6 +583,43 @@ func GetAdSlideImage(idx int) *image.RGBA {
 	return adSlideImgs[idx]
 }
 
+// ConfigurePreparedAds atomically swaps pre-rendered 1220x930 promotional ad slide buffers.
+// Passing an empty slice restores the built-in default gradient fallback cards.
+func ConfigurePreparedAds(slides []*image.RGBA) {
+	initUIAssets()
+
+	var valid []*image.RGBA
+	for _, s := range slides {
+		if s == nil {
+			continue
+		}
+		b := s.Bounds()
+		if b.Dx() != AdCardWidth || b.Dy() != AdCardHeight {
+			continue
+		}
+		valid = append(valid, s)
+	}
+	if len(valid) == 0 {
+		configureAdsInternal(defaultAdItems)
+		return
+	}
+
+	targetGeomMu.RLock()
+	geom := targetGeom
+	targetGeomMu.RUnlock()
+
+	var newScaled []*image.RGBA
+	if geom.Width != ScreenWidth || geom.Height != ScreenHeight {
+		_, adCard, _ := computeScaledAdCardRect(geom.Width, geom.Height)
+		newScaled = scaleAdSlides(valid, adCard.Dx(), adCard.Dy())
+	}
+
+	adSlidesMu.Lock()
+	adSlideImgs = valid
+	scaledAdSlideImgs = newScaled
+	adSlidesMu.Unlock()
+}
+
 // ConfigureAds updates the promotional ad slides dynamically in real-time.
 // Pre-renders 1220x930 memory buffers for each active ad slide, ensuring zero
 // CPU or memory allocation overhead during 60 FPS idle animation loops.
@@ -629,22 +667,7 @@ func configureAdsInternal(items []contracts.AdItem) {
 }
 
 func renderSingleAdSlide(ad contracts.AdItem, titleFace, descFace font.Face) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, 1220, 930))
-
-	if ad.KioskImageURL != "" {
-		if strings.HasPrefix(ad.KioskImageURL, "http://") || strings.HasPrefix(ad.KioskImageURL, "https://") {
-			client := &http.Client{Timeout: 5 * time.Second}
-			resp, err := client.Get(ad.KioskImageURL)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				decoded, _, err := image.Decode(resp.Body)
-				_ = resp.Body.Close()
-				if err == nil {
-					xdraw.BiLinear.Scale(img, img.Bounds(), decoded, decoded.Bounds(), xdraw.Over, nil)
-					return img
-				}
-			}
-		}
-	}
+	img := image.NewRGBA(image.Rect(0, 0, AdCardWidth, AdCardHeight))
 
 	// Dynamic 135-degree 3-stop Hermite gradient matching mobile portal
 	c0 := parseHexColorDefault(ad.GradientC0, color.RGBA{R: 30, G: 58, B: 138, A: 255})

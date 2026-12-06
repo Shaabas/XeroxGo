@@ -170,7 +170,6 @@ func TestPINFlow_EndToEndSimulation(t *testing.T) {
 		MockHealth:               testHealthyMockHealth,
 		DownloadDir:              filepath.Join(tempDir, "downloads"),
 		IdleQRContent:            "https://xeroxgo.demo/k/kiosk-e2e",
-		AdsCachePath:             filepath.Join(tempDir, "ads.json"),
 		CompletedDisplayDuration: 1 * time.Second,
 		ScreenSink:               screenSink,
 		InputSource:              simInput,

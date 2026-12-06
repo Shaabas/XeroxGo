@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -110,7 +109,6 @@ type ClientConfig struct {
 	PrinterModel                 string
 	DownloadDir                  string
 	IdleQRContent                string
-	AdsCachePath                 string
 	IdleCarouselInterval         time.Duration
 	CompletedDisplayDuration     time.Duration
 	ErrorDisplayDuration         time.Duration
@@ -204,6 +202,14 @@ type Client struct {
 	// without acquiring activeMu (which would recreate activeMu -> pin.Controller.mu -> renderMu -> activeMu).
 	activeJobCount atomic.Int32
 	adSlideIndex   int
+	adSlideGen     uint64
+
+	adPrepMu         sync.Mutex
+	adPrepGen        uint64
+	adPrepPending    []contracts.AdItem
+	adPrepHasPending bool
+	adPrepCancel     context.CancelFunc
+	adPrepWake       chan struct{}
 
 	faultMu               sync.Mutex
 	hardwareFault         bool
@@ -412,14 +418,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		cfg.HealthPollInterval = DefaultHealthPollInterval
 	}
 
-	if cfg.AdsCachePath == "" {
-		cfg.AdsCachePath = "/var/kiosk/ads_cache.json"
-	}
-	if cached, err := loadAdsCache(cfg.AdsCachePath); err == nil && len(cached) > 0 {
-		log.Printf("[SPOOLER] Loaded %d promotional ads from local cache %s", len(cached), cfg.AdsCachePath)
-		ui_ipc.ConfigureAds(cached)
-	}
-
 	reqHealthy := cfg.RequiredRecoveryHealthyCount
 	if reqHealthy <= 0 {
 		reqHealthy = 3
@@ -482,6 +480,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		jobQueue:              make(chan contracts.PrintJobCommand, queueCap),
 		activeJobs:            make(map[string]bool),
 		outcomeSyncCh:         make(chan struct{}, 1),
+		adPrepWake:            make(chan struct{}, 1),
 		monitoredJobs:         make(map[string]bool),
 		deferredJobs:          make([]contracts.PrintJobCommand, 0),
 		pendingQueue:          make([]contracts.PrintJobCommand, 0),
@@ -531,7 +530,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 	}
 
-	go client.fetchInitialAds()
 	client.reconcileStartupInventoryGuard(context.Background())
 
 	return client, nil
@@ -992,7 +990,12 @@ func (c *Client) Run(ctx context.Context) error {
 		c.jobWorker(ctx)
 	}()
 
-	// 3b. Start idle carousel ticker
+	// 3b. Start idle carousel ticker & serialized ad preparation worker
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.adPrepWorker(ctx)
+	}()
 	if c.cfg.IdleCarouselInterval == 0 {
 		c.cfg.IdleCarouselInterval = 5 * time.Second
 	}
@@ -1128,7 +1131,7 @@ func (c *Client) handleConnection(ctx context.Context, conn *websocket.Conn) {
 		}
 		if msg.Type == "job" && msg.Job != nil {
 			c.handleIncomingJob(*msg.Job)
-		} else if msg.Type == "sync_ads" && len(msg.Ads) > 0 {
+		} else if msg.Type == "sync_ads" {
 			c.handleSyncAds(msg.Ads)
 		} else if msg.Type == "refill" {
 			c.handleRefillMessage(connCtx, conn, msg)
@@ -6233,6 +6236,7 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 
 			c.currentModeMu.Lock()
 			isIdle := (c.currentMode == ui_ipc.ModeIdle)
+			gen := c.adSlideGen
 			fromIdx := c.adSlideIndex % slideCount
 			toIdx := (c.adSlideIndex + 1) % slideCount
 			c.adSlideIndex = toIdx
@@ -6271,7 +6275,7 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 				}
 
 				c.currentModeMu.Lock()
-				stillIdle := (c.currentMode == ui_ipc.ModeIdle)
+				stillIdle := (c.currentMode == ui_ipc.ModeIdle) && (c.adSlideGen == gen)
 				c.currentModeMu.Unlock()
 
 				if !stillIdle {
@@ -6281,14 +6285,19 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 				elapsed := time.Since(startTime)
 				if elapsed >= animDuration {
 					// Final static frame
-					_ = c.renderScreen(ui_ipc.ScreenState{
-						Mode:           ui_ipc.ModeIdle,
-						QRContent:      c.cfg.IdleQRContent,
-						Message:        "Ready to print",
-						AdSlideIndex:   toIdx,
-						TransitionFrom: -1,
-						TransitionProg: 1.0,
-					})
+					c.currentModeMu.Lock()
+					sameGen := (c.currentMode == ui_ipc.ModeIdle) && (c.adSlideGen == gen)
+					c.currentModeMu.Unlock()
+					if sameGen {
+						_ = c.renderScreen(ui_ipc.ScreenState{
+							Mode:           ui_ipc.ModeIdle,
+							QRContent:      c.cfg.IdleQRContent,
+							Message:        "Ready to print",
+							AdSlideIndex:   toIdx,
+							TransitionFrom: -1,
+							TransitionProg: 1.0,
+						})
+					}
 					break
 				}
 
@@ -6318,68 +6327,6 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 			frameTimer.Stop()
 		}
 	}
-}
-
-func (c *Client) handleSyncAds(ads []contracts.AdItem) {
-	log.Printf("[SPOOLER] Received sync_ads push with %d items", len(ads))
-	c.renderMu.Lock()
-	ui_ipc.ConfigureAds(ads)
-	c.renderMu.Unlock()
-	go saveAdsCache(c.cfg.AdsCachePath, ads)
-}
-
-func (c *Client) fetchInitialAds() {
-	if c.cfg.CloudURL == "" {
-		return
-	}
-	httpURL := strings.Replace(c.cfg.CloudURL, "wss://", "https://", 1)
-	httpURL = strings.Replace(httpURL, "ws://", "http://", 1)
-	httpURL = strings.TrimSuffix(httpURL, "/ws") + "/api/ads"
-
-	u, err := url.Parse(httpURL)
-	if err != nil {
-		return
-	}
-	u.RawQuery = ""
-
-	resp, err := c.cfg.HTTPClient.Get(u.String())
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return
-	}
-	defer resp.Body.Close()
-
-	var ads []contracts.AdItem
-	if err := json.NewDecoder(resp.Body).Decode(&ads); err == nil && len(ads) > 0 {
-		c.handleSyncAds(ads)
-	}
-}
-
-func saveAdsCache(path string, ads []contracts.AdItem) {
-	if path == "" {
-		return
-	}
-	dir := filepath.Dir(path)
-	_ = os.MkdirAll(dir, 0755)
-	data, err := json.MarshalIndent(ads, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(path, data, 0644)
-}
-
-func loadAdsCache(path string) ([]contracts.AdItem, error) {
-	if path == "" {
-		return nil, os.ErrNotExist
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var ads []contracts.AdItem
-	if err := json.Unmarshal(data, &ads); err != nil {
-		return nil, err
-	}
-	return ads, nil
 }
 
 func (c *Client) resolveHealthURL() string {
