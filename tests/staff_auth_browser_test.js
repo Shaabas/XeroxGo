@@ -25,6 +25,42 @@ function findBrowserExecutable() {
   return null;
 }
 
+function buildIsolatedBackendEnv({ tmpDir, dbPath, jobsDir }) {
+  return {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: tmpDir,
+    TMPDIR: tmpDir,
+    XEROXGO_CLOUD_DB: dbPath,
+    XEROXGO_JOBS_DIR: jobsDir,
+    XEROXGO_DEV_MODE: '1',
+    XEROXGO_ADMIN_USER: 'admin',
+    XEROXGO_ADMIN_PASSWORD: 'AdminStrongPassword!1',
+  };
+}
+
+function stopChildProcess(proc, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch (_) {}
+      resolve();
+    }, timeoutMs);
+    proc.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      proc.kill('SIGTERM');
+    } catch (_) {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
 function getFreePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -114,7 +150,44 @@ async function waitForHealthz(port, timeoutMs = 15000) {
   throw new Error('Timed out waiting for cloud-backend /healthz');
 }
 
-test('F1.1 Browser Integration — real Go staff auth handlers and unified /login lifecycle', async (t) => {
+test('F1.1 Browser Harness — buildIsolatedBackendEnv strips external DB, storage, and XeroxGo env vars', () => {
+  const prev = {
+    DATABASE_URL: process.env.DATABASE_URL,
+    XEROXGO_TEST_POSTGRES_URL: process.env.XEROXGO_TEST_POSTGRES_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    XEROXGO_PROXY_SECRET: process.env.XEROXGO_PROXY_SECRET,
+  };
+  try {
+    process.env.DATABASE_URL = 'postgres://prod-user:secret@prod.db.example:5432/prod';
+    process.env.XEROXGO_TEST_POSTGRES_URL = 'postgres://test@pg.example/test';
+    process.env.SUPABASE_URL = 'https://prod.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-secret';
+    process.env.XEROXGO_PROXY_SECRET = 'prod-proxy-secret';
+
+    const env = buildIsolatedBackendEnv({
+      tmpDir: '/tmp/isolated-dir',
+      dbPath: '/tmp/isolated-dir/test.db',
+      jobsDir: '/tmp/isolated-dir/jobs',
+    });
+
+    assert.equal(env.DATABASE_URL, undefined);
+    assert.equal(env.XEROXGO_TEST_POSTGRES_URL, undefined);
+    assert.equal(env.SUPABASE_URL, undefined);
+    assert.equal(env.SUPABASE_SERVICE_ROLE_KEY, undefined);
+    assert.equal(env.XEROXGO_PROXY_SECRET, undefined);
+    assert.equal(env.XEROXGO_CLOUD_DB, '/tmp/isolated-dir/test.db');
+    assert.equal(env.XEROXGO_JOBS_DIR, '/tmp/isolated-dir/jobs');
+    assert.equal(env.XEROXGO_DEV_MODE, '1');
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+async function startIsolatedBrowserHarness() {
   const browserPath = findBrowserExecutable();
   assert.ok(browserPath, 'Expected Chromium/Chrome executable for Playwright browser integration');
 
@@ -135,30 +208,37 @@ test('F1.1 Browser Integration — real Go staff auth handlers and unified /logi
 
   const backendProc = spawn(binPath, [`--addr=127.0.0.1:${backendPort}`], {
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      XEROXGO_CLOUD_DB: dbPath,
-      XEROXGO_JOBS_DIR: jobsDir,
-      XEROXGO_DEV_MODE: '1',
-      XEROXGO_ALLOWED_ORIGINS: baseUrl,
-      XEROXGO_ADMIN_USER: 'admin',
-      XEROXGO_ADMIN_PASSWORD: 'AdminStrongPassword!1',
-    },
+    env: buildIsolatedBackendEnv({ tmpDir, dbPath, jobsDir }),
     stdio: 'pipe',
   });
 
-  let browser;
+  await waitForHealthz(backendPort);
+  const browser = await chromium.launch({
+    executablePath: browserPath,
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+
+  return {
+    baseUrl,
+    browser,
+    async close() {
+      if (browser) await browser.close().catch(() => {});
+      proxyServer.close();
+      await stopChildProcess(backendProc);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('F1.1 Browser Integration (Admin) — unauthenticated redirects, 5xx/network retry, failed logout, and mounted admin revocation', async () => {
+  const harness = await startIsolatedBrowserHarness();
+  const { baseUrl, browser } = harness;
   try {
-    await waitForHealthz(backendPort);
-
-    browser = await chromium.launch({
-      executablePath: browserPath,
-      headless: true,
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
-    });
-
     const context = await browser.newContext();
     const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
 
     // 1. Unauthenticated /admin and /attendant redirect to /login
     await page.goto(`${baseUrl}/admin`, { waitUntil: 'networkidle' });
@@ -167,16 +247,52 @@ test('F1.1 Browser Integration — real Go staff auth handlers and unified /logi
     await page.goto(`${baseUrl}/attendant`, { waitUntil: 'networkidle' });
     assert.match(page.url(), /\/login\?next=%2Fattendant$/);
 
-    // 2. Invalid credentials show error and remain on /login
+    // 2. Network and 5xx session-verification failures show retryable view and recover
+    let intercept503 = true;
+    await page.route('**/api/staff/me', async (route) => {
+      if (intercept503) {
+        intercept503 = false;
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'authentication service unavailable' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.goto(`${baseUrl}/admin`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('#service-unavailable-view:not(.hidden)');
+    assert.match(page.url(), /\/admin$/);
+    await page.click('#service-retry-btn');
+    await page.waitForURL(`${baseUrl}/login?next=%2Fadmin`);
+    await page.unroute('**/api/staff/me');
+
+    let interceptNet = true;
+    await page.route('**/api/staff/me', async (route) => {
+      if (interceptNet) {
+        interceptNet = false;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+    await page.goto(`${baseUrl}/attendant`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('#service-unavailable-view:not(.hidden)');
+    assert.match(page.url(), /\/attendant$/);
+    await page.click('#service-retry-btn');
+    await page.waitForURL(`${baseUrl}/login?next=%2Fattendant`);
+    await page.unroute('**/api/staff/me');
+
+    // 3. Invalid credentials show error and remain on /login
     await page.fill('#login-username', 'admin');
     await page.fill('#login-password', 'WrongPassword!999');
     await page.click('#login-submit-btn');
     await page.waitForSelector('#login-error:not(.hidden)');
-    const errText = await page.textContent('#login-error');
-    assert.match(errText, /invalid/i);
+    assert.match(await page.textContent('#login-error'), /invalid/i);
     assert.match(page.url(), /\/login/);
 
-    // 3. ADMIN login succeeds, lands on /admin, restores on reload, and creates an attendant user
+    // 4. ADMIN login succeeds, lands on /admin, and restores on reload
     await page.goto(`${baseUrl}/login`, { waitUntil: 'networkidle' });
     await page.fill('#login-username', 'admin');
     await page.fill('#login-password', 'AdminStrongPassword!1');
@@ -188,8 +304,66 @@ test('F1.1 Browser Integration — real Go staff auth handlers and unified /logi
     await page.waitForSelector('#logout-btn');
     assert.equal(page.url(), `${baseUrl}/admin`);
 
-    // Create attendant account via real admin endpoint from browser context
-    const createAttStatus = await page.evaluate(async () => {
+    // 5. Failed logout is reported and retains workspace; retry succeeds
+    let failLogout = true;
+    await page.route('**/api/staff/logout', async (route) => {
+      if (failLogout) {
+        failLogout = false;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'failed to revoke session' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.click('#logout-btn');
+    await page.waitForSelector('#toast:not(.hidden)');
+    assert.match(await page.textContent('#toast-message'), /failed to revoke session/i);
+    assert.equal(page.url(), `${baseUrl}/admin`);
+    await page.click('#logout-btn');
+    await page.waitForURL(`${baseUrl}/login`);
+    await page.unroute('**/api/staff/logout');
+
+    // 6. Session revocation while ADMIN workspace is mounted triggers redirect to /login
+    await page.fill('#login-username', 'admin');
+    await page.fill('#login-password', 'AdminStrongPassword!1');
+    await page.click('#login-submit-btn');
+    await page.waitForURL(`${baseUrl}/admin`);
+    await page.waitForSelector('#logout-btn');
+
+    await page.evaluate(async () => {
+      await fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' });
+    });
+    await page.click('#tab-nav-ads');
+    await page.waitForURL(`${baseUrl}/login?next=%2Fadmin`);
+    assert.deepEqual(pageErrors, [], `Unexpected uncaught page errors: ${pageErrors.join('; ')}`);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('F1.1 Browser Integration (Attendant) — flat contract, workspace isolation, wrong password, revocation, and password change', async () => {
+  const harness = await startIsolatedBrowserHarness();
+  const { baseUrl, browser } = harness;
+  try {
+    const adminContext = await browser.newContext();
+    const adminPage = await adminContext.newPage();
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const pageErrors = [];
+    adminPage.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // 1. Admin logs in and creates attendant1
+    await adminPage.goto(`${baseUrl}/login`, { waitUntil: 'networkidle' });
+    await adminPage.fill('#login-username', 'admin');
+    await adminPage.fill('#login-password', 'AdminStrongPassword!1');
+    await adminPage.click('#login-submit-btn');
+    await adminPage.waitForURL(`${baseUrl}/admin`);
+
+    const createAttStatus = await adminPage.evaluate(async () => {
       const r = await fetch('/api/admin/staff', {
         method: 'POST',
         credentials: 'same-origin',
@@ -204,20 +378,8 @@ test('F1.1 Browser Integration — real Go staff auth handlers and unified /logi
     });
     assert.equal(createAttStatus, 201);
 
-    // 4. ADMIN can access /attendant and /login redirects back to /admin
-    await page.goto(`${baseUrl}/attendant`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('#portal-view:not(.hidden)');
-    assert.equal(await page.textContent('#staff-username'), 'admin');
-    assert.equal(await page.textContent('#staff-role-badge'), 'ADMIN');
-
+    // 2. ATTENDANT login -> /attendant (flat contract) + refresh
     await page.goto(`${baseUrl}/login`, { waitUntil: 'networkidle' });
-    await page.waitForURL(`${baseUrl}/admin`);
-
-    // 5. ADMIN logout -> /login
-    await page.click('#logout-btn');
-    await page.waitForURL(`${baseUrl}/login`);
-
-    // 6. ATTENDANT login -> /attendant (verifies flat login & /me contract)
     await page.fill('#login-username', 'attendant1');
     await page.fill('#login-password', 'AttendantPass!123');
     await page.click('#login-submit-btn');
@@ -226,45 +388,58 @@ test('F1.1 Browser Integration — real Go staff auth handlers and unified /logi
     assert.equal(await page.textContent('#staff-username'), 'attendant1');
     assert.equal(await page.textContent('#staff-role-badge'), 'ATTENDANT');
 
-    // 7. ATTENDANT visiting /admin redirects to /attendant WITHOUT revoking session
+    // 3. ATTENDANT visiting /admin redirects to /attendant WITHOUT revoking session
     await page.goto(`${baseUrl}/admin`, { waitUntil: 'networkidle' });
     await page.waitForURL(`${baseUrl}/attendant`);
     await page.waitForSelector('#portal-view:not(.hidden)');
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.waitForSelector('#portal-view:not(.hidden)');
 
-    // 8. Password change on /attendant revokes session and forces reauthentication
+    // 4. Incorrect current password on /attendant does NOT log out authenticated user
     await page.click('#open-password-btn');
-    await page.fill('#cur-password', 'AttendantPass!123');
+    await page.fill('#cur-password', 'WrongCurrent!999');
     await page.fill('#new-password', 'AttendantNewPass!456');
     await page.click('#password-submit');
-    await page.waitForURL(`${baseUrl}/login?reason=password_changed`);
+    await page.waitForSelector('#password-feedback:not(.hidden)');
+    assert.match(await page.textContent('#password-feedback'), /invalid current password/i);
+    assert.equal(page.url(), `${baseUrl}/attendant`);
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#portal-view:not(.hidden)');
 
-    // Old password rejected, new password succeeds
+    // 5. Session revocation while ATTENDANT workspace is mounted (via admin reset-password)
+    const resetStatus = await adminPage.evaluate(async () => {
+      const r = await fetch('/api/admin/staff/attendant1/reset-password', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ new_password: 'AttendantReset!789' }),
+      });
+      return r.status;
+    });
+    assert.equal(resetStatus, 200);
+    await page.click('#refresh-btn');
+    await page.waitForURL(`${baseUrl}/login?next=%2Fattendant`);
+
+    // 6. Login with reset password, change password -> /login?reason=password_changed, verify clean storage
     await page.fill('#login-username', 'attendant1');
-    await page.fill('#login-password', 'AttendantPass!123');
-    await page.click('#login-submit-btn');
-    await page.waitForSelector('#login-error:not(.hidden)');
-
-    await page.fill('#login-password', 'AttendantNewPass!456');
+    await page.fill('#login-password', 'AttendantReset!789');
     await page.click('#login-submit-btn');
     await page.waitForURL(`${baseUrl}/attendant`);
     await page.waitForSelector('#portal-view:not(.hidden)');
 
-    // 9. Verify no staff credentials or session tokens in localStorage or sessionStorage
+    await page.click('#open-password-btn');
+    await page.fill('#cur-password', 'AttendantReset!789');
+    await page.fill('#new-password', 'AttendantFinal!999');
+    await page.click('#password-submit');
+    await page.waitForURL(`${baseUrl}/login?reason=password_changed`);
+
     const storageCounts = await page.evaluate(() => ({
       local: window.localStorage.length,
       session: window.sessionStorage.length,
     }));
     assert.deepEqual(storageCounts, { local: 0, session: 0 });
+    assert.deepEqual(pageErrors, [], `Unexpected uncaught page errors: ${pageErrors.join('; ')}`);
 
-    // 10. Attendant logout -> /login
-    await page.click('#logout-btn');
-    await page.waitForURL(`${baseUrl}/login`);
+    await adminContext.close();
   } finally {
-    if (browser) await browser.close().catch(() => {});
-    proxyServer.close();
-    backendProc.kill('SIGTERM');
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await harness.close();
   }
 });

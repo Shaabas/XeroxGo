@@ -172,4 +172,8 @@ test('staff auth contract changes on either backend or frontend trigger both clo
   const integrationTest = classifyChangedFiles(['tests/staff_auth_browser_test.js']);
   assert.equal(integrationTest.cloud, true);
   assert.equal(integrationTest.frontend, true);
+
+  const routeRegistration = classifyChangedFiles(['cloud-backend/cmd/server/main.go']);
+  assert.equal(routeRegistration.cloud, true);
+  assert.equal(routeRegistration.frontend, true);
 });

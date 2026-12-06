@@ -61,16 +61,15 @@ func TestAdsAndAdminAuth(t *testing.T) {
 		t.Fatalf("session already expired")
 	}
 
-	user, valid := s.ValidateStaffSession(ctx, token)
-	if !valid || user == nil || user.Username != "admin" {
-		t.Fatalf("ValidateStaffSession failed: valid=%v, user=%+v", valid, user)
+	user, err := s.ValidateStaffSession(ctx, token)
+	if err != nil || user == nil || user.Username != "admin" {
+		t.Fatalf("ValidateStaffSession failed: err=%v, user=%+v", err, user)
 	}
 
 	if err := s.RevokeStaffSession(ctx, token); err != nil {
 		t.Fatalf("RevokeStaffSession failed: %v", err)
 	}
-	_, afterRevoke := s.ValidateStaffSession(ctx, token)
-	if afterRevoke {
+	if _, err := s.ValidateStaffSession(ctx, token); err == nil {
 		t.Fatalf("token should be invalid after revoke")
 	}
 
@@ -215,8 +214,8 @@ func TestUpdateStaffPasswordRevokesSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoginStaff failed: %v", err)
 	}
-	if user, ok := s.ValidateStaffSession(ctx, token); !ok || user.Username != "admin" {
-		t.Fatalf("session should be valid initially")
+	if user, err := s.ValidateStaffSession(ctx, token); err != nil || user.Username != "admin" {
+		t.Fatalf("session should be valid initially: %v", err)
 	}
 
 	// Password < 12 characters should fail
@@ -230,7 +229,7 @@ func TestUpdateStaffPasswordRevokesSessions(t *testing.T) {
 	}
 
 	// Session must now be revoked
-	if _, ok := s.ValidateStaffSession(ctx, token); ok {
+	if _, err := s.ValidateStaffSession(ctx, token); err == nil {
 		t.Fatalf("session should be revoked after password update")
 	}
 

@@ -130,12 +130,38 @@
   };
 
   async function apiFetch(url, opts) {
-    const res = await fetch(url, Object.assign({
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-    }, opts || {}));
+    const ctrl = (typeof AbortController === "function" && !(opts && opts.signal)) ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+    let res;
+    try {
+      res = await fetch(url, Object.assign({
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        signal: ctrl ? ctrl.signal : undefined,
+      }, opts || {}));
+    } catch (err) {
+      if (timer !== null) clearTimeout(timer);
+      if (err && err.name === "AbortError") {
+        const tErr = new Error("Request timed out. Please try again.");
+        tErr.status = 0;
+        throw tErr;
+      }
+      throw err;
+    }
+    if (timer !== null) clearTimeout(timer);
+
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
+      if (res.status === 401 && url !== "/api/staff/password" && window.XeroxGoStaffSession) {
+        window.XeroxGoStaffSession.handleWorkspaceSessionExpired({
+          targetRoute: "/attendant",
+          onBeforeRedirect: () => {
+            state.user = null;
+            stopPolling();
+          },
+          navigateFn: (u) => window.location.replace(u),
+        });
+      }
       const err = new Error(data.error || `Request failed (${res.status})`);
       err.status = res.status;
       throw err;
@@ -263,7 +289,14 @@
     } catch (err) {
       if (err.status === 401) {
         stopPolling();
-        showAuthView();
+        window.XeroxGoStaffSession.handleWorkspaceSessionExpired({
+          targetRoute: "/attendant",
+          onBeforeRedirect: () => {
+            state.user = null;
+            stopPolling();
+          },
+          navigateFn: (u) => window.location.replace(u),
+        });
         return;
       }
       showBanner(els.globalBanner, err.message, "error");
@@ -336,9 +369,17 @@
 
   if (els.serviceRetryBtn) {
     els.serviceRetryBtn.addEventListener("click", () => {
+      if (els.serviceRetryBtn.disabled) return;
+      els.serviceRetryBtn.disabled = true;
+      els.serviceRetryBtn.textContent = "Retrying...";
       if (els.serviceView) els.serviceView.classList.add("hidden");
       els.loader.classList.remove("hidden");
-      initSession();
+      initSession().finally(() => {
+        if (els.serviceRetryBtn) {
+          els.serviceRetryBtn.disabled = false;
+          els.serviceRetryBtn.textContent = "Retry";
+        }
+      });
     });
   }
 

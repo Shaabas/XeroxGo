@@ -141,3 +141,54 @@ test('Staff Auth — duplicate login submission prevention', async () => {
   assert.equal(r1.redirectTo, '/admin');
   assert.equal(ctrl.isSubmitting(), false);
 });
+
+test('Staff Auth — bounded request rejects timeout and empty/malformed HTTP 200 responses', async () => {
+  await assert.rejects(
+    () => api.logoutStaff(
+      () => new Promise((_, reject) => {
+        setTimeout(() => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, 5);
+      }),
+      { timeoutMs: 20 }
+    ),
+    /timed out/i
+  );
+
+  await assert.rejects(
+    () => api.logoutStaff(async () => ({ ok: true, status: 200, async text() { return ''; } })),
+    /Invalid or empty response/
+  );
+
+  await assert.rejects(
+    () => api.changeStaffPassword(
+      { currentPassword: 'OldPassword!123', newPassword: 'NewPassword!456' },
+      async () => jsonResponse(200, {})
+    ),
+    /confirmation missing/i
+  );
+});
+
+test('Staff Auth — concurrent session expiry triggers only one redirect', () => {
+  const handler = session.createSessionExpiryHandler();
+  const redirects = [];
+  let beforeCount = 0;
+
+  const first = handler({
+    targetRoute: '/attendant',
+    onBeforeRedirect: () => { beforeCount += 1; },
+    navigateFn: (url) => redirects.push(url),
+  });
+  const second = handler({
+    targetRoute: '/attendant',
+    onBeforeRedirect: () => { beforeCount += 1; },
+    navigateFn: (url) => redirects.push(url),
+  });
+
+  assert.equal(first, true);
+  assert.equal(second, false);
+  assert.equal(beforeCount, 1);
+  assert.deepEqual(redirects, ['/login?next=%2Fattendant']);
+});

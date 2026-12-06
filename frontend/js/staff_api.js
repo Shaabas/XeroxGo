@@ -1,6 +1,8 @@
 (function (root) {
   'use strict';
 
+  const DEFAULT_AUTH_TIMEOUT_MS = 10000;
+
   class StaffAPIError extends Error {
     constructor(message, status, code, data) {
       super(message || 'Request failed');
@@ -11,13 +13,22 @@
     }
   }
 
-  async function parseResponseJSON(res) {
-    if (!res) return {};
+  async function parseResponseJSONStrict(res) {
+    if (!res) {
+      return { ok: false, data: null };
+    }
     try {
       const text = await res.text();
-      return text ? JSON.parse(text) : {};
+      if (!text || !text.trim()) {
+        return { ok: false, data: null };
+      }
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object') {
+        return { ok: false, data: null };
+      }
+      return { ok: true, data: parsed };
     } catch (_) {
-      return {};
+      return { ok: false, data: null };
     }
   }
 
@@ -37,26 +48,47 @@
     }
 
     const opts = Object.assign({}, options || {});
+    const timeoutMs = (typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0)
+      ? opts.timeoutMs
+      : DEFAULT_AUTH_TIMEOUT_MS;
+    delete opts.timeoutMs;
+
     opts.credentials = 'same-origin';
     opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
     if (opts.body && typeof opts.body !== 'string') {
       opts.body = JSON.stringify(opts.body);
     }
 
+    const ctrl = (typeof AbortController === 'function' && !opts.signal) ? new AbortController() : null;
+    if (ctrl) {
+      opts.signal = ctrl.signal;
+    }
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+
     let res;
     try {
       res = await fetchFn(url, opts);
     } catch (err) {
+      if (timer !== null) clearTimeout(timer);
+      if (err && err.name === 'AbortError') {
+        throw new StaffAPIError('Authentication request timed out. Please try again.', 0, 'TIMEOUT', null);
+      }
       const msg = (err && err.message) ? err.message : 'Unable to reach server.';
       throw new StaffAPIError('Service unreachable: ' + msg, 0, 'NETWORK_ERROR', null);
     }
+    if (timer !== null) clearTimeout(timer);
 
-    const data = await parseResponseJSON(res);
+    const parsed = await parseResponseJSONStrict(res);
+    const data = parsed.data || {};
     if (!res.ok) {
       const fallbackMsg = res.status >= 500
         ? 'Authentication service unavailable. Please try again.'
         : (res.status === 401 ? 'Authentication required.' : `Request failed (HTTP ${res.status})`);
       throw new StaffAPIError(data.error || fallbackMsg, res.status, classifyErrorCode(res.status), data);
+    }
+
+    if (!parsed.ok) {
+      throw new StaffAPIError(`Invalid or empty response from ${url}.`, 502, 'SERVICE_UNAVAILABLE', null);
     }
     return data;
   }
@@ -68,55 +100,55 @@
     return data;
   }
 
-  async function loginStaff(credentials, fetchImpl) {
+  async function loginStaff(credentials, fetchImpl, options) {
     const creds = credentials || {};
-    const data = await staffRequest('/api/staff/login', {
+    const data = await staffRequest('/api/staff/login', Object.assign({
       method: 'POST',
       body: {
         username: String(creds.username || '').trim(),
         password: String(creds.password || '')
       }
-    }, fetchImpl);
-    if (data.ok === false) {
+    }, options || {}), fetchImpl);
+    if (data.ok !== true) {
       throw new StaffAPIError(data.error || 'Invalid credentials', 401, 'UNAUTHENTICATED', data);
     }
     return assertFlatStaffIdentity(data, '/api/staff/login');
   }
 
-  async function fetchStaffSession(fetchImpl) {
-    const data = await staffRequest('/api/staff/me', { method: 'GET' }, fetchImpl);
+  async function fetchStaffSession(fetchImpl, options) {
+    const data = await staffRequest('/api/staff/me', Object.assign({ method: 'GET' }, options || {}), fetchImpl);
     return assertFlatStaffIdentity(data, '/api/staff/me');
   }
 
-  async function logoutStaff(fetchImpl) {
-    const data = await staffRequest('/api/staff/logout', {
+  async function logoutStaff(fetchImpl, options) {
+    const data = await staffRequest('/api/staff/logout', Object.assign({
       method: 'POST',
       body: {}
-    }, fetchImpl);
-    if (data && data.ok === false) {
-      throw new StaffAPIError(data.error || 'Logout failed.', 500, 'SERVICE_UNAVAILABLE', data);
+    }, options || {}), fetchImpl);
+    if (!data || data.ok !== true) {
+      throw new StaffAPIError((data && data.error) || 'Logout confirmation missing.', 502, 'SERVICE_UNAVAILABLE', data);
     }
     return data;
   }
 
-  async function changeStaffPassword(payload, fetchImpl) {
+  async function changeStaffPassword(payload, fetchImpl, options) {
     const body = payload || {};
-    const data = await staffRequest('/api/staff/password', {
+    const data = await staffRequest('/api/staff/password', Object.assign({
       method: 'POST',
       body: {
         current_password: String(body.currentPassword || ''),
         new_password: String(body.newPassword || '')
       }
-    }, fetchImpl);
-    if (data && data.ok === false) {
-      throw new StaffAPIError(data.error || 'Failed to update password.', 400, 'REQUEST_FAILED', data);
+    }, options || {}), fetchImpl);
+    if (!data || data.ok !== true) {
+      throw new StaffAPIError((data && data.error) || 'Password change confirmation missing.', 502, 'SERVICE_UNAVAILABLE', data);
     }
     return data;
   }
 
   const exported = {
+    DEFAULT_AUTH_TIMEOUT_MS,
     StaffAPIError,
-    parseResponseJSON,
     staffRequest,
     loginStaff,
     fetchStaffSession,

@@ -410,16 +410,9 @@ func (s *Store) LoginStaff(ctx context.Context, username, password string) (*Sta
 	return &u, rawToken, expiresAt, nil
 }
 
-// ValidateStaffSession verifies a raw session token against staff_sessions and current staff_users state.
-// Disabled accounts and expired sessions always fail validation.
-func (s *Store) ValidateStaffSession(ctx context.Context, rawToken string) (*StaffUser, bool) {
-	u, err := s.ValidateStaffSessionWithError(ctx, rawToken)
-	return u, err == nil
-}
-
-// ValidateStaffSessionWithError verifies a raw session token and distinguishes
-// invalid/expired/disabled sessions (ErrInvalidSession) from database failures.
-func (s *Store) ValidateStaffSessionWithError(ctx context.Context, rawToken string) (*StaffUser, error) {
+// ValidateStaffSession verifies a raw session token against staff_sessions and current staff_users state,
+// distinguishing invalid/expired/disabled sessions (ErrInvalidSession) from database failures.
+func (s *Store) ValidateStaffSession(ctx context.Context, rawToken string) (*StaffUser, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("validate session: store is closed or nil")
 	}

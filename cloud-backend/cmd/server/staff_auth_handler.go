@@ -227,7 +227,7 @@ func (app *appServer) authenticateStaffRequest(r *http.Request) (*store.StaffUse
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
 		return nil, store.ErrInvalidSession
 	}
-	return app.db.ValidateStaffSessionWithError(r.Context(), cookie.Value)
+	return app.db.ValidateStaffSession(r.Context(), cookie.Value)
 }
 
 func (app *appServer) requireStaff(w http.ResponseWriter, r *http.Request) (*store.StaffUser, bool) {
@@ -361,7 +361,6 @@ func (app *appServer) handleStaffLogout(w http.ResponseWriter, r *http.Request) 
 	if cookie, err := r.Cookie(staffSessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
 		if err := app.db.RevokeStaffSession(r.Context(), cookie.Value); err != nil {
 			log.Printf("[ERROR] RevokeStaffSession failed: %v", err)
-			app.clearStaffSessionCookie(w, r)
 			writeJSONError(w, http.StatusInternalServerError, "failed to revoke session")
 			return
 		}

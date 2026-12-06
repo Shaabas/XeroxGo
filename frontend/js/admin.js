@@ -262,7 +262,16 @@
       config.body = JSON.stringify(config.body);
     }
 
-    return fetch(endpoint, config);
+    const res = await fetch(endpoint, config);
+    if (res.status === 401 && typeof window !== 'undefined' && window.XeroxGoStaffSession) {
+      if (endpoint !== '/api/staff/login' && endpoint !== '/api/staff/password') {
+        window.XeroxGoStaffSession.handleWorkspaceSessionExpired({
+          targetRoute: '/admin',
+          navigateFn: (url) => window.location.replace(url)
+        });
+      }
+    }
+    return res;
   }
 
   // Helper to safely parse JSON responses
@@ -560,10 +569,17 @@
     if (msgEl && message) {
       msgEl.textContent = message;
     }
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.textContent = 'Retry';
+    }
     if (view) view.classList.remove('hidden');
     if (retryBtn && !retryBtn._hasListener) {
       retryBtn._hasListener = true;
       retryBtn.addEventListener('click', () => {
+        if (retryBtn.disabled) return;
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Retrying...';
         if (view) view.classList.add('hidden');
         checkSession();
       });

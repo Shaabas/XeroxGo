@@ -143,7 +143,7 @@ function classifyChangedFiles(lines, options = {}) {
 
     if (/^(cloud-backend|deploy\/supabase)\//.test(filePath)) {
       result.cloud = true;
-      if (/^cloud-backend\/.*staff_auth/.test(filePath)) {
+      if (/^cloud-backend\/(.*staff_auth|cmd\/server\/main\.go$)/.test(filePath)) {
         result.frontend = true;
       }
     } else if (/^(kiosk-daemon|deploy\/rpi-os)\//.test(filePath)) {

@@ -48,10 +48,33 @@
   function isServiceError(err) {
     if (!err) return false;
     return err.code === 'NETWORK_ERROR' ||
+      err.code === 'TIMEOUT' ||
       err.code === 'SERVICE_UNAVAILABLE' ||
       err.status === 0 ||
       err.status >= 500;
   }
+
+  function createSessionExpiryHandler() {
+    let redirecting = false;
+    return function handleWorkspaceSessionExpired(options) {
+      if (redirecting) return false;
+      redirecting = true;
+      const opts = options || {};
+      const targetRoute = sanitizeNextRoute(opts.targetRoute);
+      const loginUrl = targetRoute ? `/login?next=${encodeURIComponent(targetRoute)}` : '/login';
+      if (typeof opts.onBeforeRedirect === 'function') {
+        try { opts.onBeforeRedirect(); } catch (_) {}
+      }
+      if (typeof opts.navigateFn === 'function') {
+        opts.navigateFn(loginUrl);
+      } else if (typeof window !== 'undefined' && window.location) {
+        window.location.replace(loginUrl);
+      }
+      return true;
+    };
+  }
+
+  const handleWorkspaceSessionExpired = createSessionExpiryHandler();
 
   async function resolveWorkspaceAccess(options) {
     const opts = options || {};
@@ -221,6 +244,9 @@
     sanitizeNextRoute,
     canRoleAccessRoute,
     resolvePostLoginDestination,
+    isServiceError,
+    createSessionExpiryHandler,
+    handleWorkspaceSessionExpired,
     resolveWorkspaceAccess,
     resolveLoginPageAccess,
     performLogout,

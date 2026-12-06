@@ -416,6 +416,11 @@ func TestStaffAuthHTTP_LogoutRevocationFailure(t *testing.T) {
 	if strings.Contains(rec.Body.String(), `"ok":true`) {
 		t.Fatalf("logout must not report ok:true when revocation failed")
 	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == staffSessionCookieName && c.MaxAge < 0 {
+			t.Fatalf("logout must retain session cookie for retry when durable revocation fails")
+		}
+	}
 }
 
 func TestStaffAuthHTTP_MissingAndInvalidOriginEvidence(t *testing.T) {

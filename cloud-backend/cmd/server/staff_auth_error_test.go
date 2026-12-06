@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"xeroxgo/cloud-backend/internal/store"
 )
@@ -50,9 +49,9 @@ func TestF11_ValidateStaffSession_DistinguishesInvalidFromDBFailure(t *testing.T
 		t.Fatalf("expected 401 for invalid session, got %d", badRec.Code)
 	}
 
-	// 3. Closed DB -> ValidateStaffSessionWithError returns non-ErrInvalidSession error -> 503
+	// 3. Closed DB -> ValidateStaffSession returns non-ErrInvalidSession error -> 503
 	_ = st.Close()
-	if _, err := st.ValidateStaffSessionWithError(ctx, token); err == nil || err == store.ErrInvalidSession {
+	if _, err := st.ValidateStaffSession(ctx, token); err == nil || err == store.ErrInvalidSession {
 		t.Fatalf("expected DB failure error, got %v", err)
 	}
 
@@ -63,5 +62,4 @@ func TestF11_ValidateStaffSession_DistinguishesInvalidFromDBFailure(t *testing.T
 	if dbErrRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 Service Unavailable on DB failure, got %d: %s", dbErrRec.Code, dbErrRec.Body.String())
 	}
-	_ = time.Second
 }
