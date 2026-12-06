@@ -267,9 +267,15 @@ run_frontend_gate() {
         gate6_passed=false
     fi
 
-    echo "Running frontend & CI classifier test suite..."
-    if ! node --test frontend/js/conversion_test.js frontend/js/pricing_test.js frontend/js/estimator_test.js frontend/js/attendant_test.js frontend/js/vercel_test.js scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
+    echo "Running frontend npm test suite..."
+    if ! npm --prefix frontend test; then
         echo "ERROR: Frontend tests failed."
+        gate6_passed=false
+    fi
+
+    echo "Running CI classifier test suites..."
+    if ! node --test scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
+        echo "ERROR: CI classifier tests failed."
         gate6_passed=false
     fi
 

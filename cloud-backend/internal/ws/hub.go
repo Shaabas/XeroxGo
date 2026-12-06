@@ -123,6 +123,7 @@ type Hub struct {
 	refillSeq      atomic.Uint64
 	maintSeq       atomic.Uint64
 	maintMu        sync.RWMutex
+	adSyncMu       sync.Mutex
 	maintStates    map[string]string
 	staleSentGrace time.Duration
 }
@@ -337,11 +338,19 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Sync active ads on connection; pending dispatch intents intentionally wait until
 	// verified healthy and execution-safe telemetry arrives on this exact session.
 	if h.db != nil {
-		if activeAds, err := h.db.GetActiveAds(ctx); err == nil && len(activeAds) > 0 {
-			sess.sendMu.Lock()
-			_ = wsjson.Write(ctx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
-			sess.sendMu.Unlock()
+		h.adSyncMu.Lock()
+		adDBCtx, adDBCancel := context.WithTimeout(ctx, 2*time.Second)
+		activeAds, err := h.db.GetActiveAds(adDBCtx)
+		adDBCancel()
+		if err == nil && len(activeAds) > 0 {
+			if tryLockMutex(ctx, &sess.sendMu, 200*time.Millisecond) {
+				adWriteCtx, adWriteCancel := context.WithTimeout(ctx, 2*time.Second)
+				_ = wsjson.Write(adWriteCtx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
+				sess.sendMu.Unlock()
+				adWriteCancel()
+			}
 		}
+		h.adSyncMu.Unlock()
 	}
 
 	for {
@@ -1241,8 +1250,27 @@ func isValidJobStatus(s contracts.JobStatus) bool {
 	}
 }
 
-// BroadcastSyncAds broadcasts updated ads to all currently connected kiosks in real time.
+// BroadcastSyncAds broadcasts the authoritative active ads to all currently connected kiosks in real time.
+// When a store is attached, it reads the latest active manifest under adSyncMu and never falls back to stale caller snapshots.
 func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.adSyncMu.Lock()
+	defer h.adSyncMu.Unlock()
+
+	effectiveAds := ads
+	if h.db != nil {
+		dbCtx, dbCancel := context.WithTimeout(ctx, 2*time.Second)
+		latestAds, err := h.db.GetActiveAds(dbCtx)
+		dbCancel()
+		if err != nil {
+			log.Printf("[HUB] BroadcastSyncAds skipped: failed to read authoritative active ads: %v", err)
+			return
+		}
+		effectiveAds = latestAds
+	}
+
 	h.mu.RLock()
 	sessions := make([]*kioskSession, 0, len(h.sessions))
 	for _, sess := range h.sessions {
@@ -1250,12 +1278,37 @@ func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
 	}
 	h.mu.RUnlock()
 
-	msg := wireMessage{Type: "sync_ads", Ads: ads}
+	msg := wireMessage{Type: "sync_ads", Ads: effectiveAds}
 	for _, sess := range sessions {
-		sess.sendMu.Lock()
-		_ = wsjson.Write(ctx, sess.conn, msg)
+		if !tryLockMutex(ctx, &sess.sendMu, 200*time.Millisecond) {
+			log.Printf("[HUB] BroadcastSyncAds skipped slow session %q: send lock busy", sess.kioskID)
+			continue
+		}
+		writeCtx, writeCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = wsjson.Write(writeCtx, sess.conn, msg)
 		sess.sendMu.Unlock()
+		writeCancel()
 	}
+}
+
+func tryLockMutex(ctx context.Context, mu *sync.Mutex, timeout time.Duration) bool {
+	if mu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			if mu.TryLock() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (h *Hub) validateProgressInventoryLocked(sess *kioskSession, inv *contracts.InventorySnapshot) error {
