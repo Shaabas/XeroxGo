@@ -48,6 +48,111 @@ func TestD21_PG_CleanupVsClaimCaptureAndStaleTimestamps(t *testing.T) {
 		t.Fatal("PG invariant violated: both deletion authorization and claim succeeded concurrently")
 	}
 
+	// 1b. Concurrent cleanup vs payment capture under PG advisory lock (22616)
+	ordCap := fmt.Sprintf("ord_pg_cap_%d", suffix)
+	seedTestOrderWithArtifact(t, s, ordCap, kioskID, "7172", pinExp)
+	startCap := make(chan struct{})
+	var wgCap sync.WaitGroup
+	wgCap.Add(2)
+	var capDelPending []DocumentArtifact
+	var capDelErr, capPayErr error
+	go func() {
+		defer wgCap.Done()
+		<-startCap
+		capDelPending, _, capDelErr = s.AuthorizeOrderArtifactDeletion(ctx, ordCap, pinExp.Add(1*time.Second))
+	}()
+	go func() {
+		defer wgCap.Done()
+		<-startCap
+		_, capPayErr = s.CapturePaymentAndCheckDispatch(ctx, PaymentRecord{
+			PaymentID:   fmt.Sprintf("pay_pg_conc_%d", suffix),
+			OrderID:     ordCap,
+			KioskID:     kioskID,
+			AmountPaise: 500,
+			Status:      "CAPTURED",
+			Provider:    "mock",
+		}, pinExp.Add(-1*time.Second))
+	}()
+	close(startCap)
+	wgCap.Wait()
+	if capDelErr != nil {
+		t.Fatalf("PG AuthorizeOrderArtifactDeletion(ordCap) error: %v", capDelErr)
+	}
+	if len(capDelPending) == 1 && capPayErr == nil {
+		t.Fatal("PG invariant violated: both deletion authorization and payment capture succeeded concurrently")
+	}
+
+	// 1c. Authoritative post-lock expiry check under PG lock contention (even when cleanup has NOT yet executed):
+	// An operation arriving before expiry that blocks on lock 22616 must be rejected when time advances past expiry.
+	var clockMu sync.Mutex
+	clockNow := base
+	s.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	})
+	defer s.SetNowFunc(nil)
+
+	ordLock := fmt.Sprintf("ord_pg_lockexp_%d", suffix)
+	seedTestOrderWithArtifact(t, s, ordLock, kioskID, "7173", pinExp)
+
+	ordCapLock := fmt.Sprintf("ord_pg_caplock_%d", suffix)
+	seedTestOrderWithArtifact(t, s, ordCapLock, kioskID, "7174", pinExp)
+	capSess, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordCapLock, 100, 30*time.Second, base)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSessionWithPaperCheck(ordCapLock): %v", err)
+	}
+
+	lockTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx lock holder: %v", err)
+	}
+	if _, err := lockTx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", ordLock); err != nil {
+		_ = lockTx.Rollback()
+		t.Fatalf("acquire lock 22616(ordLock): %v", err)
+	}
+	if _, err := lockTx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", ordCapLock); err != nil {
+		_ = lockTx.Rollback()
+		t.Fatalf("acquire lock 22616(ordCapLock): %v", err)
+	}
+
+	// Launch session claim AND checkout payment capture while clockNow is BEFORE expiry; both block on lock 22616.
+	var wgLock sync.WaitGroup
+	wgLock.Add(2)
+	var sessLockErr, payLockErr error
+	go func() {
+		defer wgLock.Done()
+		_, sessLockErr = s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordLock, 100, 120*time.Second, base)
+	}()
+	go func() {
+		defer wgLock.Done()
+		_, payLockErr = s.CapturePaymentAndCheckDispatch(ctx, PaymentRecord{
+			PaymentID:   fmt.Sprintf("pay_pg_lockexp_%d", suffix),
+			OrderID:     ordCapLock,
+			KioskID:     kioskID,
+			SessionID:   capSess.SessionID,
+			AmountPaise: 500,
+			Status:      "CAPTURED",
+			Provider:    "mock",
+		}, base)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	clockMu.Lock()
+	clockNow = pinExp.Add(1 * time.Second) // past both ordLock.PINExpiresAt and capSess.ExpiresAt
+	clockMu.Unlock()
+	if err := lockTx.Commit(); err != nil {
+		t.Fatalf("commit lock holder: %v", err)
+	}
+	wgLock.Wait()
+
+	if !errors.Is(sessLockErr, ErrOrderExpired) {
+		t.Fatalf("PG expected ErrOrderExpired for post-lock expired session claim (cleanup not run), got %v", sessLockErr)
+	}
+	if !errors.Is(payLockErr, ErrSessionExpired) {
+		t.Fatalf("PG expected ErrSessionExpired for post-lock expired checkout payment capture (cleanup not run), got %v", payLockErr)
+	}
+
 	// 2. Stale pre-expiry timestamp after deletion authorization rejects claim and new capture
 	ordStale := fmt.Sprintf("ord_pg_stale_%d", suffix)
 	seedTestOrderWithArtifact(t, s, ordStale, kioskID, "7272", pinExp)
@@ -161,9 +266,86 @@ func TestD21_PG_ConversionClaimCompletionAndCleanupCoordination(t *testing.T) {
 		t.Fatalf("PG CompleteConversionAttempt failed: %v", err)
 	}
 
+	// Concurrent completion vs expired-conversion cleanup under queue lock (22617)
+	convConc := fmt.Sprintf("conv_pg_conc_%d", suffix)
+	srcConc := fmt.Sprintf("conversions/%s/source", convConc)
+	resConc := fmt.Sprintf("conversions/%s/att_conc.pdf", convConc)
+	if err := s.StageArtifact(ctx, DocumentArtifact{
+		ObjectKey: srcConc, Kind: ArtifactKindConversionSource, OwnerID: convConc,
+		SizeBytes: 100, SHA256Checksum: "abc", OperationID: "op_pg_cc",
+	}); err != nil {
+		t.Fatalf("StageArtifact srcConc: %v", err)
+	}
+	if err := s.CreateConversionWithArtifact(ctx, ConversionJob{
+		ID: convConc, Token: "tok_pg_cc", OriginalFilename: "conc.docx", FileSize: 100,
+		SourceObjectKey: srcConc, CreatedAt: now, ExpiresAt: now.Add(1 * time.Minute),
+	}, "op_pg_cc"); err != nil {
+		t.Fatalf("CreateConversionWithArtifact(convConc): %v", err)
+	}
+	attConc, err := s.ClaimNextConversionAttempt(ctx, "att_conc", 4*time.Minute, now)
+	if err != nil || attConc == nil {
+		t.Fatalf("PG ClaimNextConversionAttempt(convConc): att=%+v err=%v", attConc, err)
+	}
+	if err := s.StageArtifact(ctx, DocumentArtifact{
+		ObjectKey: resConc, Kind: ArtifactKindConversionResult, OwnerID: convConc,
+		SizeBytes: 200, SHA256Checksum: "def", OperationID: "att_conc", LeaseExpiresAt: attConc.LeaseExpiresAt,
+	}); err != nil {
+		t.Fatalf("StageArtifact resConc: %v", err)
+	}
+
+	var convClockMu sync.Mutex
+	initialConvTime := now.Add(10 * time.Second)
+	convNow := initialConvTime
+	s.SetNowFunc(func() time.Time {
+		convClockMu.Lock()
+		defer convClockMu.Unlock()
+		return convNow
+	})
+	defer s.SetNowFunc(nil)
+
+	qLockTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx queue lock: %v", err)
+	}
+	if _, err := qLockTx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22617, hashtext('conversion_queue'));"); err != nil {
+		_ = qLockTx.Rollback()
+		t.Fatalf("acquire lock 22617: %v", err)
+	}
+
+	var wgConv sync.WaitGroup
+	wgConv.Add(2)
+	var compErr, cleanErr error
+	var cleanCount int
+	go func() {
+		defer wgConv.Done()
+		compErr = s.CompleteConversionAttempt(ctx, convConc, "att_conc", resConc, initialConvTime)
+	}()
+	go func() {
+		defer wgConv.Done()
+		cleanCount, cleanErr = s.AuthorizeExpiredConversionsCleanup(ctx, now.Add(2*time.Hour))
+	}()
+	time.Sleep(100 * time.Millisecond)
+	convClockMu.Lock()
+	convNow = now.Add(2 * time.Minute) // past convConc.ExpiresAt
+	convClockMu.Unlock()
+	if err := qLockTx.Commit(); err != nil {
+		t.Fatalf("commit queue lock: %v", err)
+	}
+	wgConv.Wait()
+
+	if cleanErr != nil {
+		t.Fatalf("PG AuthorizeExpiredConversionsCleanup error: %v", cleanErr)
+	}
+	if !errors.Is(compErr, ErrConversionFenced) {
+		t.Fatalf("PG expected ErrConversionFenced when completion contends past expiry, got %v", compErr)
+	}
+	if cleanCount < 1 {
+		t.Fatalf("PG expected expired conversion cleanup count >= 1, got %d", cleanCount)
+	}
+
 	cleaned, err := s.AuthorizeExpiredConversionsCleanup(ctx, now.Add(2*time.Hour))
 	if err != nil || cleaned < 1 {
-		t.Fatalf("PG AuthorizeExpiredConversionsCleanup failed: cleaned=%d err=%v", cleaned, err)
+		t.Fatalf("PG AuthorizeExpiredConversionsCleanup(convID) failed: cleaned=%d err=%v", cleaned, err)
 	}
 	resArt, err := s.GetArtifact(ctx, resKey)
 	if err != nil || resArt == nil || resArt.State != ArtifactStateDeletePending {

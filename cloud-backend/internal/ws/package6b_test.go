@@ -132,7 +132,7 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 	jobID := "job-ws-obs"
 	kioskID := "kiosk-ws-obs"
 	now := time.Now().UTC()
-	if err := st.CreateOrder(ctx, store.Order{
+	if err := createWSOrderWithArtifacts(ctx, st, store.Order{
 		OrderID: orderID,
 		Command: contracts.PrintJobCommand{
 			JobID: jobID, OrderID: orderID, DocumentIndex: 0, TotalDocuments: 1,
@@ -149,7 +149,7 @@ func TestHub_ObsoleteSessionAndCrossKioskAckRejected(t *testing.T) {
 		Status: contracts.JobStatusPendingPayment, PricePaise: 500, TotalPages: 2, TotalSheets: 2,
 		PINExpiresAt: now.Add(10 * time.Minute),
 	}); err != nil {
-		t.Fatalf("CreateOrder: %v", err)
+		t.Fatalf("createWSOrderWithArtifacts: %v", err)
 	}
 	sess, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, orderID, 50, 2*time.Minute, now)
 	if err != nil {
@@ -442,11 +442,11 @@ func TestHub_ConcurrentDispatchAndFailureFinalization(t *testing.T) {
 			SHA256Checksum: "1111", TotalPages: 2, TotalSheets: 2, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
-		if err := st.CreateOrder(ctx, store.Order{
+		if err := createWSOrderWithArtifacts(ctx, st, store.Order{
 			OrderID: orderID, Command: cmd0, Status: contracts.JobStatusPendingPayment, PricePaise: 800,
 			TotalPages: 4, TotalSheets: 4, Documents: docs, PINExpiresAt: now.Add(10 * time.Minute),
 		}); err != nil {
-			t.Fatalf("CreateOrder(%s): %v", orderID, err)
+			t.Fatalf("createWSOrderWithArtifacts(%s): %v", orderID, err)
 		}
 		sess, err := st.CreateOrGetKioskSession(ctx, kioskID, orderID, 5*time.Minute, now)
 		if err != nil {

@@ -269,7 +269,7 @@ func (s *appServer) handleGetConversion(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	if !time.Now().UTC().Before(job.ExpiresAt) {
+	if !s.nowUTC().Before(job.ExpiresAt) {
 		http.Error(w, "conversion job expired", http.StatusNotFound)
 		return
 	}
@@ -322,7 +322,7 @@ func (s *appServer) handleDownloadConvertedPDF(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if !time.Now().UTC().Before(job.ExpiresAt) {
+	if !s.nowUTC().Before(job.ExpiresAt) {
 		http.Error(w, "conversion job expired", http.StatusNotFound)
 		return
 	}

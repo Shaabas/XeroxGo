@@ -54,11 +54,19 @@ type appServer struct {
 	objStoreMu            sync.Mutex
 	reconcileMu           sync.Mutex
 	reconcileQueue        []reconcileCursor
+	retentionCycleBudget  time.Duration
 	convWake              chan struct{}
 	pinLimiter            *PINRateLimiter
 	loginLimiter          *loginRateLimiter
 	loginLimiterOnce      sync.Once
 	beforeReserveCommitFn func()
+}
+
+func (s *appServer) nowUTC() time.Time {
+	if s != nil && s.db != nil {
+		return s.db.AuthoritativeNow()
+	}
+	return time.Now().UTC()
 }
 
 func (app *appServer) policy() contracts.ProductCapabilityPolicy {
@@ -143,39 +151,6 @@ func (s *appServer) generateUniquePIN(ctx context.Context, kioskID string) (stri
 
 // customerPINValidity defines the exact 10-minute lifetime of mobile-issued unpaid PINs.
 const customerPINValidity = 10 * time.Minute
-
-func (s *appServer) createOrderWithPINRetry(ctx context.Context, order *store.Order, maxAttempts int) error {
-	return s.createOrderWithPINRetryAndPaperCheck(ctx, order, maxAttempts, -1)
-}
-
-func (s *appServer) createOrderWithPINRetryAndPaperCheck(ctx context.Context, order *store.Order, maxAttempts, availableStock int) error {
-	if s.db == nil {
-		return errors.New("database not initialized")
-	}
-	if maxAttempts < 1 {
-		maxAttempts = 25
-	}
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		pin, err := randomDisplayCode()
-		if err != nil {
-			return fmt.Errorf("generate pin: %w", err)
-		}
-		order.Command.DisplayCode = pin
-		if availableStock >= 0 {
-			err = s.db.CreateOrderWithPaperCheck(ctx, *order, availableStock)
-		} else {
-			err = s.db.CreateOrder(ctx, *order)
-		}
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, store.ErrPINCollision) {
-			continue
-		}
-		return err
-	}
-	return errors.New("unable to reserve unique PIN after maximum collision retries")
-}
 
 func (s *appServer) createOrderWithArtifactsAndPINRetry(ctx context.Context, order *store.Order, maxAttempts, availableStock int, operationID string, objectKeysByJobID map[string]string) error {
 	if s.db == nil {
@@ -1154,6 +1129,7 @@ func main() {
 		}
 	}
 
+	storeDB.SetNowFunc(func() time.Time { return time.Now().UTC() })
 	hub := ws.NewHub(storeDB)
 	kioskSecretBytes, err := resolveKioskSecret(os.Getenv("XEROXGO_KIOSK_SECRET"), devMode)
 	if err != nil {

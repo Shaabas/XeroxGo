@@ -328,7 +328,6 @@ func (s *Store) AuthorizeOrderArtifactDeletion(ctx context.Context, orderID stri
 	if s == nil || s.db == nil {
 		return nil, OrderRetentionDecision{Retain: true, Reason: "store_uninitialized"}, errors.New("store not initialized")
 	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -341,6 +340,8 @@ func (s *Store) AuthorizeOrderArtifactDeletion(ctx context.Context, orderID stri
 			return nil, OrderRetentionDecision{Retain: true, Reason: "lock_error"}, err
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
 
 	in, err := s.readOrderRetentionInputTx(ctx, tx, orderID, nowNS)
 	if err != nil {
@@ -447,7 +448,19 @@ JOIN document_artifacts da ON da.owner_id = o.order_id AND da.kind = ?
 WHERE da.state IN (?, ?)
   AND (
     o.status IN (?, ?)
-    OR (o.status = ? AND o.pin_expires_at_ns > 0 AND o.pin_expires_at_ns <= ?)
+    OR (
+      o.status = ?
+      AND o.pin_expires_at_ns > 0
+      AND o.pin_expires_at_ns <= ?
+      AND NOT EXISTS (
+        SELECT 1 FROM kiosk_sessions ks
+        WHERE ks.order_id = o.order_id AND ks.status = 'PAYMENT_PENDING' AND ks.expires_at_ns > ?
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM payments p
+        WHERE p.order_id = o.order_id AND UPPER(p.status) IN ('CAPTURED', 'PAID')
+      )
+    )
   )
 ORDER BY o.order_id ASC
 LIMIT ?;
@@ -456,7 +469,7 @@ LIMIT ?;
 		ArtifactKindOrderJobPDF,
 		ArtifactStateAvailable, ArtifactStateStaging,
 		string(contracts.JobStatusCompleted), string(contracts.JobStatusFailedRefundable),
-		string(contracts.JobStatusPendingPayment), nowNS,
+		string(contracts.JobStatusPendingPayment), nowNS, nowNS,
 		limit,
 	)
 	if err != nil {

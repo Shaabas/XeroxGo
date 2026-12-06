@@ -54,6 +54,47 @@ type Store struct {
 	staffMu                    sync.Mutex
 	beforeLoginLockFn          func()
 	beforeSelfPwdLockFn        func()
+	clockMu                    sync.RWMutex
+	nowFn                      func() time.Time
+}
+
+// SetNowFunc overrides the authoritative clock used inside Store transactions (intended for deterministic tests).
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	s.nowFn = fn
+}
+
+// AuthoritativeNow returns the current UTC time from the configured clock or time.Now().UTC().
+func (s *Store) AuthoritativeNow() time.Time {
+	if s == nil {
+		return time.Now().UTC()
+	}
+	s.clockMu.RLock()
+	fn := s.nowFn
+	s.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Store) authoritativeNow(fallback time.Time) time.Time {
+	if s != nil {
+		s.clockMu.RLock()
+		fn := s.nowFn
+		s.clockMu.RUnlock()
+		if fn != nil {
+			return fn().UTC()
+		}
+	}
+	if !fallback.IsZero() {
+		return fallback.UTC()
+	}
+	return time.Now().UTC()
 }
 
 // DB returns the underlying *sql.DB handle.
@@ -550,10 +591,6 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS result_object_key TEXT NOT NULL DEFAULT '';",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS attempt_id TEXT NOT NULL DEFAULT '';",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS lease_expires_at_ns BIGINT NOT NULL DEFAULT 0;",
-			"ALTER TABLE conversions DROP COLUMN IF EXISTS input_path;",
-			"ALTER TABLE conversions DROP COLUMN IF EXISTS output_path;",
-			"ALTER TABLE conversions DROP COLUMN IF EXISTS attempt_seq;",
-			"ALTER TABLE conversions DROP COLUMN IF EXISTS worker_id;",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);",
@@ -2907,8 +2944,6 @@ func (s *Store) CreateOrGetKioskSessionWithPaperCheck(ctx context.Context, kiosk
 		sessionExpiry = 5 * time.Minute
 	}
 
-	nowNS := now.UTC().UnixNano()
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create kiosk session: begin tx: %w", err)
@@ -2924,6 +2959,8 @@ func (s *Store) CreateOrGetKioskSessionWithPaperCheck(ctx context.Context, kiosk
 			return nil, fmt.Errorf("create kiosk session: acquire kiosk advisory lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
 	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
 		return nil, err
 	}
@@ -3477,6 +3514,8 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 			return nil, fmt.Errorf("capture payment: acquire order lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS = now.UTC().UnixNano()
 
 	// 1. Check if payment record already exists
 	var (
@@ -3534,17 +3573,18 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 
 	// 2. Query order
 	var (
-		orderKioskID string
-		statusStr    string
-		pricePaise   int64
-		orderJobID   string
+		orderKioskID   string
+		statusStr      string
+		pricePaise     int64
+		orderJobID     string
+		pinExpiresAtNS int64
 	)
 	queryOrder := s.rebind(`
-SELECT kiosk_id, status, price_paise, job_id
+SELECT kiosk_id, status, price_paise, job_id, pin_expires_at_ns
 FROM orders
 WHERE order_id = ?;
 `)
-	err = tx.QueryRowContext(ctx, queryOrder, p.OrderID).Scan(&orderKioskID, &statusStr, &pricePaise, &orderJobID)
+	err = tx.QueryRowContext(ctx, queryOrder, p.OrderID).Scan(&orderKioskID, &statusStr, &pricePaise, &orderJobID, &pinExpiresAtNS)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrOrderNotFound
@@ -3574,12 +3614,17 @@ WHERE order_id = ?;
 			return nil, fmt.Errorf("capture payment: acquire kiosk advisory lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS = now.UTC().UnixNano()
 	if err := s.requireNoActiveMaintenanceTx(ctx, tx, targetKiosk); err != nil {
 		return nil, err
 	}
 
-	// Verify session within transaction:
-	// A canceled/expired demo QR must not create a new captured payment.
+	// Verify session within transaction using authoritative post-lock nowNS:
+	// A canceled/expired checkout session must not create a new captured payment,
+	// even if cleanup has not yet marked artifacts DELETE_PENDING.
+	// Late external webhook captures without a session (p.SessionID == "") are still
+	// recorded as PAID_WAITING for customer recovery (without dispatch) while artifacts exist.
 	if p.SessionID != "" {
 		var sessStatus string
 		var sessExpNS int64
@@ -3591,7 +3636,11 @@ WHERE order_id = ?;
 			if sessStatus == string(KioskSessionExpired) || sessExpNS <= nowNS {
 				return nil, fmt.Errorf("%w: session %s has expired", ErrSessionExpired, p.SessionID)
 			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		} else if errors.Is(err, sql.ErrNoRows) {
+			if statusStr == string(contracts.JobStatusPendingPayment) && pinExpiresAtNS > 0 && nowNS >= pinExpiresAtNS {
+				return nil, ErrOrderExpired
+			}
+		} else {
 			return nil, fmt.Errorf("capture payment: query session status: %w", err)
 		}
 	}

@@ -227,6 +227,15 @@ func (s *appServer) startRetentionCleanupWorker(ctx context.Context) {
 	}
 }
 
+const defaultRetentionCycleBudget = 30 * time.Second
+
+func (s *appServer) getRetentionCycleBudget() time.Duration {
+	if s != nil && s.retentionCycleBudget > 0 {
+		return s.retentionCycleBudget
+	}
+	return defaultRetentionCycleBudget
+}
+
 func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 	if s == nil || s.db == nil || ctx.Err() != nil {
 		return
@@ -235,68 +244,96 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	now := time.Now().UTC()
+
+	cycleCtx, cycleCancel := context.WithTimeout(ctx, s.getRetentionCycleBudget())
+	defer cycleCancel()
+
+	now := s.nowUTC()
 
 	// 1. Mark expired conversion jobs and their artifacts DELETE_PENDING.
-	if _, err := s.db.AuthorizeExpiredConversionsCleanup(ctx, now); err != nil {
+	if _, err := s.db.AuthorizeExpiredConversionsCleanup(cycleCtx, now); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		log.Printf("[RETENTION] expired conversions cleanup error: %v", err)
+	}
+	if cycleCtx.Err() != nil {
+		return
 	}
 
 	// 2. Re-evaluate candidate orders under order advisory lock (22616) using canonical retention predicate.
-	candidates, err := s.db.ListCandidateOrdersForArtifactCleanup(ctx, now, 100)
+	candidates, err := s.db.ListCandidateOrdersForArtifactCleanup(cycleCtx, now, 100)
 	if err != nil {
-		log.Printf("[RETENTION] list candidate orders error: %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[RETENTION] list candidate orders error: %v", err)
+		}
 	} else {
 		for _, orderID := range candidates {
-			if ctx.Err() != nil {
+			if cycleCtx.Err() != nil {
 				return
 			}
-			if _, _, err := s.db.AuthorizeOrderArtifactDeletion(ctx, orderID, now); err != nil {
+			if _, _, err := s.db.AuthorizeOrderArtifactDeletion(cycleCtx, orderID, s.nowUTC()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 				log.Printf("[RETENTION] authorize deletion for order %s failed: %v", orderID, err)
 			}
 		}
 	}
+	if cycleCtx.Err() != nil {
+		return
+	}
 
 	// 3. Fence expired STAGING artifacts so stale uploads cannot publish and become eligible for deletion.
-	expiredStaging, err := s.db.ListExpiredStagingArtifacts(ctx, now, 100)
+	expiredStaging, err := s.db.ListExpiredStagingArtifacts(cycleCtx, s.nowUTC(), 100)
 	if err != nil {
-		log.Printf("[RETENTION] list expired staging artifacts error: %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[RETENTION] list expired staging artifacts error: %v", err)
+		}
 	} else {
 		for _, art := range expiredStaging {
-			if ctx.Err() != nil {
+			if cycleCtx.Err() != nil {
 				return
 			}
-			if _, err := s.db.FenceExpiredStagingToDeletePending(ctx, art.ObjectKey, art.OperationID, now); err != nil {
+			if _, err := s.db.FenceExpiredStagingToDeletePending(cycleCtx, art.ObjectKey, art.OperationID, s.nowUTC()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 				log.Printf("[RETENTION] fence staging %s failed: %v", art.ObjectKey, err)
 			}
 		}
 	}
+	if cycleCtx.Err() != nil {
+		return
+	}
 
 	// 4. Execute Storage deletions for all due DELETE_PENDING artifacts.
-	due, err := s.db.ListArtifactsDueForDeletion(ctx, now, 100)
+	due, err := s.db.ListArtifactsDueForDeletion(cycleCtx, s.nowUTC(), 100)
 	if err != nil {
-		log.Printf("[RETENTION] list due deletions error: %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[RETENTION] list due deletions error: %v", err)
+		}
 	} else {
 		for _, art := range due {
-			if ctx.Err() != nil {
+			if cycleCtx.Err() != nil {
 				return
 			}
-			delCtx, cancel := context.WithTimeout(ctx, storageOpTimeout)
+			delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
 			delErr := objStore.Delete(delCtx, art.ObjectKey)
 			cancel()
 			if delErr != nil {
+				failAt := s.nowUTC()
 				log.Printf("[RETENTION] delete object %s failed (will retry): %v", art.ObjectKey, delErr)
-				_ = s.db.ScheduleArtifactDeletionRetry(ctx, art.ObjectKey, now.Add(deletionRetryBackoff), now)
+				// Use a bounded retry DB context derived from parent ctx (not expired cycleCtx) so durable retry scheduling is preserved.
+				retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = s.db.ScheduleArtifactDeletionRetry(retryCtx, art.ObjectKey, failAt.Add(deletionRetryBackoff), failAt)
+				retryCancel()
 				continue
 			}
-			if err := s.db.MarkArtifactDeleted(ctx, art.ObjectKey, now); err != nil {
+			markCtx, markCancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := s.db.MarkArtifactDeleted(markCtx, art.ObjectKey, s.nowUTC()); err != nil {
 				log.Printf("[RETENTION] mark deleted %s failed: %v", art.ObjectKey, err)
 			}
+			markCancel()
 		}
+	}
+	if cycleCtx.Err() != nil {
+		return
 	}
 
 	// 5. Bounded nested-folder + paginated storage reconciliation across ticks.
-	s.reconcileDelayedStorageObjects(ctx, objStore, now)
+	s.reconcileDelayedStorageObjects(cycleCtx, objStore, s.nowUTC())
 }
 
 func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore objectstore.Store, now time.Time) {

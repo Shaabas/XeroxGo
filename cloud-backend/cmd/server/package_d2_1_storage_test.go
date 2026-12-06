@@ -472,6 +472,7 @@ func TestD21_OriginalPINLifetimeAfterSlowUpload(t *testing.T) {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec := httptest.NewRecorder()
 
+	requestStartedAt := time.Now().UTC()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -480,8 +481,9 @@ func TestD21_OriginalPINLifetimeAfterSlowUpload(t *testing.T) {
 	}()
 
 	<-uploadStarted
-	// Simulate slow storage upload (e.g. 1.2s) before upload completes
-	time.Sleep(1200 * time.Millisecond)
+	// Simulate slow storage upload (2.2s) before upload completes.
+	// Pre-upload expiry calculation (requestStartedAt + 10m) would leave <= 9m57.8s from uploadFinishedAt.
+	time.Sleep(2200 * time.Millisecond)
 	close(releaseUpload)
 	wg.Wait()
 
@@ -491,15 +493,20 @@ func TestD21_OriginalPINLifetimeAfterSlowUpload(t *testing.T) {
 	var resp struct {
 		OrderID string `json:"order_id"`
 	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal upload response: %v", err)
+	}
 	ord, err := st.GetOrder(context.Background(), resp.OrderID)
 	if err != nil || ord == nil {
 		t.Fatalf("GetOrder: %v", err)
 	}
 	// PIN expiry must be ~10 minutes AFTER uploadFinishedAt, not consumed by the slow upload
 	remainingFromUploadEnd := ord.PINExpiresAt.Sub(uploadFinishedAt)
-	if remainingFromUploadEnd < 9*time.Minute+58*time.Second {
+	if remainingFromUploadEnd < 9*time.Minute+59*time.Second {
 		t.Fatalf("PIN validity was consumed by slow upload: remaining=%v", remainingFromUploadEnd)
+	}
+	if totalFromRequestStart := ord.PINExpiresAt.Sub(requestStartedAt); totalFromRequestStart < 10*time.Minute+2*time.Second {
+		t.Fatalf("PIN expiry appears anchored to request start rather than post-upload: delta=%v", totalFromRequestStart)
 	}
 }
 
@@ -591,11 +598,13 @@ func TestD21_NestedAndPaginatedStorageReconciliation(t *testing.T) {
 
 	app, st, _ := setupD21AppServer(t, sbStore)
 	// Register retainedKey as AVAILABLE in DB
-	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
 		ObjectKey: retainedKey, Kind: store.ArtifactKindOrderJobPDF, OwnerID: "ord_keep_000",
 		SizeBytes: 14, SHA256Checksum: "abc", OperationID: "op_keep",
-	})
-	_ = st.CreateOrderWithArtifacts(ctx, store.Order{
+	}); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	if err := st.CreateOrderWithArtifacts(ctx, store.Order{
 		OrderID: "ord_keep_000", Status: contracts.JobStatusPaidWaiting, PricePaise: 200,
 		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
 		Command: contracts.PrintJobCommand{
@@ -604,7 +613,9 @@ func TestD21_NestedAndPaginatedStorageReconciliation(t *testing.T) {
 			SHA256Checksum: "abc", TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1, DisplayCode: "1234",
 		},
-	}, -1, "op_keep", map[string]string{"job_keep": retainedKey})
+	}, -1, "op_keep", map[string]string{"job_keep": retainedKey}); err != nil {
+		t.Fatalf("CreateOrderWithArtifacts: %v", err)
+	}
 
 	// Run bounded reconciliation ticks until queue drains across >100 folders & pages
 	for tick := 0; tick < 10; tick++ {
@@ -629,32 +640,204 @@ func TestD21_ExpiredCompletedConversionPDFDenied(t *testing.T) {
 	fakeObj := objectstore.NewFakeStore()
 	app, st, _ := setupD21AppServer(t, fakeObj)
 	ctx := context.Background()
-	now := time.Now().UTC()
+
+	var clockMu sync.Mutex
+	clockNow := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	})
 
 	convID := "conv_exp_comp_1"
 	srcKey := "conversions/" + convID + "/source"
 	resKey := "conversions/" + convID + "/att_1.pdf"
-	_ = st.StageArtifact(ctx, store.DocumentArtifact{
-		ObjectKey: srcKey, Kind: store.ArtifactKindConversionSource, OwnerID: convID, SizeBytes: 5, OperationID: "op_1",
-	})
-	_ = st.CreateConversionWithArtifact(ctx, store.ConversionJob{
-		ID: convID, Token: "tok_exp_comp", OriginalFilename: "done.docx", FileSize: 5,
-		SourceObjectKey: srcKey, CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-1 * time.Minute),
-	}, "op_1")
+	pdfPayload := []byte("%PDF-1.4\ncompleted-pdf\n")
+	sumBytes := sha256.Sum256(pdfPayload)
+	sum := hex.EncodeToString(sumBytes[:])
 
-	// Force completed status while expired (simulating job completed before expiry, downloaded after expiry)
-	_, _ = st.ClaimNextConversionAttempt(ctx, "att_1", 4*time.Minute, now.Add(-90*time.Minute))
-	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: srcKey, Kind: store.ArtifactKindConversionSource, OwnerID: convID,
+		SizeBytes: 5, SHA256Checksum: "srcsum", OperationID: "op_1",
+	}); err != nil {
+		t.Fatalf("StageArtifact source: %v", err)
+	}
+	if err := st.CreateConversionWithArtifact(ctx, store.ConversionJob{
+		ID: convID, Token: "tok_exp_comp", OriginalFilename: "done.docx", FileSize: 5,
+		SourceObjectKey: srcKey, CreatedAt: clockNow, ExpiresAt: clockNow.Add(30 * time.Minute),
+	}, "op_1"); err != nil {
+		t.Fatalf("CreateConversionWithArtifact: %v", err)
+	}
+
+	att, err := st.ClaimNextConversionAttempt(ctx, "att_1", 4*time.Minute, clockNow)
+	if err != nil || att == nil {
+		t.Fatalf("ClaimNextConversionAttempt failed: att=%+v err=%v", att, err)
+	}
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
 		ObjectKey: resKey, Kind: store.ArtifactKindConversionResult, OwnerID: convID,
-		SizeBytes: 9, SHA256Checksum: "abc", OperationID: "att_1",
-	})
-	_ = fakeObj.Put(ctx, resKey, bytes.NewReader([]byte("%PDF-1.4\n")), 9, "application/pdf")
-	// Update directly to completed (since CompleteConversionAttempt rejects expired jobs)
+		SizeBytes: int64(len(pdfPayload)), SHA256Checksum: sum, OperationID: "att_1", LeaseExpiresAt: att.LeaseExpiresAt,
+	}); err != nil {
+		t.Fatalf("StageArtifact result: %v", err)
+	}
+	if err := fakeObj.Put(ctx, resKey, bytes.NewReader(pdfPayload), int64(len(pdfPayload)), "application/pdf"); err != nil {
+		t.Fatalf("Put result: %v", err)
+	}
+	if err := st.CompleteConversionAttempt(ctx, convID, "att_1", resKey, clockNow); err != nil {
+		t.Fatalf("CompleteConversionAttempt: %v", err)
+	}
+
+	resArt, err := st.GetArtifact(ctx, resKey)
+	if err != nil || resArt == nil || resArt.State != store.ArtifactStateAvailable {
+		t.Fatalf("expected AVAILABLE result artifact before expiry, got %+v err=%v", resArt, err)
+	}
+
+	// Retrieval succeeds before expiry.
+	okReq := httptest.NewRequest(http.MethodGet, "/api/conversions/"+convID+"/pdf?token=tok_exp_comp", nil)
+	okRec := httptest.NewRecorder()
+	app.routes().ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 before expiry, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	// Advance clock past ExpiresAt WITHOUT running cleanup: retrieval must be denied immediately.
+	clockMu.Lock()
+	clockNow = clockNow.Add(31 * time.Minute)
+	clockMu.Unlock()
+
 	dlReq := httptest.NewRequest(http.MethodGet, "/api/conversions/"+convID+"/pdf?token=tok_exp_comp", nil)
 	dlRec := httptest.NewRecorder()
 	app.routes().ServeHTTP(dlRec, dlReq)
 	if dlRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for expired conversion PDF download, got %d", dlRec.Code)
+	}
+}
+
+func TestD21_BoundedRetentionCycleBudgetPreservesRetriesAndFairness(t *testing.T) {
+	fakeObj := objectstore.NewFakeStore()
+	app, st, _ := setupD21AppServer(t, fakeObj)
+	ctx := context.Background()
+
+	var clockMu sync.Mutex
+	clockNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	})
+
+	// 1. Fairness: 105 retained PENDING_PAYMENT orders (expired PIN but active checkout session)
+	// sorting lexicographically BEFORE ord_zz_eligible must not starve ord_zz_eligible.
+	for i := 0; i < 105; i++ {
+		ordID := fmt.Sprintf("ord_ret_%03d", i)
+		jobID := fmt.Sprintf("job_ret_%03d", i)
+		key := fmt.Sprintf("orders/%s/%s.pdf", ordID, jobID)
+		if err := st.StageArtifact(ctx, store.DocumentArtifact{
+			ObjectKey: key, Kind: store.ArtifactKindOrderJobPDF, OwnerID: ordID,
+			SizeBytes: 10, SHA256Checksum: "abc", OperationID: "op_" + ordID,
+		}); err != nil {
+			t.Fatalf("StageArtifact(%s): %v", ordID, err)
+		}
+		if err := st.CreateOrderWithArtifacts(ctx, store.Order{
+			OrderID: ordID, Status: contracts.JobStatusPendingPayment, PricePaise: 100,
+			PINExpiresAt: clockNow.Add(-5 * time.Minute),
+			Command: contracts.PrintJobCommand{
+				JobID: jobID, OrderID: ordID, KioskID: "k-fair",
+				DownloadURL: "https://xeroxgo.vercel.app/api/orders/" + ordID + "/jobs/" + jobID + "/pdf",
+				SHA256Checksum: "abc", TotalPages: 1, TotalSheets: 1, Copies: 1,
+				Duplex: contracts.DuplexSimplex, StartFromPage: 1, DisplayCode: fmt.Sprintf("%04d", 1000+i),
+			},
+		}, -1, "op_"+ordID, map[string]string{jobID: key}); err != nil {
+			t.Fatalf("CreateOrderWithArtifacts(%s): %v", ordID, err)
+		}
+		if _, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, "k-fair", ordID, -1, 5*time.Minute, clockNow); err != nil {
+			// Ensure active checkout session exists even though PIN is expired by seeding session directly if needed
+			if _, execErr := st.DB().ExecContext(ctx, `INSERT INTO kiosk_sessions (session_id, kiosk_id, order_id, status, price_paise, expires_at_ns, created_at_ns, updated_at_ns) VALUES (?, ?, ?, 'PAYMENT_PENDING', 100, ?, ?, ?);`,
+				"sess_"+ordID, "k-fair", ordID, clockNow.Add(5*time.Minute).UnixNano(), clockNow.UnixNano(), clockNow.UnixNano()); execErr != nil {
+				t.Fatalf("seed active session(%s): %v (orig=%v)", ordID, execErr, err)
+			}
+		}
+	}
+
+	eligKey := "orders/ord_zz_eligible/job_zz.pdf"
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: eligKey, Kind: store.ArtifactKindOrderJobPDF, OwnerID: "ord_zz_eligible",
+		SizeBytes: 10, SHA256Checksum: "abc", OperationID: "op_zz",
+	}); err != nil {
+		t.Fatalf("StageArtifact(ord_zz_eligible): %v", err)
+	}
+	if err := st.CreateOrderWithArtifacts(ctx, store.Order{
+		OrderID: "ord_zz_eligible", Status: contracts.JobStatusPendingPayment, PricePaise: 100,
+		PINExpiresAt: clockNow.Add(-5 * time.Minute),
+		Command: contracts.PrintJobCommand{
+			JobID: "job_zz", OrderID: "ord_zz_eligible", KioskID: "k-fair",
+			DownloadURL: "https://xeroxgo.vercel.app/api/orders/ord_zz_eligible/jobs/job_zz/pdf",
+			SHA256Checksum: "abc", TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1, DisplayCode: "9898",
+		},
+	}, -1, "op_zz", map[string]string{"job_zz": eligKey}); err != nil {
+		t.Fatalf("CreateOrderWithArtifacts(ord_zz_eligible): %v", err)
+	}
+
+	cands, err := st.ListCandidateOrdersForArtifactCleanup(ctx, clockNow, 100)
+	if err != nil {
+		t.Fatalf("ListCandidateOrdersForArtifactCleanup: %v", err)
+	}
+	if len(cands) != 1 || cands[0] != "ord_zz_eligible" {
+		t.Fatalf("expected only ord_zz_eligible (retained orders must not block), got %v", cands)
+	}
+	// Clean ord_zz_eligible so part 2 measures only the 3 dueKeys below.
+	app.runRetentionAndReconciliationOnce(ctx)
+
+	// 2. Bounded cycle budget + durable retry obligation + actual failure timestamp.
+	dueKeys := []string{"orders/ord_b_1/j1.pdf", "orders/ord_b_2/j2.pdf", "orders/ord_b_3/j3.pdf"}
+	for i, k := range dueKeys {
+		payload := []byte("%PDF-1.4\ndue\n")
+		if err := fakeObj.Put(ctx, k, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {
+			t.Fatalf("Put(%s): %v", k, err)
+		}
+		if err := st.StageArtifact(ctx, store.DocumentArtifact{
+			ObjectKey: k, Kind: store.ArtifactKindOrderJobPDF, OwnerID: fmt.Sprintf("ord_b_%d", i+1),
+			SizeBytes: int64(len(payload)), SHA256Checksum: "abc", OperationID: fmt.Sprintf("op_b_%d", i+1),
+		}); err != nil {
+			t.Fatalf("StageArtifact(%s): %v", k, err)
+		}
+		if _, err := st.DB().ExecContext(ctx, `UPDATE document_artifacts SET state = ?, next_retry_at_ns = ? WHERE object_key = ?;`,
+			store.ArtifactStateDeletePending, clockNow.UnixNano(), k); err != nil {
+			t.Fatalf("mark delete_pending(%s): %v", k, err)
+		}
+	}
+
+	app.retentionCycleBudget = 80 * time.Millisecond
+	var delCalls int
+	var failMu sync.Mutex
+	failAtTime := clockNow.Add(45 * time.Second)
+	fakeObj.OnDelete = func(_ context.Context, key string) error {
+		failMu.Lock()
+		delCalls++
+		callNum := delCalls
+		failMu.Unlock()
+		if callNum == 1 {
+			// Simulate slow storage delete that exceeds most of the cycle budget and fails later in wall/clock time.
+			time.Sleep(95 * time.Millisecond)
+			clockMu.Lock()
+			clockNow = failAtTime
+			clockMu.Unlock()
+			return errors.New("slow storage delete timeout")
+		}
+		return nil
+	}
+
+	app.runRetentionAndReconciliationOnce(ctx)
+
+	if delCalls != 1 {
+		t.Fatalf("expected bounded cycle budget to stop after 1 slow delete, got %d calls", delCalls)
+	}
+	art1, err := st.GetArtifact(ctx, dueKeys[0])
+	if err != nil || art1 == nil || art1.State != store.ArtifactStateDeletePending {
+		t.Fatalf("expected failed artifact to remain DELETE_PENDING, got %+v err=%v", art1, err)
+	}
+	if !art1.NextRetryAt.Equal(failAtTime.Add(deletionRetryBackoff)) {
+		t.Fatalf("expected NextRetryAt at actual failure time + backoff (%v), got %v", failAtTime.Add(deletionRetryBackoff), art1.NextRetryAt)
 	}
 }
 

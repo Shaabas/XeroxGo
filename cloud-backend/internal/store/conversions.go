@@ -185,9 +185,6 @@ func (s *Store) ClaimNextConversionAttempt(ctx context.Context, attemptID string
 		leaseDuration = 4 * time.Minute
 	}
 
-	nowNS := now.UTC().UnixNano()
-	leaseExpNS := now.UTC().Add(leaseDuration).UnixNano()
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("claim conversion attempt: begin tx: %w", err)
@@ -199,6 +196,10 @@ func (s *Store) ClaimNextConversionAttempt(ctx context.Context, attemptID string
 			return nil, fmt.Errorf("claim conversion attempt: acquire queue lock: %w", err)
 		}
 	}
+
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
+	leaseExpNS := now.UTC().Add(leaseDuration).UnixNano()
 
 	var activeCount int
 	if err := tx.QueryRowContext(ctx, s.rebind(`
@@ -276,7 +277,6 @@ func (s *Store) CompleteConversionAttempt(ctx context.Context, jobID, attemptID,
 	if s == nil || s.db == nil {
 		return fmt.Errorf("complete conversion attempt: store is closed or nil")
 	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -289,6 +289,8 @@ func (s *Store) CompleteConversionAttempt(ctx context.Context, jobID, attemptID,
 			return fmt.Errorf("complete conversion attempt: acquire queue lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
 
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE conversions
@@ -351,7 +353,6 @@ func (s *Store) FailConversionAttempt(ctx context.Context, jobID, attemptID, err
 	if s == nil || s.db == nil {
 		return fmt.Errorf("fail conversion attempt: store is closed or nil")
 	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -364,6 +365,8 @@ func (s *Store) FailConversionAttempt(ctx context.Context, jobID, attemptID, err
 			return fmt.Errorf("fail conversion attempt: acquire queue lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
 
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE conversions
@@ -408,7 +411,6 @@ func (s *Store) AuthorizeExpiredConversionsCleanup(ctx context.Context, now time
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("cleanup expired conversions: store is closed or nil")
 	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -421,6 +423,8 @@ func (s *Store) AuthorizeExpiredConversionsCleanup(ctx context.Context, now time
 			return 0, fmt.Errorf("cleanup expired conversions: acquire queue lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
 
 	q := `SELECT id FROM conversions WHERE expires_at_ns <= ? ORDER BY id ASC`
 	if s.dialect == "postgres" {

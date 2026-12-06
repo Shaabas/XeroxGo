@@ -160,8 +160,8 @@ func TestPostgresConcurrency_PaymentVsCancellation_Serialization(t *testing.T) {
 			},
 		}
 
-		if err := s.CreateOrder(ctx, ord); err != nil {
-			t.Fatalf("trial %d: CreateOrder failed: %v", i, err)
+		if err := createTestOrderWithPaperCheck(ctx, s, ord, -1); err != nil {
+			t.Fatalf("trial %d: createTestOrderWithPaperCheck failed: %v", i, err)
 		}
 
 		sess, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, orderID, 50, 120*time.Second, now)
