@@ -50,7 +50,7 @@ func TestDispatchRecovery_Postgres(t *testing.T) {
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
 	}
-	if err := createTestOrderWithPaperCheck(ctx, st, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID:      ordID,
 		Status:       contracts.JobStatusPendingPayment,
 		PricePaise:   300,
@@ -65,8 +65,8 @@ func TestDispatchRecovery_Postgres(t *testing.T) {
 		}},
 		Command:   cmd,
 		CreatedAt: now, UpdatedAt: now,
-	}, -1); err != nil {
-		t.Fatalf("createTestOrderWithPaperCheck: %v", err)
+	}); err != nil {
+		t.Fatalf("createTestOrder: %v", err)
 	}
 	sess, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordID, 50, 2*time.Minute, now)
 	if err != nil {

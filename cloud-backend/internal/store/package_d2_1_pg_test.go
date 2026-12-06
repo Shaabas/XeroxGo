@@ -152,16 +152,36 @@ func TestD21_PG_CleanupVsClaimCaptureAndStaleTimestamps(t *testing.T) {
 	if !errors.Is(payLockErr, ErrSessionExpired) {
 		t.Fatalf("PG expected ErrSessionExpired for post-lock expired checkout payment capture (cleanup not run), got %v", payLockErr)
 	}
+	s.SetNowFunc(nil)
 
-	// 2. Stale pre-expiry timestamp after deletion authorization rejects claim and new capture
+	// 2. Isolate scenario with explicit clock state:
+	//    - Beyond PIN expiry: ErrOrderExpired takes precedence over artifact availability.
+	//    - Pre-expiry clock after deletion authorization: DELETE_PENDING artifact guard rejects claim and capture with ErrArtifactUnavailable.
 	ordStale := fmt.Sprintf("ord_pg_stale_%d", suffix)
 	seedTestOrderWithArtifact(t, s, ordStale, kioskID, "7272", pinExp)
+
+	clockMu.Lock()
+	clockNow = pinExp.Add(1 * time.Second)
+	clockMu.Unlock()
+	s.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	})
+
 	pending, _, err := s.AuthorizeOrderArtifactDeletion(ctx, ordStale, pinExp.Add(1*time.Second))
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("PG AuthorizeOrderArtifactDeletion(ordStale) failed: pending=%d err=%v", len(pending), err)
 	}
+	if _, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordStale, 100, 120*time.Second, pinExp.Add(-5*time.Second)); !errors.Is(err, ErrOrderExpired) {
+		t.Fatalf("PG expected ErrOrderExpired precedence when clock is past PIN expiry, got %v", err)
+	}
+
+	clockMu.Lock()
+	clockNow = pinExp.Add(-5 * time.Second)
+	clockMu.Unlock()
 	if _, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordStale, 100, 120*time.Second, pinExp.Add(-5*time.Second)); !errors.Is(err, ErrArtifactUnavailable) {
-		t.Fatalf("PG expected ErrArtifactUnavailable for stale claim, got %v", err)
+		t.Fatalf("PG expected ErrArtifactUnavailable for DELETE_PENDING artifact claim before expiry, got %v", err)
 	}
 	if _, err := s.CapturePaymentAndCheckDispatch(ctx, PaymentRecord{
 		PaymentID:   fmt.Sprintf("pay_pg_stale_%d", suffix),
@@ -171,8 +191,9 @@ func TestD21_PG_CleanupVsClaimCaptureAndStaleTimestamps(t *testing.T) {
 		Status:      "CAPTURED",
 		Provider:    "mock",
 	}, pinExp.Add(-5*time.Second)); !errors.Is(err, ErrArtifactUnavailable) {
-		t.Fatalf("PG expected ErrArtifactUnavailable for stale capture, got %v", err)
+		t.Fatalf("PG expected ErrArtifactUnavailable for DELETE_PENDING artifact capture before expiry, got %v", err)
 	}
+	s.SetNowFunc(nil)
 }
 
 func TestD21_PG_MissingAndPartialArtifactSetsRejected(t *testing.T) {
@@ -342,6 +363,11 @@ func TestD21_PG_ConversionClaimCompletionAndCleanupCoordination(t *testing.T) {
 	if cleanCount < 1 {
 		t.Fatalf("PG expected expired conversion cleanup count >= 1, got %d", cleanCount)
 	}
+
+	// Advance authoritative clock past convID.ExpiresAt (now + 1h) before final cleanup assertion.
+	convClockMu.Lock()
+	convNow = now.Add(2 * time.Hour)
+	convClockMu.Unlock()
 
 	cleaned, err := s.AuthorizeExpiredConversionsCleanup(ctx, now.Add(2*time.Hour))
 	if err != nil || cleaned < 1 {
