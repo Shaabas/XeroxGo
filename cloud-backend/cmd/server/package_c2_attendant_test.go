@@ -76,7 +76,12 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 		}
 	}
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": healthy(30, 1, contracts.MaintenanceNone, "", true)})
-	time.Sleep(40 * time.Millisecond)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		if _, _, _, dec := hub.EvaluateKioskAvailability("kiosk-assigned"); dec.Available {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	go func() {
 		var curSeq uint64 = 1
@@ -104,11 +109,21 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 				})
 			case "maintenance_end":
 				sessID, _ := msg["maintenance_session_id"].(string)
-				h := healthy(80, curSeq, contracts.MaintenanceNone, "", true)
+				h := healthy(80, curSeq, contracts.MaintenanceReleasePending, sessID, true)
 				h.LastCompletedMaintenanceSession = sessID
 				h.LastCompletedMaintenanceInvSeq = curSeq
 				_ = wsjson.Write(ctx, conn, map[string]interface{}{
 					"type": "maintenance_end_ack", "request_id": msg["request_id"],
+					"maintenance_session_id": sessID, "maintenance_state": contracts.MaintenanceReleasePending,
+					"ok": true, "inventory_seq": curSeq, "health": h,
+				})
+			case "maintenance_release":
+				sessID, _ := msg["maintenance_session_id"].(string)
+				h := healthy(80, curSeq, contracts.MaintenanceNone, "", true)
+				h.LastCompletedMaintenanceSession = sessID
+				h.LastCompletedMaintenanceInvSeq = curSeq
+				_ = wsjson.Write(ctx, conn, map[string]interface{}{
+					"type": "maintenance_release_ack", "request_id": msg["request_id"],
 					"maintenance_session_id": sessID, "maintenance_state": contracts.MaintenanceNone,
 					"ok": true, "inventory_seq": curSeq, "health": h,
 				})

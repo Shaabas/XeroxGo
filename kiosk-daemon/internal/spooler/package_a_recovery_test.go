@@ -165,8 +165,11 @@ func (f *failingEvidenceStore) GetMaintenanceState(ctx context.Context) (state.M
 func (f *failingEvidenceStore) ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (state.MaintenanceState, state.PaperSupplySnapshot, error) {
 	return f.real.ActivateMaintenance(ctx, sessionID, startedBy)
 }
-func (f *failingEvidenceStore) ClearMaintenance(ctx context.Context, sessionID string, finalInvSeq uint64) (state.MaintenanceState, error) {
-	return f.real.ClearMaintenance(ctx, sessionID, finalInvSeq)
+func (f *failingEvidenceStore) BeginMaintenanceRelease(ctx context.Context, sessionID string, finalInvSeq uint64) (state.MaintenanceState, error) {
+	return f.real.BeginMaintenanceRelease(ctx, sessionID, finalInvSeq)
+}
+func (f *failingEvidenceStore) CommitMaintenanceRelease(ctx context.Context, sessionID string) (state.MaintenanceState, error) {
+	return f.real.CommitMaintenanceRelease(ctx, sessionID)
 }
 func (f *failingEvidenceStore) TrayCapacity() int {
 	return f.real.TrayCapacity()

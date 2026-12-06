@@ -2186,16 +2186,20 @@ func (s *Store) ActivateMaintenance(ctx context.Context, sessionID, startedBy st
 	}
 	defer tx.Rollback()
 
-	var curSessID, curState, curStartedBy string
+	var curSessID, curState, curStartedBy, lastCompletedSess string
 	var curStartSeq, curUpdatedNS int64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns,
+		       last_completed_maintenance_session
 		FROM printer_state WHERE id = 1;
-	`).Scan(&curSessID, &curState, &curStartSeq, &curStartedBy, &curUpdatedNS); err != nil {
+	`).Scan(&curSessID, &curState, &curStartSeq, &curStartedBy, &curUpdatedNS, &lastCompletedSess); err != nil {
 		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("query maintenance state: %w", err)
 	}
 	if curState == "" {
 		curState = contracts.MaintenanceNone
+	}
+	if lastCompletedSess == sessionID {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("maintenance session %q was already completed", sessionID)
 	}
 	cap := s.TrayCapacity()
 	if curState == contracts.MaintenanceActive && curSessID == sessionID {
@@ -2211,8 +2215,8 @@ func (s *Store) ActivateMaintenance(ctx context.Context, sessionID, startedBy st
 			UpdatedAtNS: curUpdatedNS,
 		}, snap, nil
 	}
-	if curState != contracts.MaintenanceNone && curSessID != sessionID {
-		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("another maintenance session %q is already active", curSessID)
+	if curState != contracts.MaintenanceNone {
+		return MaintenanceState{}, PaperSupplySnapshot{}, fmt.Errorf("conflicting maintenance session %q is in state %s", curSessID, curState)
 	}
 
 	snap, err := getPaperSupplyTx(ctx, tx, cap)
@@ -2252,9 +2256,10 @@ func (s *Store) ActivateMaintenance(ctx context.Context, sessionID, startedBy st
 	}, snap, nil
 }
 
-// ClearMaintenance atomically clears the durable maintenance interlock for the matching session ID
-// and records durable session-specific completion evidence (session ID and final calibrated revision).
-func (s *Store) ClearMaintenance(ctx context.Context, sessionID string, finalInvSeq uint64) (MaintenanceState, error) {
+// BeginMaintenanceRelease atomically transitions an ACTIVE maintenance session to RELEASE_PENDING
+// and records session-specific completion evidence (session ID and final calibrated revision),
+// while keeping the local maintenance interlock active until cloud confirms release.
+func (s *Store) BeginMaintenanceRelease(ctx context.Context, sessionID string, finalInvSeq uint64) (MaintenanceState, error) {
 	if s == nil || s.db == nil {
 		return MaintenanceState{}, errors.New("store is not open")
 	}
@@ -2271,35 +2276,116 @@ func (s *Store) ClearMaintenance(ctx context.Context, sessionID string, finalInv
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return MaintenanceState{}, fmt.Errorf("begin clear maintenance tx: %w", err)
+		return MaintenanceState{}, fmt.Errorf("begin maintenance release tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	var curSessID, curState, lastCompletedSess string
-	var curStartSeq, lastCompletedSeq int64
+	var curSessID, curState, curStartedBy, lastCompletedSess string
+	var curStartSeq, curUpdatedNS, lastCompletedSeq int64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq,
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by, maintenance_updated_at_ns,
 		       last_completed_maintenance_session, last_completed_maintenance_inv_seq
 		FROM printer_state WHERE id = 1;
-	`).Scan(&curSessID, &curState, &curStartSeq, &lastCompletedSess, &lastCompletedSeq); err != nil {
+	`).Scan(&curSessID, &curState, &curStartSeq, &curStartedBy, &curUpdatedNS, &lastCompletedSess, &lastCompletedSeq); err != nil {
 		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
 	}
 	if curState == "" || curState == contracts.MaintenanceNone {
-		var seq uint64
-		if lastCompletedSeq > 0 {
-			seq = uint64(lastCompletedSeq)
+		if lastCompletedSess == sessionID && lastCompletedSeq > 0 {
+			return MaintenanceState{
+				State:                  contracts.MaintenanceNone,
+				UpdatedAtNS:            curUpdatedNS,
+				LastCompletedSessionID: lastCompletedSess,
+				LastCompletedInvSeq:    uint64(lastCompletedSeq),
+			}, nil
 		}
-		return MaintenanceState{
-			State:                  contracts.MaintenanceNone,
-			LastCompletedSessionID: lastCompletedSess,
-			LastCompletedInvSeq:    seq,
-		}, nil
+		return MaintenanceState{}, errors.New("no matching maintenance session is active")
 	}
 	if curSessID != sessionID {
 		return MaintenanceState{}, fmt.Errorf("maintenance session mismatch: active=%q requested=%q", curSessID, sessionID)
 	}
+	if curState == contracts.MaintenanceReleasePending {
+		return MaintenanceState{
+			SessionID:              curSessID,
+			State:                  contracts.MaintenanceReleasePending,
+			StartSeq:               uint64(maxInt64(curStartSeq, 0)),
+			StartedBy:              curStartedBy,
+			UpdatedAtNS:            curUpdatedNS,
+			LastCompletedSessionID: lastCompletedSess,
+			LastCompletedInvSeq:    uint64(maxInt64(lastCompletedSeq, 0)),
+		}, nil
+	}
 	if finalInvSeq == 0 || int64(finalInvSeq) <= curStartSeq {
 		return MaintenanceState{}, fmt.Errorf("maintenance end requires calibrated inventory seq (%d) > start seq (%d)", finalInvSeq, curStartSeq)
+	}
+	nowNS := time.Now().UTC().UnixNano()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE printer_state
+		SET maintenance_state = ?,
+			maintenance_updated_at_ns = ?,
+			last_completed_maintenance_session = ?,
+			last_completed_maintenance_inv_seq = ?
+		WHERE id = 1;
+	`, contracts.MaintenanceReleasePending, nowNS, sessionID, int64(finalInvSeq)); err != nil {
+		return MaintenanceState{}, fmt.Errorf("persist maintenance release-pending state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return MaintenanceState{}, fmt.Errorf("commit maintenance release-pending tx: %w", err)
+	}
+	return MaintenanceState{
+		SessionID:              sessionID,
+		State:                  contracts.MaintenanceReleasePending,
+		StartSeq:               uint64(maxInt64(curStartSeq, 0)),
+		StartedBy:              curStartedBy,
+		UpdatedAtNS:            nowNS,
+		LastCompletedSessionID: sessionID,
+		LastCompletedInvSeq:    finalInvSeq,
+	}, nil
+}
+
+// CommitMaintenanceRelease atomically clears the durable local maintenance interlock
+// after cloud release authorization, preserving session-specific completion evidence.
+func (s *Store) CommitMaintenanceRelease(ctx context.Context, sessionID string) (MaintenanceState, error) {
+	if s == nil || s.db == nil {
+		return MaintenanceState{}, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return MaintenanceState{}, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintenanceState{}, err
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return MaintenanceState{}, errors.New("maintenance session_id cannot be empty")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MaintenanceState{}, fmt.Errorf("begin commit maintenance release tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var curSessID, curState, lastCompletedSess string
+	var lastCompletedSeq int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT maintenance_session_id, maintenance_state,
+		       last_completed_maintenance_session, last_completed_maintenance_inv_seq
+		FROM printer_state WHERE id = 1;
+	`).Scan(&curSessID, &curState, &lastCompletedSess, &lastCompletedSeq); err != nil {
+		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
+	}
+	if curState == "" || curState == contracts.MaintenanceNone {
+		if lastCompletedSess == sessionID && lastCompletedSeq > 0 {
+			return MaintenanceState{
+				State:                  contracts.MaintenanceNone,
+				LastCompletedSessionID: lastCompletedSess,
+				LastCompletedInvSeq:    uint64(lastCompletedSeq),
+			}, nil
+		}
+		return MaintenanceState{}, fmt.Errorf("no pending maintenance release for session %q", sessionID)
+	}
+	if curSessID != sessionID || curState != contracts.MaintenanceReleasePending {
+		return MaintenanceState{}, fmt.Errorf("cannot commit release from state=%s session=%q (requested=%q)", curState, curSessID, sessionID)
 	}
 	nowNS := time.Now().UTC().UnixNano()
 	if _, err := tx.ExecContext(ctx, `
@@ -2308,21 +2394,19 @@ func (s *Store) ClearMaintenance(ctx context.Context, sessionID string, finalInv
 			maintenance_state = ?,
 			maintenance_start_seq = 0,
 			maintenance_started_by = '',
-			maintenance_updated_at_ns = ?,
-			last_completed_maintenance_session = ?,
-			last_completed_maintenance_inv_seq = ?
+			maintenance_updated_at_ns = ?
 		WHERE id = 1;
-	`, contracts.MaintenanceNone, nowNS, sessionID, int64(finalInvSeq)); err != nil {
-		return MaintenanceState{}, fmt.Errorf("clear maintenance state: %w", err)
+	`, contracts.MaintenanceNone, nowNS); err != nil {
+		return MaintenanceState{}, fmt.Errorf("commit maintenance release state: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return MaintenanceState{}, fmt.Errorf("commit clear maintenance tx: %w", err)
+		return MaintenanceState{}, fmt.Errorf("commit maintenance release tx: %w", err)
 	}
 	return MaintenanceState{
 		State:                  contracts.MaintenanceNone,
 		UpdatedAtNS:            nowNS,
-		LastCompletedSessionID: sessionID,
-		LastCompletedInvSeq:    finalInvSeq,
+		LastCompletedSessionID: lastCompletedSess,
+		LastCompletedInvSeq:    uint64(maxInt64(lastCompletedSeq, 0)),
 	}, nil
 }
 

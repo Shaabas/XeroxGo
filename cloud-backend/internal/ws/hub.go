@@ -440,7 +440,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleHealthMessage(ctx, kioskID, sess, msg.Health)
 		case "refill_ack":
 			h.handleRefillAck(kioskID, sess, msg)
-		case "maintenance_start_ack", "maintenance_end_ack":
+		case "maintenance_start_ack", "maintenance_end_ack", "maintenance_release_ack":
 			h.handleMaintenanceAck(kioskID, sess, msg)
 		case "error":
 			// Operational error
@@ -451,14 +451,35 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) {
-	if !h.isActiveSession(kioskID, sess) || incoming == nil {
+	accepted, wasReady, ready, maintState, _ := h.applyCanonicalHealthFrame(ctx, kioskID, sess, incoming)
+	if !accepted {
 		return
+	}
+	if maintState == contracts.MaintenanceNone &&
+		incoming != nil &&
+		incoming.MaintenanceState == contracts.MaintenanceReleasePending &&
+		incoming.LastCompletedMaintenanceSession != "" {
+		go h.sendMaintenanceReleaseAsync(kioskID, sess, incoming.LastCompletedMaintenanceSession)
+		return
+	}
+	if maintState != contracts.MaintenanceNone {
+		return
+	}
+	if !ready || !h.isActiveSession(kioskID, sess) {
+		return
+	}
+	h.reconcilePostHealthDispatches(ctx, kioskID, sess, wasReady, time.Now().UTC())
+}
+
+func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) (accepted bool, wasReady bool, ready bool, maintState string, reason string) {
+	if !h.isActiveSession(kioskID, sess) || incoming == nil {
+		return false, false, false, "", "session inactive or nil health"
 	}
 
 	now := time.Now().UTC()
 	if err := validateHealthPayload(incoming, now); err != nil {
 		log.Printf("[HUB] Ignoring malformed health telemetry from kiosk %q: %v", kioskID, err)
-		return
+		return false, false, false, "", fmt.Sprintf("malformed health telemetry: %v", err)
 	}
 
 	snapshot := cloneHealth(*incoming)
@@ -466,16 +487,15 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 	sess.healthMu.Lock()
 	if sess.inactive.Load() {
 		sess.healthMu.Unlock()
-		return
+		return false, false, false, "", "session inactive"
 	}
-	wasReady := false
 	recvAt := now
 	if sess.latestHealth != nil {
 		prev := sess.latestHealth
 		wasReady, _ = isHealthEntryReady(prev, now)
 		if snapshot.UpdatedAt.Before(prev.health.UpdatedAt) {
 			sess.healthMu.Unlock()
-			return
+			return false, wasReady, false, "", "out-of-order health timestamp"
 		}
 		// Equal-timestamp frames may revoke readiness or eligibility immediately, but must NEVER
 		// extend freshness, restore previously revoked eligibility, or allow a downgrade in one
@@ -484,7 +504,7 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 			clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
 			if !downgraded {
 				sess.healthMu.Unlock()
-				return
+				return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
 			}
 			snapshot = clamped
 			recvAt = prev.receivedAt
@@ -509,7 +529,7 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		receivedAt: recvAt,
 	}
 	sess.latestHealth = entry
-	ready, _ := isHealthEntryReady(entry, now)
+	ready, _ = isHealthEntryReady(entry, now)
 	availOK := h.resyncSessionExpiryLocked(kioskID, sess, now)
 	sess.healthMu.Unlock()
 
@@ -519,6 +539,7 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		h.retryPendingInvalidationIfIdle(kioskID)
 	}
 
+	maintState = contracts.MaintenanceNone
 	if h.db != nil {
 		m, recErr := h.db.ReconcileMaintenanceFromPi(
 			ctx, kioskID,
@@ -528,19 +549,17 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		if recErr != nil {
 			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
 			log.Printf("[HUB] Failed reconciling maintenance state from Pi %s (failing closed): %v", kioskID, recErr)
-			return
+			return false, wasReady, false, contracts.MaintenanceStartUncertain, fmt.Sprintf("failed to reconcile maintenance state: %v", recErr)
 		}
 		if m != nil {
+			maintState = m.State
 			h.setKioskMaintenanceMem(kioskID, m.State)
-			if m.State != contracts.MaintenanceNone {
-				return
-			}
 		}
 	}
+	return true, wasReady, ready, maintState, ""
+}
 
-	if !ready || !h.isActiveSession(kioskID, sess) {
-		return
-	}
+func (h *Hub) reconcilePostHealthDispatches(ctx context.Context, kioskID string, sess *kioskSession, wasReady bool, now time.Time) {
 
 	sweepInterval := h.staleSentGraceDuration()
 	sweepStaleSent := false

@@ -137,6 +137,10 @@ func (c *Client) handleMaintenanceStartMessage(ctx context.Context, conn *websoc
 		sendAck(false, contracts.MaintenanceStartUncertain, 0, nil, fmt.Sprintf("failed to read durable maintenance state: %v", err))
 		return
 	}
+	if curMaint.LastCompletedSessionID == sessID {
+		sendAck(false, contracts.MaintenanceNone, 0, nil, fmt.Sprintf("maintenance session %q was already completed", sessID))
+		return
+	}
 	if curMaint.State == contracts.MaintenanceActive && curMaint.SessionID == sessID {
 		// Idempotent duplicate start for the already-active session.
 		h := c.CurrentHealthSnapshot(ctx)
@@ -144,7 +148,7 @@ func (c *Client) handleMaintenanceStartMessage(ctx context.Context, conn *websoc
 		return
 	}
 	if curMaint.State != contracts.MaintenanceNone {
-		sendAck(false, curMaint.State, 0, nil, fmt.Sprintf("conflicting maintenance session %q is already active", curMaint.SessionID))
+		sendAck(false, curMaint.State, 0, nil, fmt.Sprintf("conflicting maintenance session %q is in state %s", curMaint.SessionID, curMaint.State))
 		return
 	}
 
@@ -259,6 +263,21 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 		sendAck(false, curMaint.State, 0, nil, fmt.Sprintf("maintenance session mismatch: active=%q requested=%q", curMaint.SessionID, sessID))
 		return
 	}
+	if curMaint.State == contracts.MaintenanceReleasePending {
+		invSnap, invErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+		if invErr != nil {
+			sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to read paper supply: %v", invErr))
+			return
+		}
+		h := c.updateSnapshotInventoryFromDurableLocked(ctx, invSnap)
+		h.MaintenanceActive = true
+		h.MaintenanceSessionID = sessID
+		h.MaintenanceState = contracts.MaintenanceReleasePending
+		h.LastCompletedMaintenanceSession = curMaint.LastCompletedSessionID
+		h.LastCompletedMaintenanceInvSeq = curMaint.LastCompletedInvSeq
+		sendAck(true, contracts.MaintenanceReleasePending, curMaint.LastCompletedInvSeq, &h, "")
+		return
+	}
 	if c.isPersistenceBlocked() {
 		sendAck(false, contracts.MaintenanceActive, 0, nil, firstNonEmptyString(c.persistenceBlockReason(), "durable persistence or startup recovery barrier active"))
 		return
@@ -308,19 +327,78 @@ func (c *Client) handleMaintenanceEndMessage(ctx context.Context, conn *websocke
 		return
 	}
 
-	cleared, err := c.cfg.StateStore.ClearMaintenance(ctx, sessID, invSnap.InventorySeq)
+	pendingRel, err := c.cfg.StateStore.BeginMaintenanceRelease(ctx, sessID, invSnap.InventorySeq)
 	if err != nil {
-		sendAck(false, contracts.MaintenanceEndUncertain, invSnap.InventorySeq, nil, fmt.Sprintf("failed to clear durable maintenance: %v", err))
+		sendAck(false, contracts.MaintenanceEndUncertain, invSnap.InventorySeq, nil, fmt.Sprintf("failed to persist maintenance release-pending: %v", err))
 		return
 	}
 
-	log.Printf("[SPOOLER] Preventative maintenance ended cleanly (session=%s, final_seq=%d)", sessID, invSnap.InventorySeq)
+	log.Printf("[SPOOLER] Preventative maintenance release pending cloud confirmation (session=%s, final_seq=%d)", sessID, invSnap.InventorySeq)
+	h := c.updateSnapshotInventoryFromDurableLocked(ctx, invSnap)
+	h.MaintenanceActive = true
+	h.MaintenanceSessionID = sessID
+	h.MaintenanceState = contracts.MaintenanceReleasePending
+	h.LastCompletedMaintenanceSession = pendingRel.LastCompletedSessionID
+	h.LastCompletedMaintenanceInvSeq = pendingRel.LastCompletedInvSeq
+
+	c.snapshotMu.Lock()
+	if c.latestSnap.HasSample {
+		c.latestSnap.Health = clonePrinterHealth(h)
+	}
+	c.snapshotMu.Unlock()
+
+	sendAck(true, contracts.MaintenanceReleasePending, invSnap.InventorySeq, &h, "")
+}
+
+func (c *Client) handleMaintenanceReleaseMessage(ctx context.Context, conn *websocket.Conn, msg wireMessage) {
+	sendAck := func(ok bool, mState string, invSeq uint64, healthPtr *contracts.PrinterHealth, errMsg string) {
+		if conn == nil || strings.TrimSpace(msg.RequestID) == "" {
+			return
+		}
+		_ = c.sendWire(ctx, conn, wireMessage{
+			Type:                 "maintenance_release_ack",
+			RequestID:            msg.RequestID,
+			MaintenanceSessionID: msg.MaintenanceSessionID,
+			MaintenanceState:     mState,
+			OK:                   ok,
+			InventorySeq:         invSeq,
+			Health:               healthPtr,
+			Error:                errMsg,
+		})
+	}
+
+	sessID := strings.TrimSpace(msg.MaintenanceSessionID)
+	if sessID == "" {
+		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, "missing maintenance_session_id")
+		return
+	}
+
+	c.maintGateMu.Lock()
+	defer c.maintGateMu.Unlock()
+	c.acqMu.Lock()
+	defer c.acqMu.Unlock()
+	c.calibrationMu.Lock()
+	defer c.calibrationMu.Unlock()
+
+	released, err := c.cfg.StateStore.CommitMaintenanceRelease(ctx, sessID)
+	if err != nil {
+		sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to commit durable maintenance release: %v", err))
+		return
+	}
+
+	invSnap, err := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to read paper supply after release: %v", err))
+		return
+	}
+
+	log.Printf("[SPOOLER] Preventative maintenance released cleanly (session=%s, final_seq=%d)", sessID, invSnap.InventorySeq)
 	h := c.updateSnapshotInventoryFromDurableLocked(ctx, invSnap)
 	h.MaintenanceActive = false
 	h.MaintenanceSessionID = ""
 	h.MaintenanceState = contracts.MaintenanceNone
-	h.LastCompletedMaintenanceSession = cleared.LastCompletedSessionID
-	h.LastCompletedMaintenanceInvSeq = cleared.LastCompletedInvSeq
+	h.LastCompletedMaintenanceSession = released.LastCompletedSessionID
+	h.LastCompletedMaintenanceInvSeq = released.LastCompletedInvSeq
 
 	c.snapshotMu.Lock()
 	if c.latestSnap.HasSample {

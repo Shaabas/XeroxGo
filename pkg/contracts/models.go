@@ -54,6 +54,7 @@ const (
 	MaintenanceStarting       = "STARTING"
 	MaintenanceActive         = "ACTIVE"
 	MaintenanceEnding         = "ENDING"
+	MaintenanceReleasePending = "RELEASE_PENDING"
 	MaintenanceStartUncertain = "START_UNCERTAIN"
 	MaintenanceEndUncertain   = "END_UNCERTAIN"
 )

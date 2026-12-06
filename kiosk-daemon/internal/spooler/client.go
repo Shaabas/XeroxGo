@@ -87,7 +87,8 @@ type StateStore interface {
 	ResolveInventoryObservationWithInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool, error)
 	GetMaintenanceState(ctx context.Context) (state.MaintenanceState, error)
 	ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (state.MaintenanceState, state.PaperSupplySnapshot, error)
-	ClearMaintenance(ctx context.Context, sessionID string, finalInvSeq uint64) (state.MaintenanceState, error)
+	BeginMaintenanceRelease(ctx context.Context, sessionID string, finalInvSeq uint64) (state.MaintenanceState, error)
+	CommitMaintenanceRelease(ctx context.Context, sessionID string) (state.MaintenanceState, error)
 	TrayCapacity() int
 }
 
@@ -1131,6 +1132,8 @@ func (c *Client) handleConnection(ctx context.Context, conn *websocket.Conn) {
 			c.handleMaintenanceStartMessage(connCtx, conn, msg)
 		} else if msg.Type == "maintenance_end" {
 			c.handleMaintenanceEndMessage(connCtx, conn, msg)
+		} else if msg.Type == "maintenance_release" {
+			c.handleMaintenanceReleaseMessage(connCtx, conn, msg)
 		} else if msg.Type == "progress_ack" {
 			c.handleProgressAck(connCtx, msg)
 			c.signalOutcomeSync()

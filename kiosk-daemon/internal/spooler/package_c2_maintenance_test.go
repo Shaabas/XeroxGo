@@ -177,7 +177,7 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 		t.Fatalf("expected maintenance_end rejected without post-start calibration, got %+v", m)
 	}
 
-	// 5. Bound calibration succeeds, wrong session end still rejected, matching session end succeeds.
+	// 5. Bound calibration succeeds, wrong session end still rejected, matching session end transitions to RELEASE_PENDING (still blocked until release).
 	sheets := 45
 	client2.handleRefillMessage(ctx, conn, wireMessage{
 		Type: "refill", RequestID: "req-refill-c2", MaintenanceSessionID: "maint-1", Sheets: &sheets,
@@ -186,14 +186,32 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 		Type: "maintenance_end", RequestID: "req-end-wrong", MaintenanceSessionID: "wrong-sess",
 	})
 	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceActive {
-		t.Fatalf("wrong session ID must not clear maintenance, got %+v", m)
+		t.Fatalf("wrong session ID must not alter maintenance, got %+v", m)
 	}
 
 	client2.handleMaintenanceEndMessage(ctx, conn, wireMessage{
 		Type: "maintenance_end", RequestID: "req-end-ok", MaintenanceSessionID: "maint-1",
 	})
+	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceReleasePending || m.LastCompletedSessionID != "maint-1" {
+		t.Fatalf("expected RELEASE_PENDING with completed evidence for maint-1, got %+v", m)
+	}
+	// Customer service and job admission MUST remain blocked during RELEASE_PENDING.
+	if active, _ := client2.isMaintenanceActive(ctx); !active {
+		t.Fatal("expected maintenance still active during RELEASE_PENDING")
+	}
+
+	// 6. Cloud maintenance_release commits NONE, preserves completion evidence, and rejects delayed duplicate start for maint-1.
+	client2.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+		Type: "maintenance_release", RequestID: "req-rel-ok", MaintenanceSessionID: "maint-1",
+	})
+	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone || m.LastCompletedSessionID != "maint-1" {
+		t.Fatalf("expected maintenance NONE with preserved LastCompletedSessionID, got %+v", m)
+	}
+	client2.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-dup-completed", MaintenanceSessionID: "maint-1", StartedBy: "attendant1",
+	})
 	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone {
-		t.Fatalf("expected maintenance cleared after calibrated end, got %+v", m)
+		t.Fatalf("delayed duplicate start for completed session must not reactivate, got %+v", m)
 	}
 }
 

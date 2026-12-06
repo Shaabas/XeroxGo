@@ -534,26 +534,31 @@ func (s *Store) BeginMaintenanceEnd(ctx context.Context, kioskID, expectedSessio
 	return cur, nil
 }
 
-// CompleteMaintenanceEnd transitions an ENDING/END_UNCERTAIN session with matching sessionID and opID to NONE.
-func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, opID string) (*KioskMaintenance, error) {
+// CompleteMaintenanceEnd transitions an ENDING/END_UNCERTAIN session with matching sessionID and opID to NONE,
+// validating inside the transaction that finalInvSeq is strictly newer than StartInventorySeq.
+// Returns (state, transitioned, err) where transitioned is false if already NONE (no-op).
+func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, opID string, finalInvSeq uint64) (*KioskMaintenance, bool, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer cleanup()
 
 	cur, err := s.getKioskMaintenanceTx(ctx, tx, kioskID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if cur.State == contracts.MaintenanceNone {
-		return cur, nil
+		return cur, false, nil
 	}
 	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
-		return nil, fmt.Errorf("%w: stale maintenance end session/op (%q/%q != %q/%q)", ErrMaintenanceConflict, sessionID, opID, cur.SessionID, cur.OpID)
+		return nil, false, fmt.Errorf("%w: stale maintenance end session/op (%q/%q != %q/%q)", ErrMaintenanceConflict, sessionID, opID, cur.SessionID, cur.OpID)
 	}
 	if cur.State != contracts.MaintenanceEnding && cur.State != contracts.MaintenanceEndUncertain {
-		return nil, fmt.Errorf("%w: cannot complete maintenance end from state %s", ErrMaintenanceConflict, cur.State)
+		return nil, false, fmt.Errorf("%w: cannot complete maintenance end from state %s", ErrMaintenanceConflict, cur.State)
+	}
+	if finalInvSeq == 0 || finalInvSeq <= cur.StartInventorySeq {
+		return nil, false, fmt.Errorf("%w: maintenance end requires calibrated inventory seq (%d) > start seq (%d)", ErrMaintenanceBlocked, finalInvSeq, cur.StartInventorySeq)
 	}
 	cur.State = contracts.MaintenanceNone
 	cur.SessionID = ""
@@ -565,12 +570,12 @@ func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, 
 	cur.StartedAtNS = 0
 	cur.UpdatedAtNS = time.Now().UTC().UnixNano()
 	if err := s.upsertMaintenanceTx(ctx, tx, *cur); err != nil {
-		return nil, fmt.Errorf("complete maintenance end: %w", err)
+		return nil, false, fmt.Errorf("complete maintenance end: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit complete maintenance end: %w", err)
+		return nil, false, fmt.Errorf("commit complete maintenance end: %w", err)
 	}
-	return cur, nil
+	return cur, true, nil
 }
 
 // RevertMaintenanceEndToActive restores ACTIVE when Pi explicitly rejects maintenance_end
@@ -635,11 +640,11 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		changed = true
 
 	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain) &&
-		piState == contracts.MaintenanceNone &&
+		(piState == contracts.MaintenanceNone || (piState == contracts.MaintenanceReleasePending && piSessionID == cur.SessionID)) &&
 		cur.SessionID != "" &&
 		piLastCompletedSess == cur.SessionID &&
 		piLastCompletedInvSeq > cur.StartInventorySeq:
-		// Pi durably recorded session-specific maintenance completion with post-start calibration before its ack was lost.
+		// Pi durably recorded session-specific maintenance completion (or RELEASE_PENDING) with post-start calibration.
 		cur.State = contracts.MaintenanceNone
 		cur.SessionID = ""
 		cur.OpID = ""
