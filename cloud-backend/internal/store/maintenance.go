@@ -442,9 +442,10 @@ func (s *Store) AbortMaintenanceStart(ctx context.Context, kioskID, sessionID, o
 	return tx.Commit()
 }
 
-// MarkMaintenanceUncertain transitions an in-flight start/end to START_UNCERTAIN or END_UNCERTAIN
-// only when session_id and op_id match the current operation.
-func (s *Store) MarkMaintenanceUncertain(ctx context.Context, kioskID, sessionID, opID, uncertainState, reason string) (*KioskMaintenance, error) {
+// MarkMaintenanceUncertain transitions an in-flight start/end from expectedSourceState to
+// START_UNCERTAIN or END_UNCERTAIN only when state, session_id, and op_id all match.
+// A delayed timeout can never regress an already-authorized or completed transition.
+func (s *Store) MarkMaintenanceUncertain(ctx context.Context, kioskID, sessionID, opID, expectedSourceState, uncertainState, reason string) (*KioskMaintenance, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -455,7 +456,7 @@ func (s *Store) MarkMaintenanceUncertain(ctx context.Context, kioskID, sessionID
 	if err != nil {
 		return nil, err
 	}
-	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
+	if cur.State != expectedSourceState || cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
 		return cur, nil
 	}
 	cur.State = uncertainState
@@ -482,7 +483,7 @@ func (s *Store) UpdateMaintenanceCalibratedSeq(ctx context.Context, kioskID, ses
 	if err != nil {
 		return err
 	}
-	if cur.State == contracts.MaintenanceNone {
+	if cur.State != contracts.MaintenanceActive {
 		return nil
 	}
 	if sessionID != "" && cur.SessionID != sessionID {
@@ -646,6 +647,36 @@ func (s *Store) RevertMaintenanceEndToActive(ctx context.Context, kioskID, sessi
 	return tx.Commit()
 }
 
+// RevertMaintenanceReleaseToActive invalidates an authorized RELEASE_PENDING preparation and
+// returns the session to ACTIVE when Pi calibration is invalidated before release commit.
+func (s *Store) RevertMaintenanceReleaseToActive(ctx context.Context, kioskID, sessionID, opID, reason string) (*KioskMaintenance, error) {
+	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	cur, err := s.getKioskMaintenanceTx(ctx, tx, kioskID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.State != contracts.MaintenanceReleasePending || cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
+		return cur, nil
+	}
+	cur.State = contracts.MaintenanceActive
+	cur.OpID = ""
+	cur.LastCalibratedSeq = 0
+	cur.LastError = strings.TrimSpace(reason)
+	cur.UpdatedAtNS = time.Now().UTC().UnixNano()
+	if err := s.upsertMaintenanceTx(ctx, tx, *cur); err != nil {
+		return nil, fmt.Errorf("revert maintenance release to active: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit revert maintenance release to active: %w", err)
+	}
+	return cur, nil
+}
+
 // ReconcileMaintenanceFromPi safely reconciles durable cloud maintenance state with authoritative
 // Pi telemetry on reconnect without ever auto-releasing on uncorrelated NONE telemetry.
 func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState, piSessionID string, piInvSeq uint64, piLastCompletedSess string, piLastCompletedInvSeq uint64) (*KioskMaintenance, error) {
@@ -713,11 +744,13 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		cur.UpdatedAtNS = nowNS
 		changed = true
 
-	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain) &&
+	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain || cur.State == contracts.MaintenanceReleasePending) &&
 		piState == contracts.MaintenanceActive && piSessionID == cur.SessionID && cur.SessionID != "":
-		// Pi never cleared maintenance; restore ACTIVE so operator can retry EndMaintenance.
+		// Pi is ACTIVE (e.g. release preparation invalidated or maintenance_end never applied);
+		// return to ACTIVE and invalidate any prior release authorization so operator can recalibrate/retry.
 		cur.State = contracts.MaintenanceActive
 		cur.OpID = ""
+		cur.LastCalibratedSeq = 0
 		cur.LastError = ""
 		cur.UpdatedAtNS = nowNS
 		changed = true

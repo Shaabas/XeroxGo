@@ -916,3 +916,115 @@ func TestPackageC2_FreshHubAndWSReplacementRecoverAuthorizedReleasePending(t *te
 		return m != nil && m.State == contracts.MaintenanceNone && dec.Available && dec.EffectiveStock == 85
 	})
 }
+
+
+func TestPackageC2_LifecycleDefects_NoneEndAck_TimeoutRace_RefillGate_AndInvalidatedPrep(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "c2_defects.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-c2-defects"
+	if _, err := st.CreateKiosk(ctx, kioskID, "Defects Guard Kiosk", "Lobby", true); err != nil {
+		t.Fatalf("CreateKiosk: %v", err)
+	}
+
+	// 1. State-conditional MarkMaintenanceUncertain: delayed timeout cannot regress RELEASE_PENDING or NONE.
+	if _, err := st.BeginMaintenanceStart(ctx, kioskID, "maint-d1", "op-s1", "att1", 1); err != nil {
+		t.Fatalf("BeginMaintenanceStart: %v", err)
+	}
+	if _, err := st.ConfirmMaintenanceActive(ctx, kioskID, "maint-d1", "op-s1", 1); err != nil {
+		t.Fatalf("ConfirmMaintenanceActive: %v", err)
+	}
+	if _, err := st.BeginMaintenanceEnd(ctx, kioskID, "maint-d1", "op-e1"); err != nil {
+		t.Fatalf("BeginMaintenanceEnd: %v", err)
+	}
+	if _, err := st.AuthorizeMaintenanceRelease(ctx, kioskID, "maint-d1", "op-e1", 3); err != nil {
+		t.Fatalf("AuthorizeMaintenanceRelease: %v", err)
+	}
+	if m, err := st.MarkMaintenanceUncertain(ctx, kioskID, "maint-d1", "op-e1", contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, "late timeout"); err != nil || m.State != contracts.MaintenanceReleasePending {
+		t.Fatalf("delayed timeout must not regress RELEASE_PENDING, got %+v err=%v", m, err)
+	}
+
+	// 2. Bound and unbound refill MUST be rejected during RELEASE_PENDING.
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(time.Now().UTC(), 50, 3))})
+	waitCondition(t, "session registered", func() bool {
+		return hub.IsConnected(kioskID)
+	})
+	if err := hub.SendRefill(ctx, kioskID, 50); err == nil {
+		t.Fatal("expected unbound SendRefill rejected during RELEASE_PENDING")
+	}
+	if err := hub.SendRefillForMaintenance(ctx, kioskID, 50, "maint-d1"); err == nil {
+		t.Fatal("expected bound SendRefillForMaintenance rejected during RELEASE_PENDING")
+	}
+
+	// 3. Reconcile Pi ACTIVE (invalidated calibration) -> Cloud reverts RELEASE_PENDING -> ACTIVE,
+	//    then NONE maintenance_end_ack MUST be rejected (cannot bypass RELEASE_PENDING).
+	hReverted := healthyKioskFrame(time.Now().UTC().Add(100*time.Millisecond), 0, 4)
+	hReverted.InventoryCalibrated = false
+	hReverted.PaperTrayStatus = "UNKNOWN"
+	hReverted.MaintenanceActive = true
+	hReverted.MaintenanceSessionID = "maint-d1"
+	hReverted.MaintenanceState = contracts.MaintenanceActive
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hReverted})
+	waitCondition(t, "cloud reverted RELEASE_PENDING -> ACTIVE", func() bool {
+		m, _ := st.GetKioskMaintenance(ctx, kioskID)
+		return m != nil && m.State == contracts.MaintenanceActive && m.LastCalibratedSeq == 0
+	})
+
+	// Recalibrate to seq=5, then send maintenance_end_ack with MaintenanceState=NONE (must be rejected!).
+	go func() {
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) != nil {
+				continue
+			}
+			switch m.Type {
+			case "refill":
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "refill_ack", RequestID: m.RequestID, OK: true, Calibrated: true, Sheets: ptrInt(60), InventorySeq: 5,
+				})
+			case "maintenance_end":
+				hNone := healthyKioskFrame(time.Now().UTC().Add(200*time.Millisecond), 60, 5)
+				hNone.MaintenanceState = contracts.MaintenanceNone
+				hNone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+				hNone.LastCompletedMaintenanceInvSeq = 5
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_end_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceNone,
+					OK: true, InventorySeq: 5, Health: &hNone,
+				})
+				return
+			}
+		}
+	}()
+	if err := hub.SendRefillForMaintenance(ctx, kioskID, 60, "maint-d1"); err != nil {
+		t.Fatalf("SendRefillForMaintenance after revert to ACTIVE: %v", err)
+	}
+	if _, err := hub.EndMaintenance(ctx, kioskID, "maint-d1"); err == nil {
+		t.Fatal("expected NONE maintenance_end_ack rejected (cannot bypass RELEASE_PENDING)")
+	}
+	if mAfter, _ := st.GetKioskMaintenance(ctx, kioskID); mAfter == nil || mAfter.State != contracts.MaintenanceEndUncertain {
+		t.Fatalf("expected END_UNCERTAIN after rejected NONE maintenance_end_ack, got %+v", mAfter)
+	}
+}

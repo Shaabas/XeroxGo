@@ -227,19 +227,27 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 		t.Fatalf("expected RELEASE_PENDING preserved across Pi restart, got %+v", m)
 	}
 
-	// Stale telemetry at release commit time must reject and keep RELEASE_PENDING.
+	// Stale telemetry at release commit time must reject and keep RELEASE_PENDING (temporary fault with valid calibration).
 	setHealthySnapshot(client3, time.Now().UTC().Add(-20*time.Second))
 	client3.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
-		Type: "maintenance_release", RequestID: "req-rel-stale", MaintenanceSessionID: "maint-1",
+		Type: "maintenance_release", RequestID: "req-rel-stale", MaintenanceSessionID: "maint-1", InventorySeq: 3,
 	})
 	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceReleasePending {
-		t.Fatalf("expected stale telemetry to block release commit, got %+v", m)
+		t.Fatalf("expected stale telemetry to keep RELEASE_PENDING, got %+v", m)
 	}
 
-	// Fresh telemetry + maintenance_release commits NONE, preserves completion evidence, and rejects delayed duplicate start for maint-1.
+	// Mismatched/older InventorySeq release command must be rejected and keep RELEASE_PENDING.
 	setHealthySnapshot(client3, time.Now().UTC())
 	client3.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
-		Type: "maintenance_release", RequestID: "req-rel-ok", MaintenanceSessionID: "maint-1",
+		Type: "maintenance_release", RequestID: "req-rel-oldseq", MaintenanceSessionID: "maint-1", InventorySeq: 2,
+	})
+	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceReleasePending {
+		t.Fatalf("expected older InventorySeq release rejected, got %+v", m)
+	}
+
+	// Fresh telemetry + matching InventorySeq commits NONE, preserves completion evidence, and rejects delayed duplicate start for maint-1.
+	client3.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+		Type: "maintenance_release", RequestID: "req-rel-ok", MaintenanceSessionID: "maint-1", InventorySeq: 3,
 	})
 	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone || m.LastCompletedSessionID != "maint-1" {
 		t.Fatalf("expected maintenance NONE with preserved LastCompletedSessionID, got %+v", m)
@@ -379,5 +387,119 @@ func TestPackageC2_PiMaintenance_UnboundRefillQueueEvidenceAndNoRefundableFabric
 	j, err := st.GetJob(ctx, "job-no-fab")
 	if err != nil || j == nil || j.Status != contracts.JobStatusDispatched {
 		t.Fatalf("expected job to remain DISPATCHED (never FAILED_REFUNDABLE) when blocked by maintenance, got %+v err=%v", j, err)
+	}
+}
+
+
+func TestPackageC2_PiInvalidatedReleasePrepReturnsToActiveAndRejectsOldReleaseSeq(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "c2_pi_inval_rel.db")
+
+	st, err := openCalibratedTestStore(t, dbPath)
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-c2-inval", StateStore: st, CUPSQueue: "HPTank",
+		CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://192.168.1.50/ipp/print\n"), nil
+			}
+			return []byte(""), nil
+		}),
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.connMu.Lock()
+	client.conn = conn
+	client.connMu.Unlock()
+	setHealthySnapshot(client, time.Now().UTC())
+
+	// Start -> calibrate (seq=3) -> end (RELEASE_PENDING, seq=3).
+	client.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+		Type: "maintenance_start", RequestID: "req-s", MaintenanceSessionID: "maint-inv-1", StartedBy: "att1",
+	})
+	sheets := 40
+	client.handleRefillMessage(ctx, conn, wireMessage{
+		Type: "refill", RequestID: "req-r1", MaintenanceSessionID: "maint-inv-1", Sheets: &sheets,
+	})
+	setHealthySnapshot(client, time.Now().UTC())
+	client.handleMaintenanceEndMessage(ctx, conn, wireMessage{
+		Type: "maintenance_end", RequestID: "req-e1", MaintenanceSessionID: "maint-inv-1",
+	})
+	mPrep, _ := st.GetMaintenanceState(ctx)
+	if mPrep.State != contracts.MaintenanceReleasePending || mPrep.LastCompletedInvSeq != 3 {
+		t.Fatalf("expected RELEASE_PENDING seq=3, got %+v", mPrep)
+	}
+
+	// Invalidate calibration before release commit -> maintenance_release must revert Pi to ACTIVE (never NONE).
+	if _, _, err := st.InvalidatePaperCalibration(ctx); err != nil {
+		t.Fatalf("InvalidatePaperCalibration: %v", err)
+	}
+	client.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+		Type: "maintenance_release", RequestID: "req-rel-inval", MaintenanceSessionID: "maint-inv-1", InventorySeq: 3,
+	})
+	mRev, _ := st.GetMaintenanceState(ctx)
+	if mRev.State != contracts.MaintenanceActive || mRev.SessionID != "maint-inv-1" {
+		t.Fatalf("expected Pi reverted to ACTIVE after invalidated calibration, got %+v", mRev)
+	}
+	if active, _ := client.isMaintenanceActive(ctx); !active {
+		t.Fatal("expected maintenance interlock still active after revert")
+	}
+
+	// Recalibrate (seq=5) and re-prepare release -> delayed old release (seq=3) must be rejected; seq=5 succeeds.
+	sheets2 := 65
+	client.handleRefillMessage(ctx, conn, wireMessage{
+		Type: "refill", RequestID: "req-r2", MaintenanceSessionID: "maint-inv-1", Sheets: &sheets2,
+	})
+	setHealthySnapshot(client, time.Now().UTC())
+	client.handleMaintenanceEndMessage(ctx, conn, wireMessage{
+		Type: "maintenance_end", RequestID: "req-e2", MaintenanceSessionID: "maint-inv-1",
+	})
+	mPrep2, _ := st.GetMaintenanceState(ctx)
+	if mPrep2.State != contracts.MaintenanceReleasePending || mPrep2.LastCompletedInvSeq <= 3 {
+		t.Fatalf("expected RELEASE_PENDING with new seq > 3, got %+v", mPrep2)
+	}
+
+	// Delayed old release command (seq=3) rejected.
+	client.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+		Type: "maintenance_release", RequestID: "req-rel-delayed", MaintenanceSessionID: "maint-inv-1", InventorySeq: 3,
+	})
+	if mStill, _ := st.GetMaintenanceState(ctx); mStill.State != contracts.MaintenanceReleasePending {
+		t.Fatalf("delayed old release command must be rejected, got %+v", mStill)
+	}
+
+	// Authorized new release (mPrep2.LastCompletedInvSeq) succeeds.
+	client.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+		Type: "maintenance_release", RequestID: "req-rel-ok", MaintenanceSessionID: "maint-inv-1", InventorySeq: mPrep2.LastCompletedInvSeq,
+	})
+	if mFinal, _ := st.GetMaintenanceState(ctx); mFinal.State != contracts.MaintenanceNone || mFinal.LastCompletedSessionID != "maint-inv-1" {
+		t.Fatalf("expected clean NONE after new release seq, got %+v", mFinal)
 	}
 }

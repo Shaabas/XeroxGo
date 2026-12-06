@@ -2410,6 +2410,64 @@ func (s *Store) CommitMaintenanceRelease(ctx context.Context, sessionID string) 
 	}, nil
 }
 
+// RevertMaintenanceReleaseToActive transitions a RELEASE_PENDING session back to ACTIVE
+// when inventory calibration is invalidated before release commit, invalidating prior
+// release-completion evidence while keeping the maintenance interlock active.
+func (s *Store) RevertMaintenanceReleaseToActive(ctx context.Context, sessionID string) (MaintenanceState, error) {
+	if s == nil || s.db == nil {
+		return MaintenanceState{}, errors.New("store is not open")
+	}
+	if ctx == nil {
+		return MaintenanceState{}, errors.New("context cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintenanceState{}, err
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return MaintenanceState{}, errors.New("maintenance session_id cannot be empty")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MaintenanceState{}, fmt.Errorf("begin revert maintenance release tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var curSessID, curState, curStartedBy string
+	var curStartSeq int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT maintenance_session_id, maintenance_state, maintenance_start_seq, maintenance_started_by
+		FROM printer_state WHERE id = 1;
+	`).Scan(&curSessID, &curState, &curStartSeq, &curStartedBy); err != nil {
+		return MaintenanceState{}, fmt.Errorf("query maintenance state: %w", err)
+	}
+	if curSessID != sessionID || curState != contracts.MaintenanceReleasePending {
+		return MaintenanceState{}, fmt.Errorf("cannot revert release from state=%s session=%q (requested=%q)", curState, curSessID, sessionID)
+	}
+	nowNS := time.Now().UTC().UnixNano()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE printer_state
+		SET maintenance_state = ?,
+			maintenance_updated_at_ns = ?,
+			last_completed_maintenance_session = '',
+			last_completed_maintenance_inv_seq = 0
+		WHERE id = 1;
+	`, contracts.MaintenanceActive, nowNS); err != nil {
+		return MaintenanceState{}, fmt.Errorf("revert maintenance release state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return MaintenanceState{}, fmt.Errorf("commit revert maintenance release tx: %w", err)
+	}
+	return MaintenanceState{
+		SessionID:   curSessID,
+		State:       contracts.MaintenanceActive,
+		StartSeq:    uint64(maxInt64(curStartSeq, 0)),
+		StartedBy:   curStartedBy,
+		UpdatedAtNS: nowNS,
+	}, nil
+}
+
 func maxInt64(a, b int64) int64 {
 	if a > b {
 		return a

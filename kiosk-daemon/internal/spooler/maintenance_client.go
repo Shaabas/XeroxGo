@@ -408,6 +408,11 @@ func (c *Client) handleMaintenanceReleaseMessage(ctx context.Context, conn *webs
 		sendAck(false, curMaint.State, 0, nil, fmt.Sprintf("cannot release maintenance from state=%s session=%q (requested=%q)", curMaint.State, curMaint.SessionID, sessID))
 		return
 	}
+	if msg.InventorySeq == 0 || msg.InventorySeq != curMaint.LastCompletedInvSeq {
+		sendAck(false, contracts.MaintenanceReleasePending, curMaint.LastCompletedInvSeq, nil,
+			fmt.Sprintf("release inventory revision mismatch: cmd=%d expected=%d", msg.InventorySeq, curMaint.LastCompletedInvSeq))
+		return
+	}
 	if c.isPersistenceBlocked() {
 		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, firstNonEmptyString(c.persistenceBlockReason(), "durable persistence barrier active"))
 		return
@@ -424,9 +429,25 @@ func (c *Client) handleMaintenanceReleaseMessage(ctx context.Context, conn *webs
 		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, fmt.Sprintf("failed to verify paper supply: %v", err))
 		return
 	}
-	if !invSnap.Calibrated || invSnap.InventorySeq <= curMaint.StartSeq {
-		sendAck(false, contracts.MaintenanceReleasePending, invSnap.InventorySeq, nil,
-			fmt.Sprintf("exact paper calibration newer than maintenance start (seq=%d > %d) is required before release", invSnap.InventorySeq, curMaint.StartSeq))
+	if !invSnap.Calibrated || invSnap.InventorySeq <= curMaint.StartSeq || invSnap.InventorySeq != curMaint.LastCompletedInvSeq {
+		if _, revErr := c.cfg.StateStore.RevertMaintenanceReleaseToActive(ctx, sessID); revErr != nil {
+			sendAck(false, contracts.MaintenanceEndUncertain, invSnap.InventorySeq, nil, fmt.Sprintf("failed to revert invalidated release preparation: %v", revErr))
+			return
+		}
+		h := c.updateSnapshotInventoryFromDurableLocked(ctx, invSnap)
+		h.MaintenanceActive = true
+		h.MaintenanceSessionID = sessID
+		h.MaintenanceState = contracts.MaintenanceActive
+		h.LastCompletedMaintenanceSession = ""
+		h.LastCompletedMaintenanceInvSeq = 0
+		c.snapshotMu.Lock()
+		if c.latestSnap.HasSample {
+			c.latestSnap.Health = clonePrinterHealth(h)
+		}
+		c.snapshotMu.Unlock()
+		sendAck(false, contracts.MaintenanceActive, invSnap.InventorySeq, &h,
+			fmt.Sprintf("calibration invalidated after release preparation (calibrated=%v seq=%d prepared=%d); returned to ACTIVE for recalibration",
+				invSnap.Calibrated, invSnap.InventorySeq, curMaint.LastCompletedInvSeq))
 		return
 	}
 	now := time.Now().UTC()

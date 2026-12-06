@@ -1484,7 +1484,11 @@ func (h *Hub) SendRefillForMaintenance(ctx context.Context, kioskID string, shee
 		}
 		reqSess := strings.TrimSpace(maintSessionID)
 		switch curMaint.State {
-		case contracts.MaintenanceStarting, contracts.MaintenanceEnding, contracts.MaintenanceStartUncertain, contracts.MaintenanceEndUncertain:
+		case contracts.MaintenanceStarting,
+			contracts.MaintenanceEnding,
+			contracts.MaintenanceReleasePending,
+			contracts.MaintenanceStartUncertain,
+			contracts.MaintenanceEndUncertain:
 			unlockReserve()
 			return fmt.Errorf("%w: cannot calibrate while maintenance transition is %s", store.ErrMaintenanceConflict, curMaint.State)
 		case contracts.MaintenanceActive:
@@ -1492,11 +1496,14 @@ func (h *Hub) SendRefillForMaintenance(ctx context.Context, kioskID string, shee
 				unlockReserve()
 				return fmt.Errorf("%w: exact maintenance session_id is required for calibration during active maintenance", store.ErrMaintenanceConflict)
 			}
-		default:
+		case "", contracts.MaintenanceNone:
 			if reqSess != "" {
 				unlockReserve()
 				return fmt.Errorf("%w: maintenance is not active for session %q", store.ErrMaintenanceConflict, reqSess)
 			}
+		default:
+			unlockReserve()
+			return fmt.Errorf("%w: unrecognized maintenance state %q", store.ErrMaintenanceConflict, curMaint.State)
 		}
 	}
 	sess.sendMu.Lock()

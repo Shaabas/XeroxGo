@@ -171,6 +171,9 @@ func (f *failingEvidenceStore) BeginMaintenanceRelease(ctx context.Context, sess
 func (f *failingEvidenceStore) CommitMaintenanceRelease(ctx context.Context, sessionID string) (state.MaintenanceState, error) {
 	return f.real.CommitMaintenanceRelease(ctx, sessionID)
 }
+func (f *failingEvidenceStore) RevertMaintenanceReleaseToActive(ctx context.Context, sessionID string) (state.MaintenanceState, error) {
+	return f.real.RevertMaintenanceReleaseToActive(ctx, sessionID)
+}
 func (f *failingEvidenceStore) TrayCapacity() int {
 	return f.real.TrayCapacity()
 }

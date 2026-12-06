@@ -69,30 +69,16 @@ func validateMaintenanceAckPayload(expectedOp, expectedSessionID string, msg wir
 		}
 		return true, ""
 	case "end":
-		ackSt := strings.TrimSpace(msg.MaintenanceState)
-		switch ackSt {
-		case contracts.MaintenanceReleasePending:
-			if !msg.Health.MaintenanceActive ||
-				msg.Health.MaintenanceState != contracts.MaintenanceReleasePending ||
-				msg.Health.MaintenanceSessionID != expectedSessionID ||
-				!msg.Health.InventoryCalibrated ||
-				msg.Health.LastCompletedMaintenanceSession != expectedSessionID ||
-				msg.Health.LastCompletedMaintenanceInvSeq != msg.InventorySeq {
-				return false, "contradictory maintenance_end release-pending acknowledgement state"
-			}
-			return true, ""
-		case contracts.MaintenanceNone:
-			if msg.Health.MaintenanceActive ||
-				(msg.Health.MaintenanceState != "" && msg.Health.MaintenanceState != contracts.MaintenanceNone) ||
-				!msg.Health.InventoryCalibrated ||
-				msg.Health.LastCompletedMaintenanceSession != expectedSessionID ||
-				msg.Health.LastCompletedMaintenanceInvSeq != msg.InventorySeq {
-				return false, "contradictory maintenance_end acknowledgement state"
-			}
-			return true, ""
-		default:
-			return false, "unexpected maintenance_end acknowledgement state"
+		if strings.TrimSpace(msg.MaintenanceState) != contracts.MaintenanceReleasePending ||
+			!msg.Health.MaintenanceActive ||
+			msg.Health.MaintenanceState != contracts.MaintenanceReleasePending ||
+			msg.Health.MaintenanceSessionID != expectedSessionID ||
+			!msg.Health.InventoryCalibrated ||
+			msg.Health.LastCompletedMaintenanceSession != expectedSessionID ||
+			msg.Health.LastCompletedMaintenanceInvSeq != msg.InventorySeq {
+			return false, "maintenance_end acknowledgement must establish RELEASE_PENDING with valid session and calibration evidence"
 		}
+		return true, ""
 	case "release":
 		if strings.TrimSpace(msg.MaintenanceState) != contracts.MaintenanceNone ||
 			msg.Health.MaintenanceActive ||
@@ -246,7 +232,7 @@ func (h *Hub) StartMaintenance(ctx context.Context, kioskID, startedBy string) (
 		sess.healthMu.Unlock()
 		sess.sendMu.Unlock()
 		unlockReserve()
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStartUncertain, "kiosk disconnected before maintenance_start transmission")
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStarting, contracts.MaintenanceStartUncertain, "kiosk disconnected before maintenance_start transmission")
 		return nil, errors.New("kiosk not connected")
 	}
 	if sess.pendingRefill != nil || sess.pendingMaint != nil {
@@ -290,14 +276,14 @@ func (h *Hub) StartMaintenance(ctx context.Context, kioskID, startedBy string) (
 
 	if writeErr != nil {
 		clearPending()
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStartUncertain, fmt.Sprintf("maintenance_start write failed: %v", writeErr))
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStarting, contracts.MaintenanceStartUncertain, fmt.Sprintf("maintenance_start write failed: %v", writeErr))
 		return nil, fmt.Errorf("failed to transmit maintenance_start: %w", writeErr)
 	}
 
 	select {
 	case ack := <-ackCh:
 		if !h.isActiveSession(kioskID, sess) {
-			_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStartUncertain, "kiosk session replaced before maintenance_start confirmation")
+			_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStarting, contracts.MaintenanceStartUncertain, "kiosk session replaced before maintenance_start confirmation")
 			return nil, errors.New("kiosk session replaced before maintenance confirmation")
 		}
 		if ack.ok && ack.state == contracts.MaintenanceActive {
@@ -313,15 +299,15 @@ func (h *Hub) StartMaintenance(ctx context.Context, kioskID, startedBy string) (
 			}
 			return nil, fmt.Errorf("%w: %s", store.ErrMaintenanceBlocked, firstNonEmpty(ack.errMsg, "kiosk rejected maintenance start"))
 		}
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStartUncertain, firstNonEmpty(ack.errMsg, "ambiguous maintenance_start acknowledgement"))
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStarting, contracts.MaintenanceStartUncertain, firstNonEmpty(ack.errMsg, "ambiguous maintenance_start acknowledgement"))
 		return nil, errors.New(firstNonEmpty(ack.errMsg, "ambiguous maintenance_start acknowledgement"))
 	case <-sess.closed:
 		clearPending()
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStartUncertain, "kiosk disconnected before maintenance_start acknowledgement")
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStarting, contracts.MaintenanceStartUncertain, "kiosk disconnected before maintenance_start acknowledgement")
 		return nil, errors.New("kiosk disconnected before confirming maintenance start")
 	case <-ctx.Done():
 		clearPending()
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStartUncertain, "timed out waiting for maintenance_start acknowledgement")
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceStarting, contracts.MaintenanceStartUncertain, "timed out waiting for maintenance_start acknowledgement")
 		return nil, fmt.Errorf("timed out waiting for maintenance_start confirmation: %w", ctx.Err())
 	}
 }
@@ -421,7 +407,7 @@ func (h *Hub) EndMaintenance(ctx context.Context, kioskID, expectedSessionID str
 		sess.healthMu.Unlock()
 		sess.sendMu.Unlock()
 		unlockReserve()
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEndUncertain, "kiosk disconnected before maintenance_end transmission")
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, "kiosk disconnected before maintenance_end transmission")
 		return nil, errors.New("kiosk not connected")
 	}
 	if sess.pendingRefill != nil || sess.pendingMaint != nil {
@@ -457,47 +443,37 @@ func (h *Hub) EndMaintenance(ctx context.Context, kioskID, expectedSessionID str
 
 	if writeErr != nil {
 		clearPending(opID)
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEndUncertain, fmt.Sprintf("maintenance_end write failed: %v", writeErr))
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, fmt.Sprintf("maintenance_end write failed: %v", writeErr))
 		return nil, fmt.Errorf("failed to transmit maintenance_end: %w", writeErr)
 	}
 
 	select {
 	case ack := <-ackCh:
 		if !h.isActiveSession(kioskID, sess) {
-			_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEndUncertain, "kiosk session replaced before maintenance_end confirmation")
+			_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, "kiosk session replaced before maintenance_end confirmation")
 			return nil, errors.New("kiosk session replaced before maintenance end confirmation")
 		}
-		if ack.ok && (ack.state == contracts.MaintenanceReleasePending || ack.state == contracts.MaintenanceNone) {
+		if ack.ok && ack.state == contracts.MaintenanceReleasePending {
 			authMaint, err := h.db.AuthorizeMaintenanceRelease(context.Background(), kioskID, maint.SessionID, opID, ack.seq)
 			if err != nil {
 				return nil, err
 			}
 			h.setKioskMaintenanceMem(kioskID, authMaint.State)
-			if ack.state == contracts.MaintenanceNone {
-				res, changed, err := h.db.CompleteMaintenanceRelease(context.Background(), kioskID, maint.SessionID, opID, ack.seq)
-				if err != nil {
-					return nil, err
-				}
-				if changed && res != nil {
-					h.setKioskMaintenanceMem(kioskID, res.State)
-				}
-				return res, nil
-			}
 			return h.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, maint.SessionID)
 		}
 		if !ack.ok && ack.state == contracts.MaintenanceActive {
 			_ = h.db.RevertMaintenanceEndToActive(context.Background(), kioskID, maint.SessionID, opID, ack.errMsg)
 			return nil, fmt.Errorf("%w: %s", store.ErrMaintenanceBlocked, firstNonEmpty(ack.errMsg, "kiosk rejected maintenance end"))
 		}
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEndUncertain, firstNonEmpty(ack.errMsg, "ambiguous maintenance_end acknowledgement"))
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, firstNonEmpty(ack.errMsg, "ambiguous maintenance_end acknowledgement"))
 		return nil, errors.New(firstNonEmpty(ack.errMsg, "ambiguous maintenance_end acknowledgement"))
 	case <-sess.closed:
 		clearPending(opID)
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEndUncertain, "kiosk disconnected before maintenance_end acknowledgement")
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, "kiosk disconnected before maintenance_end acknowledgement")
 		return nil, errors.New("kiosk disconnected before confirming maintenance end")
 	case <-ctx.Done():
 		clearPending(opID)
-		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEndUncertain, "timed out waiting for maintenance_end acknowledgement")
+		_, _ = h.db.MarkMaintenanceUncertain(context.Background(), kioskID, maint.SessionID, opID, contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, "timed out waiting for maintenance_end acknowledgement")
 		return nil, fmt.Errorf("timed out waiting for maintenance_end confirmation: %w", ctx.Err())
 	}
 }
@@ -535,6 +511,7 @@ func (h *Hub) sendAndAwaitMaintenanceRelease(ctx context.Context, kioskID string
 		Type:                 "maintenance_release",
 		RequestID:            relOpID,
 		MaintenanceSessionID: sessionID,
+		InventorySeq:         cur.LastCalibratedSeq,
 	})
 	sess.sendMu.Unlock()
 
@@ -551,6 +528,13 @@ func (h *Hub) sendAndAwaitMaintenanceRelease(ctx context.Context, kioskID string
 	}
 	select {
 	case relAck := <-relCh:
+		if !relAck.ok && relAck.state == contracts.MaintenanceActive {
+			rev, revErr := h.db.RevertMaintenanceReleaseToActive(context.Background(), kioskID, sessionID, cur.OpID, relAck.errMsg)
+			if revErr == nil && rev != nil {
+				h.setKioskMaintenanceMem(kioskID, rev.State)
+			}
+			return nil, fmt.Errorf("%w: %s", store.ErrMaintenanceBlocked, firstNonEmpty(relAck.errMsg, "release preparation invalidated; returned to ACTIVE for recalibration"))
+		}
 		if !relAck.ok || relAck.state != contracts.MaintenanceNone {
 			return nil, errors.New(firstNonEmpty(relAck.errMsg, "kiosk failed to confirm maintenance release"))
 		}

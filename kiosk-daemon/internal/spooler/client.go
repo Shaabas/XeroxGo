@@ -89,6 +89,7 @@ type StateStore interface {
 	ActivateMaintenance(ctx context.Context, sessionID, startedBy string) (state.MaintenanceState, state.PaperSupplySnapshot, error)
 	BeginMaintenanceRelease(ctx context.Context, sessionID string, finalInvSeq uint64) (state.MaintenanceState, error)
 	CommitMaintenanceRelease(ctx context.Context, sessionID string) (state.MaintenanceState, error)
+	RevertMaintenanceReleaseToActive(ctx context.Context, sessionID string) (state.MaintenanceState, error)
 	TrayCapacity() int
 }
 
