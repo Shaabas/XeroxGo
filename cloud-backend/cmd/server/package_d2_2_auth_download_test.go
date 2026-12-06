@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
+	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -130,11 +132,13 @@ func TestD22_AuthenticatedDownload_AuthOwnershipStatesAndRetention(t *testing.T)
 		t.Fatalf("unreleased PAID_WAITING order: got %d, want 403", rec.Code)
 	}
 
-	// 4. Authorize dispatch (create session + capture or insert dispatch intent + DISPATCHED) -> 200 OK even >24h old.
-	if _, err := st.DB().ExecContext(ctx, `
-INSERT INTO dispatch_intents (job_id, order_id, kiosk_id, session_id, status, created_at_ns, updated_at_ns)
-VALUES (?, ?, ?, 'sess_d22', 'PENDING', ?, ?);`, jobID, orderID, kioskID, now.UnixNano(), now.UnixNano()); err != nil {
-		t.Fatalf("insert dispatch intent: %v", err)
+	// 4. Authorize dispatch via real session + ReleasePaidOrder transition -> 200 OK even >24h old.
+	sess, err := st.CreateOrGetKioskSession(ctx, kioskID, orderID, 5*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSession: %v", err)
+	}
+	if _, err := st.ReleasePaidOrder(ctx, kioskID, orderID, sess.SessionID, now); err != nil {
+		t.Fatalf("ReleasePaidOrder: %v", err)
 	}
 	for _, stExec := range []contracts.JobStatus{contracts.JobStatusDispatched, contracts.JobStatusSpooling, contracts.JobStatusPrinting} {
 		if err := st.UpdateOrderStatus(ctx, orderID, stExec); err != nil {
@@ -155,6 +159,30 @@ VALUES (?, ?, ?, 'sess_d22', 'PENDING', ?, ?);`, jobID, orderID, kioskID, now.Un
 				t.Fatalf("downloaded PDF bytes mismatch for %s/%s", stExec, intentSt)
 			}
 		}
+	}
+
+	// 4b. Invalidated dispatch sessions (CANCELED / EXPIRED) cannot authorize downloads (403).
+	for _, badSessStatus := range []string{"CANCELED", "EXPIRED"} {
+		if _, err := st.DB().ExecContext(ctx, `UPDATE kiosk_sessions SET status = ? WHERE session_id = ?;`, badSessStatus, sess.SessionID); err != nil {
+			t.Fatalf("set session %s: %v", badSessStatus, err)
+		}
+		if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
+			t.Fatalf("invalidated session (%s): got %d, want 403", badSessStatus, rec.Code)
+		}
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE kiosk_sessions SET status = 'COMPLETED' WHERE session_id = ?;`, sess.SessionID); err != nil {
+		t.Fatalf("restore session COMPLETED: %v", err)
+	}
+
+	// 4c. Terminal document status is denied even if order status is still active (403).
+	if _, err := st.DB().ExecContext(ctx, `UPDATE order_documents SET status = 'COMPLETED' WHERE job_id = ?;`, jobID); err != nil {
+		t.Fatalf("set doc COMPLETED: %v", err)
+	}
+	if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("terminal document status: got %d, want 403", rec.Code)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE order_documents SET status = 'DISPATCHED' WHERE job_id = ?;`, jobID); err != nil {
+		t.Fatalf("restore doc DISPATCHED: %v", err)
 	}
 
 	// 5. Cross-kiosk, cross-order, cross-job requests rejected (403/404).
@@ -212,6 +240,42 @@ VALUES (?, ?, ?, 'sess_d22', 'PENDING', ?, ?);`, jobID, orderID, kioskID, now.Un
 		if rec := doAuthGet(dlPath); rec.Code != http.StatusNotFound {
 			t.Fatalf("artifact state %s: got %d, want 404", artState, rec.Code)
 		}
+	}
+
+	// 10. Concurrent cancellation cannot produce inconsistent authorization or 500s.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE document_artifacts SET state = ? WHERE object_key = ?;`, store.ArtifactStateAvailable, objKey); err != nil {
+		t.Fatalf("restore artifact AVAILABLE: %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan string, 32)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				rec := doAuthGet(dlPath)
+				switch rec.Code {
+				case http.StatusOK:
+					if !bytes.Equal(rec.Body.Bytes(), pdfPayload) {
+						errCh <- "200 response returned corrupt payload"
+					}
+				case http.StatusForbidden, http.StatusNotFound:
+				default:
+					errCh <- fmt.Sprintf("unexpected status %d during concurrent cancel", rec.Code)
+				}
+			}
+		}()
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE orders SET status = 'CANCELED' WHERE order_id = ?;`, orderID); err != nil {
+		t.Fatalf("cancel order concurrently: %v", err)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+	if rec := doAuthGet(dlPath); rec.Code != http.StatusForbidden {
+		t.Fatalf("post-cancel download: got %d, want 403", rec.Code)
 	}
 }
 
@@ -279,7 +343,7 @@ func TestD22_StableCanonicalPathsAcrossMultiDocAndRedispatch(t *testing.T) {
 		KioskID:     "kiosk-d22-multi",
 		SessionID:   sess.SessionID,
 		AmountPaise: ord.PricePaise,
-		Status:      "CAPTURED",
+		Status:      "captured",
 		Provider:    "DEMO",
 	}, now); err != nil {
 		t.Fatalf("CapturePaymentAndCheckDispatch: %v", err)
@@ -294,5 +358,47 @@ func TestD22_StableCanonicalPathsAcrossMultiDocAndRedispatch(t *testing.T) {
 	if docsAfter[0].DownloadURL != want0 || docsAfter[1].DownloadURL != want1 {
 		t.Fatalf("DownloadURL changed across redispatch: got (%q, %q), want (%q, %q)",
 			docsAfter[0].DownloadURL, docsAfter[1].DownloadURL, want0, want1)
+	}
+
+	// Verify actual redispatched commands retain the identical canonical DownloadURL.
+	redispatched, err := st.GetPendingDispatchOrders(ctx, "kiosk-d22-multi")
+	if err != nil {
+		t.Fatalf("GetPendingDispatchOrders: %v", err)
+	}
+	if len(redispatched) != 2 {
+		t.Fatalf("expected 2 redispatched commands, got %d", len(redispatched))
+	}
+	if redispatched[0].DownloadURL != want0 || redispatched[1].DownloadURL != want1 {
+		t.Fatalf("redispatched DownloadURLs mismatch: got (%q, %q), want (%q, %q)",
+			redispatched[0].DownloadURL, redispatched[1].DownloadURL, want0, want1)
+	}
+
+	// Simulate backend restart by reopening the durable store and mounting a fresh appServer.
+	stRestarted, err := store.Open(app.cfg.dbPath)
+	if err != nil {
+		t.Fatalf("store.Open after restart: %v", err)
+	}
+	defer func() { _ = stRestarted.Close() }()
+	appRestarted := &appServer{
+		cfg:          app.cfg,
+		db:           stRestarted,
+		hub:          ws.NewHub(stRestarted),
+		objStore:     fakeObj,
+		convWake:     make(chan struct{}, 10),
+		pinLimiter:   NewPINRateLimiter(stRestarted, 5, 2*time.Minute, 2*time.Minute),
+		loginLimiter: newLoginRateLimiter(),
+	}
+	restartedMux := appRestarted.routes()
+	for idx, dlURL := range []string{want0, want1} {
+		dlReq := httptest.NewRequest(http.MethodGet, dlURL, nil)
+		dlReq.Header.Set("Authorization", "Bearer "+string(app.cfg.kioskSecret))
+		dlRec := httptest.NewRecorder()
+		restartedMux.ServeHTTP(dlRec, dlReq)
+		if dlRec.Code != http.StatusOK {
+			t.Fatalf("restarted download[%d] (%s): got %d, want 200: %s", idx, dlURL, dlRec.Code, dlRec.Body.String())
+		}
+		if len(dlRec.Body.Bytes()) == 0 {
+			t.Fatalf("restarted download[%d] returned empty body", idx)
+		}
 	}
 }

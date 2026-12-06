@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -603,14 +602,7 @@ func (s *appServer) handleKioskDownloadPDF(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "kiosk authentication not configured", http.StatusServiceUnavailable)
 		return
 	}
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
-		http.Error(w, "missing bearer token", http.StatusUnauthorized)
-		return
-	}
-	token := strings.TrimPrefix(auth, "Bearer ")
-	if subtle.ConstantTimeCompare([]byte(token), s.cfg.kioskSecret) != 1 {
-		http.Error(w, "invalid kiosk credentials", http.StatusUnauthorized)
+	if !s.verifyKioskAuth(w, r) {
 		return
 	}
 

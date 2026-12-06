@@ -96,6 +96,7 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-jam-override",
+			OrderID:        "job-jam-override",
 			KioskID:        "kiosk-jam",
 			DownloadURL: "/api/k/kiosk-jam/orders/job-jam-override/jobs/job-jam-override/pdf",
 			SHA256Checksum: pdfChecksum,
@@ -690,6 +691,7 @@ func TestHealthScreen_SimultaneousProgressAndFault_RaceFree(t *testing.T) {
 
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-race-simul",
+			OrderID:        "job-race-simul",
 			KioskID:        "kiosk-race",
 			DownloadURL: "/api/k/kiosk-race/orders/job-race-simul/jobs/job-race-simul/pdf",
 			SHA256Checksum: pdfChecksum,
@@ -821,6 +823,7 @@ func TestHealthScreen_DuplicateErrorHandling_ExactlyOnce(t *testing.T) {
 
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-dup-error",
+			OrderID:        "job-dup-error",
 			KioskID:        "kiosk-dup",
 			DownloadURL: "/api/k/kiosk-dup/orders/job-dup-error/jobs/job-dup-error/pdf",
 			SHA256Checksum: pdfChecksum,
@@ -1014,6 +1017,7 @@ func TestHealthScreen_JamDuringCUPS_PreservesCUPSJobWithoutCancel(t *testing.T) 
 
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-preserve-cups",
+			OrderID:        "job-preserve-cups",
 			KioskID:        "kiosk-pres",
 			DownloadURL: "/api/k/kiosk-pres/orders/job-preserve-cups/jobs/job-preserve-cups/pdf",
 			SHA256Checksum: pdfChecksum,
@@ -1308,6 +1312,7 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "ord_coord_456",
+			OrderID:        "ord_coord_456",
 			KioskID:        "kiosk-coord",
 			DownloadURL: "/api/k/kiosk-coord/orders/ord_coord_456/jobs/ord_coord_456/pdf",
 			SHA256Checksum: pdfChecksum,

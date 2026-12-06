@@ -1752,7 +1752,8 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 	}
 	orderID := strings.TrimSpace(cmd.OrderID)
 	if orderID == "" {
-		orderID = cmd.JobID
+		log.Printf("[SPOOLER] Rejecting incoming job %s: missing explicit OrderID", cmd.JobID)
+		return
 	}
 
 	var dupExisting *state.StoredJob
@@ -1779,6 +1780,24 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 
 		if cmd.DocumentIndex < 0 || cmd.DocumentIndex >= totalDocs {
 			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid document index %d for total %d", cmd.JobID, cmd.DocumentIndex, totalDocs)
+			return false
+		}
+		if len(cmd.SHA256Checksum) != 64 {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid SHA256 checksum length", cmd.JobID)
+			return false
+		}
+		if _, err := hex.DecodeString(cmd.SHA256Checksum); err != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid hexadecimal SHA256 checksum", cmd.JobID)
+			return false
+		}
+		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage < 1 || cmd.StartFromPage > cmd.TotalPages {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid page/sheet/copy bounds", cmd.JobID)
+			return false
+		}
+		switch cmd.Duplex {
+		case contracts.DuplexSimplex, contracts.DuplexLongEdge, contracts.DuplexShortEdge:
+		default:
+			log.Printf("[SPOOLER] Rejecting incoming job %s: unsupported duplex mode %q", cmd.JobID, cmd.Duplex)
 			return false
 		}
 		cmd.OrderID = orderID

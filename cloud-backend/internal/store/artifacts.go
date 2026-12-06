@@ -127,7 +127,11 @@ func (s *Store) GetArtifact(ctx context.Context, objectKey string) (*DocumentArt
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
-	q := s.rebind(`
+	return s.getArtifactWithQueryer(ctx, s.db, objectKey)
+}
+
+func (s *Store) getArtifactWithQueryer(ctx context.Context, q queryable, objectKey string) (*DocumentArtifact, error) {
+	sqlStmt := s.rebind(`
 SELECT object_key, kind, owner_id, state, size_bytes, sha256_checksum,
        operation_id, lease_expires_at_ns, created_at_ns, updated_at_ns, next_retry_at_ns
 FROM document_artifacts
@@ -135,7 +139,7 @@ WHERE object_key = ?;
 `)
 	var a DocumentArtifact
 	var leaseNS, createdNS, updatedNS, retryNS int64
-	err := s.db.QueryRowContext(ctx, q, objectKey).Scan(
+	err := q.QueryRowContext(ctx, sqlStmt, objectKey).Scan(
 		&a.ObjectKey, &a.Kind, &a.OwnerID, &a.State, &a.SizeBytes, &a.SHA256Checksum,
 		&a.OperationID, &leaseNS, &createdNS, &updatedNS, &retryNS,
 	)
@@ -418,8 +422,18 @@ func (s *Store) AuthorizeKioskJobDownload(ctx context.Context, kioskID, orderID,
 		return nil, nil, fmt.Errorf("%w: missing required download identifier", ErrDownloadForbidden)
 	}
 
+	var txOpts *sql.TxOptions
+	if s.dialect == "postgres" {
+		txOpts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	tx, err := s.db.BeginTx(ctx, txOpts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("authorize download: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var orderKioskID, orderStatusStr string
-	err := s.db.QueryRowContext(ctx, s.rebind(`
+	err = tx.QueryRowContext(ctx, s.rebind(`
 SELECT kiosk_id, status
 FROM orders
 WHERE order_id = ?;
@@ -439,7 +453,7 @@ WHERE order_id = ?;
 		return nil, nil, fmt.Errorf("%w: order status %s is not active execution", ErrDownloadForbidden, orderStatusStr)
 	}
 
-	doc, err := s.GetOrderDocument(ctx, jobID)
+	doc, err := s.getOrderDocumentWithQueryer(ctx, tx, jobID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("authorize download: query document: %w", err)
 	}
@@ -449,13 +463,18 @@ WHERE order_id = ?;
 	if doc.OrderID != orderID {
 		return nil, nil, fmt.Errorf("%w: document %s does not belong to order %s", ErrDownloadForbidden, jobID, orderID)
 	}
+	switch doc.Status {
+	case contracts.JobStatusPendingPayment, contracts.JobStatusPaidWaiting, contracts.JobStatusDispatched, contracts.JobStatusSpooling, contracts.JobStatusPrinting:
+	default:
+		return nil, nil, fmt.Errorf("%w: document status %s is not downloadable", ErrDownloadForbidden, doc.Status)
+	}
 
-	var intentOrderID, intentKioskID, intentStatus string
-	err = s.db.QueryRowContext(ctx, s.rebind(`
-SELECT order_id, kiosk_id, status
+	var intentOrderID, intentKioskID, intentSessionID, intentStatus string
+	err = tx.QueryRowContext(ctx, s.rebind(`
+SELECT order_id, kiosk_id, session_id, status
 FROM dispatch_intents
 WHERE job_id = ?;
-`), jobID).Scan(&intentOrderID, &intentKioskID, &intentStatus)
+`), jobID).Scan(&intentOrderID, &intentKioskID, &intentSessionID, &intentStatus)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, fmt.Errorf("%w: no dispatch intent for job %s", ErrDownloadForbidden, jobID)
@@ -471,9 +490,32 @@ WHERE job_id = ?;
 		return nil, nil, fmt.Errorf("%w: dispatch intent status %s not authorized", ErrDownloadForbidden, intentStatus)
 	}
 
+	if intentSessionID = strings.TrimSpace(intentSessionID); intentSessionID != "" {
+		var sessOrderID, sessKioskID, sessStatus string
+		err = tx.QueryRowContext(ctx, s.rebind(`
+SELECT order_id, kiosk_id, status
+FROM kiosk_sessions
+WHERE session_id = ?;
+`), intentSessionID).Scan(&sessOrderID, &sessKioskID, &sessStatus)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil, fmt.Errorf("%w: dispatch session %s not found", ErrDownloadForbidden, intentSessionID)
+			}
+			return nil, nil, fmt.Errorf("authorize download: query dispatch session: %w", err)
+		}
+		if sessOrderID != orderID || sessKioskID != kioskID {
+			return nil, nil, fmt.Errorf("%w: dispatch session ownership mismatch", ErrDownloadForbidden)
+		}
+		switch sessStatus {
+		case "COMPLETED", "PAYMENT_PENDING", "PAID", "ACTIVE":
+		default:
+			return nil, nil, fmt.Errorf("%w: dispatch session status %s is not valid", ErrDownloadForbidden, sessStatus)
+		}
+	}
+
 	now = s.authoritativeNow(now)
 	nowNS := now.UTC().UnixNano()
-	in, err := s.readOrderRetentionInputTx(ctx, s.db, orderID, nowNS)
+	in, err := s.readOrderRetentionInputTx(ctx, tx, orderID, nowNS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -485,7 +527,7 @@ WHERE job_id = ?;
 		return nil, nil, fmt.Errorf("%w: retention ended (%s)", ErrArtifactUnavailable, decision.Reason)
 	}
 
-	art, err := s.GetArtifact(ctx, objectKey)
+	art, err := s.getArtifactWithQueryer(ctx, tx, objectKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -494,6 +536,9 @@ WHERE job_id = ?;
 	}
 	if art.OwnerID != orderID || art.Kind != ArtifactKindOrderJobPDF || art.State != ArtifactStateAvailable || art.SizeBytes <= 0 {
 		return nil, nil, fmt.Errorf("%w: artifact state is %s", ErrArtifactUnavailable, art.State)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("authorize download: commit snapshot: %w", err)
 	}
 	return doc, art, nil
 }

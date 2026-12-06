@@ -408,6 +408,7 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-e2e-001",
+		OrderID:        "job-e2e-001",
 		KioskID:        "kiosk-e2e",
 		DisplayCode:    "8844",
 		DownloadURL: canonicalTestDownloadURL("kiosk-e2e", "job-e2e-001", "job-e2e-001"),
@@ -660,6 +661,7 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-disconnect-001",
+		OrderID:        "job-disconnect-001",
 		KioskID:        "kiosk-e",
 		DisplayCode:    "1122",
 		DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-disconnect-001", "job-disconnect-001"),
@@ -1163,6 +1165,7 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-dup-001",
+		OrderID:        "job-dup-001",
 		KioskID:        "kiosk-i",
 		DisplayCode:    "5555",
 		DownloadURL: canonicalTestDownloadURL("kiosk-i", "job-dup-001", "job-dup-001"),
@@ -1567,6 +1570,7 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-cups-001",
+		OrderID:        "job-cups-001",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "5566",
 		DownloadURL: canonicalTestDownloadURL("kiosk-cups", "job-cups-001", "job-cups-001"),
@@ -1708,6 +1712,7 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 		// Send job command
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-idle-reset",
+			OrderID:        "job-idle-reset",
 			KioskID:        "kiosk-idle",
 			DownloadURL: canonicalTestDownloadURL("kiosk-idle", "job-idle-reset", "job-idle-reset"),
 			SHA256Checksum: pdfChecksum,
@@ -2268,6 +2273,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-a",
+			OrderID:        "job-scenario-a",
 			KioskID:        "kiosk-a",
 			DisplayCode:    "0001",
 			DownloadURL: canonicalTestDownloadURL("kiosk-a", "job-scenario-a", "job-scenario-a"),
@@ -2395,6 +2401,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-b",
+			OrderID:        "job-scenario-b",
 			KioskID:        "kiosk-b",
 			DisplayCode:    "0002",
 			DownloadURL: canonicalTestDownloadURL("kiosk-b", "job-scenario-b", "job-scenario-b"),
@@ -2565,6 +2572,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-c",
+			OrderID:        "job-scenario-c",
 			KioskID:        "kiosk-c",
 			DisplayCode:    "0003",
 			DownloadURL: canonicalTestDownloadURL("kiosk-c", "job-scenario-c", "job-scenario-c"),
@@ -2704,6 +2712,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-d",
+			OrderID:        "job-scenario-d",
 			KioskID:        "kiosk-d",
 			DisplayCode:    "0004",
 			DownloadURL: canonicalTestDownloadURL("kiosk-d", "job-scenario-d", "job-scenario-d"),
@@ -2835,6 +2844,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-e",
+			OrderID:        "job-scenario-e",
 			KioskID:        "kiosk-e",
 			DisplayCode:    "0005",
 			DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-scenario-e", "job-scenario-e"),
@@ -2965,6 +2975,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		originalCmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-f",
+			OrderID:        "job-scenario-f",
 			KioskID:        "kiosk-f",
 			DisplayCode:    "0006",
 			DownloadURL: canonicalTestDownloadURL("kiosk-f", "job-scenario-f", "job-scenario-f"),
@@ -3079,6 +3090,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-g",
+			OrderID:        "job-scenario-g",
 			KioskID:        "kiosk-g",
 			DisplayCode:    "0007",
 			DownloadURL: canonicalTestDownloadURL("kiosk-g", "job-scenario-g", "job-scenario-g"),
@@ -3243,6 +3255,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-h",
+			OrderID:        "job-scenario-h",
 			KioskID:        "kiosk-h",
 			DisplayCode:    "0008",
 			DownloadURL: canonicalTestDownloadURL("kiosk-h", "job-scenario-h", "job-scenario-h"),
@@ -3366,6 +3379,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-i",
+			OrderID:        "job-scenario-i",
 			KioskID:        "kiosk-i",
 			DisplayCode:    "0009",
 			DownloadURL: canonicalTestDownloadURL("kiosk-i", "job-scenario-i", "job-scenario-i"),

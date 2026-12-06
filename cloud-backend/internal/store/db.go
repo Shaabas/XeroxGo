@@ -2038,6 +2038,10 @@ func (s *Store) GetOrderDocument(ctx context.Context, jobID string) (*OrderDocum
 		return nil, fmt.Errorf("get order document: jobID cannot be empty")
 	}
 
+	return s.getOrderDocumentWithQueryer(ctx, s.db, jobID)
+}
+
+func (s *Store) getOrderDocumentWithQueryer(ctx context.Context, q queryable, jobID string) (*OrderDocument, error) {
 	query := `
 SELECT
     job_id, order_id, document_index, original_filename, download_url, sha256_checksum,
@@ -2051,8 +2055,7 @@ WHERE job_id = ?;
 		dIdx, dPages, dSheets, dCopies, dPPS                                               int
 		dPrice, dCreatedNS, dUpdatedNS                                                     int64
 	)
-	err := s.db.QueryRowContext(ctx, s.rebind(query), jobID).Scan(
-		&dJobID, &dOrdID, &dIdx, &dFilename, &dURL, &dCheck,
+	err := q.QueryRowContext(ctx, s.rebind(query), jobID).Scan(&dJobID, &dOrdID, &dIdx, &dFilename, &dURL, &dCheck,
 		&dPages, &dSheets, &dCopies, &dDuplex, &dColor, &dRange, &dOrient,
 		&dPPS, &dPrice, &dStatus, &dCreatedNS, &dUpdatedNS,
 	)
