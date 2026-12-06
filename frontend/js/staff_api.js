@@ -17,18 +17,55 @@
     if (!res) {
       return { ok: false, data: null };
     }
+    let text;
     try {
-      const text = await res.text();
-      if (!text || !text.trim()) {
-        return { ok: false, data: null };
+      text = await res.text();
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw err;
       }
+      return { ok: false, data: null };
+    }
+    if (!text || !text.trim()) {
+      return { ok: false, data: null };
+    }
+    try {
       const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object') {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return { ok: false, data: null };
       }
       return { ok: true, data: parsed };
     } catch (_) {
       return { ok: false, data: null };
+    }
+  }
+
+  async function consumeBodyWithAbort(res, signal) {
+    if (!signal) {
+      return parseResponseJSONStrict(res);
+    }
+    if (signal.aborted) {
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    let onAbort;
+    const abortPromise = new Promise((_, reject) => {
+      onAbort = () => {
+        const abortErr = new Error('The operation was aborted');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    try {
+      return await Promise.race([parseResponseJSONStrict(res), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
@@ -63,38 +100,48 @@
     if (ctrl) {
       opts.signal = ctrl.signal;
     }
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    let timedOut = false;
+    const timer = ctrl ? setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs) : null;
 
-    let res;
     try {
-      res = await fetchFn(url, opts);
+      const res = await fetchFn(url, opts);
+      const parsed = await consumeBodyWithAbort(res, opts.signal || null);
+      const data = parsed.data || {};
+      if (!res.ok) {
+        const fallbackMsg = res.status >= 500
+          ? 'Authentication service unavailable. Please try again.'
+          : (res.status === 401 ? 'Authentication required.' : `Request failed (HTTP ${res.status})`);
+        throw new StaffAPIError(data.error || fallbackMsg, res.status, classifyErrorCode(res.status), data);
+      }
+
+      if (!parsed.ok) {
+        throw new StaffAPIError(`Invalid or empty response from ${url}.`, 502, 'SERVICE_UNAVAILABLE', null);
+      }
+      return data;
     } catch (err) {
-      if (timer !== null) clearTimeout(timer);
-      if (err && err.name === 'AbortError') {
+      if (err instanceof StaffAPIError) {
+        throw err;
+      }
+      if (timedOut || (err && err.name === 'AbortError')) {
         throw new StaffAPIError('Authentication request timed out. Please try again.', 0, 'TIMEOUT', null);
       }
       const msg = (err && err.message) ? err.message : 'Unable to reach server.';
       throw new StaffAPIError('Service unreachable: ' + msg, 0, 'NETWORK_ERROR', null);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
     }
-    if (timer !== null) clearTimeout(timer);
-
-    const parsed = await parseResponseJSONStrict(res);
-    const data = parsed.data || {};
-    if (!res.ok) {
-      const fallbackMsg = res.status >= 500
-        ? 'Authentication service unavailable. Please try again.'
-        : (res.status === 401 ? 'Authentication required.' : `Request failed (HTTP ${res.status})`);
-      throw new StaffAPIError(data.error || fallbackMsg, res.status, classifyErrorCode(res.status), data);
-    }
-
-    if (!parsed.ok) {
-      throw new StaffAPIError(`Invalid or empty response from ${url}.`, 502, 'SERVICE_UNAVAILABLE', null);
-    }
-    return data;
   }
 
   function assertFlatStaffIdentity(data, endpoint) {
-    if (!data || typeof data !== 'object' || !data.username || !data.role) {
+    const validUser = data && typeof data === 'object' &&
+      typeof data.username === 'string' && data.username.trim() !== '';
+    const validRole = validUser && (data.role === 'ADMIN' || data.role === 'ATTENDANT');
+    if (!validUser || !validRole) {
       throw new StaffAPIError(`Invalid staff identity response from ${endpoint}.`, 502, 'SERVICE_UNAVAILABLE', data);
     }
     return data;

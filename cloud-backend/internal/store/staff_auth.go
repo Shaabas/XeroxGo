@@ -445,9 +445,13 @@ func (s *Store) ValidateStaffSession(ctx context.Context, rawToken string) (*Sta
 }
 
 // RevokeStaffSession deletes a session token upon logout.
+// Empty tokens are idempotent no-ops; nonempty tokens require a healthy database.
 func (s *Store) RevokeStaffSession(ctx context.Context, rawToken string) error {
-	if s == nil || s.db == nil || strings.TrimSpace(rawToken) == "" {
+	if strings.TrimSpace(rawToken) == "" {
 		return nil
+	}
+	if s == nil || s.db == nil {
+		return fmt.Errorf("revoke session: store is closed or nil")
 	}
 	tokenH := hashToken(rawToken)
 	q := s.rebind("DELETE FROM staff_sessions WHERE token_hash = ?")

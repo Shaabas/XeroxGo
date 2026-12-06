@@ -192,3 +192,52 @@ test('Staff Auth — concurrent session expiry triggers only one redirect', () =
   assert.equal(beforeCount, 1);
   assert.deepEqual(redirects, ['/login?next=%2Fattendant']);
 });
+
+test('Staff Auth — real AbortController cancels stalled response body and preserves TIMEOUT classification', async () => {
+  let observedSignal = null;
+  await assert.rejects(
+    () => api.fetchStaffSession(
+      async (_url, opts) => {
+        observedSignal = opts.signal;
+        return {
+          ok: true,
+          status: 200,
+          text() {
+            return new Promise((_resolve, reject) => {
+              opts.signal.addEventListener('abort', () => {
+                const err = new Error('The operation was aborted');
+                err.name = 'AbortError';
+                reject(err);
+              }, { once: true });
+            });
+          }
+        };
+      },
+      { timeoutMs: 15 }
+    ),
+    (err) => err instanceof api.StaffAPIError && err.code === 'TIMEOUT'
+  );
+  assert.equal(observedSignal && observedSignal.aborted, true);
+});
+
+test('Staff Auth — 403/429 on /api/staff/me and malformed identity produce recoverable error without login redirect', async () => {
+  for (const status of [403, 429]) {
+    const res = await session.resolveWorkspaceAccess({
+      targetRoute: '/admin',
+      fetchImpl: async () => jsonResponse(status, { error: 'unexpected status' }),
+    });
+    assert.equal(res.state, session.AUTH_STATE.SERVICE_UNAVAILABLE);
+    assert.equal(res.redirectTo, null);
+  }
+
+  for (const badBody of [
+    { username: 123, role: 'ADMIN' },
+    { username: '   ', role: 'ADMIN' },
+    { username: 'user1', role: 'GUEST' },
+  ]) {
+    await assert.rejects(
+      () => api.fetchStaffSession(async () => jsonResponse(200, badBody)),
+      /Invalid staff identity response/
+    );
+  }
+});

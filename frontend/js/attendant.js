@@ -131,42 +131,75 @@
 
   async function apiFetch(url, opts) {
     const ctrl = (typeof AbortController === "function" && !(opts && opts.signal)) ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
-    let res;
+    let timedOut = false;
+    const timer = ctrl ? setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 10000) : null;
+    const signal = (opts && opts.signal) || (ctrl ? ctrl.signal : undefined);
+
     try {
-      res = await fetch(url, Object.assign({
+      const res = await fetch(url, Object.assign({
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        signal: ctrl ? ctrl.signal : undefined,
+        signal,
       }, opts || {}));
+
+      const data = await new Promise((resolve, reject) => {
+        let onAbort;
+        if (signal) {
+          if (signal.aborted) {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+            return;
+          }
+          onAbort = () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        res.text().then((txt) => {
+          if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+          try {
+            resolve(txt && txt.trim() ? JSON.parse(txt) : {});
+          } catch (_) {
+            resolve({});
+          }
+        }).catch((err) => {
+          if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+      });
+
+      if (!res.ok) {
+        if (res.status === 401 && url !== "/api/staff/password" && window.XeroxGoStaffSession) {
+          window.XeroxGoStaffSession.handleWorkspaceSessionExpired({
+            targetRoute: "/attendant",
+            onBeforeRedirect: () => {
+              state.user = null;
+              stopPolling();
+            },
+            navigateFn: (u) => window.location.replace(u),
+          });
+        }
+        const err = new Error(data.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
     } catch (err) {
-      if (timer !== null) clearTimeout(timer);
-      if (err && err.name === "AbortError") {
+      if (timedOut || (err && err.name === "AbortError")) {
         const tErr = new Error("Request timed out. Please try again.");
         tErr.status = 0;
         throw tErr;
       }
       throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
-    if (timer !== null) clearTimeout(timer);
-
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      if (res.status === 401 && url !== "/api/staff/password" && window.XeroxGoStaffSession) {
-        window.XeroxGoStaffSession.handleWorkspaceSessionExpired({
-          targetRoute: "/attendant",
-          onBeforeRedirect: () => {
-            state.user = null;
-            stopPolling();
-          },
-          navigateFn: (u) => window.location.replace(u),
-        });
-      }
-      const err = new Error(data.error || `Request failed (${res.status})`);
-      err.status = res.status;
-      throw err;
-    }
-    return data;
   }
 
   function showBanner(el, msg, kind) {

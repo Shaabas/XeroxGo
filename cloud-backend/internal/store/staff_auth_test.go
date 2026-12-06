@@ -370,6 +370,18 @@ func TestStaffAuth_RoleChangeRevokesSessions(t *testing.T) {
 	if _, err := s.ValidateStaffSession(ctx, tok); err == nil {
 		t.Fatalf("expected session to be revoked after role change")
 	}
+
+	// RevokeStaffSession edge cases
+	if err := s.RevokeStaffSession(ctx, "   "); err != nil {
+		t.Fatalf("expected empty token revocation to be idempotent nil, got %v", err)
+	}
+	if err := s.RevokeStaffSession(ctx, "nonexistent-token"); err != nil {
+		t.Fatalf("expected nonexistent token revocation on healthy DB to be idempotent nil, got %v", err)
+	}
+	var nilStore *Store
+	if err := nilStore.RevokeStaffSession(ctx, "valid-token"); err == nil {
+		t.Fatalf("expected nil store revocation with nonempty token to fail")
+	}
 }
 
 func TestStaffAuth_CutoverConflictAbortsTransactionally(t *testing.T) {

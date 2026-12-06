@@ -76,6 +76,10 @@
 
   const handleWorkspaceSessionExpired = createSessionExpiryHandler();
 
+  function isUnauthenticatedError(err) {
+    return Boolean(err && (err.status === 401 || err.code === 'UNAUTHENTICATED'));
+  }
+
   async function resolveWorkspaceAccess(options) {
     const opts = options || {};
     const targetRoute = opts.targetRoute === '/admin' ? '/admin' : '/attendant';
@@ -93,25 +97,25 @@
       }
       const permittedRoute = getDefaultRouteForRole(user.role);
       return {
-        state: permittedRoute ? AUTH_STATE.AUTHENTICATED : AUTH_STATE.UNAUTHENTICATED,
+        state: permittedRoute ? AUTH_STATE.AUTHENTICATED : AUTH_STATE.SERVICE_UNAVAILABLE,
         user: permittedRoute ? user : null,
-        redirectTo: permittedRoute || '/login',
-        error: null
+        redirectTo: permittedRoute || null,
+        error: permittedRoute ? null : 'Unsupported staff role.'
       };
     } catch (err) {
-      if (isServiceError(err)) {
+      if (isUnauthenticatedError(err)) {
         return {
-          state: AUTH_STATE.SERVICE_UNAVAILABLE,
+          state: AUTH_STATE.UNAUTHENTICATED,
           user: null,
-          redirectTo: null,
-          error: err.message || 'Authentication service is temporarily unavailable.'
+          redirectTo: `/login?next=${encodeURIComponent(targetRoute)}`,
+          error: null
         };
       }
       return {
-        state: AUTH_STATE.UNAUTHENTICATED,
+        state: AUTH_STATE.SERVICE_UNAVAILABLE,
         user: null,
-        redirectTo: `/login?next=${encodeURIComponent(targetRoute)}`,
-        error: null
+        redirectTo: null,
+        error: (err && err.message) ? err.message : 'Authentication service is temporarily unavailable.'
       };
     }
   }
@@ -132,25 +136,25 @@
         };
       }
       return {
-        state: AUTH_STATE.UNAUTHENTICATED,
+        state: AUTH_STATE.SERVICE_UNAVAILABLE,
         user: null,
         redirectTo: null,
         error: 'Account role is not authorized for staff portals.'
       };
     } catch (err) {
-      if (isServiceError(err)) {
+      if (isUnauthenticatedError(err)) {
         return {
-          state: AUTH_STATE.SERVICE_UNAVAILABLE,
+          state: AUTH_STATE.UNAUTHENTICATED,
           user: null,
           redirectTo: null,
-          error: err.message || 'Unable to verify existing session. You may still sign in.'
+          error: null
         };
       }
       return {
-        state: AUTH_STATE.UNAUTHENTICATED,
+        state: AUTH_STATE.SERVICE_UNAVAILABLE,
         user: null,
         redirectTo: null,
-        error: null
+        error: (err && err.message) ? err.message : 'Unable to verify existing session. You may still sign in.'
       };
     }
   }
