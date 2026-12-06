@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,46 +434,75 @@ func TestD23a_IngressExemptionsFailedUploadDeletionAndReconciliation(t *testing.
 	orphanKey := "ads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
 	assetsObj.PutDirect(orphanKey, encodeTestPNG(4, 4), "image/png")
 
-	// Create a DELETE_PENDING AD_IMAGE whose first Delete fails, then succeeds on retry.
+	// Create a DELETE_PENDING AD_IMAGE whose first Delete fails, then succeeds on retry under a consistent clock.
+	var clockMu sync.Mutex
+	clockNow := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	})
+	defer st.SetNowFunc(nil)
+
 	delKey := "ads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"
 	assetsObj.PutDirect(delKey, encodeTestPNG(4, 4), "image/png")
 	if err := st.StageArtifact(ctx, store.DocumentArtifact{
 		ObjectKey: delKey, Kind: store.ArtifactKindAdImage, OwnerID: "b",
 		SizeBytes: 64, SHA256Checksum: strings.Repeat("b", 64), OperationID: "op_b",
-		LeaseExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+		LeaseExpiresAt: clockNow.Add(5 * time.Minute),
 	}); err != nil {
 		t.Fatalf("StageArtifact(delKey): %v", err)
 	}
-	if err := st.PublishArtifact(ctx, delKey, store.ArtifactKindAdImage, "b", "op_b", 64, strings.Repeat("b", 64), time.Now().UTC()); err != nil {
+	if err := st.PublishArtifact(ctx, delKey, store.ArtifactKindAdImage, "b", "op_b", 64, strings.Repeat("b", 64), clockNow); err != nil {
 		t.Fatalf("PublishArtifact(delKey): %v", err)
 	}
-	if n, err := st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC().Add(2*time.Hour), 10); err != nil || n != 1 {
+	clockMu.Lock()
+	clockNow = clockNow.Add(2 * time.Hour)
+	cleanupAt := clockNow
+	clockMu.Unlock()
+	if n, err := st.AuthorizeAbandonedAdImagesCleanup(ctx, cleanupAt, 10); err != nil || n != 1 {
 		t.Fatalf("AuthorizeAbandonedAdImagesCleanup: n=%d err=%v", n, err)
 	}
+	artBeforeFail, err := st.GetArtifact(ctx, delKey)
+	if err != nil || artBeforeFail == nil || artBeforeFail.State != store.ArtifactStateDeletePending {
+		t.Fatalf("expected DELETE_PENDING before delete attempt, got %+v (err=%v)", artBeforeFail, err)
+	}
 
+	var delInvoked atomic.Bool
 	assetsObj.OnDelete = func(ctx context.Context, key string) error {
 		if key == delKey {
+			delInvoked.Store(true)
 			return context.DeadlineExceeded
 		}
 		return nil
 	}
 	app.runRetentionAndReconciliationOnce(ctx)
-	if art, _ := st.GetArtifact(ctx, delKey); art == nil || art.State != store.ArtifactStateDeletePending {
-		t.Fatalf("failed delete must stay DELETE_PENDING for retry, got %+v", art)
+	if !delInvoked.Load() {
+		t.Fatal("expected injected deletion failure for delKey to be invoked")
+	}
+	artAfterFail, err := st.GetArtifact(ctx, delKey)
+	if err != nil || artAfterFail == nil || artAfterFail.State != store.ArtifactStateDeletePending {
+		t.Fatalf("failed delete must stay DELETE_PENDING for retry, got %+v (err=%v)", artAfterFail, err)
+	}
+	if !artAfterFail.NextRetryAt.After(artBeforeFail.NextRetryAt) {
+		t.Fatalf("expected durable NextRetryAt to advance after failed deletion: before=%v after=%v", artBeforeFail.NextRetryAt, artAfterFail.NextRetryAt)
 	}
 	// Orphan key should have been reconciled/deleted from assetsObj!
 	if _, err := assetsObj.Head(ctx, orphanKey); err == nil {
 		t.Fatal("expected orphan object in assetsObj to be deleted by reconciliation")
 	}
 
-	// Clear delete error and advance clock past retry backoff -> deletion completes.
+	// Clear delete error and advance clock past NextRetryAt -> deletion completes.
 	assetsObj.OnDelete = nil
-	base := time.Now().UTC().Add(3 * time.Hour)
-	st.SetNowFunc(func() time.Time { return base })
-	defer st.SetNowFunc(nil)
+	clockMu.Lock()
+	clockNow = artAfterFail.NextRetryAt.Add(time.Second)
+	clockMu.Unlock()
 	app.runRetentionAndReconciliationOnce(ctx)
-	if art, _ := st.GetArtifact(ctx, delKey); art == nil || art.State != store.ArtifactStateDeleted {
-		t.Fatalf("retried delete must transition to DELETED, got %+v", art)
+	if art, err := st.GetArtifact(ctx, delKey); err != nil || art == nil || art.State != store.ArtifactStateDeleted {
+		t.Fatalf("retried delete must transition to DELETED, got %+v (err=%v)", art, err)
+	}
+	if _, err := assetsObj.Head(ctx, delKey); err == nil {
+		t.Fatal("expected delKey object to be removed from assetsObj after retry")
 	}
 }
 

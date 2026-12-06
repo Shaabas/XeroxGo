@@ -160,3 +160,53 @@ func TestD23a_PG_PublishArtifact_ProductionClockContention(t *testing.T) {
 		t.Fatalf("expected ErrArtifactConflict on PG when lease expires under advisory lock contention, got %v", pubErr)
 	}
 }
+
+func TestD23a_PG_PublishArtifact_RowLockContentionWithoutAdvisoryLock(t *testing.T) {
+	s := getTestPostgresStore(t)
+	s.SetNowFunc(nil)
+	ctx := context.Background()
+	suffix := time.Now().UTC().UnixNano()
+
+	hexID := fmt.Sprintf("%032x", suffix+199)
+	key := "ads/" + hexID + ".png"
+	opID := fmt.Sprintf("op-pg-row-%d", suffix)
+	start := time.Now().UTC()
+
+	if err := s.StageArtifact(ctx, DocumentArtifact{
+		ObjectKey:      key,
+		Kind:           ArtifactKindAdImage,
+		OwnerID:        hexID,
+		SizeBytes:      128,
+		SHA256Checksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		OperationID:    opID,
+		LeaseExpiresAt: start.Add(80 * time.Millisecond),
+	}); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+
+	// Hold only the document_artifacts row lock (FOR UPDATE) without acquiring the advertisement advisory lock.
+	blockerTx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	var lockedKey string
+	if err := blockerTx.QueryRowContext(ctx, "SELECT object_key FROM document_artifacts WHERE object_key = $1 FOR UPDATE;", key).Scan(&lockedKey); err != nil {
+		_ = blockerTx.Rollback()
+		t.Fatalf("lock artifact row: %v", err)
+	}
+
+	pubErrCh := make(chan error, 1)
+	go func() {
+		pubErrCh <- s.PublishArtifact(ctx, key, ArtifactKindAdImage, hexID, opID, 128, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", start)
+	}()
+
+	time.Sleep(130 * time.Millisecond)
+	if err := blockerTx.Commit(); err != nil {
+		t.Fatalf("commit blockerTx: %v", err)
+	}
+
+	pubErr := <-pubErrCh
+	if !errors.Is(pubErr, ErrArtifactConflict) {
+		t.Fatalf("expected ErrArtifactConflict on PG when lease expires while waiting for FOR UPDATE row lock, got %v", pubErr)
+	}
+}

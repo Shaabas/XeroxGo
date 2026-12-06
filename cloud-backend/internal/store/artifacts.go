@@ -156,6 +156,13 @@ func (s *Store) PublishArtifact(ctx context.Context, objectKey, kind, ownerID, e
 		}
 	}
 
+	if s.dialect == "postgres" {
+		var lockedKey string
+		if lockErr := tx.QueryRowContext(ctx, "SELECT object_key FROM document_artifacts WHERE object_key = $1 FOR UPDATE;", objectKey).Scan(&lockedKey); lockErr != nil && !errors.Is(lockErr, sql.ErrNoRows) {
+			return fmt.Errorf("publish artifact %q: lock artifact row: %w", objectKey, lockErr)
+		}
+	}
+
 	now = s.AuthoritativeNow()
 	nowNS := now.UTC().UnixNano()
 	res, err := tx.ExecContext(ctx, s.rebind(`
