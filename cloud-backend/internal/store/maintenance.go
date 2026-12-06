@@ -679,7 +679,7 @@ func (s *Store) RevertMaintenanceReleaseToActive(ctx context.Context, kioskID, s
 
 // ReconcileMaintenanceFromPi safely reconciles durable cloud maintenance state with authoritative
 // Pi telemetry on reconnect without ever auto-releasing on uncorrelated NONE telemetry.
-func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState, piSessionID string, piInvSeq uint64, piLastCompletedSess string, piLastCompletedInvSeq uint64) (*KioskMaintenance, error) {
+func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState, piSessionID string, piInvSeq uint64, piCalibrated bool, piLastCompletedSess string, piLastCompletedInvSeq uint64) (*KioskMaintenance, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, err
@@ -744,10 +744,22 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		cur.UpdatedAtNS = nowNS
 		changed = true
 
-	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain || cur.State == contracts.MaintenanceReleasePending) &&
+	case cur.State == contracts.MaintenanceEndUncertain &&
 		piState == contracts.MaintenanceActive && piSessionID == cur.SessionID && cur.SessionID != "":
-		// Pi is ACTIVE (e.g. release preparation invalidated or maintenance_end never applied);
-		// return to ACTIVE and invalidate any prior release authorization so operator can recalibrate/retry.
+		// EndMaintenance timed out/disconnected and Pi is still ACTIVE; restore ACTIVE so operator can retry.
+		// (Do NOT revert while cur.State == ENDING; an in-flight EndMaintenance may just be racing older telemetry.)
+		cur.State = contracts.MaintenanceActive
+		cur.OpID = ""
+		cur.LastCalibratedSeq = 0
+		cur.LastError = ""
+		cur.UpdatedAtNS = nowNS
+		changed = true
+
+	case cur.State == contracts.MaintenanceReleasePending &&
+		piState == contracts.MaintenanceActive && piSessionID == cur.SessionID && cur.SessionID != "" &&
+		!piCalibrated:
+		// Pi calibration was invalidated during RELEASE_PENDING and reverted to ACTIVE;
+		// invalidate prior release authorization so operator can recalibrate.
 		cur.State = contracts.MaintenanceActive
 		cur.OpID = ""
 		cur.LastCalibratedSeq = 0

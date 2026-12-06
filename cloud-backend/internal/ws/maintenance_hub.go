@@ -128,7 +128,7 @@ func (h *Hub) handleMaintenanceAck(kioskID string, sess *kioskSession, msg wireM
 	sess.healthMu.Unlock()
 
 	if ackOK && validHealth != nil {
-		accepted, _, _, _, reason := h.applyCanonicalHealthFrame(context.Background(), kioskID, sess, validHealth)
+		accepted, _, _, _, reason := h.applyCanonicalHealthFrame(context.Background(), kioskID, sess, validHealth, true)
 		if !accepted {
 			ackOK = false
 			ackErr = firstNonEmpty(reason, "canonical health frame rejected maintenance acknowledgement")

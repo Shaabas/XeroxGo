@@ -537,20 +537,21 @@ func TestPackageC2_CoordinatedRelease_LostReleaseAndEqualTimestampAckRejection(t
 			case "maintenance_end":
 				endAttempt++
 				if endAttempt == 1 {
-					// Equal timestamp to previous health (fixedTS+1s) -> canonical health clamp rejects equal-timestamp upgrade!
-					hEq := healthyKioskFrame(fixedTS.Add(1*time.Second), 70, 3)
-					hEq.MaintenanceActive = true
-					hEq.MaintenanceSessionID = m.MaintenanceSessionID
-					hEq.MaintenanceState = contracts.MaintenanceReleasePending
-					hEq.LastCompletedMaintenanceSession = m.MaintenanceSessionID
-					hEq.LastCompletedMaintenanceInvSeq = 3
+					// Out-of-order timestamp (< fixedTS+1s) -> canonical health processor MUST reject!
+					hOld := healthyKioskFrame(fixedTS.Add(500*time.Millisecond), 70, 3)
+					hOld.MaintenanceActive = true
+					hOld.MaintenanceSessionID = m.MaintenanceSessionID
+					hOld.MaintenanceState = contracts.MaintenanceReleasePending
+					hOld.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+					hOld.LastCompletedMaintenanceInvSeq = 3
 					_ = wsjson.Write(ctx, conn, wireMessage{
 						Type: "maintenance_end_ack", RequestID: m.RequestID,
 						MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceReleasePending,
-						OK: true, InventorySeq: 3, Health: &hEq,
+						OK: true, InventorySeq: 3, Health: &hOld,
 					})
 				} else {
-					hRel := healthyKioskFrame(fixedTS.Add(2*time.Second), 70, 3)
+					// Equal timestamp to previous health (fixedTS+1s) -> correlated maintenance_end_ack MUST be accepted!
+					hRel := healthyKioskFrame(fixedTS.Add(1*time.Second), 70, 3)
 					hRel.MaintenanceActive = true
 					hRel.MaintenanceSessionID = m.MaintenanceSessionID
 					hRel.MaintenanceState = contracts.MaintenanceReleasePending
@@ -567,7 +568,7 @@ func TestPackageC2_CoordinatedRelease_LostReleaseAndEqualTimestampAckRejection(t
 					relDropOnce = false
 					continue
 				}
-				hDone := healthyKioskFrame(fixedTS.Add(3*time.Second), 70, 3)
+				hDone := healthyKioskFrame(fixedTS.Add(2500*time.Millisecond), 70, 3)
 				hDone.MaintenanceActive = false
 				hDone.MaintenanceState = contracts.MaintenanceNone
 				hDone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
@@ -1026,5 +1027,182 @@ func TestPackageC2_LifecycleDefects_NoneEndAck_TimeoutRace_RefillGate_AndInvalid
 	}
 	if mAfter, _ := st.GetKioskMaintenance(ctx, kioskID); mAfter == nil || mAfter.State != contracts.MaintenanceEndUncertain {
 		t.Fatalf("expected END_UNCERTAIN after rejected NONE maintenance_end_ack, got %+v", mAfter)
+	}
+}
+
+
+func TestPackageC2_InFlightEndMaintenanceIgnoresOlderActiveTelemetry_AndInvalidatedPrepFlow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "c2_inflight_active.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-c2-inflight"
+	if _, err := st.CreateKiosk(ctx, kioskID, "Inflight Kiosk", "Lobby", true); err != nil {
+		t.Fatalf("CreateKiosk: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	baseTS := time.Now().UTC().Add(-2 * time.Second)
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: ptrHealth(healthyKioskFrame(baseTS, 20, 1))})
+	waitCondition(t, "kiosk ready", func() bool {
+		_, _, _, dec := hub.EvaluateKioskAvailability(kioskID)
+		return dec.Available
+	})
+
+	// Responder goroutine:
+	// - maintenance_start -> ACTIVE (seq=2)
+	// - refill #1 -> seq=3
+	// - maintenance_end #1 -> sends an ordinary ACTIVE health frame BEFORE sending maintenance_end_ack (RELEASE_PENDING)
+	// - maintenance_release #1 -> rejects with ACTIVE (simulating invalidated calibration!)
+	// - refill #2 -> seq=4
+	// - maintenance_end #2 -> RELEASE_PENDING (seq=4)
+	// - maintenance_release #2 -> NONE (seq=4)
+	endCount := 0
+	relCount := 0
+	go func() {
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) != nil {
+				continue
+			}
+			switch m.Type {
+			case "maintenance_start":
+				h := healthyKioskFrame(baseTS.Add(500*time.Millisecond), 0, 2)
+				h.InventoryCalibrated = false
+				h.PaperTrayStatus = "UNKNOWN"
+				h.MaintenanceActive = true
+				h.MaintenanceSessionID = m.MaintenanceSessionID
+				h.MaintenanceState = contracts.MaintenanceActive
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_start_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceActive,
+					OK: true, InventorySeq: 2, Health: &h,
+				})
+			case "refill":
+				seq := uint64(3)
+				sheets := 50
+				if m.Sheets != nil && *m.Sheets == 65 {
+					seq = 4
+					sheets = 65
+				}
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "refill_ack", RequestID: m.RequestID, OK: true, Calibrated: true, Sheets: ptrInt(sheets), InventorySeq: seq,
+				})
+			case "maintenance_end":
+				endCount++
+				if endCount == 1 {
+					// Ordinary ACTIVE telemetry frame arriving while maintenance_end is in-flight (ENDING)!
+					hRace := healthyKioskFrame(baseTS.Add(900*time.Millisecond), 50, 3)
+					hRace.MaintenanceActive = true
+					hRace.MaintenanceSessionID = m.MaintenanceSessionID
+					hRace.MaintenanceState = contracts.MaintenanceActive
+					_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hRace})
+
+					// Now send the actual maintenance_end_ack (RELEASE_PENDING).
+					hRel := healthyKioskFrame(baseTS.Add(1000*time.Millisecond), 50, 3)
+					hRel.MaintenanceActive = true
+					hRel.MaintenanceSessionID = m.MaintenanceSessionID
+					hRel.MaintenanceState = contracts.MaintenanceReleasePending
+					hRel.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+					hRel.LastCompletedMaintenanceInvSeq = 3
+					_ = wsjson.Write(ctx, conn, wireMessage{
+						Type: "maintenance_end_ack", RequestID: m.RequestID,
+						MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceReleasePending,
+						OK: true, InventorySeq: 3, Health: &hRel,
+					})
+				} else {
+					hRel := healthyKioskFrame(baseTS.Add(1500*time.Millisecond), 65, 4)
+					hRel.MaintenanceActive = true
+					hRel.MaintenanceSessionID = m.MaintenanceSessionID
+					hRel.MaintenanceState = contracts.MaintenanceReleasePending
+					hRel.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+					hRel.LastCompletedMaintenanceInvSeq = 4
+					_ = wsjson.Write(ctx, conn, wireMessage{
+						Type: "maintenance_end_ack", RequestID: m.RequestID,
+						MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceReleasePending,
+						OK: true, InventorySeq: 4, Health: &hRel,
+					})
+				}
+			case "maintenance_release":
+				relCount++
+				if relCount == 1 {
+					// Simulate invalidated calibration during RELEASE_PENDING -> returns ACTIVE!
+					hRev := healthyKioskFrame(baseTS.Add(1100*time.Millisecond), 0, 3)
+					hRev.InventoryCalibrated = false
+					hRev.PaperTrayStatus = "UNKNOWN"
+					hRev.MaintenanceActive = true
+					hRev.MaintenanceSessionID = m.MaintenanceSessionID
+					hRev.MaintenanceState = contracts.MaintenanceActive
+					_ = wsjson.Write(ctx, conn, wireMessage{
+						Type: "maintenance_release_ack", RequestID: m.RequestID,
+						MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceActive,
+						OK: false, InventorySeq: 3, Error: "calibration invalidated", Health: &hRev,
+					})
+				} else {
+					hDone := healthyKioskFrame(baseTS.Add(1500*time.Millisecond), 65, 4)
+					hDone.MaintenanceState = contracts.MaintenanceNone
+					hDone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+					hDone.LastCompletedMaintenanceInvSeq = 4
+					_ = wsjson.Write(ctx, conn, wireMessage{
+						Type: "maintenance_release_ack", RequestID: m.RequestID,
+						MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceNone,
+						OK: true, InventorySeq: 4, Health: &hDone,
+					})
+					return
+				}
+			}
+		}
+	}()
+
+	mActive, err := hub.StartMaintenance(ctx, kioskID, "att1")
+	if err != nil {
+		t.Fatalf("StartMaintenance: %v", err)
+	}
+	if err := hub.SendRefillForMaintenance(ctx, kioskID, 50, mActive.SessionID); err != nil {
+		t.Fatalf("SendRefillForMaintenance(1): %v", err)
+	}
+
+	// EndMaintenance #1: in-flight ACTIVE telemetry must NOT revert ENDING -> ACTIVE;
+	// then maintenance_release #1 reverts RELEASE_PENDING -> ACTIVE due to invalidated calibration.
+	if _, err := hub.EndMaintenance(ctx, kioskID, mActive.SessionID); err == nil {
+		t.Fatal("expected EndMaintenance(1) to return error when Pi reverted invalidated release prep to ACTIVE")
+	}
+	if mRev, _ := st.GetKioskMaintenance(ctx, kioskID); mRev == nil || mRev.State != contracts.MaintenanceActive || mRev.LastCalibratedSeq != 0 {
+		t.Fatalf("expected Cloud reverted to ACTIVE with cleared LastCalibratedSeq, got %+v", mRev)
+	}
+
+	// Recalibrate (65 sheets, seq=4) and EndMaintenance #2 (with equal-timestamp hDone == hRel!).
+	if err := hub.SendRefillForMaintenance(ctx, kioskID, 65, mActive.SessionID); err != nil {
+		t.Fatalf("SendRefillForMaintenance(2): %v", err)
+	}
+	mDone, err := hub.EndMaintenance(ctx, kioskID, mActive.SessionID)
+	if err != nil {
+		t.Fatalf("EndMaintenance(2): %v", err)
+	}
+	if mDone.State != contracts.MaintenanceNone {
+		t.Fatalf("expected NONE after recalibration and release, got %+v", mDone)
+	}
+	if _, _, _, dec := hub.EvaluateKioskAvailability(kioskID); !dec.Available || dec.EffectiveStock != 65 {
+		t.Fatalf("expected kiosk available with 65 sheets, got %+v", dec)
 	}
 }

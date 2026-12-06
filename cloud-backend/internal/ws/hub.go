@@ -451,7 +451,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) {
-	accepted, wasReady, ready, maintState, _ := h.applyCanonicalHealthFrame(ctx, kioskID, sess, incoming)
+	accepted, wasReady, ready, maintState, _ := h.applyCanonicalHealthFrame(ctx, kioskID, sess, incoming, false)
 	if !accepted {
 		return
 	}
@@ -471,7 +471,7 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 	h.reconcilePostHealthDispatches(ctx, kioskID, sess, wasReady, time.Now().UTC())
 }
 
-func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) (accepted bool, wasReady bool, ready bool, maintState string, reason string) {
+func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth, fromMaintAck bool) (accepted bool, wasReady bool, ready bool, maintState string, reason string) {
 	if !h.isActiveSession(kioskID, sess) || incoming == nil {
 		return false, false, false, "", "session inactive or nil health"
 	}
@@ -501,13 +501,20 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 		// extend freshness, restore previously revoked eligibility, or allow a downgrade in one
 		// readiness dimension to inadvertently restore another.
 		if snapshot.UpdatedAt.Equal(prev.health.UpdatedAt) {
-			clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
-			if !downgraded {
-				sess.healthMu.Unlock()
-				return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
+			if fromMaintAck {
+				// Correlated maintenance acknowledgments may share the underlying hardware observation
+				// timestamp when inventory/lifecycle state changes without a new SNMP poll; preserve
+				// prev.receivedAt so hardware observation freshness is never artificially extended.
+				recvAt = prev.receivedAt
+			} else {
+				clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
+				if !downgraded {
+					sess.healthMu.Unlock()
+					return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
+				}
+				snapshot = clamped
+				recvAt = prev.receivedAt
 			}
-			snapshot = clamped
-			recvAt = prev.receivedAt
 		}
 	}
 	// Canonical inventory reconciliation: retain authoritative count, calibration, and revision
@@ -544,7 +551,7 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 		m, recErr := h.db.ReconcileMaintenanceFromPi(
 			ctx, kioskID,
 			snapshot.MaintenanceState, snapshot.MaintenanceSessionID, snapshot.InventorySeq,
-			snapshot.LastCompletedMaintenanceSession, snapshot.LastCompletedMaintenanceInvSeq,
+			snapshot.InventoryCalibrated, snapshot.LastCompletedMaintenanceSession, snapshot.LastCompletedMaintenanceInvSeq,
 		)
 		if recErr != nil {
 			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
