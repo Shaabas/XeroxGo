@@ -931,7 +931,12 @@ func (s *appServer) handleKioskRefill(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid refill path: missing kiosk id", http.StatusBadRequest)
 		return
 	}
+	s.executeKioskRefill(w, r, kioskID, "")
+}
 
+// executeKioskRefill is the single canonical refill calibration implementation shared by
+// /api/k/{id}/refill and /api/attendant/kiosks/{id}/refill.
+func (s *appServer) executeKioskRefill(w http.ResponseWriter, r *http.Request, kioskID, maintSessionID string) {
 	if r.Body == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -943,7 +948,9 @@ func (s *appServer) handleKioskRefill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var raw struct {
-		Sheets json.RawMessage `json:"sheets"`
+		Sheets               json.RawMessage `json:"sheets"`
+		MaintenanceSessionID string          `json:"maintenance_session_id"`
+		SessionID            string          `json:"session_id"`
 	}
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&raw); err != nil {
@@ -954,6 +961,12 @@ func (s *appServer) handleKioskRefill(w http.ResponseWriter, r *http.Request) {
 			"code":  "INVALID_REFILL_COUNT",
 		})
 		return
+	}
+	if strings.TrimSpace(maintSessionID) == "" {
+		maintSessionID = strings.TrimSpace(raw.MaintenanceSessionID)
+		if maintSessionID == "" {
+			maintSessionID = strings.TrimSpace(raw.SessionID)
+		}
 	}
 
 	sheetsStr := strings.TrimSpace(string(raw.Sheets))
@@ -1009,7 +1022,7 @@ func (s *appServer) handleKioskRefill(w http.ResponseWriter, r *http.Request) {
 
 	refillCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.hub.SendRefill(refillCtx, kioskID, sheets); err != nil {
+	if err := s.hub.SendRefillForMaintenance(refillCtx, kioskID, sheets, maintSessionID); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -1056,6 +1069,3 @@ func (s *appServer) handleKioskAvailability(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"available": true})
 }
-
-
-

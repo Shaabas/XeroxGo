@@ -27,18 +27,21 @@ const (
 )
 
 type wireMessage struct {
-	Type           string                      `json:"type"`
-	Job            *contracts.PrintJobCommand  `json:"job,omitempty"`
-	Progress       *contracts.JobProgressEvent `json:"progress,omitempty"`
-	Health         *contracts.PrinterHealth    `json:"health,omitempty"`
-	Ads            []contracts.AdItem          `json:"ads,omitempty"`
-	Sheets         *int                        `json:"sheets,omitempty"`
-	RequestID      string                      `json:"request_id,omitempty"`
-	OK             bool                        `json:"ok,omitempty"`
-	Calibrated     bool                        `json:"calibrated,omitempty"`
-	InventorySeq   uint64                      `json:"inventory_seq,omitempty"`
-	OutcomeVersion int64                       `json:"outcome_version,omitempty"`
-	Error          string                      `json:"error,omitempty"`
+	Type                 string                      `json:"type"`
+	Job                  *contracts.PrintJobCommand  `json:"job,omitempty"`
+	Progress             *contracts.JobProgressEvent `json:"progress,omitempty"`
+	Health               *contracts.PrinterHealth    `json:"health,omitempty"`
+	Ads                  []contracts.AdItem          `json:"ads,omitempty"`
+	Sheets               *int                        `json:"sheets,omitempty"`
+	RequestID            string                      `json:"request_id,omitempty"`
+	MaintenanceSessionID string                      `json:"maintenance_session_id,omitempty"`
+	MaintenanceState     string                      `json:"maintenance_state,omitempty"`
+	StartedBy            string                      `json:"started_by,omitempty"`
+	OK                   bool                        `json:"ok,omitempty"`
+	Calibrated           bool                        `json:"calibrated,omitempty"`
+	InventorySeq         uint64                      `json:"inventory_seq,omitempty"`
+	OutcomeVersion       int64                       `json:"outcome_version,omitempty"`
+	Error                string                      `json:"error,omitempty"`
 }
 
 type pendingRefillOp struct {
@@ -46,6 +49,23 @@ type pendingRefillOp struct {
 	requestedSheets int
 	initialSeq      uint64
 	ch              chan error
+}
+
+type pendingMaintenanceAck struct {
+	opType    string
+	reqID     string
+	sessionID string
+	state     string
+	seq       uint64
+	ok        bool
+	errMsg    string
+}
+
+type pendingMaintenanceOp struct {
+	opType    string
+	reqID     string
+	sessionID string
+	ch        chan pendingMaintenanceAck
 }
 
 type sessionHealthEntry struct {
@@ -62,6 +82,7 @@ type kioskSession struct {
 	healthMu        sync.Mutex
 	latestHealth    *sessionHealthEntry
 	pendingRefill   *pendingRefillOp
+	pendingMaint    *pendingMaintenanceOp
 	hasInventory    bool
 	inventory       contracts.InventorySnapshot
 	expiryTimer     *time.Timer
@@ -100,6 +121,9 @@ type Hub struct {
 	invalidations  map[string]*invalidationState
 	closed         atomic.Bool
 	refillSeq      atomic.Uint64
+	maintSeq       atomic.Uint64
+	maintMu        sync.RWMutex
+	maintStates    map[string]string
 	staleSentGrace time.Duration
 }
 
@@ -256,6 +280,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.sessions[kioskID] = sess
 	h.mu.Unlock()
 	h.resetMu.Unlock()
+	if h.db != nil {
+		if m, mErr := h.db.GetKioskMaintenance(context.Background(), kioskID); mErr != nil {
+			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
+		} else if m != nil {
+			h.setKioskMaintenanceMem(kioskID, m.State)
+		}
+	}
 	if replacedOld != nil {
 		replacedOld.healthMu.Lock()
 		replacedOld.expiryTimerGen++
@@ -409,6 +440,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleHealthMessage(ctx, kioskID, sess, msg.Health)
 		case "refill_ack":
 			h.handleRefillAck(kioskID, sess, msg)
+		case "maintenance_start_ack", "maintenance_end_ack", "maintenance_release_ack":
+			h.handleMaintenanceAck(kioskID, sess, msg)
 		case "error":
 			// Operational error
 		default:
@@ -418,14 +451,35 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) {
-	if !h.isActiveSession(kioskID, sess) || incoming == nil {
+	accepted, wasReady, ready, maintState, _ := h.applyCanonicalHealthFrame(ctx, kioskID, sess, incoming, false)
+	if !accepted {
 		return
+	}
+	if maintState == contracts.MaintenanceReleasePending &&
+		incoming != nil &&
+		incoming.MaintenanceState == contracts.MaintenanceReleasePending &&
+		incoming.MaintenanceSessionID != "" {
+		go h.sendMaintenanceReleaseAsync(kioskID, sess, incoming.MaintenanceSessionID)
+		return
+	}
+	if maintState != contracts.MaintenanceNone {
+		return
+	}
+	if !ready || !h.isActiveSession(kioskID, sess) {
+		return
+	}
+	h.reconcilePostHealthDispatches(ctx, kioskID, sess, wasReady, time.Now().UTC())
+}
+
+func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth, fromMaintAck bool) (accepted bool, wasReady bool, ready bool, maintState string, reason string) {
+	if !h.isActiveSession(kioskID, sess) || incoming == nil {
+		return false, false, false, "", "session inactive or nil health"
 	}
 
 	now := time.Now().UTC()
 	if err := validateHealthPayload(incoming, now); err != nil {
 		log.Printf("[HUB] Ignoring malformed health telemetry from kiosk %q: %v", kioskID, err)
-		return
+		return false, false, false, "", fmt.Sprintf("malformed health telemetry: %v", err)
 	}
 
 	snapshot := cloneHealth(*incoming)
@@ -433,26 +487,28 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 	sess.healthMu.Lock()
 	if sess.inactive.Load() {
 		sess.healthMu.Unlock()
-		return
+		return false, false, false, "", "session inactive"
 	}
-	wasReady := false
 	recvAt := now
 	if sess.latestHealth != nil {
 		prev := sess.latestHealth
 		wasReady, _ = isHealthEntryReady(prev, now)
 		if snapshot.UpdatedAt.Before(prev.health.UpdatedAt) {
 			sess.healthMu.Unlock()
-			return
+			return false, wasReady, false, "", "out-of-order health timestamp"
 		}
 		// Equal-timestamp frames may revoke readiness or eligibility immediately, but must NEVER
 		// extend freshness, restore previously revoked eligibility, or allow a downgrade in one
 		// readiness dimension to inadvertently restore another.
 		if snapshot.UpdatedAt.Equal(prev.health.UpdatedAt) {
 			clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
-			if !downgraded {
+			if !fromMaintAck && !downgraded {
 				sess.healthMu.Unlock()
-				return
+				return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
 			}
+			// For correlated maintenance acknowledgments, retain conservative hardware clamping
+			// (never restoring revoked safety/faults/freshness/admission) and preserve prev.receivedAt,
+			// while allowing session-correlated maintenance lifecycle and inventory revision updates.
 			snapshot = clamped
 			recvAt = prev.receivedAt
 		}
@@ -476,7 +532,7 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		receivedAt: recvAt,
 	}
 	sess.latestHealth = entry
-	ready, _ := isHealthEntryReady(entry, now)
+	ready, _ = isHealthEntryReady(entry, now)
 	availOK := h.resyncSessionExpiryLocked(kioskID, sess, now)
 	sess.healthMu.Unlock()
 
@@ -486,9 +542,27 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 		h.retryPendingInvalidationIfIdle(kioskID)
 	}
 
-	if !ready || !h.isActiveSession(kioskID, sess) {
-		return
+	maintState = contracts.MaintenanceNone
+	if h.db != nil {
+		m, recErr := h.db.ReconcileMaintenanceFromPi(
+			ctx, kioskID,
+			snapshot.MaintenanceState, snapshot.MaintenanceSessionID, snapshot.InventorySeq,
+			snapshot.InventoryCalibrated, snapshot.LastCompletedMaintenanceSession, snapshot.LastCompletedMaintenanceInvSeq,
+		)
+		if recErr != nil {
+			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
+			log.Printf("[HUB] Failed reconciling maintenance state from Pi %s (failing closed): %v", kioskID, recErr)
+			return false, wasReady, false, contracts.MaintenanceStartUncertain, fmt.Sprintf("failed to reconcile maintenance state: %v", recErr)
+		}
+		if m != nil {
+			maintState = m.State
+			h.setKioskMaintenanceMem(kioskID, m.State)
+		}
 	}
+	return true, wasReady, ready, maintState, ""
+}
+
+func (h *Hub) reconcilePostHealthDispatches(ctx context.Context, kioskID string, sess *kioskSession, wasReady bool, now time.Time) {
 
 	sweepInterval := h.staleSentGraceDuration()
 	sweepStaleSent := false
@@ -668,6 +742,7 @@ func (h *Hub) isSessionReadyForDispatch(sess *kioskSession, now time.Time) (bool
 	sess.healthMu.Lock()
 	entry := sess.latestHealth
 	calUncertain := sess.pendingRefill != nil
+	maintPending := sess.pendingMaint != nil
 	var copied *sessionHealthEntry
 	if entry != nil {
 		c := cloneHealth(entry.health)
@@ -679,6 +754,15 @@ func (h *Hub) isSessionReadyForDispatch(sess *kioskSession, now time.Time) (bool
 	sess.healthMu.Unlock()
 	if calUncertain {
 		return false, "paper inventory calibration is pending"
+	}
+	if maintPending {
+		return false, "kiosk maintenance transition is pending"
+	}
+	if sess.kioskID != "" && h.isKioskInMaintenanceMem(sess.kioskID) {
+		return false, "kiosk is in preventative maintenance mode"
+	}
+	if copied != nil && (copied.health.MaintenanceActive || (copied.health.MaintenanceState != "" && copied.health.MaintenanceState != contracts.MaintenanceNone)) {
+		return false, "kiosk telemetry reports active preventative maintenance"
 	}
 	return isHealthEntryReady(copied, now)
 }
@@ -840,6 +924,22 @@ func (h *Hub) EvaluateKioskAvailability(kioskID string) (connected bool, health 
 	var reason string
 	var pendingInvalidation bool
 	connected, health, hasHealth, _, reason, pendingInvalidation = h.evaluateKioskReadinessAt(kioskID, now)
+	if h.db != nil {
+		if m, err := h.db.GetKioskMaintenance(context.Background(), kioskID); err != nil {
+			return connected, health, hasHealth, contracts.AvailabilityDecision{
+				Code:   "PRINTER_ERROR",
+				Reason: "failed to verify durable maintenance state",
+			}
+		} else if m != nil {
+			h.setKioskMaintenanceMem(kioskID, m.State)
+			if m.State != contracts.MaintenanceNone {
+				return connected, health, hasHealth, contracts.AvailabilityDecision{
+					Code:   "MAINTENANCE_ACTIVE",
+					Reason: "kiosk is in preventative maintenance mode",
+				}
+			}
+		}
+	}
 	if !connected {
 		return false, contracts.PrinterHealth{}, false, contracts.AvailabilityDecision{
 			Code:   "PRINTER_OFFLINE",
@@ -1298,6 +1398,11 @@ func (h *Hub) handleRefillAck(kioskID string, sess *kioskSession, msg wireMessag
 	} else {
 		h.retryPendingInvalidationIfIdle(kioskID)
 	}
+	if h.db != nil {
+		if m, err := h.db.GetKioskMaintenance(context.Background(), kioskID); err == nil && m != nil && m.State == contracts.MaintenanceActive {
+			_ = h.db.UpdateMaintenanceCalibratedSeq(context.Background(), kioskID, m.SessionID, msg.InventorySeq)
+		}
+	}
 	notify(nil)
 }
 
@@ -1335,6 +1440,11 @@ func (h *Hub) invalidateSessionOnAmbiguousRefill(kioskID string, sess *kioskSess
 // SendRefill sends an authenticated operator paper refill command to the connected kiosk
 // and waits for confirmed durable application from the Pi.
 func (h *Hub) SendRefill(ctx context.Context, kioskID string, sheets int) error {
+	return h.SendRefillForMaintenance(ctx, kioskID, sheets, "")
+}
+
+// SendRefillForMaintenance sends an authenticated refill command optionally bound to an active maintenance session.
+func (h *Hub) SendRefillForMaintenance(ctx context.Context, kioskID string, sheets int, maintSessionID string) error {
 	if h == nil {
 		return errors.New("hub is nil")
 	}
@@ -1359,15 +1469,46 @@ func (h *Hub) SendRefill(ctx context.Context, kioskID string, sheets int) error 
 
 	s := sheets
 	msg := wireMessage{
-		Type:      "refill",
-		Sheets:    &s,
-		RequestID: reqID,
+		Type:                 "refill",
+		Sheets:               &s,
+		RequestID:            reqID,
+		MaintenanceSessionID: strings.TrimSpace(maintSessionID),
 	}
 
 	// Lock order: reserveMu -> sess.sendMu -> h.mu/sess.healthMu.
 	// Holding sendMu across pendingRefill establishment and refill write serializes against
 	// sendJobToSessionWithAuth's final readiness check and job write.
 	unlockReserve := h.LockKioskReservation(kioskID)
+	if h.db != nil {
+		curMaint, mErr := h.db.GetKioskMaintenance(ctx, kioskID)
+		if mErr != nil {
+			unlockReserve()
+			return fmt.Errorf("failed to verify maintenance state before calibration: %w", mErr)
+		}
+		reqSess := strings.TrimSpace(maintSessionID)
+		switch curMaint.State {
+		case contracts.MaintenanceStarting,
+			contracts.MaintenanceEnding,
+			contracts.MaintenanceReleasePending,
+			contracts.MaintenanceStartUncertain,
+			contracts.MaintenanceEndUncertain:
+			unlockReserve()
+			return fmt.Errorf("%w: cannot calibrate while maintenance transition is %s", store.ErrMaintenanceConflict, curMaint.State)
+		case contracts.MaintenanceActive:
+			if reqSess == "" || reqSess != curMaint.SessionID {
+				unlockReserve()
+				return fmt.Errorf("%w: exact maintenance session_id is required for calibration during active maintenance", store.ErrMaintenanceConflict)
+			}
+		case "", contracts.MaintenanceNone:
+			if reqSess != "" {
+				unlockReserve()
+				return fmt.Errorf("%w: maintenance is not active for session %q", store.ErrMaintenanceConflict, reqSess)
+			}
+		default:
+			unlockReserve()
+			return fmt.Errorf("%w: unrecognized maintenance state %q", store.ErrMaintenanceConflict, curMaint.State)
+		}
+	}
 	sess.sendMu.Lock()
 	sess.healthMu.Lock()
 	if !h.isActiveSession(kioskID, sess) {

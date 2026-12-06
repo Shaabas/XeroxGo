@@ -388,6 +388,19 @@ CREATE TABLE IF NOT EXISTS attendant_kiosks (
 );
 CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
 
+CREATE TABLE IF NOT EXISTS kiosk_maintenance (
+    kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    op_id TEXT NOT NULL DEFAULT '',
+    started_by TEXT NOT NULL DEFAULT '',
+    start_inventory_seq BIGINT NOT NULL DEFAULT 0,
+    last_calibrated_seq BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    started_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
     token TEXT NOT NULL,
@@ -546,6 +559,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE TABLE IF NOT EXISTS kiosks (kiosk_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 			"CREATE TABLE IF NOT EXISTS attendant_kiosks (username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, created_at_ns BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (username, kiosk_id));",
 			"CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);",
+			"CREATE TABLE IF NOT EXISTS kiosk_maintenance (kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, session_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')), op_id TEXT NOT NULL DEFAULT '', started_by TEXT NOT NULL DEFAULT '', start_inventory_seq BIGINT NOT NULL DEFAULT 0, last_calibrated_seq BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', started_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 		}
 
 		// Preflight check: detect existing duplicate active sessions before migrating.
@@ -578,7 +592,7 @@ SELECT COUNT(1) FROM (
 		canonicalTables := []string{
 			"orders", "order_documents", "print_configs", "pricing", "payment_webhooks",
 			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
-			"attendant_kiosks", "conversions", "pin_reservations", "pin_rate_limits",
+			"attendant_kiosks", "kiosk_maintenance", "conversions", "pin_reservations", "pin_rate_limits",
 			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
 		}
 		var newlyCreated []string
@@ -827,6 +841,19 @@ CREATE TABLE IF NOT EXISTS attendant_kiosks (
     PRIMARY KEY (username, kiosk_id)
 );
 CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);
+
+CREATE TABLE IF NOT EXISTS kiosk_maintenance (
+    kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    op_id TEXT NOT NULL DEFAULT '',
+    started_by TEXT NOT NULL DEFAULT '',
+    start_inventory_seq BIGINT NOT NULL DEFAULT 0,
+    last_calibrated_seq BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    started_at_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ns BIGINT NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS conversions (
     id TEXT PRIMARY KEY,
@@ -1439,14 +1466,17 @@ func (s *Store) createOrder(ctx context.Context, order Order, availableStock int
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialize competing mobile reservations and kiosk session claims per kiosk.
-	// The stock check and order/PIN insert share this transaction.
-	if availableStock >= 0 {
-		if s.dialect == "postgres" {
-			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", order.Command.KioskID); err != nil {
-				return fmt.Errorf("create order: acquire kiosk paper lock: %w", err)
-			}
+	// Serialize competing mobile reservations, kiosk session claims, and maintenance per kiosk.
+	// The maintenance check, stock check, and order/PIN insert share this transaction.
+	if s.dialect == "postgres" && order.Command.KioskID != "" {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", order.Command.KioskID); err != nil {
+			return fmt.Errorf("create order: acquire kiosk paper lock: %w", err)
 		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, order.Command.KioskID); err != nil {
+		return err
+	}
+	if availableStock >= 0 {
 		committed, err := s.getCommittedPaperSheetsTx(ctx, tx, order.Command.KioskID, "", createdNS)
 		if err != nil {
 			return fmt.Errorf("create order: calculate paper commitments: %w", err)
@@ -2805,11 +2835,14 @@ func (s *Store) CreateOrGetKioskSessionWithPaperCheck(ctx context.Context, kiosk
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialize paper commitment checks and session creation per kiosk in PostgreSQL
+	// Serialize paper commitment checks, session creation, and maintenance per kiosk in PostgreSQL
 	if s.dialect == "postgres" {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
 			return nil, fmt.Errorf("create kiosk session: acquire kiosk advisory lock: %w", err)
 		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
+		return nil, err
 	}
 
 	// 1. Verify order existence, kiosk ownership, status, and expiry
@@ -3443,6 +3476,9 @@ WHERE order_id = ?;
 			return nil, fmt.Errorf("capture payment: acquire kiosk advisory lock: %w", err)
 		}
 	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, targetKiosk); err != nil {
+		return nil, err
+	}
 
 	// Verify session within transaction:
 	// A canceled/expired demo QR must not create a new captured payment.
@@ -3894,6 +3930,12 @@ func (s *Store) ReleasePaidOrder(ctx context.Context, kioskID, orderID, sessionI
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", orderID); err != nil {
 			return nil, fmt.Errorf("release paid order: acquire order lock: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
+			return nil, fmt.Errorf("release paid order: acquire kiosk lock: %w", err)
+		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
+		return nil, err
 	}
 
 	// 1. Verify order exists, belongs to kiosk, and is in PAID_WAITING status
@@ -4243,6 +4285,12 @@ func (s *Store) AuthorizeAndMarkDispatchSent(ctx context.Context, orderID, jobID
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", orderID); err != nil {
 			return fmt.Errorf("acquire order dispatch lock: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
+			return fmt.Errorf("acquire kiosk maintenance dispatch lock: %w", err)
+		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
+		return err
 	}
 
 	var ordStatus, ordKioskID string

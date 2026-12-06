@@ -18,6 +18,14 @@
       "destination": "/admin.html"
     },
     {
+      "source": "/attendant",
+      "destination": "/attendant.html"
+    },
+    {
+      "source": "/attendant/:match*",
+      "destination": "/attendant.html"
+    },
+    {
       "source": "/k/:kiosk_id",
       "destination": "/"
     },
@@ -51,6 +59,33 @@
     },
     {
       "source": "/css/admin.css(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/attendant(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/js/attendant.js(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/css/attendant.css(.*)",
       "headers": [
         {
           "key": "Cache-Control",

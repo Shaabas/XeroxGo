@@ -586,6 +586,7 @@ func main() {
 		ConfiguredTrayCapacity:   *trayCapacity,
 		CapabilityPolicy:         &demoPolicy,
 		MockCapabilities:         mockCaps,
+		MockPrinter:              *mockPrinter,
 		PrinterAddr:              actualPrinterAddr,
 		SNMPTarget:               *snmpTarget,
 		SNMPCommunity:            *snmpCommunity,

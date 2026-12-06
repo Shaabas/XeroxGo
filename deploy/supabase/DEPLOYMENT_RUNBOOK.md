@@ -31,12 +31,14 @@ Before executing any production change, the project owner must verify:
 2. Re-run `deploy/supabase/preflight_and_postflight_checks.sql` and confirm `rls_enabled = true`, `anon_has_any_dml = false`, `authenticated_has_any_dml = false`, and `backend_has_crud = true`.
 3. If unused, disable **Data API** in Supabase Dashboard -> **Settings -> API -> Data API**.
 
-## Stage 4: C1 Schema Cutover & Coordinated Service Deploy
-1. **Shut down / suspend the old Render backend** before executing the C1 schema cutover.
-2. Execute `deploy/supabase/migrations/20261205_staff_auth_kiosk_registry.sql` (from PR #53) in Supabase SQL Editor (`BEGIN ... COMMIT`).
+## Stage 4: C1 & C2 Schema Cutover & Coordinated Service Deploy
+1. **Shut down / suspend the old Render backend** before executing the C1/C2 schema migrations.
+2. Execute `deploy/supabase/migrations/20261205_staff_auth_kiosk_registry.sql` (C1) in Supabase SQL Editor (`BEGIN ... COMMIT`).
    - Preserves existing `admin_users` into `staff_users`, revokes `admin_sessions`, drops legacy tables, and hardens `staff_users`, `staff_sessions`, `kiosks`, `attendant_kiosks`.
-3. Merge PR #54 (Package S) and PR #53 (C1) to `main`, trigger Render backend deploy and Vercel frontend deploy together, and resume Render service.
-4. Re-enable Render auto-deploy once both services are healthy.
+3. Execute `deploy/supabase/migrations/20261205_attendant_maintenance.sql` (C2) in Supabase SQL Editor (`BEGIN ... COMMIT`).
+   - Creates `kiosk_maintenance`, enables RLS, and revokes `PUBLIC`, `anon`, and `authenticated` privileges.
+4. Keep `XEROXGO_DEPLOY_ENABLED` unset/false during migration; enable `XEROXGO_DEPLOY_ENABLED=true` only when ready for coordinated Render backend, Vercel frontend (`/attendant`, `/admin`, `/`), and Raspberry Pi `kiosk-daemon` rollout.
+5. Re-enable Render auto-deploy once backend, frontend, and Pi daemons are healthy.
 
 ## Stage 5: Post-Deployment Verification
 1. Run `deploy/supabase/preflight_and_postflight_checks.sql` and confirm all tables have `rls_enabled = true`, zero client DML privileges, and zero unexpected policies.
