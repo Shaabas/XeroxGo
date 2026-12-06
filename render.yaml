@@ -38,6 +38,8 @@ services:
         sync: false
       - key: XEROXGO_STORAGE_DOCUMENTS_BUCKET
         value: xeroxgo-documents
+      - key: XEROXGO_STORAGE_ASSETS_BUCKET
+        value: xeroxgo-assets
       # Optional initial admin bootstrap variables, used ONLY when no administrator exists in DB:
       # - key: XEROXGO_ADMIN_USER
       #   sync: false

@@ -16,6 +16,9 @@ const (
 
 	// DefaultDocumentsBucket is the default private Supabase Storage bucket name.
 	DefaultDocumentsBucket = "xeroxgo-documents"
+
+	// DefaultAssetsBucket is the default Supabase Storage bucket name for advertisement artwork.
+	DefaultAssetsBucket = "xeroxgo-assets"
 )
 
 var (
@@ -67,6 +70,44 @@ func ResolveConfigFromEnv(devMode bool) (Config, error) {
 		os.Getenv("XEROXGO_STORAGE_DOCUMENTS_BUCKET"),
 		devMode,
 	)
+}
+
+// ResolveAssetsConfigFromEnv resolves and validates the advertisement assets bucket configuration.
+func ResolveAssetsConfigFromEnv(devMode bool) (Config, error) {
+	cfg, err := ResolveConfig(
+		os.Getenv("XEROXGO_STORAGE_URL"),
+		os.Getenv("XEROXGO_STORAGE_SECRET_KEY"),
+		firstNonEmptyBucket(os.Getenv("XEROXGO_STORAGE_ASSETS_BUCKET"), DefaultAssetsBucket),
+		devMode,
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// ResolveDualBucketConfigsFromEnv resolves both document and asset bucket configurations and
+// enforces that they use distinct bucket names.
+func ResolveDualBucketConfigsFromEnv(devMode bool) (Config, Config, error) {
+	docsCfg, err := ResolveConfigFromEnv(devMode)
+	if err != nil {
+		return Config{}, Config{}, err
+	}
+	assetsCfg, err := ResolveAssetsConfigFromEnv(devMode)
+	if err != nil {
+		return Config{}, Config{}, err
+	}
+	if strings.EqualFold(docsCfg.Bucket, assetsCfg.Bucket) {
+		return Config{}, Config{}, errors.New("XEROXGO_STORAGE_DOCUMENTS_BUCKET and XEROXGO_STORAGE_ASSETS_BUCKET must be distinct")
+	}
+	return docsCfg, assetsCfg, nil
+}
+
+func firstNonEmptyBucket(v, def string) string {
+	if t := strings.TrimSpace(v); t != "" {
+		return t
+	}
+	return def
 }
 
 // ResolveConfig validates explicit storage configuration values.
@@ -152,9 +193,74 @@ func ValidateKey(key string) error {
 			return nil
 		}
 		return ErrInvalidKey
+	case "ads":
+		// ads/{32-character-lowercase-hex-id}.{png|jpg|webp}
+		if len(parts) != 2 || !IsValidAdImageFilename(parts[1]) {
+			return ErrInvalidKey
+		}
+		return nil
 	default:
 		return ErrInvalidKey
 	}
+}
+
+// IsDocumentKey reports whether key is a valid customer document or conversion key.
+func IsDocumentKey(key string) bool {
+	if err := ValidateKey(key); err != nil {
+		return false
+	}
+	return strings.HasPrefix(key, "orders/") || strings.HasPrefix(key, "conversions/")
+}
+
+// IsAssetKey reports whether key is a valid advertisement asset key.
+func IsAssetKey(key string) bool {
+	if err := ValidateKey(key); err != nil {
+		return false
+	}
+	return strings.HasPrefix(key, "ads/")
+}
+
+// IsValidAdImageFilename reports whether name matches {32-lowercase-hex}.{png|jpg|webp}.
+func IsValidAdImageFilename(name string) bool {
+	dot := strings.IndexByte(name, '.')
+	if dot != 32 {
+		return false
+	}
+	idPart := name[:dot]
+	ext := name[dot:]
+	if ext != ".png" && ext != ".jpg" && ext != ".webp" {
+		return false
+	}
+	for i := 0; i < len(idPart); i++ {
+		c := idPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// AdImageObjectKey returns the canonical immutable object key for an advertisement image.
+func AdImageObjectKey(filename string) (string, error) {
+	filename = strings.TrimSpace(filename)
+	if !IsValidAdImageFilename(filename) {
+		return "", ErrInvalidKey
+	}
+	return "ads/" + filename, nil
+}
+
+// ParseAdImageURL validates a canonical advertisement image URL (/api/ads/images/{filename})
+// and returns its filename and object key.
+func ParseAdImageURL(rawURL string) (filename, objectKey string, ok bool) {
+	const prefix = "/api/ads/images/"
+	if !strings.HasPrefix(rawURL, prefix) {
+		return "", "", false
+	}
+	filename = strings.TrimPrefix(rawURL, prefix)
+	if !IsValidAdImageFilename(filename) {
+		return "", "", false
+	}
+	return filename, "ads/" + filename, true
 }
 
 // OrderJobObjectKey returns the canonical immutable object key for a job's printable PDF.

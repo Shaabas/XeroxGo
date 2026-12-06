@@ -115,12 +115,8 @@ CREATE TABLE IF NOT EXISTS job_progress (
 CREATE TABLE IF NOT EXISTS ads (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    ad_type TEXT NOT NULL DEFAULT 'gradient',
-    image_url TEXT NOT NULL DEFAULT '',
-    gradient_c0 TEXT NOT NULL DEFAULT '#1E3A8A',
-    gradient_c1 TEXT NOT NULL DEFAULT '#2563EB',
-    gradient_c2 TEXT NOT NULL DEFAULT '#4F46E5',
+    mobile_image_url TEXT NOT NULL DEFAULT '',
+    kiosk_image_url TEXT NOT NULL DEFAULT '',
     link_url TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
@@ -198,7 +194,7 @@ CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, l
 
 CREATE TABLE IF NOT EXISTS document_artifacts (
     object_key TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')),
+    kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT', 'AD_IMAGE')),
     owner_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('STAGING', 'AVAILABLE', 'DELETE_PENDING', 'DELETED')),
     size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0 AND size_bytes <= 50000000),

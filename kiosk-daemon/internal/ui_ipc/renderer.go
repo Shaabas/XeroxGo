@@ -631,10 +631,10 @@ func configureAdsInternal(items []contracts.AdItem) {
 func renderSingleAdSlide(ad contracts.AdItem, titleFace, descFace font.Face) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, 1220, 930))
 
-	if ad.Type == contracts.AdTypeImage && ad.ImageURL != "" {
-		if strings.HasPrefix(ad.ImageURL, "http://") || strings.HasPrefix(ad.ImageURL, "https://") {
+	if ad.KioskImageURL != "" {
+		if strings.HasPrefix(ad.KioskImageURL, "http://") || strings.HasPrefix(ad.KioskImageURL, "https://") {
 			client := &http.Client{Timeout: 5 * time.Second}
-			resp, err := client.Get(ad.ImageURL)
+			resp, err := client.Get(ad.KioskImageURL)
 			if err == nil && resp.StatusCode == http.StatusOK {
 				decoded, _, err := image.Decode(resp.Body)
 				_ = resp.Body.Close()

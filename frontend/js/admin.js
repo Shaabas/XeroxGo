@@ -2,6 +2,108 @@
 (function () {
   'use strict';
 
+  function createAdEditorState() {
+    let modalSessionToken = 0;
+    let editingId = '';
+    let editingSortOrder = 0;
+    let inFlightUploads = 0;
+
+    return {
+      openCreate() {
+        modalSessionToken += 1;
+        editingId = '';
+        editingSortOrder = 0;
+        inFlightUploads = 0;
+        return modalSessionToken;
+      },
+      openEdit(ad) {
+        modalSessionToken += 1;
+        editingId = (ad && ad.id) ? String(ad.id) : '';
+        editingSortOrder = (ad && typeof ad.sort_order === 'number' && Number.isFinite(ad.sort_order)) ? ad.sort_order : 0;
+        inFlightUploads = 0;
+        return modalSessionToken;
+      },
+      close() {
+        modalSessionToken += 1;
+        inFlightUploads = 0;
+        return modalSessionToken;
+      },
+      beginUpload() {
+        inFlightUploads += 1;
+        return { token: modalSessionToken, finalized: false };
+      },
+      isCurrentSession(token) {
+        return token === modalSessionToken;
+      },
+      finishUpload(uploadRec) {
+        if (!uploadRec || typeof uploadRec !== 'object') {
+          return { stale: true, alreadyFinalized: true, inFlight: inFlightUploads };
+        }
+        const stale = uploadRec.token !== modalSessionToken;
+        if (uploadRec.finalized) {
+          return { stale, alreadyFinalized: true, inFlight: inFlightUploads };
+        }
+        uploadRec.finalized = true;
+        if (!stale) {
+          inFlightUploads = Math.max(0, inFlightUploads - 1);
+        }
+        return { stale, alreadyFinalized: false, inFlight: inFlightUploads };
+      },
+      canSave() {
+        return inFlightUploads === 0;
+      },
+      getSortOrder() {
+        return editingSortOrder;
+      },
+      buildSavePayload(fields) {
+        const payload = {
+          title: String((fields && fields.title) || '').trim(),
+          mobile_image_url: String((fields && fields.mobile_image_url) || '').trim(),
+          kiosk_image_url: String((fields && fields.kiosk_image_url) || '').trim(),
+          link_url: String((fields && fields.link_url) || '').trim(),
+          sort_order: editingSortOrder,
+          is_active: Boolean(fields && fields.is_active)
+        };
+        if (editingId) {
+          payload.id = editingId;
+        }
+        return payload;
+      }
+    };
+  }
+
+  async function executeAdArtworkUpload({ editorState, uploadFn, parseJSON, onSuccess, onError, onStateChange }) {
+    const parse = parseJSON || (async (res) => {
+      const text = await res.text();
+      if (!text) return {};
+      return JSON.parse(text);
+    });
+    const uploadRec = editorState.beginUpload();
+    if (onStateChange) onStateChange();
+    try {
+      const res = await uploadFn();
+      const data = await parse(res);
+      const done = editorState.finishUpload(uploadRec);
+      if (done.stale) {
+        return { stale: true };
+      }
+      if (!res.ok) {
+        throw new Error((data && data.error) || 'Upload failed');
+      }
+      if (onSuccess) onSuccess(data);
+      return { stale: false, ok: true, data };
+    } catch (err) {
+      const done = editorState.finishUpload(uploadRec);
+      if (!done.stale && onError) {
+        onError(err);
+      }
+      return { stale: done.stale, ok: false, error: err };
+    } finally {
+      editorState.finishUpload(uploadRec);
+      if (onStateChange) onStateChange();
+    }
+  }
+
   // --- Estimator Math & Parsing Helpers ---
   function parsePositiveInteger(val) {
     if (val === null || val === undefined) return null;
@@ -557,6 +659,14 @@
     let previewTimer = null;
     let activePreviewTab = 'mobile';
     let isEditingInModal = false;
+    const adEditorState = createAdEditorState();
+    const modalSaveBtn = document.getElementById('modal-save-btn');
+
+    function syncSaveButtonUploadLock() {
+      if (modalSaveBtn) {
+        modalSaveBtn.disabled = !adEditorState.canSave();
+      }
+    }
 
     let ordersFilter = {
       page: 0,
@@ -1067,24 +1177,18 @@
     const adForm = document.getElementById('ad-form');
     const adIdInput = document.getElementById('ad-id');
     const adTitleInput = document.getElementById('ad-title');
-    const adDescInput = document.getElementById('ad-desc');
     const adLinkInput = document.getElementById('ad-link');
     const adIsActiveInput = document.getElementById('ad-is-active');
 
-    const gradientControlsGroup = document.getElementById('gradient-controls-group');
-    const imageControlsGroup = document.getElementById('image-controls-group');
+    const adMobileImageFile = document.getElementById('ad-mobile-image-file');
+    const uploadMobileImageBtn = document.getElementById('upload-mobile-image-btn');
+    const mobileImagePreviewThumb = document.getElementById('mobile-image-preview-thumb');
+    const adMobileImageUrlInput = document.getElementById('ad-mobile-image-url');
 
-    const adC0 = document.getElementById('ad-c0');
-    const adC0Hex = document.getElementById('ad-c0-hex');
-    const adC1 = document.getElementById('ad-c1');
-    const adC1Hex = document.getElementById('ad-c1-hex');
-    const adC2 = document.getElementById('ad-c2');
-    const adC2Hex = document.getElementById('ad-c2-hex');
-
-    const adImageFile = document.getElementById('ad-image-file');
-    const uploadImageBtn = document.getElementById('upload-image-btn');
-    const imagePreviewThumb = document.getElementById('image-preview-thumb');
-    const adImageUrlInput = document.getElementById('ad-image-url');
+    const adKioskImageFile = document.getElementById('ad-kiosk-image-file');
+    const uploadKioskImageBtn = document.getElementById('upload-kiosk-image-btn');
+    const kioskImagePreviewThumb = document.getElementById('kiosk-image-preview-thumb');
+    const adKioskImageUrlInput = document.getElementById('ad-kiosk-image-url');
 
     async function loadAds() {
       if (!adListEl) return;
@@ -1118,10 +1222,11 @@
       }
 
       adListEl.innerHTML = ads.map((ad, idx) => {
-        const isGradient = ad.type === 'gradient' || !ad.type;
-        const bgStyle = isGradient
-          ? `background: linear-gradient(135deg, ${ad.gradient_c0 || '#1E3A8A'}, ${ad.gradient_c1 || '#2563EB'}, ${ad.gradient_c2 || '#4F46E5'});`
-          : `background: url('${escapeHTML(ad.image_url)}') center/cover no-repeat;`;
+        const thumbURL = ad.kiosk_image_url || ad.mobile_image_url || '';
+        const bgStyle = thumbURL
+          ? `background: url('${escapeHTML(thumbURL)}') center/cover no-repeat;`
+          : 'background: #E2E8F0; color: #64748B;';
+        const hasBothArtworks = Boolean(ad.mobile_image_url && ad.kiosk_image_url);
 
         return `
           <div class="ad-card-item ${ad.is_active ? '' : 'inactive'}" data-id="${ad.id}" data-index="${idx}">
@@ -1133,16 +1238,16 @@
             </div>
 
             <div class="ad-swatch-thumb" style="${bgStyle}">
-              ${isGradient ? '' : '<span style="background:rgba(0,0,0,0.4); padding:2px 6px; border-radius:4px; font-size:9px;">IMG</span>'}
+              ${thumbURL ? '<span style="background:rgba(0,0,0,0.4); padding:2px 6px; border-radius:4px; font-size:9px;">IMG</span>' : '<span style="font-size:10px;">DRAFT</span>'}
             </div>
 
             <div class="ad-info">
               <div class="ad-info-title">${escapeHTML(ad.title)}</div>
-              <div class="ad-info-desc">${escapeHTML(ad.description)}</div>
               <div class="ad-badges">
-                <span class="badge-tag ${isGradient ? 'badge-gradient' : 'badge-image'}">${isGradient ? 'Gradient' : 'Image'}</span>
+                <span class="badge-tag badge-image">${ad.mobile_image_url ? 'Mobile ✓' : 'Mobile —'}</span>
+                <span class="badge-tag badge-image">${ad.kiosk_image_url ? 'Kiosk ✓' : 'Kiosk —'}</span>
                 ${ad.link_url ? `<span class="badge-tag" style="background:#F1F5F9; color:#475569;" title="${escapeHTML(ad.link_url)}">Link</span>` : ''}
-                ${ad.is_active ? '<span class="badge-tag" style="background:#ECFDF5; color:#065F46;">Active</span>' : '<span class="badge-tag" style="background:#FEF2F2; color:#991B1B;">Disabled</span>'}
+                ${ad.is_active ? '<span class="badge-tag" style="background:#ECFDF5; color:#065F46;">Active</span>' : `<span class="badge-tag" style="background:#FEF2F2; color:#991B1B;">${hasBothArtworks ? 'Disabled' : 'Draft'}</span>`}
               </div>
             </div>
 
@@ -1222,14 +1327,28 @@
       try {
         const ad = ads.find(a => a.id === id);
         if (!ad) return;
-        ad.is_active = isActive;
+        if (isActive && (!ad.mobile_image_url || !ad.kiosk_image_url)) {
+          showToast('Upload both mobile and kiosk artwork before activating');
+          renderAdList();
+          return;
+        }
+        const payload = {
+          id: ad.id,
+          title: ad.title,
+          mobile_image_url: ad.mobile_image_url || '',
+          kiosk_image_url: ad.kiosk_image_url || '',
+          link_url: ad.link_url || '',
+          sort_order: ad.sort_order || 0,
+          is_active: isActive
+        };
 
         const res = await apiRequest(`/api/admin/ads/${encodeURIComponent(id)}`, {
           method: 'PUT',
-          body: ad
+          body: payload
         });
 
         if (!res.ok) throw new Error('Failed to update status');
+        ad.is_active = isActive;
         showToast('Ad updated');
         renderAdList();
         initPreviewCarousel();
@@ -1308,21 +1427,34 @@
 
     function renderPreviewSlide(ad) {
       if (!ad) return;
-      const isGradient = ad.type === 'gradient' || !ad.type;
-      const bg = isGradient
-        ? `linear-gradient(135deg, ${ad.gradient_c0 || '#1E3A8A'} 0%, ${ad.gradient_c1 || '#2563EB'} 50%, ${ad.gradient_c2 || '#4F46E5'} 100%)`
-        : `url('${ad.image_url}') center/cover no-repeat`;
-
-      if (mobileSlidePreview) {
-        mobileSlidePreview.style.background = bg;
-        if (mobilePreviewTitle) mobilePreviewTitle.textContent = ad.title || 'Headline';
-        if (mobilePreviewDesc) mobilePreviewDesc.textContent = ad.description || 'Subtitle';
-      }
-
-      if (kioskSlidePreview) {
-        kioskSlidePreview.style.background = bg;
-        if (kioskPreviewTitle) kioskPreviewTitle.textContent = ad.title || 'Headline';
-        if (kioskPreviewDesc) kioskPreviewDesc.textContent = ad.description || 'Subtitle';
+      const isSystemGradient = ad.type === 'gradient';
+      if (isSystemGradient) {
+        const gradBg = `linear-gradient(135deg, ${ad.gradient_c0 || '#1E3A8A'} 0%, ${ad.gradient_c1 || '#2563EB'} 50%, ${ad.gradient_c2 || '#4F46E5'} 100%)`;
+        if (mobileSlidePreview) {
+          mobileSlidePreview.style.background = gradBg;
+          if (mobilePreviewTitle) mobilePreviewTitle.textContent = ad.title || '';
+          if (mobilePreviewDesc) mobilePreviewDesc.textContent = ad.description || '';
+        }
+        if (kioskSlidePreview) {
+          kioskSlidePreview.style.background = gradBg;
+          if (kioskPreviewTitle) kioskPreviewTitle.textContent = ad.title || '';
+          if (kioskPreviewDesc) kioskPreviewDesc.textContent = ad.description || '';
+        }
+      } else {
+        if (mobileSlidePreview) {
+          mobileSlidePreview.style.background = ad.mobile_image_url
+            ? `url('${ad.mobile_image_url}') center/cover no-repeat`
+            : 'linear-gradient(135deg, #334155 0%, #475569 100%)';
+          if (mobilePreviewTitle) mobilePreviewTitle.textContent = '';
+          if (mobilePreviewDesc) mobilePreviewDesc.textContent = ad.mobile_image_url ? '' : 'Mobile artwork pending';
+        }
+        if (kioskSlidePreview) {
+          kioskSlidePreview.style.background = ad.kiosk_image_url
+            ? `url('${ad.kiosk_image_url}') center/cover no-repeat`
+            : 'linear-gradient(135deg, #334155 0%, #475569 100%)';
+          if (kioskPreviewTitle) kioskPreviewTitle.textContent = '';
+          if (kioskPreviewDesc) kioskPreviewDesc.textContent = ad.kiosk_image_url ? '' : 'Kiosk artwork pending';
+        }
       }
 
       const activeCustomAds = ads.filter(a => a.is_active);
@@ -1334,26 +1466,32 @@
       }
     }
 
+    function setArtworkThumb(urlInput, thumbEl, url) {
+      if (urlInput) urlInput.value = url || '';
+      if (thumbEl) {
+        if (url) {
+          thumbEl.style.backgroundImage = `url('${url}')`;
+          thumbEl.textContent = '';
+        } else {
+          thumbEl.style.backgroundImage = '';
+          thumbEl.textContent = 'No file';
+        }
+      }
+    }
+
     // Modal Form handlers
     function openCreateModal() {
       isEditingInModal = true;
+      adEditorState.openCreate();
+      syncSaveButtonUploadLock();
       if (modalHeading) modalHeading.textContent = 'New Ad';
       if (adIdInput) adIdInput.value = '';
       if (adTitleInput) adTitleInput.value = '';
-      if (adDescInput) adDescInput.value = '';
       if (adLinkInput) adLinkInput.value = '';
-      if (adIsActiveInput) adIsActiveInput.checked = true;
+      if (adIsActiveInput) adIsActiveInput.checked = false;
 
-      setFormType('gradient');
-      setC0('#1E3A8A');
-      setC1('#2563EB');
-      setC2('#4F46E5');
-
-      if (adImageUrlInput) adImageUrlInput.value = '';
-      if (imagePreviewThumb) {
-        imagePreviewThumb.style.backgroundImage = '';
-        imagePreviewThumb.textContent = 'No file';
-      }
+      setArtworkThumb(adMobileImageUrlInput, mobileImagePreviewThumb, '');
+      setArtworkThumb(adKioskImageUrlInput, kioskImagePreviewThumb, '');
 
       if (adModal) adModal.classList.remove('hidden');
       syncFormToLivePreview();
@@ -1362,28 +1500,16 @@
 
     function openEditModal(ad) {
       isEditingInModal = true;
+      adEditorState.openEdit(ad);
+      syncSaveButtonUploadLock();
       if (modalHeading) modalHeading.textContent = 'Edit Ad';
       if (adIdInput) adIdInput.value = ad.id;
       if (adTitleInput) adTitleInput.value = ad.title;
-      if (adDescInput) adDescInput.value = ad.description;
       if (adLinkInput) adLinkInput.value = ad.link_url || '';
-      if (adIsActiveInput) adIsActiveInput.checked = ad.is_active;
+      if (adIsActiveInput) adIsActiveInput.checked = Boolean(ad.is_active);
 
-      setFormType(ad.type || 'gradient');
-      setC0(ad.gradient_c0 || '#1E3A8A');
-      setC1(ad.gradient_c1 || '#2563EB');
-      setC2(ad.gradient_c2 || '#4F46E5');
-
-      if (adImageUrlInput) adImageUrlInput.value = ad.image_url || '';
-      if (imagePreviewThumb) {
-        if (ad.image_url) {
-          imagePreviewThumb.style.backgroundImage = `url('${ad.image_url}')`;
-          imagePreviewThumb.textContent = '';
-        } else {
-          imagePreviewThumb.style.backgroundImage = '';
-          imagePreviewThumb.textContent = 'No file';
-        }
-      }
+      setArtworkThumb(adMobileImageUrlInput, mobileImagePreviewThumb, ad.mobile_image_url || '');
+      setArtworkThumb(adKioskImageUrlInput, kioskImagePreviewThumb, ad.kiosk_image_url || '');
 
       if (adModal) adModal.classList.remove('hidden');
       syncFormToLivePreview();
@@ -1391,6 +1517,8 @@
 
     function closeModal() {
       isEditingInModal = false;
+      adEditorState.close();
+      syncSaveButtonUploadLock();
       if (adModal) adModal.classList.add('hidden');
       initPreviewCarousel();
     }
@@ -1404,68 +1532,22 @@
       });
     }
 
-    function setFormType(type) {
-      const radio = document.querySelector(`input[name="ad-type"][value="${type}"]`);
-      if (radio) radio.checked = true;
-
-      if (type === 'image') {
-        if (gradientControlsGroup) gradientControlsGroup.classList.add('hidden');
-        if (imageControlsGroup) imageControlsGroup.classList.remove('hidden');
-      } else {
-        if (gradientControlsGroup) gradientControlsGroup.classList.remove('hidden');
-        if (imageControlsGroup) imageControlsGroup.classList.add('hidden');
-      }
-    }
-
-    document.querySelectorAll('input[name="ad-type"]').forEach(r => {
-      r.addEventListener('change', () => {
-        setFormType(r.value);
-        syncFormToLivePreview();
-      });
-    });
-
-    function setC0(c) { if (adC0) adC0.value = c; if (adC0Hex) adC0Hex.value = c; }
-    function setC1(c) { if (adC1) adC1.value = c; if (adC1Hex) adC1Hex.value = c; }
-    function setC2(c) { if (adC2) adC2.value = c; if (adC2Hex) adC2Hex.value = c; }
-
-    if (adC0) adC0.addEventListener('input', () => { if (adC0Hex) adC0Hex.value = adC0.value; syncFormToLivePreview(); });
-    if (adC1) adC1.addEventListener('input', () => { if (adC1Hex) adC1Hex.value = adC1.value; syncFormToLivePreview(); });
-    if (adC2) adC2.addEventListener('input', () => { if (adC2Hex) adC2Hex.value = adC2.value; syncFormToLivePreview(); });
-
-    if (adC0Hex) adC0Hex.addEventListener('input', () => { if (/^#[0-9A-Fa-f]{6}$/.test(adC0Hex.value)) { adC0.value = adC0Hex.value; syncFormToLivePreview(); } });
-    if (adC1Hex) adC1Hex.addEventListener('input', () => { if (/^#[0-9A-Fa-f]{6}$/.test(adC1Hex.value)) { adC1.value = adC1Hex.value; syncFormToLivePreview(); } });
-    if (adC2Hex) adC2Hex.addEventListener('input', () => { if (/^#[0-9A-Fa-f]{6}$/.test(adC2Hex.value)) { adC2.value = adC2Hex.value; syncFormToLivePreview(); } });
-
-    document.querySelectorAll('.palette-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        setC0(btn.dataset.c0);
-        setC1(btn.dataset.c1);
-        setC2(btn.dataset.c2);
-        syncFormToLivePreview();
-      });
-    });
-
     if (adTitleInput) adTitleInput.addEventListener('input', syncFormToLivePreview);
-    if (adDescInput) adDescInput.addEventListener('input', syncFormToLivePreview);
 
     function syncFormToLivePreview() {
-      const type = document.querySelector('input[name="ad-type"]:checked')?.value || 'gradient';
       const liveAd = {
-        title: (adTitleInput && adTitleInput.value.trim()) || 'Preview Title',
-        description: (adDescInput && adDescInput.value.trim()) || 'Preview description line',
-        type: type,
-        gradient_c0: (adC0 && adC0.value) || '#1E3A8A',
-        gradient_c1: (adC1 && adC1.value) || '#2563EB',
-        gradient_c2: (adC2 && adC2.value) || '#4F46E5',
-        image_url: (adImageUrlInput && adImageUrlInput.value) || ''
+        title: (adTitleInput && adTitleInput.value.trim()) || '',
+        mobile_image_url: (adMobileImageUrlInput && adMobileImageUrlInput.value) || '',
+        kiosk_image_url: (adKioskImageUrlInput && adKioskImageUrlInput.value) || ''
       };
       renderPreviewSlide(liveAd);
     }
 
-    if (uploadImageBtn && adImageFile) {
-      uploadImageBtn.addEventListener('click', () => adImageFile.click());
-      adImageFile.addEventListener('change', async () => {
-        const file = adImageFile.files[0];
+    function wireArtworkUpload(btn, fileInput, urlInput, thumbEl, defaultLabel) {
+      if (!btn || !fileInput) return;
+      btn.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files[0];
         if (!file) return;
 
         if (file.size > 5 * 1024 * 1024) {
@@ -1474,37 +1556,44 @@
         }
 
         const formData = new FormData();
-        formData.append('file', file);
+        formData.append('image', file);
 
-        uploadImageBtn.disabled = true;
-        uploadImageBtn.textContent = 'Uploading...';
+        btn.disabled = true;
+        btn.textContent = 'Uploading...';
 
-        try {
-          const res = await apiRequest('/api/admin/upload-image', {
+        await executeAdArtworkUpload({
+          editorState: adEditorState,
+          uploadFn: () => apiRequest('/api/admin/upload-image', {
             method: 'POST',
             body: formData
-          });
+          }),
+          parseJSON: parseResponseJSON,
+          onStateChange: syncSaveButtonUploadLock,
+          onSuccess: (data) => {
+            setArtworkThumb(urlInput, thumbEl, data.image_url);
+            syncFormToLivePreview();
+            showToast('Image uploaded');
+          },
+          onError: (err) => {
+            alert('Upload error: ' + err.message);
+          }
+        });
 
-          const data = await parseResponseJSON(res);
-          if (!res.ok) throw new Error(data.error || 'Upload failed');
-
-          adImageUrlInput.value = data.image_url;
-          imagePreviewThumb.style.backgroundImage = `url('${data.image_url}')`;
-          imagePreviewThumb.textContent = '';
-          syncFormToLivePreview();
-          showToast('Image uploaded');
-        } catch (err) {
-          alert('Upload error: ' + err.message);
-        } finally {
-          uploadImageBtn.disabled = false;
-          uploadImageBtn.textContent = 'Choose Graphic...';
-        }
+        btn.disabled = false;
+        btn.textContent = defaultLabel;
       });
     }
+
+    wireArtworkUpload(uploadMobileImageBtn, adMobileImageFile, adMobileImageUrlInput, mobileImagePreviewThumb, 'Choose Mobile Artwork...');
+    wireArtworkUpload(uploadKioskImageBtn, adKioskImageFile, adKioskImageUrlInput, kioskImagePreviewThumb, 'Choose Kiosk Artwork...');
 
     if (adForm) {
       adForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (!adEditorState.canSave()) {
+          alert('Please wait for artwork uploads to finish before saving.');
+          return;
+        }
         const saveBtn = document.getElementById('modal-save-btn');
         if (saveBtn) {
           saveBtn.disabled = true;
@@ -1512,21 +1601,16 @@
         }
 
         const id = adIdInput.value;
-        const type = document.querySelector('input[name="ad-type"]:checked')?.value || 'gradient';
-        const payload = {
+        const payload = adEditorState.buildSavePayload({
           title: adTitleInput.value.trim(),
-          description: adDescInput.value.trim(),
-          type: type,
-          gradient_c0: adC0.value,
-          gradient_c1: adC1.value,
-          gradient_c2: adC2.value,
-          image_url: adImageUrlInput.value,
+          mobile_image_url: (adMobileImageUrlInput && adMobileImageUrlInput.value.trim()) || '',
+          kiosk_image_url: (adKioskImageUrlInput && adKioskImageUrlInput.value.trim()) || '',
           link_url: adLinkInput.value.trim(),
           is_active: adIsActiveInput.checked
-        };
+        });
 
-        if (type === 'image' && !payload.image_url) {
-          alert('Please upload a graphic for image-style ads.');
+        if (payload.is_active && (!payload.mobile_image_url || !payload.kiosk_image_url)) {
+          alert('Both mobile artwork and kiosk artwork are required before activating an advertisement.');
           if (saveBtn) {
             saveBtn.disabled = false;
             saveBtn.textContent = 'Save';
@@ -1881,7 +1965,9 @@
       parsePositiveInteger,
       parseRupeesToPaise,
       calculateEstimate,
-      initPricingController
+      initPricingController,
+      createAdEditorState,
+      executeAdArtworkUpload
     };
   }
   if (typeof window !== 'undefined') {

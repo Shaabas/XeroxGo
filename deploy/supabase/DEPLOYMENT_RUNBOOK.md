@@ -8,7 +8,11 @@ Before executing any production change, the project owner must verify:
    - Configure identical `XEROXGO_PROXY_SECRET` in both Vercel Edge project environment variables and Render (`sync: false`). `frontend/vercel.ts` injects `X-XeroxGo-Proxy-Secret` into `/api/*` and `/pay/*` rewrites.
    - Configure `XEROXGO_PUBLIC_URL="https://xeroxgo.vercel.app"` on Render so Pi-initiated demo checkout URLs (`/pay/{token}`) target the canonical Vercel origin rather than Render's direct host.
    - Configure `XEROXGO_KIOSK_SECRET` on Render. If bootstrapping a brand-new database with zero administrator accounts, also provide `XEROXGO_ADMIN_USER` (defaults to `admin`) and `XEROXGO_ADMIN_PASSWORD` for initial bootstrap only.
-   - **Durable Object Storage (Package D2.1)**: Provision private Supabase Storage bucket `xeroxgo-documents` (public access disabled, 50,000,000 byte max object size) and configure `XEROXGO_STORAGE_URL`, `XEROXGO_STORAGE_SECRET_KEY` (server-only secret key; never exposed in URLs/responses/logs; redirect credential forwarding disabled), and `XEROXGO_STORAGE_DOCUMENTS_BUCKET=xeroxgo-documents` on Render. Production (`XEROXGO_DEV_MODE=0`) fails closed on missing storage configuration with no filesystem fallback.
+   - **Durable Object Storage (Package D2.1 & D2.3a)**:
+     - Provision private Supabase Storage bucket `xeroxgo-documents` (public access disabled, 50,000,000 byte max object size) and configure `XEROXGO_STORAGE_DOCUMENTS_BUCKET=xeroxgo-documents` on Render.
+     - Provision private Supabase Storage bucket `xeroxgo-assets` (public access disabled, 5 MiB upload request limit, allowed image formats: PNG, JPEG, WebP) and configure `XEROXGO_STORAGE_ASSETS_BUCKET=xeroxgo-assets` on Render.
+     - `XEROXGO_STORAGE_DOCUMENTS_BUCKET` and `XEROXGO_STORAGE_ASSETS_BUCKET` must be distinct; identical bucket names fail closed.
+     - Configure server-only `XEROXGO_STORAGE_URL` and `XEROXGO_STORAGE_SECRET_KEY` on Render (never exposed in URLs, responses, or logs; redirect credential forwarding disabled). Production (`XEROXGO_DEV_MODE=0`) fails closed on missing storage configuration with no filesystem fallback.
    - **Rate-limiting limitation**: Staff login throttling keys on direct `RemoteAddr` (ignoring unverified `X-Forwarded-For` / `X-Real-IP` headers). Behind a shared proxy/NAT, multiple users may share a peer-IP bucket; do not restore trust in unverified forwarded headers.
 3. **Supabase Data API**: Confirm in Supabase Dashboard -> **Settings -> API** whether Data API (PostgREST) is unused and disable it if not needed.
 
@@ -45,8 +49,11 @@ Before executing any production change, the project owner must verify:
    - Creates `kiosk_maintenance`, enables RLS, and revokes `PUBLIC`, `anon`, and `authenticated` privileges.
 4. Execute `deploy/supabase/migrations/20261206_durable_document_storage.sql` (D2.1) in Supabase SQL Editor (`BEGIN ... COMMIT`).
    - Creates `document_artifacts` (RLS enabled, `PUBLIC`/`anon`/`authenticated` privileges revoked) and adds fenced lease/object-key columns to `conversions`.
-5. Keep `XEROXGO_DEPLOY_ENABLED` unset/false during migration; enable `XEROXGO_DEPLOY_ENABLED=true` only when ready for coordinated Render backend, Vercel frontend (`/attendant`, `/admin`, `/`), and Raspberry Pi `kiosk-daemon` rollout.
-6. Re-enable Render auto-deploy once backend, frontend, and Pi daemons are healthy.
+5. **After D2.1 succeeds**, execute `deploy/supabase/migrations/20261206_durable_advertisement_storage.sql` (D2.3a) in Supabase SQL Editor (`BEGIN ... COMMIT`).
+   - D2.1 must be applied before D2.3a because D2.3a alters `document_artifacts` to allow `AD_IMAGE` and transitions `public.ads` to dual image-only columns (refusing unexpected custom `ads` rows).
+   - **Deployment gate:** Both D2.3a and D2.3b must be completed before deploying the advertisement changes to production.
+6. Keep `XEROXGO_DEPLOY_ENABLED` unset/false during migration; enable `XEROXGO_DEPLOY_ENABLED=true` only when ready for coordinated Render backend, Vercel frontend (`/attendant`, `/admin`, `/`), and Raspberry Pi `kiosk-daemon` rollout.
+7. Re-enable Render auto-deploy once backend, frontend, and Pi daemons are healthy.
 
 ## Stage 5: Post-Deployment Verification
 1. Run `deploy/supabase/preflight_and_postflight_checks.sql` and confirm all tables have `rls_enabled = true`, zero client DML privileges, and zero unexpected policies.

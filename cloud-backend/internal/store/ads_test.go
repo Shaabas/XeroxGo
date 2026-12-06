@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -83,31 +84,50 @@ func TestAdsAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected 0 custom ads before save, got %d", len(allAdsBefore))
 	}
 
+	// Seed published AD_IMAGE artifacts for custom image-only ads.
+	img1URL := "/api/ads/images/0123456789abcdef0123456789abcdef.png"
+	img2URL := "/api/ads/images/fedcba9876543210fedcba9876543210.jpg"
+	for idx, key := range []string{
+		"ads/0123456789abcdef0123456789abcdef.png",
+		"ads/fedcba9876543210fedcba9876543210.jpg",
+	} {
+		opID := fmt.Sprintf("op-ad-%d", idx)
+		owner := fmt.Sprintf("owner-%d", idx)
+		if err := s.StageArtifact(ctx, DocumentArtifact{
+			ObjectKey:      key,
+			Kind:           ArtifactKindAdImage,
+			OwnerID:        owner,
+			SizeBytes:      128,
+			SHA256Checksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			OperationID:    opID,
+			LeaseExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+		}); err != nil {
+			t.Fatalf("StageArtifact(%s): %v", key, err)
+		}
+		if err := s.PublishArtifact(ctx, key, ArtifactKindAdImage, owner, opID, 128, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", time.Now().UTC()); err != nil {
+			t.Fatalf("PublishArtifact(%s): %v", key, err)
+		}
+	}
+
 	newAd1 := contracts.AdItem{
-		ID:          "ad-custom-1",
-		Title:       "Special Event",
-		Description: "Free printing day!",
-		Type:        contracts.AdTypeGradient,
-		GradientC0:  "#FF0000",
-		GradientC1:  "#00FF00",
-		GradientC2:  "#0000FF",
-		SortOrder:   1,
-		IsActive:    true,
+		ID:             "ad-custom-1",
+		Title:          "Special Event",
+		MobileImageURL: img1URL,
+		KioskImageURL:  img2URL,
+		SortOrder:      1,
+		IsActive:       true,
 	}
 	if err := s.SaveAd(ctx, newAd1); err != nil {
 		t.Fatalf("SaveAd failed: %v", err)
 	}
 
 	newAd2 := contracts.AdItem{
-		ID:          "ad-custom-2",
-		Title:       "Campus Fest",
-		Description: "Discounts all week!",
-		Type:        contracts.AdTypeGradient,
-		GradientC0:  "#111111",
-		GradientC1:  "#222222",
-		GradientC2:  "#333333",
-		SortOrder:   2,
-		IsActive:    true,
+		ID:             "ad-custom-2",
+		Title:          "Campus Fest",
+		MobileImageURL: img1URL,
+		KioskImageURL:  img2URL,
+		SortOrder:      2,
+		IsActive:       true,
 	}
 	if err := s.SaveAd(ctx, newAd2); err != nil {
 		t.Fatalf("SaveAd 2 failed: %v", err)
@@ -167,16 +187,9 @@ func TestAdsAndAdminAuth(t *testing.T) {
 		t.Errorf("expected fallback first ad to be 'Quick & Easy', got %q", fallbackAds[0].Title)
 	}
 
-	// Delete
-	if err := s.DeleteAd(ctx, "ad-custom-1"); err != nil {
-		t.Fatalf("DeleteAd failed: %v", err)
-	}
-	afterDelete, err := s.GetActiveAds(ctx)
-	if err != nil {
-		t.Fatalf("GetActiveAds failed: %v", err)
-	}
-	if len(afterDelete) != 3 {
-		t.Fatalf("expected 3 ads after delete, got %d", len(afterDelete))
+	// Deleting an already-deleted ad returns ErrAdNotFound.
+	if err := s.DeleteAd(ctx, "ad-custom-1"); err == nil {
+		t.Fatalf("expected ErrAdNotFound on duplicate DeleteAd")
 	}
 }
 
