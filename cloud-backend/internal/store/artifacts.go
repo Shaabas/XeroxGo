@@ -207,31 +207,74 @@ WHERE object_key = ?
 	})
 }
 
-// requireOrderArtifactsAvailableTx ensures that if the order has durable artifacts registered,
-// all of them remain AVAILABLE (none DELETE_PENDING, DELETED, or STAGING).
+// requireOrderArtifactsAvailableTx ensures every order document has its exact canonical
+// AVAILABLE artifact with valid size and checksum metadata.
 func (s *Store) requireOrderArtifactsAvailableTx(ctx context.Context, q queryable, orderID string) error {
-	rows, err := q.QueryContext(ctx, s.rebind(`
-SELECT state FROM document_artifacts
+	docRows, err := q.QueryContext(ctx, s.rebind(`
+SELECT job_id, sha256_checksum
+FROM order_documents
+WHERE order_id = ?;
+`), orderID)
+	if err != nil {
+		return fmt.Errorf("check order documents for artifacts: %w", err)
+	}
+	expected := make(map[string]string)
+	for docRows.Next() {
+		var jobID, sha string
+		if err := docRows.Scan(&jobID, &sha); err != nil {
+			_ = docRows.Close()
+			return fmt.Errorf("scan order document for artifacts: %w", err)
+		}
+		expected[fmt.Sprintf("orders/%s/%s.pdf", orderID, jobID)] = strings.TrimSpace(sha)
+	}
+	if err := docRows.Err(); err != nil {
+		_ = docRows.Close()
+		return fmt.Errorf("iterate order documents for artifacts: %w", err)
+	}
+	_ = docRows.Close()
+
+	if len(expected) == 0 {
+		return fmt.Errorf("%w: order %s has no documents", ErrArtifactUnavailable, orderID)
+	}
+
+	artRows, err := q.QueryContext(ctx, s.rebind(`
+SELECT object_key, state, size_bytes, sha256_checksum
+FROM document_artifacts
 WHERE owner_id = ? AND kind = ?;
 `), orderID, ArtifactKindOrderJobPDF)
 	if err != nil {
 		return fmt.Errorf("check order artifacts: %w", err)
 	}
-	defer rows.Close()
+	defer artRows.Close()
 
-	total := 0
-	for rows.Next() {
-		var st string
-		if err := rows.Scan(&st); err != nil {
+	matched := 0
+	for artRows.Next() {
+		var key, st, artSHA string
+		var sizeBytes int64
+		if err := artRows.Scan(&key, &st, &sizeBytes, &artSHA); err != nil {
 			return fmt.Errorf("scan order artifact state: %w", err)
 		}
-		total++
-		if st != ArtifactStateAvailable {
-			return fmt.Errorf("%w: order %s has artifact in state %s", ErrArtifactUnavailable, orderID, st)
+		docSHA, isExpected := expected[key]
+		if !isExpected {
+			continue
 		}
+		if st != ArtifactStateAvailable {
+			return fmt.Errorf("%w: order %s artifact %s is in state %s", ErrArtifactUnavailable, orderID, key, st)
+		}
+		if sizeBytes <= 0 || sizeBytes > 50_000_000 {
+			return fmt.Errorf("%w: order %s artifact %s has invalid size %d", ErrArtifactUnavailable, orderID, key, sizeBytes)
+		}
+		artSHA = strings.TrimSpace(artSHA)
+		if artSHA == "" || (docSHA != "" && !strings.EqualFold(artSHA, docSHA)) {
+			return fmt.Errorf("%w: order %s artifact %s checksum mismatch", ErrArtifactUnavailable, orderID, key)
+		}
+		matched++
 	}
-	if err := rows.Err(); err != nil {
+	if err := artRows.Err(); err != nil {
 		return fmt.Errorf("iterate order artifacts: %w", err)
+	}
+	if matched != len(expected) {
+		return fmt.Errorf("%w: order %s has %d/%d available artifacts", ErrArtifactUnavailable, orderID, matched, len(expected))
 	}
 	return nil
 }
@@ -264,7 +307,7 @@ WHERE order_id = ? AND status = 'PAYMENT_PENDING' AND expires_at_ns > ?;
 	if err := q.QueryRowContext(ctx, s.rebind(`
 SELECT COUNT(1)
 FROM payments
-WHERE order_id = ? AND UPPER(status) IN ('CAPTURED', 'PAID', 'SUCCEEDED', 'SUCCESS', 'AUTHORIZED');
+WHERE order_id = ? AND UPPER(status) IN ('CAPTURED', 'PAID');
 `), orderID).Scan(&paidCount); err != nil {
 		return nil, fmt.Errorf("query verified payments: %w", err)
 	}
@@ -406,6 +449,7 @@ WHERE da.state IN (?, ?)
     o.status IN (?, ?)
     OR (o.status = ? AND o.pin_expires_at_ns > 0 AND o.pin_expires_at_ns <= ?)
   )
+ORDER BY o.order_id ASC
 LIMIT ?;
 `)
 	rows, err := s.db.QueryContext(ctx, q,

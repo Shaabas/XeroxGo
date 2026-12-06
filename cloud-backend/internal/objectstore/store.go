@@ -33,13 +33,21 @@ type ObjectInfo struct {
 	ContentType string
 }
 
+// ListEntry represents an immediate child entry (folder prefix or object) returned by List.
+type ListEntry struct {
+	Key         string
+	IsFolder    bool
+	SizeBytes   int64
+	ContentType string
+}
+
 // Store is a bucket-scoped object storage abstraction for durable customer documents.
 type Store interface {
 	Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error
 	Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error)
 	Head(ctx context.Context, key string) (ObjectInfo, error)
 	Delete(ctx context.Context, key string) error
-	List(ctx context.Context, prefix string, limit, offset int) ([]ObjectInfo, error)
+	List(ctx context.Context, prefix string, limit, offset int) ([]ListEntry, error)
 }
 
 // Config holds validated object storage settings.

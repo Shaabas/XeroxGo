@@ -103,7 +103,7 @@ func TestPackageC2_E2E_RealDaemon_MaintenanceCalibrationReleaseAndMultiDocPrint(
 	if availRes.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 availability during maintenance, got %d", availRes.StatusCode)
 	}
-	if err := st.CreateOrder(ctx, store.Order{
+	if err := createTestOrderWithArtifacts(ctx, st, store.Order{
 		OrderID: "ord-c2-blocked",
 		Command: contracts.PrintJobCommand{
 			JobID: "job-c2-blocked", OrderID: "ord-c2-blocked", KioskID: kioskID, DisplayCode: "1111",

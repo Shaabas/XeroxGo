@@ -159,7 +159,7 @@ func (l *LocalStore) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-func (l *LocalStore) List(ctx context.Context, prefix string, limit, offset int) ([]ObjectInfo, error) {
+func (l *LocalStore) List(ctx context.Context, prefix string, limit, offset int) ([]ListEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -169,36 +169,42 @@ func (l *LocalStore) List(ctx context.Context, prefix string, limit, offset int)
 	if offset < 0 {
 		offset = 0
 	}
-	cleanPrefix := strings.TrimLeft(strings.TrimSpace(prefix), "/")
-	var matched []ObjectInfo
-	err := filepath.WalkDir(l.rootDir, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	cleanPrefix := strings.Trim(strings.TrimSpace(prefix), "/")
+	targetDir := l.rootDir
+	if cleanPrefix != "" {
+		targetDir = filepath.Join(l.rootDir, filepath.FromSlash(cleanPrefix))
+	}
+	dirEntries, err := os.ReadDir(targetDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
 		}
-		if d.IsDir() || strings.HasPrefix(d.Name(), ".upload-") {
-			return nil
+		return nil, err
+	}
+
+	matched := make([]ListEntry, 0, len(dirEntries))
+	for _, d := range dirEntries {
+		if strings.HasPrefix(d.Name(), ".upload-") {
+			continue
 		}
-		rel, err := filepath.Rel(l.rootDir, p)
-		if err != nil {
-			return err
+		key := d.Name()
+		if cleanPrefix != "" {
+			key = cleanPrefix + "/" + d.Name()
 		}
-		key := filepath.ToSlash(rel)
-		if cleanPrefix != "" && !strings.HasPrefix(key, cleanPrefix) {
-			return nil
+		if d.IsDir() {
+			matched = append(matched, ListEntry{Key: key, IsFolder: true})
+			continue
 		}
 		info, err := d.Info()
 		if err != nil {
-			return err
+			return nil, err
 		}
-		matched = append(matched, ObjectInfo{
+		matched = append(matched, ListEntry{
 			Key:         key,
+			IsFolder:    false,
 			SizeBytes:   info.Size(),
 			ContentType: contentTypeForKey(key),
 		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	sort.Slice(matched, func(i, j int) bool {
 		return matched[i].Key < matched[j].Key

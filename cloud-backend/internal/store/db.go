@@ -408,13 +408,9 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL DEFAULT '',
-    output_path TEXT NOT NULL DEFAULT '',
     source_object_key TEXT NOT NULL DEFAULT '',
     result_object_key TEXT NOT NULL DEFAULT '',
     attempt_id TEXT NOT NULL DEFAULT '',
-    attempt_seq BIGINT NOT NULL DEFAULT 0,
-    worker_id TEXT NOT NULL DEFAULT '',
     lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
@@ -549,13 +545,15 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE INDEX IF NOT EXISTS idx_orders_job_id ON orders (job_id);",
 			"CREATE TABLE IF NOT EXISTS order_documents (job_id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE, document_index INTEGER NOT NULL CHECK (document_index >= 0), original_filename TEXT NOT NULL, download_url TEXT NOT NULL, sha256_checksum TEXT NOT NULL, total_pages INTEGER NOT NULL CHECK (total_pages > 0), total_sheets INTEGER NOT NULL CHECK (total_sheets > 0), copies INTEGER NOT NULL CHECK (copies > 0), duplex TEXT NOT NULL, color_mode TEXT NOT NULL DEFAULT 'BW', page_range TEXT NOT NULL DEFAULT '', orientation TEXT NOT NULL DEFAULT 'AUTO', pages_per_sheet INTEGER NOT NULL DEFAULT 1, price_paise BIGINT NOT NULL CHECK (price_paise >= 0), status TEXT NOT NULL, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, UNIQUE(order_id, document_index));",
 			"CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);",
-			"CREATE TABLE IF NOT EXISTS conversions (id TEXT PRIMARY KEY, token TEXT NOT NULL, original_filename TEXT NOT NULL, file_size BIGINT NOT NULL, status TEXT NOT NULL, error_message TEXT NOT NULL DEFAULT '', input_path TEXT NOT NULL DEFAULT '', output_path TEXT NOT NULL DEFAULT '', source_object_key TEXT NOT NULL DEFAULT '', result_object_key TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '', attempt_seq BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, expires_at_ns BIGINT NOT NULL);",
+			"CREATE TABLE IF NOT EXISTS conversions (id TEXT PRIMARY KEY, token TEXT NOT NULL, original_filename TEXT NOT NULL, file_size BIGINT NOT NULL, status TEXT NOT NULL, error_message TEXT NOT NULL DEFAULT '', source_object_key TEXT NOT NULL DEFAULT '', result_object_key TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, expires_at_ns BIGINT NOT NULL);",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS source_object_key TEXT NOT NULL DEFAULT '';",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS result_object_key TEXT NOT NULL DEFAULT '';",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS attempt_id TEXT NOT NULL DEFAULT '';",
-			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS attempt_seq BIGINT NOT NULL DEFAULT 0;",
-			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS worker_id TEXT NOT NULL DEFAULT '';",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS lease_expires_at_ns BIGINT NOT NULL DEFAULT 0;",
+			"ALTER TABLE conversions DROP COLUMN IF EXISTS input_path;",
+			"ALTER TABLE conversions DROP COLUMN IF EXISTS output_path;",
+			"ALTER TABLE conversions DROP COLUMN IF EXISTS attempt_seq;",
+			"ALTER TABLE conversions DROP COLUMN IF EXISTS worker_id;",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);",
@@ -897,13 +895,9 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL DEFAULT '',
-    output_path TEXT NOT NULL DEFAULT '',
     source_object_key TEXT NOT NULL DEFAULT '',
     result_object_key TEXT NOT NULL DEFAULT '',
     attempt_id TEXT NOT NULL DEFAULT '',
-    attempt_seq BIGINT NOT NULL DEFAULT 0,
-    worker_id TEXT NOT NULL DEFAULT '',
     lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
@@ -1083,13 +1077,9 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL DEFAULT '',
-    output_path TEXT NOT NULL DEFAULT '',
     source_object_key TEXT NOT NULL DEFAULT '',
     result_object_key TEXT NOT NULL DEFAULT '',
     attempt_id TEXT NOT NULL DEFAULT '',
-    attempt_seq BIGINT NOT NULL DEFAULT 0,
-    worker_id TEXT NOT NULL DEFAULT '',
     lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
@@ -1357,8 +1347,6 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_intents_order ON dispatch_intents (order
 		{"source_object_key", "ALTER TABLE conversions ADD COLUMN source_object_key TEXT NOT NULL DEFAULT '';"},
 		{"result_object_key", "ALTER TABLE conversions ADD COLUMN result_object_key TEXT NOT NULL DEFAULT '';"},
 		{"attempt_id", "ALTER TABLE conversions ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';"},
-		{"attempt_seq", "ALTER TABLE conversions ADD COLUMN attempt_seq BIGINT NOT NULL DEFAULT 0;"},
-		{"worker_id", "ALTER TABLE conversions ADD COLUMN worker_id TEXT NOT NULL DEFAULT '';"},
 		{"lease_expires_at_ns", "ALTER TABLE conversions ADD COLUMN lease_expires_at_ns BIGINT NOT NULL DEFAULT 0;"},
 	}
 	for _, add := range convAdditions {
@@ -2785,47 +2773,6 @@ WHERE job_id = ?;
 	return event, nil
 }
 
-// GetExpiredOrderIDs returns order IDs whose stored PDF artifacts have exceeded retention.
-//   - completedThreshold applies only to orders in COMPLETED status.
-//     Unresolved PAUSED_ERROR orders and FAILED_REFUNDABLE orders (needed for Package 7 refund
-//     reconciliation) are strictly excluded.
-//   - pendingThreshold applies to unpaid orders still in PENDING_PAYMENT.
-func (s *Store) GetExpiredOrderIDs(ctx context.Context, completedThreshold, pendingThreshold time.Time) ([]string, error) {
-	if s == nil || s.db == nil {
-		return nil, fmt.Errorf("get expired orders: store is closed or nil")
-	}
-	if ctx == nil {
-		return nil, fmt.Errorf("get expired orders: context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("get expired orders: %w", err)
-	}
-
-	query := `
-SELECT order_id FROM orders
-WHERE (status = 'COMPLETED' AND updated_at_ns <= ?)
-   OR (status = 'PENDING_PAYMENT' AND created_at_ns <= ?);
-`
-	rows, err := s.db.QueryContext(ctx, s.rebind(query), completedThreshold.UnixNano(), pendingThreshold.UnixNano())
-	if err != nil {
-		return nil, fmt.Errorf("query expired order ids: %w", err)
-	}
-	defer rows.Close()
-
-	var orderIDs []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("scan expired order id: %w", err)
-		}
-		orderIDs = append(orderIDs, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("rows expired order ids: %w", err)
-	}
-	return orderIDs, nil
-}
-
 func isValidJobStatus(s contracts.JobStatus) bool {
 	switch s {
 	case contracts.JobStatusUploaded,
@@ -3585,10 +3532,6 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 		return nil, fmt.Errorf("capture payment: check existing payment: %w", err)
 	}
 
-	if err := s.requireOrderArtifactsAvailableTx(ctx, tx, p.OrderID); err != nil {
-		return nil, err
-	}
-
 	// 2. Query order
 	var (
 		orderKioskID string
@@ -3607,6 +3550,18 @@ WHERE order_id = ?;
 			return nil, ErrOrderNotFound
 		}
 		return nil, fmt.Errorf("capture payment: query order: %w", err)
+	}
+
+	var pcCount int
+	if pcErr := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(1) FROM print_configs WHERE order_id = ?;`), p.OrderID).Scan(&pcCount); pcErr != nil {
+		return nil, fmt.Errorf("capture payment: check print_config: %w", pcErr)
+	}
+	if pcCount == 0 {
+		return nil, ErrOrderNotFound
+	}
+
+	if err := s.requireOrderArtifactsAvailableTx(ctx, tx, p.OrderID); err != nil {
+		return nil, err
 	}
 
 	// In PostgreSQL, serialize payment capture against session cancellation

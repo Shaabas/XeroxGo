@@ -65,7 +65,6 @@ func (s *SupabaseStore) objectURL(key string) string {
 }
 
 func (s *SupabaseStore) applyAuth(req *http.Request) {
-	req.Header.Set("Authorization", "Bearer "+s.secretKey)
 	req.Header.Set("apikey", s.secretKey)
 }
 
@@ -249,16 +248,20 @@ type supabaseListEntry struct {
 	} `json:"metadata"`
 }
 
-func (s *SupabaseStore) List(ctx context.Context, prefix string, limit, offset int) ([]ObjectInfo, error) {
+func (s *SupabaseStore) List(ctx context.Context, prefix string, limit, offset int) ([]ListEntry, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	cleanPrefix := strings.TrimLeft(strings.TrimSpace(prefix), "/")
+	cleanPrefix := strings.Trim(strings.TrimSpace(prefix), "/")
+	listPrefix := cleanPrefix
+	if listPrefix != "" {
+		listPrefix += "/"
+	}
 	payload, err := json.Marshal(supabaseListRequest{
-		Prefix: cleanPrefix,
+		Prefix: listPrefix,
 		Limit:  limit,
 		Offset: offset,
 	})
@@ -292,19 +295,20 @@ func (s *SupabaseStore) List(ctx context.Context, prefix string, limit, offset i
 		return nil, fmt.Errorf("decode list response: %w", err)
 	}
 
-	out := make([]ObjectInfo, 0, len(entries))
-	prefixBase := strings.TrimSuffix(cleanPrefix, "/")
+	out := make([]ListEntry, 0, len(entries))
 	for _, e := range entries {
-		// Supabase returns folder placeholders with empty ID.
-		if e.ID == "" || e.Name == "" {
+		name := strings.Trim(e.Name, "/")
+		if name == "" {
 			continue
 		}
-		fullKey := e.Name
-		if prefixBase != "" && !strings.HasPrefix(fullKey, prefixBase+"/") {
-			fullKey = prefixBase + "/" + e.Name
+		fullKey := name
+		if cleanPrefix != "" && !strings.HasPrefix(fullKey, cleanPrefix+"/") {
+			fullKey = cleanPrefix + "/" + name
 		}
-		out = append(out, ObjectInfo{
+		isFolder := e.ID == ""
+		out = append(out, ListEntry{
 			Key:         fullKey,
+			IsFolder:    isFolder,
 			SizeBytes:   e.Metadata.Size,
 			ContentType: e.Metadata.Mimetype,
 		})

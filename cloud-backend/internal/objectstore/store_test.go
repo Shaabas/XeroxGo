@@ -94,7 +94,7 @@ func TestSupabaseStore_HTTPAndNoRedirectCredentialForwarding(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/storage/v1/object/list/xeroxgo-documents":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"name":"job_1.pdf","id":"obj_1","metadata":{"size":9,"mimetype":"application/pdf"}}]`))
+			_, _ = w.Write([]byte(`[{"name":"ord_1","id":""},{"name":"job_1.pdf","id":"obj_1","metadata":{"size":9,"mimetype":"application/pdf"}}]`))
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/storage/v1/object/xeroxgo-documents/"):
 			key := strings.TrimPrefix(r.URL.Path, "/storage/v1/object/xeroxgo-documents/")
 			if _, exists := objects[key]; exists {
@@ -158,8 +158,8 @@ func TestSupabaseStore_HTTPAndNoRedirectCredentialForwarding(t *testing.T) {
 	if err := st.Put(ctx, key, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if seenAuth != "Bearer sb_secret_super_secret_123" || seenAPIKey != "sb_secret_super_secret_123" {
-		t.Fatalf("unexpected auth headers: auth=%q apikey=%q", seenAuth, seenAPIKey)
+	if seenAuth != "" || seenAPIKey != "sb_secret_super_secret_123" {
+		t.Fatalf("unexpected auth headers: auth=%q (expected empty) apikey=%q", seenAuth, seenAPIKey)
 	}
 	if err := st.Put(ctx, key, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); !errors.Is(err, ErrAlreadyExists) {
 		t.Fatalf("duplicate Put expected ErrAlreadyExists, got %v", err)
@@ -184,7 +184,7 @@ func TestSupabaseStore_HTTPAndNoRedirectCredentialForwarding(t *testing.T) {
 	}
 
 	listRes, err := st.List(ctx, "orders/ord_1", 10, 0)
-	if err != nil || len(listRes) != 1 || listRes[0].Key != key {
+	if err != nil || len(listRes) != 2 || !listRes[0].IsFolder || listRes[0].Key != "orders/ord_1/ord_1" || listRes[1].IsFolder || listRes[1].Key != key {
 		t.Fatalf("List mismatch: res=%+v err=%v", listRes, err)
 	}
 

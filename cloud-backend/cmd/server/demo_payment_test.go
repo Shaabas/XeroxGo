@@ -91,7 +91,7 @@ func createTestOrderAndSession(t *testing.T, st *store.Store, kioskID, orderID, 
 		PINExpiresAt: now.Add(15 * time.Minute),
 	}
 
-	if err := st.CreateOrder(ctx, order); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, st, order); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 

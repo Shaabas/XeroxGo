@@ -24,7 +24,7 @@ func TestPackage03_Scenario01_PINValidity_959_vs_1000(t *testing.T) {
 	ord1.Status = contracts.JobStatusPendingPayment
 	ord1.CreatedAt = t0
 	ord1.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord1); err != nil {
+	if err := createTestOrder(ctx, s, ord1); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -46,7 +46,7 @@ func TestPackage03_Scenario01_PINValidity_959_vs_1000(t *testing.T) {
 	ord2.Status = contracts.JobStatusPendingPayment
 	ord2.CreatedAt = t0
 	ord2.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord2); err != nil {
+	if err := createTestOrder(ctx, s, ord2); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -76,7 +76,7 @@ func TestPackage03_Scenario02_ClaimAt959_Starts120sSession_ExtendsPaperCommitmen
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -119,7 +119,7 @@ func TestPackage03_Scenario03_PINCollisionAndOvercommitmentDuringCheckout(t *tes
 	ord1.Status = contracts.JobStatusPendingPayment
 	ord1.CreatedAt = t0
 	ord1.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord1); err != nil {
+	if err := createTestOrder(ctx, s, ord1); err != nil {
 		t.Fatalf("CreateOrder 1 failed: %v", err)
 	}
 
@@ -142,7 +142,7 @@ func TestPackage03_Scenario03_PINCollisionAndOvercommitmentDuringCheckout(t *tes
 	ord2.CreatedAt = t1015
 	ord2.PINExpiresAt = t1015.Add(10 * time.Minute)
 
-	err = s.CreateOrder(ctx, ord2)
+	err = createTestOrder(ctx, s, ord2)
 	if !errors.Is(err, ErrPINCollision) {
 		t.Fatalf("expected ErrPINCollision during active checkout session lease, got: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestPackage03_Scenario03_PINCollisionAndOvercommitmentDuringCheckout(t *tes
 	ord3.CreatedAt = t1015
 	ord3.PINExpiresAt = t1015.Add(10 * time.Minute)
 
-	err = s.CreateOrderWithPaperCheck(ctx, ord3, 10)
+	err = createTestOrderWithPaperCheck(ctx, s, ord3, 10)
 	if !errors.Is(err, ErrInsufficientPaper) {
 		t.Fatalf("expected ErrInsufficientPaper, got: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestPackage03_Scenario04_EscBeforeExpiry_AllowsReentryAndRetainsPaper(t *te
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -228,7 +228,7 @@ func TestPackage03_Scenario05_EscAfterExpiry_ReleasesPaperAndRejectsReentry(t *t
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -272,7 +272,7 @@ func TestPackage03_Scenario07_ExpiredOrCanceledSession_RejectsCapture(t *testing
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -312,7 +312,7 @@ func TestPackage03_Scenario07_ExpiredOrCanceledSession_RejectsCapture(t *testing
 	ord2.Status = contracts.JobStatusPendingPayment
 	ord2.CreatedAt = t0
 	ord2.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord2); err != nil {
+	if err := createTestOrder(ctx, s, ord2); err != nil {
 		t.Fatalf("CreateOrder 2 failed: %v", err)
 	}
 
@@ -347,7 +347,7 @@ func TestPackage03_Scenario08_ConcurrentEscAndPayment_DeterministicSafeOutcome(t
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -429,7 +429,7 @@ func TestPackage03_Scenario10_PaymentAfterOriginalExpiry_PromotesPaidEntitlement
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -551,7 +551,7 @@ func TestPackage03_Scenario11_MultiDocumentPaperCommitment_AndProgress(t *testin
 	}
 
 	// 1. Initial reservation must reserve full 12 sheets
-	if err := s.CreateOrderWithPaperCheck(ctx, ord, 20); err != nil {
+	if err := createTestOrderWithPaperCheck(ctx, s, ord, 20); err != nil {
 		t.Fatalf("CreateOrderWithPaperCheck failed: %v", err)
 	}
 
@@ -695,7 +695,7 @@ func TestPackage03_Scenario12_ConcurrentMobileUploads_CannotOvercommitPaper(t *t
 				CreatedAt:    now,
 				PINExpiresAt: now.Add(10 * time.Minute),
 			}
-			err := s.CreateOrderWithPaperCheck(ctx, ord, availableStock)
+			err := createTestOrderWithPaperCheck(ctx, s, ord, availableStock)
 			results[index] = uploadRes{orderID: id, err: err}
 		}(ordID, pin, idx)
 	}
@@ -750,7 +750,7 @@ func TestPackage03_LateCancellationAfterPayment_PreservesPaidAndDispatch(t *test
 	ord.Status = contracts.JobStatusPendingPayment
 	ord.CreatedAt = t0
 	ord.PINExpiresAt = t0.Add(10 * time.Minute)
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -830,7 +830,7 @@ func TestPackage03_LateCancellationAfterPayment_PreservesPaidAndDispatch(t *test
 	ord2.Status = contracts.JobStatusPendingPayment
 	ord2.CreatedAt = t0
 	ord2.PINExpiresAt = t0.Add(10 * time.Minute)
-	_ = s.CreateOrder(ctx, ord2)
+	_ = createTestOrder(ctx, s, ord2)
 
 	sess2, _ := s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, orderID2, 50, 120*time.Second, t0)
 	// Cancel uncaptured session

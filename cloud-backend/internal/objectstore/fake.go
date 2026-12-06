@@ -156,7 +156,7 @@ func (f *FakeStore) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-func (f *FakeStore) List(ctx context.Context, prefix string, limit, offset int) ([]ObjectInfo, error) {
+func (f *FakeStore) List(ctx context.Context, prefix string, limit, offset int) ([]ListEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -171,22 +171,42 @@ func (f *FakeStore) List(ctx context.Context, prefix string, limit, offset int) 
 	if offset < 0 {
 		offset = 0
 	}
-	cleanPrefix := strings.TrimLeft(strings.TrimSpace(prefix), "/")
+	cleanPrefix := strings.Trim(strings.TrimSpace(prefix), "/")
+	matchPrefix := ""
+	if cleanPrefix != "" {
+		matchPrefix = cleanPrefix + "/"
+	}
 
 	f.mu.Lock()
-	var out []ObjectInfo
+	byChild := make(map[string]ListEntry)
 	for k, v := range f.objects {
-		if cleanPrefix != "" && !strings.HasPrefix(k, cleanPrefix) {
+		if matchPrefix != "" && !strings.HasPrefix(k, matchPrefix) {
 			continue
 		}
-		out = append(out, ObjectInfo{
+		rest := strings.TrimPrefix(k, matchPrefix)
+		if rest == "" {
+			continue
+		}
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			folderKey := matchPrefix + rest[:idx]
+			if _, exists := byChild[folderKey]; !exists {
+				byChild[folderKey] = ListEntry{Key: folderKey, IsFolder: true}
+			}
+			continue
+		}
+		byChild[k] = ListEntry{
 			Key:         k,
+			IsFolder:    false,
 			SizeBytes:   int64(len(v.data)),
 			ContentType: v.contentType,
-		})
+		}
 	}
 	f.mu.Unlock()
 
+	out := make([]ListEntry, 0, len(byChild))
+	for _, entry := range byChild {
+		out = append(out, entry)
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Key < out[j].Key
 	})

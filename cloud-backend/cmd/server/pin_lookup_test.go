@@ -63,7 +63,7 @@ func createTestOrder(t *testing.T, db *store.Store, orderID, jobID, kioskID, pin
 		UpdatedAt:    now,
 		PINExpiresAt: expiry,
 	}
-	if err := db.CreateOrder(context.Background(), ord); err != nil {
+	if err := createTestOrderWithArtifacts(context.Background(), db, ord); err != nil {
 		t.Fatalf("failed to create test order: %v", err)
 	}
 	return ord

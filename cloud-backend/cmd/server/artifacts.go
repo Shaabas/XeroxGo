@@ -20,11 +20,18 @@ import (
 )
 
 const (
-	storageOpTimeout        = 90 * time.Second
-	stagingLeaseDuration    = 5 * time.Minute
+	storageOpTimeout         = 60 * time.Second
+	stagingLeaseDuration     = 5 * time.Minute
 	retentionCleanupInterval = 30 * time.Second
-	deletionRetryBackoff    = 30 * time.Second
+	deletionRetryBackoff     = 30 * time.Second
+	reconcilePageSize        = 100
+	maxReconcilePagesPerTick = 20
 )
+
+type reconcileCursor struct {
+	prefix string
+	offset int
+}
 
 func (s *appServer) getObjectStore() (objectstore.Store, error) {
 	if s == nil {
@@ -44,17 +51,6 @@ func (s *appServer) getObjectStore() (objectstore.Store, error) {
 		return ls, nil
 	}
 	return nil, objectstore.ErrConfigMissing
-}
-
-func (s *appServer) conversionWorkerID() string {
-	if s != nil && strings.TrimSpace(s.workerID) != "" {
-		return s.workerID
-	}
-	host, _ := os.Hostname()
-	if host == "" {
-		host = "worker"
-	}
-	return fmt.Sprintf("%s-%d", host, os.Getpid())
 }
 
 // computeFileSizeAndSHA256 streams a local file to compute its exact byte size and lowercase hex SHA-256.
@@ -79,7 +75,8 @@ func computeFileSizeAndSHA256(filePath string) (int64, string, error) {
 	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// uploadVerifiedFileToStore streams a local file to objectstore and confirms durability via Head.
+// uploadVerifiedFileToStore streams a local file to objectstore and requires meaningful Head
+// size confirmation (known positive size matching expectedSize).
 func uploadVerifiedFileToStore(ctx context.Context, objStore objectstore.Store, key, filePath, contentType string, expectedSize int64) error {
 	if objStore == nil {
 		return objectstore.ErrConfigMissing
@@ -105,8 +102,8 @@ func uploadVerifiedFileToStore(ctx context.Context, objStore objectstore.Store, 
 	if err != nil {
 		return fmt.Errorf("confirm uploaded object %q: %w", key, err)
 	}
-	if info.SizeBytes >= 0 && info.SizeBytes != expectedSize {
-		return fmt.Errorf("uploaded object %q size mismatch: got %d, expected %d", key, info.SizeBytes, expectedSize)
+	if info.SizeBytes <= 0 || info.SizeBytes != expectedSize {
+		return fmt.Errorf("uploaded object %q unverified size: got %d, expected %d", key, info.SizeBytes, expectedSize)
 	}
 	return nil
 }
@@ -298,33 +295,68 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 		}
 	}
 
-	// 5. Reconcile storage objects against durable ownership to catch delayed PUTs after timeout/delete.
+	// 5. Bounded nested-folder + paginated storage reconciliation across ticks.
 	s.reconcileDelayedStorageObjects(ctx, objStore, now)
 }
 
 func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore objectstore.Store, now time.Time) {
-	for _, prefix := range []string{"orders/", "conversions/"} {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
+	if len(s.reconcileQueue) == 0 {
+		s.reconcileQueue = []reconcileCursor{
+			{prefix: "orders", offset: 0},
+			{prefix: "conversions", offset: 0},
+		}
+	}
+
+	pagesProcessed := 0
+	for len(s.reconcileQueue) > 0 && pagesProcessed < maxReconcilePagesPerTick {
 		if ctx.Err() != nil {
 			return
 		}
+		cur := s.reconcileQueue[0]
+		s.reconcileQueue = s.reconcileQueue[1:]
+
 		listCtx, cancel := context.WithTimeout(ctx, storageOpTimeout)
-		objs, err := objStore.List(listCtx, prefix, 100, 0)
+		entries, err := objStore.List(listCtx, cur.prefix, reconcilePageSize, cur.offset)
 		cancel()
+		pagesProcessed++
 		if err != nil {
+			// Push failed cursor to back so other prefixes are not starved.
+			s.reconcileQueue = append(s.reconcileQueue, cur)
 			continue
 		}
-		for _, obj := range objs {
+
+		// If a full page was returned, enqueue the next page at the back for bounded progress.
+		if len(entries) == reconcilePageSize {
+			s.reconcileQueue = append(s.reconcileQueue, reconcileCursor{
+				prefix: cur.prefix,
+				offset: cur.offset + len(entries),
+			})
+		}
+
+		for _, entry := range entries {
 			if ctx.Err() != nil {
 				return
 			}
-			art, err := s.db.GetArtifact(ctx, obj.Key)
+			if entry.IsFolder {
+				s.reconcileQueue = append(s.reconcileQueue, reconcileCursor{
+					prefix: entry.Key,
+					offset: 0,
+				})
+				continue
+			}
+			if err := objectstore.ValidateKey(entry.Key); err != nil {
+				continue
+			}
+			art, err := s.db.GetArtifact(ctx, entry.Key)
 			if err != nil {
 				continue
 			}
 			if art == nil || art.State == store.ArtifactStateDeleted {
-				// Delayed PUT completed after deletion or without durable ownership -> remove it idempotently.
 				delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
-				_ = objStore.Delete(delCtx, obj.Key)
+				_ = objStore.Delete(delCtx, entry.Key)
 				delCancel()
 				continue
 			}

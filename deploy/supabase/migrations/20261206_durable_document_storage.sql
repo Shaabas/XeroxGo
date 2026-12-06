@@ -25,9 +25,11 @@ CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_arti
 ALTER TABLE conversions ADD COLUMN IF NOT EXISTS source_object_key TEXT NOT NULL DEFAULT '';
 ALTER TABLE conversions ADD COLUMN IF NOT EXISTS result_object_key TEXT NOT NULL DEFAULT '';
 ALTER TABLE conversions ADD COLUMN IF NOT EXISTS attempt_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE conversions ADD COLUMN IF NOT EXISTS attempt_seq BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE conversions ADD COLUMN IF NOT EXISTS worker_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE conversions ADD COLUMN IF NOT EXISTS lease_expires_at_ns BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE conversions DROP COLUMN IF EXISTS input_path;
+ALTER TABLE conversions DROP COLUMN IF EXISTS output_path;
+ALTER TABLE conversions DROP COLUMN IF EXISTS attempt_seq;
+ALTER TABLE conversions DROP COLUMN IF EXISTS worker_id;
 CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);
 
 ALTER TABLE document_artifacts ENABLE ROW LEVEL SECURITY;

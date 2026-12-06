@@ -222,3 +222,60 @@ func TestD21_StaleTimestampAndConcurrentClaimCaptureAfterDeletion(t *testing.T) 
 		t.Fatal("invariant violated: both deletion authorization and claim succeeded concurrently")
 	}
 }
+
+func TestD21_MissingPartialAndMismatchedArtifactsRejected(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 1. Order with 0 artifact rows -> rejected on claim and new capture
+	ordMiss := Order{
+		OrderID: "ord_miss_art", Status: contracts.JobStatusPendingPayment, PricePaise: 500,
+		PINExpiresAt: now.Add(10 * time.Minute),
+		Command:      d21PrintJobCommand("job_miss_1", "kiosk-m", "8181", "ord_miss_art"),
+	}
+	if err := s.CreateOrder(ctx, ordMiss); err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+	if _, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-m", "ord_miss_art", 100, 120*time.Second, now); !errors.Is(err, ErrArtifactUnavailable) {
+		t.Fatalf("expected ErrArtifactUnavailable for 0 artifacts, got %v", err)
+	}
+	if _, err := s.CapturePaymentAndCheckDispatch(ctx, PaymentRecord{
+		PaymentID: "pay_miss_1", OrderID: "ord_miss_art", KioskID: "kiosk-m", AmountPaise: 500, Status: "CAPTURED", Provider: "mock",
+	}, now); !errors.Is(err, ErrArtifactUnavailable) {
+		t.Fatalf("expected ErrArtifactUnavailable for capture with 0 artifacts, got %v", err)
+	}
+
+	// 2. Multi-doc order with partial artifact set (1 of 2) -> rejected
+	ordPart := Order{
+		OrderID: "ord_part_art", Status: contracts.JobStatusPendingPayment, PricePaise: 1000,
+		TotalPages: 2, TotalSheets: 2, PINExpiresAt: now.Add(10 * time.Minute),
+		Command: d21PrintJobCommand("job_p_1", "kiosk-m", "8282", "ord_part_art"),
+		Documents: []OrderDocument{
+			{
+				JobID: "job_p_1", OrderID: "ord_part_art", DocumentIndex: 0, OriginalFilename: "a.pdf",
+				DownloadURL: "https://xeroxgo.vercel.app/api/orders/ord_part_art/jobs/job_p_1/pdf",
+				SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+				TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, PricePaise: 500,
+			},
+			{
+				JobID: "job_p_2", OrderID: "ord_part_art", DocumentIndex: 1, OriginalFilename: "b.pdf",
+				DownloadURL: "https://xeroxgo.vercel.app/api/orders/ord_part_art/jobs/job_p_2/pdf",
+				SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+				TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, PricePaise: 500,
+			},
+		},
+	}
+	if err := s.CreateOrder(ctx, ordPart); err != nil {
+		t.Fatalf("CreateOrder partial: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+INSERT INTO document_artifacts (object_key, kind, owner_id, state, size_bytes, sha256_checksum, operation_id, lease_expires_at_ns, created_at_ns, updated_at_ns, next_retry_at_ns)
+VALUES ('orders/ord_part_art/job_p_1.pdf', 'ORDER_JOB_PDF', 'ord_part_art', 'AVAILABLE', 128, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'op_p', 0, 1, 1, 0);
+`)); err != nil {
+		t.Fatalf("insert partial artifact: %v", err)
+	}
+	if _, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-m", "ord_part_art", 100, 120*time.Second, now); !errors.Is(err, ErrArtifactUnavailable) {
+		t.Fatalf("expected ErrArtifactUnavailable for partial artifact set (1/2), got %v", err)
+	}
+}

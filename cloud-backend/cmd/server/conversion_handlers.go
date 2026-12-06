@@ -19,7 +19,7 @@ import (
 	"xeroxgo/cloud-backend/internal/store"
 )
 
-const conversionLeaseDuration = 2 * time.Minute
+const conversionLeaseDuration = 4 * time.Minute
 
 // handleCreateConversion accepts an uploaded Office document, text file, or image,
 // durably uploads and registers the source artifact, and queues the conversion job before returning HTTP 202.
@@ -362,18 +362,17 @@ func (s *appServer) startConversionWorker(ctx context.Context) {
 
 // processQueuedConversions drains the queue sequentially (concurrency=1) using fenced leases.
 func (s *appServer) processQueuedConversions(ctx context.Context) {
-	workerID := s.conversionWorkerID()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		attHex, err := randomHex(8)
+		attHex, err := randomHex(16)
 		if err != nil {
 			return
 		}
 		attemptID := "att_" + attHex
 
-		job, err := s.db.ClaimNextConversionAttempt(ctx, workerID, attemptID, conversionLeaseDuration, time.Now().UTC())
+		job, err := s.db.ClaimNextConversionAttempt(ctx, attemptID, conversionLeaseDuration, time.Now().UTC())
 		if err != nil {
 			log.Printf("[CONVERSION] error claiming next conversion: %v", err)
 			return
@@ -386,13 +385,27 @@ func (s *appServer) processQueuedConversions(ctx context.Context) {
 	}
 }
 
-// executeConversionJob downloads the durable source to an isolated workspace, runs LibreOffice
-// within the 60s conversion timeout, and atomically publishes the fenced result artifact.
+// executeConversionJob bounds the complete attempt lifetime below its lease deadline,
+// downloads the durable source, runs LibreOffice under the 60s conversion timeout,
+// preserves source artifacts on transient storage/DB errors, and atomically publishes
+// the fenced result artifact.
 func (s *appServer) executeConversionJob(ctx context.Context, job *store.ConversionJob) {
 	objStore, err := s.getObjectStore()
 	if err != nil {
 		log.Printf("[CONVERSION] object store unavailable for job %s: %v", job.ID, err)
 		return
+	}
+
+	attemptCtx := ctx
+	var attemptCancel context.CancelFunc
+	if !job.LeaseExpiresAt.IsZero() {
+		deadline := job.LeaseExpiresAt.Add(-15 * time.Second)
+		if time.Until(deadline) <= 0 {
+			log.Printf("[CONVERSION] lease nearly expired before starting job %s attempt %s", job.ID, job.AttemptID)
+			return
+		}
+		attemptCtx, attemptCancel = context.WithDeadline(ctx, deadline)
+		defer attemptCancel()
 	}
 
 	tmpRoot := s.cfg.jobsDir
@@ -407,22 +420,28 @@ func (s *appServer) executeConversionJob(ctx context.Context, job *store.Convers
 	}
 	defer os.RemoveAll(workDir)
 
-	srcArt, err := s.db.GetArtifact(ctx, job.SourceObjectKey)
-	if err != nil || srcArt == nil || srcArt.State != store.ArtifactStateAvailable {
+	srcArt, err := s.db.GetArtifact(attemptCtx, job.SourceObjectKey)
+	if err != nil {
+		// Transient database read error: preserve source and leave lease to expire/retry.
+		log.Printf("[CONVERSION] transient error reading source artifact %s: %v", job.SourceObjectKey, err)
+		return
+	}
+	if srcArt == nil || srcArt.State != store.ArtifactStateAvailable {
 		log.Printf("[CONVERSION] source artifact unavailable for job %s", job.ID)
-		_ = s.db.FailConversionAttempt(ctx, job.ID, job.WorkerID, job.AttemptID, job.AttemptSeq, "conversion source artifact unavailable", time.Now().UTC())
+		_ = s.db.FailConversionAttempt(attemptCtx, job.ID, job.AttemptID, "conversion source artifact unavailable", time.Now().UTC())
 		return
 	}
 
-	srcPath, _, err := downloadObjectToTempFile(ctx, objStore, workDir, job.SourceObjectKey, srcArt.SizeBytes, srcArt.SHA256Checksum)
+	srcPath, _, err := downloadObjectToTempFile(attemptCtx, objStore, workDir, job.SourceObjectKey, srcArt.SizeBytes, srcArt.SHA256Checksum)
 	if err != nil {
-		log.Printf("[CONVERSION] failed to download source %s for job %s: %v", job.SourceObjectKey, job.ID, err)
+		// Transient storage error: preserve source and do NOT mark failed.
+		log.Printf("[CONVERSION] transient error downloading source %s for job %s: %v", job.SourceObjectKey, job.ID, err)
 		return
 	}
 
 	outPath := filepath.Join(workDir, job.AttemptID+".pdf")
 
-	convCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	convCtx, cancel := context.WithTimeout(attemptCtx, 60*time.Second)
 	convErr := pdf.ConvertToPDF(convCtx, srcPath, job.OriginalFilename, outPath)
 	convTimedOut := convCtx.Err() != nil
 	cancel()
@@ -433,7 +452,7 @@ func (s *appServer) executeConversionJob(ctx context.Context, job *store.Convers
 		if convTimedOut {
 			errMsg = "document conversion timed out after 60 seconds"
 		}
-		if fErr := s.db.FailConversionAttempt(ctx, job.ID, job.WorkerID, job.AttemptID, job.AttemptSeq, errMsg, time.Now().UTC()); fErr != nil && !errors.Is(fErr, store.ErrConversionFenced) {
+		if fErr := s.db.FailConversionAttempt(attemptCtx, job.ID, job.AttemptID, errMsg, time.Now().UTC()); fErr != nil && !errors.Is(fErr, store.ErrConversionFenced) {
 			log.Printf("[CONVERSION] failed to persist failure for %s: %v", job.ID, fErr)
 		}
 		return
@@ -445,7 +464,7 @@ func (s *appServer) executeConversionJob(ctx context.Context, job *store.Convers
 		if !errors.Is(err, objectstore.ErrTooLarge) {
 			errMsg = fmt.Sprintf("converted PDF verification failed: %v", err)
 		}
-		_ = s.db.FailConversionAttempt(ctx, job.ID, job.WorkerID, job.AttemptID, job.AttemptSeq, errMsg, time.Now().UTC())
+		_ = s.db.FailConversionAttempt(attemptCtx, job.ID, job.AttemptID, errMsg, time.Now().UTC())
 		return
 	}
 
@@ -455,31 +474,34 @@ func (s *appServer) executeConversionJob(ctx context.Context, job *store.Convers
 		return
 	}
 
-	if err := s.db.StageArtifact(ctx, store.DocumentArtifact{
+	if err := s.db.StageArtifact(attemptCtx, store.DocumentArtifact{
 		ObjectKey:      resultKey,
 		Kind:           store.ArtifactKindConversionResult,
 		OwnerID:        job.ID,
 		SizeBytes:      resSize,
 		SHA256Checksum: resSHA,
 		OperationID:    job.AttemptID,
-		LeaseExpiresAt: time.Now().UTC().Add(stagingLeaseDuration),
+		LeaseExpiresAt: job.LeaseExpiresAt,
 	}); err != nil {
-		log.Printf("[CONVERSION] failed to stage result %s: %v", resultKey, err)
+		// Transient DB error: preserve source for retry.
+		log.Printf("[CONVERSION] transient error staging result %s: %v", resultKey, err)
 		return
 	}
 
-	if err := uploadVerifiedFileToStore(ctx, objStore, resultKey, outPath, "application/pdf", resSize); err != nil {
+	if err := uploadVerifiedFileToStore(attemptCtx, objStore, resultKey, outPath, "application/pdf", resSize); err != nil {
+		// Transient storage error: abort our staged result only, preserve source for retry.
 		_, _ = s.db.AbortStagingToDeletePending(context.Background(), resultKey, job.AttemptID, time.Now().UTC())
-		log.Printf("[CONVERSION] failed to upload result %s: %v", resultKey, err)
+		log.Printf("[CONVERSION] transient error uploading result %s: %v", resultKey, err)
 		return
 	}
 
-	if err := s.db.CompleteConversionAttempt(ctx, job.ID, job.WorkerID, job.AttemptID, job.AttemptSeq, resultKey, time.Now().UTC()); err != nil {
+	if err := s.db.CompleteConversionAttempt(attemptCtx, job.ID, job.AttemptID, resultKey, time.Now().UTC()); err != nil {
 		if errors.Is(err, store.ErrConversionFenced) {
 			_, _ = s.db.AbortStagingToDeletePending(context.Background(), resultKey, job.AttemptID, time.Now().UTC())
 			log.Printf("[CONVERSION] stale attempt %s fenced for job %s", job.AttemptID, job.ID)
 		} else {
-			log.Printf("[CONVERSION] failed to complete job %s: %v", job.ID, err)
+			// Transient DB error: preserve source and staged result for reconciliation/retry.
+			log.Printf("[CONVERSION] transient error completing job %s: %v", job.ID, err)
 		}
 		return
 	}

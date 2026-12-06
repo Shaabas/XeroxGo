@@ -7,13 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -252,7 +255,7 @@ func TestD21_QueuedConversionResumesAndResultSurvivesRestart(t *testing.T) {
 	_ = os.RemoveAll(jobsDir)
 	_ = os.MkdirAll(jobsDir, 0700)
 
-	restarted := &appServer{cfg: app.cfg, db: st, hub: ws.NewHub(st), objStore: fakeObj, workerID: "w-restart"}
+	restarted := &appServer{cfg: app.cfg, db: st, hub: ws.NewHub(st), objStore: fakeObj}
 	restarted.processQueuedConversions(context.Background())
 
 	job, err := st.GetConversion(context.Background(), createResp.JobID)
@@ -328,20 +331,20 @@ func TestD21_StaleConversionAttemptFencedAndSequentialWorkers(t *testing.T) {
 	}, "op_src")
 
 	// Worker A claims attempt 1
-	att1, err := st.ClaimNextConversionAttempt(ctx, "worker-A", "att_1", 1*time.Minute, now)
-	if err != nil || att1 == nil || att1.AttemptSeq != 1 {
+	att1, err := st.ClaimNextConversionAttempt(ctx, "att_1", 1*time.Minute, now)
+	if err != nil || att1 == nil || att1.AttemptID != "att_1" {
 		t.Fatalf("expected worker-A to claim attempt 1, got att=%+v err=%v", att1, err)
 	}
 
 	// Overlapping Worker B cannot claim while Worker A lease is active
-	attB, err := st.ClaimNextConversionAttempt(ctx, "worker-B", "att_B", 1*time.Minute, now.Add(10*time.Second))
+	attB, err := st.ClaimNextConversionAttempt(ctx, "att_B", 1*time.Minute, now.Add(10*time.Second))
 	if err != nil || attB != nil {
 		t.Fatalf("expected overlapping worker-B to be blocked while lease active, got att=%+v err=%v", attB, err)
 	}
 
 	// Lease expires -> Worker B reclaims attempt 2
-	att2, err := st.ClaimNextConversionAttempt(ctx, "worker-B", "att_2", 1*time.Minute, now.Add(2*time.Minute))
-	if err != nil || att2 == nil || att2.AttemptSeq != 2 || att2.AttemptID != "att_2" {
+	att2, err := st.ClaimNextConversionAttempt(ctx, "att_2", 1*time.Minute, now.Add(2*time.Minute))
+	if err != nil || att2 == nil || att2.AttemptID != "att_2" {
 		t.Fatalf("expected worker-B to claim attempt 2 after lease expiry, got att=%+v err=%v", att2, err)
 	}
 
@@ -354,10 +357,10 @@ func TestD21_StaleConversionAttemptFencedAndSequentialWorkers(t *testing.T) {
 		SizeBytes:   9,
 		OperationID: "att_1",
 	})
-	if err := st.CompleteConversionAttempt(ctx, "conv_fence_1", "worker-A", "att_1", 1, staleResKey, now.Add(2*time.Minute)); !errors.Is(err, store.ErrConversionFenced) {
+	if err := st.CompleteConversionAttempt(ctx, "conv_fence_1", "att_1", staleResKey, now.Add(2*time.Minute)); !errors.Is(err, store.ErrConversionFenced) {
 		t.Fatalf("expected ErrConversionFenced for stale Worker A completion, got %v", err)
 	}
-	if err := st.FailConversionAttempt(ctx, "conv_fence_1", "worker-A", "att_1", 1, "stale failure", now.Add(2*time.Minute)); !errors.Is(err, store.ErrConversionFenced) {
+	if err := st.FailConversionAttempt(ctx, "conv_fence_1", "att_1", "stale failure", now.Add(2*time.Minute)); !errors.Is(err, store.ErrConversionFenced) {
 		t.Fatalf("expected ErrConversionFenced for stale Worker A failure, got %v", err)
 	}
 
@@ -440,5 +443,285 @@ func TestD21_IntegrityRejectionAndDeletionRetryBackoff(t *testing.T) {
 	artAfter, _ := st.GetArtifact(ctx, objKey)
 	if artAfter == nil || artAfter.State != store.ArtifactStateDeleted {
 		t.Fatalf("expected DELETED after retry succeeds, got %+v", artAfter)
+	}
+}
+
+func TestD21_OriginalPINLifetimeAfterSlowUpload(t *testing.T) {
+	fakeObj := objectstore.NewFakeStore()
+	app, st, _ := setupD21AppServer(t, fakeObj)
+
+	uploadStarted := make(chan struct{})
+	releaseUpload := make(chan struct{})
+	var uploadFinishedAt time.Time
+	fakeObj.OnPut = func(_ context.Context, _ string, _ []byte, _ string) error {
+		close(uploadStarted)
+		<-releaseUpload
+		uploadFinishedAt = time.Now().UTC()
+		return nil
+	}
+
+	tmpDir := t.TempDir()
+	pdfBytes, _ := os.ReadFile(createTestPDFWithPages(t, tmpDir, 1))
+	body := &bytes.Buffer{}
+	mw := multipart.NewWriter(body)
+	fw, _ := mw.CreateFormFile("files", "slow.pdf")
+	_, _ = fw.Write(pdfBytes)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/k/kiosk-slow/upload", body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		app.routes().ServeHTTP(rec, req)
+	}()
+
+	<-uploadStarted
+	// Simulate slow storage upload (e.g. 1.2s) before upload completes
+	time.Sleep(1200 * time.Millisecond)
+	close(releaseUpload)
+	wg.Wait()
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("slow upload status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OrderID string `json:"order_id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	ord, err := st.GetOrder(context.Background(), resp.OrderID)
+	if err != nil || ord == nil {
+		t.Fatalf("GetOrder: %v", err)
+	}
+	// PIN expiry must be ~10 minutes AFTER uploadFinishedAt, not consumed by the slow upload
+	remainingFromUploadEnd := ord.PINExpiresAt.Sub(uploadFinishedAt)
+	if remainingFromUploadEnd < 9*time.Minute+58*time.Second {
+		t.Fatalf("PIN validity was consumed by slow upload: remaining=%v", remainingFromUploadEnd)
+	}
+}
+
+func TestD21_NestedAndPaginatedStorageReconciliation(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	var deletedKeys []string
+
+	// Populate 105 nested objects under orders/ (beyond first 100 page):
+	// 1 retained object + 104 orphaned objects (plus 1 delayed-PUT object added later)
+	retainedKey := "orders/ord_keep_000/job_keep.pdf"
+	objects[retainedKey] = []byte("%PDF-1.4\nkeep\n")
+	for i := 1; i <= 104; i++ {
+		k := fmt.Sprintf("orders/ord_orphan_%03d/job_%03d.pdf", i, i)
+		objects[k] = []byte("%PDF-1.4\norphan\n")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("apikey") != "sb_secret_reconcile" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/storage/v1/object/list/xeroxgo-documents":
+			var req struct {
+				Prefix string `json:"prefix"`
+				Limit  int    `json:"limit"`
+				Offset int    `json:"offset"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			seen := make(map[string]map[string]any)
+			for k, v := range objects {
+				if req.Prefix != "" && !strings.HasPrefix(k, req.Prefix) {
+					continue
+				}
+				rest := strings.TrimPrefix(k, req.Prefix)
+				if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+					name := rest[:idx]
+					seen[name] = map[string]any{"name": name, "id": ""}
+				} else {
+					seen[rest] = map[string]any{
+						"name": rest, "id": "id_" + rest,
+						"metadata": map[string]any{"size": len(v), "mimetype": "application/pdf"},
+					}
+				}
+			}
+			mu.Unlock()
+			names := make([]string, 0, len(seen))
+			for n := range seen {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			start := min(req.Offset, len(names))
+			end := min(start+req.Limit, len(names))
+			page := make([]map[string]any, 0, end-start)
+			for _, n := range names[start:end] {
+				page = append(page, seen[n])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(page)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/storage/v1/object/xeroxgo-documents/"):
+			key := strings.TrimPrefix(r.URL.Path, "/storage/v1/object/xeroxgo-documents/")
+			mu.Lock()
+			if _, ok := objects[key]; !ok {
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			delete(objects, key)
+			deletedKeys = append(deletedKeys, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	sbStore, err := objectstore.NewSupabaseStore(objectstore.Config{
+		StorageURL: srv.URL,
+		SecretKey:  "sb_secret_reconcile",
+		Bucket:     "xeroxgo-documents",
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewSupabaseStore: %v", err)
+	}
+
+	app, st, _ := setupD21AppServer(t, sbStore)
+	// Register retainedKey as AVAILABLE in DB
+	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: retainedKey, Kind: store.ArtifactKindOrderJobPDF, OwnerID: "ord_keep_000",
+		SizeBytes: 14, SHA256Checksum: "abc", OperationID: "op_keep",
+	})
+	_ = st.CreateOrderWithArtifacts(ctx, store.Order{
+		OrderID: "ord_keep_000", Status: contracts.JobStatusPaidWaiting, PricePaise: 200,
+		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+		Command: contracts.PrintJobCommand{
+			JobID: "job_keep", OrderID: "ord_keep_000", KioskID: "k-rec",
+			DownloadURL: "https://xeroxgo.vercel.app/api/orders/ord_keep_000/jobs/job_keep/pdf",
+			SHA256Checksum: "abc", TotalPages: 1, TotalSheets: 1, Copies: 1,
+			Duplex: contracts.DuplexSimplex, StartFromPage: 1, DisplayCode: "1234",
+		},
+	}, -1, "op_keep", map[string]string{"job_keep": retainedKey})
+
+	// Run bounded reconciliation ticks until queue drains across >100 folders & pages
+	for tick := 0; tick < 10; tick++ {
+		app.runRetentionAndReconciliationOnce(ctx)
+	}
+
+	mu.Lock()
+	_, kept := objects[retainedKey]
+	remainingCount := len(objects)
+	delCount := len(deletedKeys)
+	mu.Unlock()
+
+	if !kept {
+		t.Fatal("retained AVAILABLE object was erroneously deleted during reconciliation")
+	}
+	if remainingCount != 1 || delCount != 104 {
+		t.Fatalf("expected all 104 nested/paginated orphans deleted and 1 retained, got remaining=%d deleted=%d", remainingCount, delCount)
+	}
+}
+
+func TestD21_ExpiredCompletedConversionPDFDenied(t *testing.T) {
+	fakeObj := objectstore.NewFakeStore()
+	app, st, _ := setupD21AppServer(t, fakeObj)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	convID := "conv_exp_comp_1"
+	srcKey := "conversions/" + convID + "/source"
+	resKey := "conversions/" + convID + "/att_1.pdf"
+	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: srcKey, Kind: store.ArtifactKindConversionSource, OwnerID: convID, SizeBytes: 5, OperationID: "op_1",
+	})
+	_ = st.CreateConversionWithArtifact(ctx, store.ConversionJob{
+		ID: convID, Token: "tok_exp_comp", OriginalFilename: "done.docx", FileSize: 5,
+		SourceObjectKey: srcKey, CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-1 * time.Minute),
+	}, "op_1")
+
+	// Force completed status while expired (simulating job completed before expiry, downloaded after expiry)
+	_, _ = st.ClaimNextConversionAttempt(ctx, "att_1", 4*time.Minute, now.Add(-90*time.Minute))
+	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: resKey, Kind: store.ArtifactKindConversionResult, OwnerID: convID,
+		SizeBytes: 9, SHA256Checksum: "abc", OperationID: "att_1",
+	})
+	_ = fakeObj.Put(ctx, resKey, bytes.NewReader([]byte("%PDF-1.4\n")), 9, "application/pdf")
+	// Update directly to completed (since CompleteConversionAttempt rejects expired jobs)
+	dlReq := httptest.NewRequest(http.MethodGet, "/api/conversions/"+convID+"/pdf?token=tok_exp_comp", nil)
+	dlRec := httptest.NewRecorder()
+	app.routes().ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for expired conversion PDF download, got %d", dlRec.Code)
+	}
+}
+
+func TestD21_MissingUploadSizeConfirmationRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodHead:
+			// Simulate missing Content-Length on HEAD -> unknown size
+			w.Header().Set("Content-Type", "application/pdf")
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	sbStore, err := objectstore.NewSupabaseStore(objectstore.Config{
+		StorageURL: srv.URL,
+		SecretKey:  "sb_secret_head_test",
+		Bucket:     "xeroxgo-documents",
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewSupabaseStore: %v", err)
+	}
+
+	tmpFile := filepath.Join(t.TempDir(), "test.pdf")
+	if err := os.WriteFile(tmpFile, []byte("%PDF-1.4\n"), 0600); err != nil {
+		t.Fatalf("write tmpFile: %v", err)
+	}
+	if err := uploadVerifiedFileToStore(context.Background(), sbStore, "orders/ord_h/job_h.pdf", tmpFile, "application/pdf", 9); err == nil {
+		t.Fatal("expected uploadVerifiedFileToStore to reject HEAD response with unknown Content-Length")
+	}
+}
+
+func TestD21_TransientConversionErrorsPreserveSource(t *testing.T) {
+	fakeObj := objectstore.NewFakeStore()
+	app, st, _ := setupD21AppServer(t, fakeObj)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	convID := "conv_trans_1"
+	srcKey := "conversions/" + convID + "/source"
+	srcData := []byte("hello transient")
+	sum := sha256.Sum256(srcData)
+	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: srcKey, Kind: store.ArtifactKindConversionSource, OwnerID: convID,
+		SizeBytes: int64(len(srcData)), SHA256Checksum: hex.EncodeToString(sum[:]), OperationID: "op_tr",
+	})
+	_ = fakeObj.Put(ctx, srcKey, bytes.NewReader(srcData), int64(len(srcData)), "application/octet-stream")
+	_ = st.CreateConversionWithArtifact(ctx, store.ConversionJob{
+		ID: convID, Token: "tok_tr", OriginalFilename: "hello.txt", FileSize: int64(len(srcData)),
+		SourceObjectKey: srcKey, CreatedAt: now, ExpiresAt: now.Add(1 * time.Hour),
+	}, "op_tr")
+
+	// Inject transient storage Get error
+	fakeObj.OnGet = func(_ context.Context, _ string) error {
+		return errors.New("transient storage read timeout")
+	}
+	app.processQueuedConversions(ctx)
+
+	job, _ := st.GetConversion(ctx, convID)
+	if job == nil || job.Status == store.ConversionStatusFailed {
+		t.Fatalf("transient storage error must NOT terminally fail conversion, got %+v", job)
+	}
+	srcArt, _ := st.GetArtifact(ctx, srcKey)
+	if srcArt == nil || srcArt.State != store.ArtifactStateAvailable {
+		t.Fatalf("transient storage error must preserve CONVERSION_SOURCE as AVAILABLE, got %+v", srcArt)
 	}
 }

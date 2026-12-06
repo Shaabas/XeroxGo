@@ -10,7 +10,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"math"
 	"math/big"
@@ -53,7 +52,8 @@ type appServer struct {
 	hub                   *ws.Hub
 	objStore              objectstore.Store
 	objStoreMu            sync.Mutex
-	workerID              string
+	reconcileMu           sync.Mutex
+	reconcileQueue        []reconcileCursor
 	convWake              chan struct{}
 	pinLimiter            *PINRateLimiter
 	loginLimiter          *loginRateLimiter
@@ -220,32 +220,6 @@ func verifySignedJobDownloadURL(orderID, jobID string, expires int64, sig string
 	mac.Write([]byte(msg))
 	expected := hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(strings.ToLower(expected)))
-}
-
-func linkOrCopyFile(src, dst string) error {
-	if err := os.Link(src, dst); err == nil {
-		return nil
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, in)
-	closeErr := out.Close()
-	if copyErr != nil {
-		_ = os.Remove(dst)
-		return copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(dst)
-		return closeErr
-	}
-	return nil
 }
 
 func (s *appServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -515,8 +489,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pinExpiresAt := time.Now().UTC().Add(customerPINValidity)
-
 	cmd := contracts.PrintJobCommand{
 		JobID:            docs[0].JobID,
 		OrderID:          orderID,
@@ -536,16 +508,15 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	order := store.Order{
-		OrderID:      orderID,
-		Command:      cmd,
-		Status:       contracts.JobStatusPendingPayment,
-		PricePaise:   totalOrderPricePaise,
-		ColorMode:    overallColor,
-		TotalPages:   totalOrderPages,
-		TotalSheets:  totalOrderSheets,
-		Documents:    docs,
-		PINExpiresAt: pinExpiresAt,
-		ClaimToken:   claimToken,
+		OrderID:     orderID,
+		Command:     cmd,
+		Status:      contracts.JobStatusPendingPayment,
+		PricePaise:  totalOrderPricePaise,
+		ColorMode:   overallColor,
+		TotalPages:  totalOrderPages,
+		TotalSheets: totalOrderSheets,
+		Documents:   docs,
+		ClaimToken:  claimToken,
 	}
 
 	opHex, err := randomHex(16)
@@ -610,6 +581,11 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		s.beforeReserveCommitFn()
 	}
 
+	// Calculate the original 10-minute PIN expiry AFTER all required object uploads complete,
+	// at the order-acceptance boundary, so storage network operations do not consume PIN validity.
+	pinExpiresAt := time.Now().UTC().Add(customerPINValidity)
+	order.PINExpiresAt = pinExpiresAt
+
 	if err := s.createOrderWithArtifactsAndPINRetry(r.Context(), &order, 25, availableStock, operationID, objectKeysByJobID); err != nil {
 		unlockReserve()
 		fenceStagedOnAbort()
@@ -664,37 +640,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	resp["documents"] = docSummaries
 	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func (s *appServer) streamPDF(w http.ResponseWriter, pdfPath, expectedChecksum string) {
-	f, err := os.Open(pdfPath)
-	if err != nil {
-		http.Error(w, "document artifact not found", http.StatusNotFound)
-		return
-	}
-	defer f.Close()
-
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
-		http.Error(w, "failed to verify document integrity", http.StatusInternalServerError)
-		return
-	}
-	calcSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedChecksum != "" && strings.ToLower(calcSHA) != strings.ToLower(expectedChecksum) {
-		http.Error(w, "artifact integrity check failed", http.StatusInternalServerError)
-		return
-	}
-
-	stat, _ := f.Stat()
-	if stat != nil {
-		w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
-	}
-	w.Header().Set("Content-Type", "application/pdf")
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		http.Error(w, "seek error", http.StatusInternalServerError)
-		return
-	}
-	_, _ = io.Copy(w, f)
 }
 
 func (s *appServer) handleDownloadPDF(w http.ResponseWriter, r *http.Request) {
