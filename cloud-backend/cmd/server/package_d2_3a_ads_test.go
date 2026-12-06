@@ -619,6 +619,13 @@ func TestD23a_LeaseExpiryAmbiguousPublishLatePutSlowBucketsAndExpiredUnattached(
 		t.Fatalf("expected latePutKey state DELETED after cleanup, got %+v", artAfter)
 	}
 
+	// Late PUT arriving AFTER the artifact has already reached DELETED must be removed by reconciliation.
+	assetsObj.PutDirect(latePutKey, encodeTestPNG(8, 8), "image/png")
+	app.runRetentionAndReconciliationOnce(ctx)
+	if _, err := assetsObj.Head(ctx, latePutKey); err == nil {
+		t.Fatal("expected late object inserted after DELETED tombstone to be removed by reconciliation")
+	}
+
 	// 3. Expired unattached artwork rejected BEFORE cleanup runs, while referenced artwork remains valid indefinitely.
 	recM := uploadMultipartAdImage(t, mux, adminCookies, "image", "m.png", encodeTestPNG(8, 8))
 	recK := uploadMultipartAdImage(t, mux, adminCookies, "image", "k.png", encodeTestPNG(8, 8))
@@ -705,5 +712,99 @@ func TestD23a_LeaseExpiryAmbiguousPublishLatePutSlowBucketsAndExpiredUnattached(
 	_, uKey, _ := objectstore.ParseAdImageURL(uOut.ImageURL)
 	if uArt, _ := st.GetArtifact(ctx, uKey); uArt == nil || uArt.State != store.ArtifactStateDeleted {
 		t.Fatalf("expected expired unattached asset %s DELETED despite slow docsStore, got %+v", uKey, uArt)
+	}
+}
+
+func TestD23a_PublishArtifact_LeaseExpiryUnderLockContention(t *testing.T) {
+	docsObj := objectstore.NewFakeStore()
+	assetsObj := objectstore.NewFakeStore()
+	_, st, _, _ := setupD23aAppServer(t, docsObj, assetsObj)
+	ctx := context.Background()
+
+	var clockMu sync.Mutex
+	clockNow := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	})
+	defer st.SetNowFunc(nil)
+
+	key := "ads/33333333333333333333333333333333.png"
+	owner := "33333333333333333333333333333333"
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: key, Kind: store.ArtifactKindAdImage, OwnerID: owner,
+		SizeBytes: 64, SHA256Checksum: strings.Repeat("3", 64), OperationID: "op_contend",
+		LeaseExpiresAt: clockNow.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+
+	// Acquire a SQLite write lock so PublishArtifact must wait for database access.
+	blockerTx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := blockerTx.ExecContext(ctx, `UPDATE ads SET sort_order = sort_order WHERE 1 = 0;`); err != nil {
+		_ = blockerTx.Rollback()
+		t.Fatalf("acquire writer lock: %v", err)
+	}
+
+	initialNow := clockNow
+	pubErrCh := make(chan error, 1)
+	go func() {
+		pubErrCh <- st.PublishArtifact(ctx, key, store.ArtifactKindAdImage, owner, "op_contend", 64, strings.Repeat("3", 64), initialNow)
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	clockMu.Lock()
+	clockNow = clockNow.Add(6 * time.Minute)
+	clockMu.Unlock()
+	if err := blockerTx.Commit(); err != nil {
+		t.Fatalf("commit blockerTx: %v", err)
+	}
+
+	pubErr := <-pubErrCh
+	if !errors.Is(pubErr, store.ErrArtifactConflict) {
+		t.Fatalf("expected ErrArtifactConflict when lease expires while waiting for DB lock, got %v", pubErr)
+	}
+	art, err := st.GetArtifact(ctx, key)
+	if err != nil || art == nil || art.State != store.ArtifactStateStaging {
+		t.Fatalf("expected artifact to remain STAGING after rejected publish, got %+v (err=%v)", art, err)
+	}
+}
+
+func TestD23a_AssetCleanupWhenDocumentStoreUnavailable(t *testing.T) {
+	docsObj := objectstore.NewFakeStore()
+	assetsObj := objectstore.NewFakeStore()
+	app, st, _, _ := setupD23aAppServer(t, docsObj, assetsObj)
+	// Simulate production-like missing document store while assets store is available.
+	app.cfg.devMode = false
+	app.objStore = nil
+	app.assetsStore = assetsObj
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time { return now })
+	defer st.SetNowFunc(nil)
+
+	expKey := "ads/44444444444444444444444444444444.png"
+	assetsObj.PutDirect(expKey, encodeTestPNG(4, 4), "image/png")
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: expKey, Kind: store.ArtifactKindAdImage, OwnerID: "44444444444444444444444444444444",
+		SizeBytes: 64, SHA256Checksum: strings.Repeat("4", 64), OperationID: "op_exp_ad",
+		LeaseExpiresAt: now.Add(-1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+
+	app.runRetentionAndReconciliationOnce(ctx)
+
+	if _, err := assetsObj.Head(ctx, expKey); err == nil {
+		t.Fatal("expected expired AD_IMAGE staging object to be deleted even when document store is unavailable")
+	}
+	art, err := st.GetArtifact(ctx, expKey)
+	if err != nil || art == nil || art.State != store.ArtifactStateDeleted {
+		t.Fatalf("expected expired AD_IMAGE to be DELETED, got %+v (err=%v)", art, err)
 	}
 }

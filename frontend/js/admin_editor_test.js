@@ -67,3 +67,35 @@ test('Admin Ad Editor — delayed upload responses cannot mutate closed or diffe
   assert.equal(resB.stale, true, 'delayed upload from ad-B must be ignored in ad-C');
   assert.equal(editor.getSortOrder(), 5);
 });
+
+test('Admin Ad Editor — concurrent uploads where first fails once keeps saving blocked while second is pending', () => {
+  const editor = createAdEditorState();
+  editor.openCreate();
+
+  // Simulate wireArtworkUpload once-only completion guard for two concurrent uploads.
+  const runOnceGuard = (token) => {
+    let finished = false;
+    return () => {
+      if (finished) return { stale: true };
+      finished = true;
+      return editor.finishUpload(token);
+    };
+  };
+
+  const finishFirst = runOnceGuard(editor.beginUpload());
+  const finishSecond = runOnceGuard(editor.beginUpload());
+  assert.equal(editor.canSave(), false);
+
+  // First upload fails (HTTP error / JSON parse error / network error) and invokes completion in try/catch/finally.
+  const firstRes = finishFirst();
+  assert.equal(firstRes.stale, false);
+  assert.equal(firstRes.inFlight, 1);
+  // Repeated cleanup call in finally must be a no-op so it cannot unlock the second pending upload.
+  assert.equal(finishFirst().stale, true);
+  assert.equal(editor.canSave(), false, 'saving must remain blocked while second upload is still pending');
+
+  const secondRes = finishSecond();
+  assert.equal(secondRes.stale, false);
+  assert.equal(secondRes.inFlight, 0);
+  assert.equal(editor.canSave(), true);
+});

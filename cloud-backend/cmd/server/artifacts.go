@@ -335,8 +335,8 @@ func (s *appServer) runDocumentCleanupPhase(parentCtx, cycleCtx context.Context,
 		return
 	}
 
-	// 3. Fence expired STAGING artifacts so stale uploads cannot publish and become eligible for deletion.
-	expiredStaging, err := s.db.ListExpiredStagingArtifacts(cycleCtx, s.nowUTC(), 100)
+	// 3. Fence expired document STAGING artifacts so stale uploads cannot publish and become eligible for deletion.
+	expiredStaging, err := s.db.ListExpiredDocumentStagingArtifacts(cycleCtx, s.nowUTC(), 100)
 	if err != nil {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			log.Printf("[RETENTION] list expired staging artifacts error: %v", err)
@@ -381,7 +381,27 @@ func (s *appServer) runDocumentCleanupPhase(parentCtx, cycleCtx context.Context,
 }
 
 func (s *appServer) runAssetCleanupPhase(parentCtx, cycleCtx context.Context, assetsStore objectstore.Store) {
-	// 1. Mark abandoned AD_IMAGE artifacts (unattached >= 1h after publication) DELETE_PENDING.
+	// 1. Fence expired AD_IMAGE STAGING artifacts independently of document store availability.
+	expiredAdStaging, err := s.db.ListExpiredAdStagingArtifacts(cycleCtx, s.nowUTC(), 100)
+	if err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[RETENTION] list expired ad staging artifacts error: %v", err)
+		}
+	} else {
+		for _, art := range expiredAdStaging {
+			if cycleCtx.Err() != nil {
+				return
+			}
+			if _, err := s.db.FenceExpiredStagingToDeletePending(cycleCtx, art.ObjectKey, art.OperationID, s.nowUTC()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("[RETENTION] fence ad staging %s failed: %v", art.ObjectKey, err)
+			}
+		}
+	}
+	if cycleCtx.Err() != nil {
+		return
+	}
+
+	// 2. Mark abandoned AD_IMAGE artifacts (unattached >= 1h after publication) DELETE_PENDING.
 	if _, err := s.db.AuthorizeAbandonedAdImagesCleanup(cycleCtx, s.nowUTC(), 100); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		log.Printf("[RETENTION] abandoned ad images cleanup error: %v", err)
 	}
@@ -389,7 +409,7 @@ func (s *appServer) runAssetCleanupPhase(parentCtx, cycleCtx context.Context, as
 		return
 	}
 
-	// 2. Execute Storage deletions for all due DELETE_PENDING AD_IMAGE artifacts.
+	// 3. Execute Storage deletions for all due DELETE_PENDING AD_IMAGE artifacts.
 	dueAds, err := s.db.ListAdArtifactsDueForDeletion(cycleCtx, s.nowUTC(), 100)
 	if err != nil {
 		if !errors.Is(err, context.DeadlineExceeded) {

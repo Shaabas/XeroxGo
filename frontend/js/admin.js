@@ -1517,6 +1517,12 @@
         formData.append('image', file);
 
         const uploadToken = adEditorState.beginUpload();
+        let uploadFinished = false;
+        const completeUploadOnce = () => {
+          if (uploadFinished) return { stale: true };
+          uploadFinished = true;
+          return adEditorState.finishUpload(uploadToken);
+        };
         syncSaveButtonUploadLock();
         btn.disabled = true;
         btn.textContent = 'Uploading...';
@@ -1528,7 +1534,7 @@
           });
 
           const data = await parseResponseJSON(res);
-          const done = adEditorState.finishUpload(uploadToken);
+          const done = completeUploadOnce();
           if (done.stale) {
             return;
           }
@@ -1538,11 +1544,12 @@
           syncFormToLivePreview();
           showToast('Image uploaded');
         } catch (err) {
-          const done = adEditorState.finishUpload(uploadToken);
+          const done = completeUploadOnce();
           if (!done.stale) {
             alert('Upload error: ' + err.message);
           }
         } finally {
+          completeUploadOnce();
           syncSaveButtonUploadLock();
           btn.disabled = false;
           btn.textContent = defaultLabel;

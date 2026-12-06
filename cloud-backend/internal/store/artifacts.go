@@ -125,8 +125,9 @@ INSERT INTO document_artifacts (
 }
 
 // PublishArtifact transitions a fenced STAGING artifact with a positive, unexpired staging lease
-// to AVAILABLE after upload verification. If the exact same operation already committed AVAILABLE,
-// it succeeds idempotently without disturbing the committed artifact.
+// to AVAILABLE after upload verification. Authoritative time is evaluated after acquiring the
+// applicable database lock. If the exact same operation already committed AVAILABLE, it succeeds
+// idempotently without disturbing the committed artifact.
 func (s *Store) PublishArtifact(ctx context.Context, objectKey, kind, ownerID, expectedOpID string, sizeBytes int64, sha256Hex string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
@@ -137,9 +138,27 @@ func (s *Store) PublishArtifact(ctx context.Context, objectKey, kind, ownerID, e
 	expectedOpID = strings.TrimSpace(expectedOpID)
 	sha256Hex = strings.TrimSpace(sha256Hex)
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("publish artifact %q: begin tx: %w", objectKey, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if kind == ArtifactKindAdImage {
+		unlock, lockErr := s.acquireAdLifecycleLock(ctx, tx)
+		if lockErr != nil {
+			return fmt.Errorf("publish artifact %q: %w", objectKey, lockErr)
+		}
+		defer unlock()
+	} else if s.dialect == "postgres" {
+		if _, lockErr := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", ownerID); lockErr != nil {
+			return fmt.Errorf("publish artifact %q: acquire order lock: %w", objectKey, lockErr)
+		}
+	}
+
 	now = s.authoritativeNow(now)
 	nowNS := now.UTC().UnixNano()
-	res, err := s.db.ExecContext(ctx, s.rebind(`
+	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE document_artifacts
 SET state = ?, size_bytes = ?, sha256_checksum = ?, lease_expires_at_ns = 0, updated_at_ns = ?
 WHERE object_key = ?
@@ -159,7 +178,7 @@ WHERE object_key = ?
 		return fmt.Errorf("publish artifact %q rows: %w", objectKey, err)
 	}
 	if n == 0 {
-		existing, gErr := s.GetArtifact(ctx, objectKey)
+		existing, gErr := s.getArtifactWithQueryer(ctx, tx, objectKey)
 		if gErr == nil && existing != nil &&
 			existing.State == ArtifactStateAvailable &&
 			existing.Kind == kind &&
@@ -167,9 +186,15 @@ WHERE object_key = ?
 			existing.OperationID == expectedOpID &&
 			existing.SizeBytes == sizeBytes &&
 			strings.EqualFold(existing.SHA256Checksum, sha256Hex) {
+			if cErr := tx.Commit(); cErr != nil {
+				return fmt.Errorf("publish artifact %q commit idempotent: %w", objectKey, cErr)
+			}
 			return nil
 		}
 		return ErrArtifactConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("publish artifact %q commit: %w", objectKey, err)
 	}
 	return nil
 }
@@ -692,6 +717,20 @@ LIMIT ?;
 
 // ListExpiredStagingArtifacts returns STAGING artifacts whose staging lease has expired.
 func (s *Store) ListExpiredStagingArtifacts(ctx context.Context, now time.Time, limit int) ([]DocumentArtifact, error) {
+	return s.listExpiredStagingArtifactsFiltered(ctx, "", now, limit)
+}
+
+// ListExpiredDocumentStagingArtifacts returns expired STAGING document/conversion artifacts.
+func (s *Store) ListExpiredDocumentStagingArtifacts(ctx context.Context, now time.Time, limit int) ([]DocumentArtifact, error) {
+	return s.listExpiredStagingArtifactsFiltered(ctx, " AND kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')", now, limit)
+}
+
+// ListExpiredAdStagingArtifacts returns expired STAGING AD_IMAGE artifacts.
+func (s *Store) ListExpiredAdStagingArtifacts(ctx context.Context, now time.Time, limit int) ([]DocumentArtifact, error) {
+	return s.listExpiredStagingArtifactsFiltered(ctx, " AND kind = 'AD_IMAGE'", now, limit)
+}
+
+func (s *Store) listExpiredStagingArtifactsFiltered(ctx context.Context, kindClause string, now time.Time, limit int) ([]DocumentArtifact, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
@@ -703,7 +742,7 @@ func (s *Store) ListExpiredStagingArtifacts(ctx context.Context, now time.Time, 
 SELECT object_key, kind, owner_id, state, size_bytes, sha256_checksum,
        operation_id, lease_expires_at_ns, created_at_ns, updated_at_ns, next_retry_at_ns
 FROM document_artifacts
-WHERE state = ? AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ?
+WHERE state = ? AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ?`+kindClause+`
 ORDER BY lease_expires_at_ns ASC
 LIMIT ?;
 `), ArtifactStateStaging, nowNS, limit)
