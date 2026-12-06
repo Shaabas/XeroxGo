@@ -36,6 +36,19 @@ test('Vercel Config — vercel.json removed and vercel.ts compiles cleanly', () 
   assert.equal(compiled.git?.deploymentEnabled, false);
 });
 
+test('Vercel Config — .vercelignore excludes node_modules, test files, and package manifests', () => {
+  const ignorePath = path.join(FRONTEND_DIR, '.vercelignore');
+  assert.equal(fs.existsSync(ignorePath), true, 'frontend/.vercelignore must exist');
+  const lines = fs
+    .readFileSync(ignorePath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const expected of ['node_modules', 'package.json', 'package-lock.json', 'js/*_test.js', '.vercel']) {
+    assert.equal(lines.includes(expected), true, `.vercelignore must exclude ${expected}`);
+  }
+});
+
 test('Vercel Config — rewrites preserve all routes and inject X-XeroxGo-Proxy-Secret via deploymentEnv', () => {
   const compiled = compileVercelConfig();
   assert.equal(compiled.rewrites.length, 9);

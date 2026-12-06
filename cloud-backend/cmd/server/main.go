@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,6 +43,7 @@ type serverConfig struct {
 	downloadSecret []byte
 	kioskSecret    []byte
 	proxySecret    string
+	publicURL      string
 }
 
 type appServer struct {
@@ -72,16 +74,24 @@ func (app *appServer) policy() contracts.ProductCapabilityPolicy {
 }
 
 func (s *appServer) getBaseURL(r *http.Request) string {
-	baseURL := strings.TrimSpace(os.Getenv("XEROXGO_PUBLIC_URL"))
-	if baseURL != "" {
-		return strings.TrimRight(baseURL, "/")
+	if s != nil && s.cfg != nil && s.cfg.publicURL != "" {
+		return s.cfg.publicURL
+	}
+	devMode := s != nil && s.cfg != nil && s.cfg.devMode
+	if envURL := strings.TrimSpace(os.Getenv("XEROXGO_PUBLIC_URL")); envURL != "" {
+		if resolved, err := resolvePublicURL(envURL, devMode); err == nil && resolved != "" {
+			return resolved
+		}
+	}
+	if !devMode {
+		return ""
 	}
 	scheme := "https"
 	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
 		scheme = proto
 	} else if r.TLS != nil {
 		scheme = "https"
-	} else if s.cfg != nil && s.cfg.devMode && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost")) {
+	} else if strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") {
 		scheme = "http"
 	}
 	host := r.Host
@@ -335,15 +345,7 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	orderID := "ord_" + orderHex
 
-	baseURL := os.Getenv("XEROXGO_PUBLIC_URL")
-	if baseURL == "" {
-		scheme := "http"
-		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-			scheme = "https"
-		}
-		baseURL = fmt.Sprintf("%s://%s", scheme, r.Host)
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
+	baseURL := s.getBaseURL(r)
 
 	var createdJobFiles []string
 	var success bool
@@ -1043,6 +1045,42 @@ func resolveProxySecret(proxySecretEnv string, devMode bool) (string, error) {
 	return trimmed, nil
 }
 
+func resolvePublicURL(publicURLEnv string, devMode bool) (string, error) {
+	trimmed := strings.TrimSpace(publicURLEnv)
+	if trimmed == "" {
+		if devMode {
+			return "", nil
+		}
+		return "", errors.New("XEROXGO_PUBLIC_URL required in production mode")
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", errors.New("XEROXGO_PUBLIC_URL must not contain query or fragment")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid XEROXGO_PUBLIC_URL: %w", err)
+	}
+	if u.User != nil {
+		return "", errors.New("XEROXGO_PUBLIC_URL must not contain credentials")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("XEROXGO_PUBLIC_URL must have a valid host")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("XEROXGO_PUBLIC_URL must not contain a non-root path")
+	}
+	if !devMode {
+		if !strings.EqualFold(u.Scheme, "https") {
+			return "", errors.New("XEROXGO_PUBLIC_URL must use https scheme in production mode")
+		}
+		return "https://" + u.Host, nil
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("XEROXGO_PUBLIC_URL must use http or https scheme")
+	}
+	return strings.ToLower(u.Scheme) + "://" + u.Host, nil
+}
+
 func main() {
 	addrFlag := flag.String("addr", "", "Server listen address (overrides XEROXGO_CLOUD_ADDR / PORT)")
 	flag.Parse()
@@ -1142,6 +1180,11 @@ func main() {
 		log.Fatalf("Fatal: %v", err)
 	}
 
+	publicURL, err := resolvePublicURL(os.Getenv("XEROXGO_PUBLIC_URL"), devMode)
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
+
 	cfg := &serverConfig{
 		addr:           addr,
 		dbPath:         dbPath,
@@ -1150,6 +1193,7 @@ func main() {
 		downloadSecret: dlSecretBytes,
 		kioskSecret:    kioskSecretBytes,
 		proxySecret:    proxySecret,
+		publicURL:      publicURL,
 	}
 
 	pinLimiter := NewPINRateLimiter(storeDB, 5, 2*time.Minute, 2*time.Minute)
@@ -1206,40 +1250,76 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/conversions", app.handleCreateConversion)
 	mux.HandleFunc("/api/conversions/", app.handleConversionRoutes)
 	mux.HandleFunc("/api/k/", func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		switch {
-		case strings.HasSuffix(path, "/upload"):
-			app.handleUpload(w, r)
-		case strings.HasSuffix(path, "/orders/lookup"), strings.HasSuffix(path, "/pin/lookup"):
-			app.handlePINLookup(w, r)
-		case strings.HasSuffix(path, "/claim"), strings.HasSuffix(path, "/confirm"):
-			app.handleOrderClaim(w, r)
-		case strings.HasSuffix(path, "/release"):
-			app.handleOrderRelease(w, r)
-		case strings.HasSuffix(path, "/recovery-pin"):
-			app.handleRecoveryPIN(w, r)
-		case strings.Contains(path, "/sessions/") && strings.HasSuffix(path, "/initiate-payment"):
-			app.handleInitiatePayment(w, r)
-		case strings.Contains(path, "/sessions/") && (strings.HasSuffix(path, "/cancel") || strings.HasSuffix(path, "/cancel-session")):
-			app.handleSessionCancel(w, r)
-		case strings.Contains(path, "/sessions/"):
-			app.handleGetSession(w, r)
-		case strings.HasSuffix(path, "/refill"):
-			app.handleKioskRefill(w, r)
-		case strings.HasSuffix(path, "/availability"):
-			app.handleKioskAvailability(w, r)
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/k/"), "/")
+		if len(parts) < 2 || !isValidRouteSegment(parts[0]) {
+			http.NotFound(w, r)
+			return
+		}
+		switch len(parts) {
+		case 2:
+			switch parts[1] {
+			case "upload":
+				app.handleUpload(w, r)
+			case "refill":
+				app.handleKioskRefill(w, r)
+			case "availability":
+				app.handleKioskAvailability(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		case 3:
+			switch {
+			case (parts[1] == "orders" || parts[1] == "pin") && parts[2] == "lookup":
+				app.handlePINLookup(w, r)
+			case parts[1] == "sessions" && isValidRouteSegment(parts[2]):
+				app.handleGetSession(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		case 4:
+			switch {
+			case parts[1] == "orders" && isValidRouteSegment(parts[2]):
+				switch parts[3] {
+				case "claim", "confirm":
+					app.handleOrderClaim(w, r)
+				case "release":
+					app.handleOrderRelease(w, r)
+				case "recovery-pin":
+					app.handleRecoveryPIN(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			case parts[1] == "sessions" && isValidRouteSegment(parts[2]):
+				switch parts[3] {
+				case "initiate-payment":
+					app.handleInitiatePayment(w, r)
+				case "cancel", "cancel-session":
+					app.handleSessionCancel(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			default:
+				http.NotFound(w, r)
+			}
 		default:
 			http.NotFound(w, r)
 		}
 	})
 	mux.HandleFunc("/api/orders/", func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/orders/"), "/")
 		switch {
-		case strings.HasSuffix(path, "/status"):
-			app.handleOrderStatus(w, r)
-		case strings.HasSuffix(path, "/recovery-pin"):
-			app.handleRecoveryPIN(w, r)
-		case strings.HasSuffix(path, "/pdf"):
+		case len(parts) == 2 && isValidRouteSegment(parts[0]):
+			switch parts[1] {
+			case "status":
+				app.handleOrderStatus(w, r)
+			case "recovery-pin":
+				app.handleRecoveryPIN(w, r)
+			case "pdf":
+				app.handleDownloadPDF(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		case len(parts) == 4 && isValidRouteSegment(parts[0]) && parts[1] == "jobs" && isValidRouteSegment(parts[2]) && parts[3] == "pdf":
 			app.handleDownloadPDF(w, r)
 		default:
 			http.NotFound(w, r)
@@ -1289,20 +1369,59 @@ func (app *appServer) routes() *http.ServeMux {
 	return mux
 }
 
+// isValidRouteSegment ensures a single URL path segment is non-empty and free of traversal tokens.
+func isValidRouteSegment(seg string) bool {
+	return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, "/\\")
+}
+
+// isDirectIngressExemptPath validates exact route shapes for endpoints reachable without Vercel's proxy secret.
+func isDirectIngressExemptPath(path string) bool {
+	if path == "/healthz" || path == "/ws" {
+		return true
+	}
+	if strings.HasPrefix(path, "/api/orders/") {
+		parts := strings.Split(strings.TrimPrefix(path, "/api/orders/"), "/")
+		if len(parts) == 2 && isValidRouteSegment(parts[0]) && parts[1] == "pdf" {
+			return true
+		}
+		if len(parts) == 4 && isValidRouteSegment(parts[0]) && parts[1] == "jobs" && isValidRouteSegment(parts[2]) && parts[3] == "pdf" {
+			return true
+		}
+		return false
+	}
+	if strings.HasPrefix(path, "/api/k/") {
+		parts := strings.Split(strings.TrimPrefix(path, "/api/k/"), "/")
+		if len(parts) < 3 || !isValidRouteSegment(parts[0]) {
+			return false
+		}
+		switch len(parts) {
+		case 3:
+			return ((parts[1] == "orders" || parts[1] == "pin") && parts[2] == "lookup") ||
+				(parts[1] == "sessions" && isValidRouteSegment(parts[2]))
+		case 4:
+			if parts[1] == "orders" && isValidRouteSegment(parts[2]) {
+				return parts[3] == "claim" || parts[3] == "confirm" || parts[3] == "release"
+			}
+			if parts[1] == "sessions" && isValidRouteSegment(parts[2]) {
+				return parts[3] == "initiate-payment" || parts[3] == "cancel" || parts[3] == "cancel-session"
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // createIngressHandler wraps the root HTTP mux with CORS headers and proxy secret validation.
 func createIngressHandler(mux http.Handler, proxySecret string, devMode bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Ingress proxy secret verification for frontend-facing API routes:
-		// When XEROXGO_PROXY_SECRET is configured, requests to frontend API routes
-		// must carry the secret header injected by Vercel Edge.
-		// Excluded routes: /healthz, /ws (has kiosk auth),
-		// and /api/orders/:id/pdf (has HMAC download signature).
+		// When !devMode, requests to frontend-facing routes must carry X-XeroxGo-Proxy-Secret
+		// injected by Vercel Edge. Excluded routes are exact-shape direct Pi/health/signed-PDF paths.
 		if !devMode {
 			path := r.URL.Path
-			isExempt := path == "/healthz" ||
-				path == "/ws" ||
-				(strings.HasPrefix(path, "/api/orders/") && (strings.HasSuffix(path, "/pdf") || strings.HasSuffix(path, "/recovery-pin"))) ||
-				(strings.HasPrefix(path, "/api/k/") && (strings.HasSuffix(path, "/orders/lookup") || strings.HasSuffix(path, "/pin/lookup") || strings.HasSuffix(path, "/claim") || strings.HasSuffix(path, "/confirm") || strings.HasSuffix(path, "/release") || strings.HasSuffix(path, "/recovery-pin") || strings.Contains(path, "/sessions/")))
+			isExempt := isDirectIngressExemptPath(path)
 
 			if !isExempt && (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/pay/")) {
 				reqSecret := strings.TrimSpace(r.Header.Get("X-XeroxGo-Proxy-Secret"))
