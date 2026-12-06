@@ -15,6 +15,7 @@ const (
 	ArtifactKindOrderJobPDF        = "ORDER_JOB_PDF"
 	ArtifactKindConversionSource   = "CONVERSION_SOURCE"
 	ArtifactKindConversionResult   = "CONVERSION_RESULT"
+	ArtifactKindAdImage            = "AD_IMAGE"
 
 	ArtifactStateStaging       = "STAGING"
 	ArtifactStateAvailable     = "AVAILABLE"
@@ -119,6 +120,32 @@ INSERT INTO document_artifacts (
 	)
 	if err != nil {
 		return fmt.Errorf("stage artifact %q: %w", a.ObjectKey, err)
+	}
+	return nil
+}
+
+// PublishArtifact transitions a fenced STAGING artifact to AVAILABLE after upload verification.
+func (s *Store) PublishArtifact(ctx context.Context, objectKey, kind, ownerID, expectedOpID string, sizeBytes int64, sha256Hex string, now time.Time) error {
+	if s == nil || s.db == nil {
+		return errors.New("store not initialized")
+	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+UPDATE document_artifacts
+SET state = ?, size_bytes = ?, sha256_checksum = ?, lease_expires_at_ns = 0, updated_at_ns = ?
+WHERE object_key = ? AND kind = ? AND owner_id = ? AND operation_id = ? AND state = ?;
+`), ArtifactStateAvailable, sizeBytes, strings.TrimSpace(sha256Hex), nowNS,
+		strings.TrimSpace(objectKey), strings.TrimSpace(kind), strings.TrimSpace(ownerID), strings.TrimSpace(expectedOpID), ArtifactStateStaging)
+	if err != nil {
+		return fmt.Errorf("publish artifact %q: %w", objectKey, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("publish artifact %q rows: %w", objectKey, err)
+	}
+	if n == 0 {
+		return ErrArtifactConflict
 	}
 	return nil
 }

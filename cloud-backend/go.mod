@@ -6,6 +6,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/jackc/pgx/v5 v5.12.0
 	golang.org/x/crypto v0.58.0
+	golang.org/x/image v0.25.0
 	modernc.org/sqlite v1.60.1
 	xeroxgo/pkg/contracts v0.0.0
 )

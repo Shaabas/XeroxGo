@@ -50,8 +50,11 @@ type appServer struct {
 	hub                   *ws.Hub
 	objStore              objectstore.Store
 	objStoreMu            sync.Mutex
+	assetsStore           objectstore.Store
+	assetsStoreMu         sync.Mutex
 	reconcileMu           sync.Mutex
 	reconcileQueue        []reconcileCursor
+	reconcileAssetsQueue  []reconcileCursor
 	retentionCycleBudget  time.Duration
 	convWake              chan struct{}
 	pinLimiter            *PINRateLimiter
@@ -1069,20 +1072,29 @@ func main() {
 		log.Fatalf("Fatal: %v", err)
 	}
 
-	storageCfg, err := objectstore.ResolveConfigFromEnv(devMode)
+	storageCfg, assetsCfg, err := objectstore.ResolveDualBucketConfigsFromEnv(devMode)
 	if err != nil {
 		log.Fatalf("Fatal: %v", err)
 	}
 	var objStore objectstore.Store
+	var assetsStore objectstore.Store
 	if storageCfg.StorageURL != "" {
 		objStore, err = objectstore.NewSupabaseStore(storageCfg, nil)
 		if err != nil {
-			log.Fatalf("Fatal: failed to initialize Supabase object store: %v", err)
+			log.Fatalf("Fatal: failed to initialize Supabase documents object store: %v", err)
+		}
+		assetsStore, err = objectstore.NewSupabaseStore(assetsCfg, nil)
+		if err != nil {
+			log.Fatalf("Fatal: failed to initialize Supabase assets object store: %v", err)
 		}
 	} else {
 		objStore, err = objectstore.NewLocalStore(filepath.Join(filepath.Dir(jobsDir), "dev_objectstore"))
 		if err != nil {
 			log.Fatalf("Fatal: failed to initialize local development object store: %v", err)
+		}
+		assetsStore, err = objectstore.NewLocalStore(filepath.Join(filepath.Dir(jobsDir), "dev_assets_objectstore"))
+		if err != nil {
+			log.Fatalf("Fatal: failed to initialize local development assets store: %v", err)
 		}
 	}
 
@@ -1102,6 +1114,7 @@ func main() {
 		db:           storeDB,
 		hub:          hub,
 		objStore:     objStore,
+		assetsStore:  assetsStore,
 		convWake:     make(chan struct{}, 1),
 		pinLimiter:   pinLimiter,
 		loginLimiter: newLoginRateLimiter(),
@@ -1279,9 +1292,17 @@ func isValidRouteSegment(seg string) bool {
 }
 
 // isDirectIngressExemptPath validates exact route shapes for endpoints reachable without Vercel's proxy secret.
-func isDirectIngressExemptPath(path string) bool {
+func isDirectIngressExemptPath(method, path string) bool {
 	if path == "/healthz" || path == "/ws" {
 		return true
+	}
+	if method == http.MethodGet || method == http.MethodHead {
+		if path == "/api/ads" {
+			return true
+		}
+		if strings.HasPrefix(path, "/api/ads/images/") && objectstore.IsValidAdImageFilename(strings.TrimPrefix(path, "/api/ads/images/")) {
+			return true
+		}
 	}
 	if strings.HasPrefix(path, "/api/k/") {
 		parts := strings.Split(strings.TrimPrefix(path, "/api/k/"), "/")
@@ -1317,7 +1338,7 @@ func createIngressHandler(mux http.Handler, proxySecret string, devMode bool) ht
 		// injected by Vercel Edge. Excluded routes are exact-shape direct Pi/health/signed-PDF paths.
 		if !devMode {
 			path := r.URL.Path
-			isExempt := isDirectIngressExemptPath(path)
+			isExempt := isDirectIngressExemptPath(r.Method, path)
 
 			if !isExempt && (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/pay/")) {
 				reqSecret := strings.TrimSpace(r.Header.Get("X-XeroxGo-Proxy-Secret"))

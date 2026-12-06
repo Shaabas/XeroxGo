@@ -53,6 +53,26 @@ func (s *appServer) getObjectStore() (objectstore.Store, error) {
 	return nil, objectstore.ErrConfigMissing
 }
 
+func (s *appServer) getAssetsStore() (objectstore.Store, error) {
+	if s == nil {
+		return nil, objectstore.ErrConfigMissing
+	}
+	s.assetsStoreMu.Lock()
+	defer s.assetsStoreMu.Unlock()
+	if s.assetsStore != nil {
+		return s.assetsStore, nil
+	}
+	if s.cfg != nil && s.cfg.devMode && strings.TrimSpace(s.cfg.jobsDir) != "" {
+		ls, err := objectstore.NewLocalStore(filepath.Join(filepath.Dir(s.cfg.jobsDir), "dev_assets_objectstore"))
+		if err != nil {
+			return nil, err
+		}
+		s.assetsStore = ls
+		return ls, nil
+	}
+	return nil, objectstore.ErrConfigMissing
+}
+
 // computeFileSizeAndSHA256 streams a local file to compute its exact byte size and lowercase hex SHA-256.
 func computeFileSizeAndSHA256(filePath string) (int64, string, error) {
 	f, err := os.Open(filePath)
@@ -258,6 +278,14 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 		return
 	}
 
+	// 1b. Mark abandoned AD_IMAGE artifacts (unattached >= 1h after publication) DELETE_PENDING.
+	if _, err := s.db.AuthorizeAbandonedAdImagesCleanup(cycleCtx, s.nowUTC(), 100); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[RETENTION] abandoned ad images cleanup error: %v", err)
+	}
+	if cycleCtx.Err() != nil {
+		return
+	}
+
 	// 2. Re-evaluate candidate orders under order advisory lock (22616) using canonical retention predicate.
 	candidates, err := s.db.ListCandidateOrdersForArtifactCleanup(cycleCtx, now, 100)
 	if err != nil {
@@ -298,7 +326,9 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 		return
 	}
 
-	// 4. Execute Storage deletions for all due DELETE_PENDING artifacts.
+	assetsStore, assetsErr := s.getAssetsStore()
+
+	// 4. Execute Storage deletions for all due DELETE_PENDING artifacts, routed to the owning bucket.
 	due, err := s.db.ListArtifactsDueForDeletion(cycleCtx, s.nowUTC(), 100)
 	if err != nil {
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -309,8 +339,15 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 			if cycleCtx.Err() != nil {
 				return
 			}
+			targetStore := objStore
+			if art.Kind == store.ArtifactKindAdImage {
+				if assetsErr != nil || assetsStore == nil {
+					continue
+				}
+				targetStore = assetsStore
+			}
 			delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
-			delErr := objStore.Delete(delCtx, art.ObjectKey)
+			delErr := targetStore.Delete(delCtx, art.ObjectKey)
 			cancel()
 			if delErr != nil {
 				failAt := s.nowUTC()
@@ -332,11 +369,11 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 		return
 	}
 
-	// 5. Bounded nested-folder + paginated storage reconciliation across ticks.
-	s.reconcileDelayedStorageObjects(cycleCtx, objStore, s.nowUTC())
+	// 5. Bounded nested-folder + paginated storage reconciliation across ticks for both buckets.
+	s.reconcileDelayedStorageObjects(cycleCtx, objStore, assetsStore, s.nowUTC())
 }
 
-func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore objectstore.Store, now time.Time) {
+func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore, assetsStore objectstore.Store, now time.Time) {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
 
@@ -346,28 +383,40 @@ func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore
 			{prefix: "conversions", offset: 0},
 		}
 	}
+	if len(s.reconcileAssetsQueue) == 0 && assetsStore != nil {
+		s.reconcileAssetsQueue = []reconcileCursor{
+			{prefix: "ads", offset: 0},
+		}
+	}
 
+	s.reconcileBucketQueue(ctx, objStore, &s.reconcileQueue, maxReconcilePagesPerTick, now)
+	if assetsStore != nil && ctx.Err() == nil {
+		s.reconcileBucketQueue(ctx, assetsStore, &s.reconcileAssetsQueue, maxReconcilePagesPerTick, now)
+	}
+}
+
+func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore objectstore.Store, queue *[]reconcileCursor, pageBudget int, now time.Time) {
 	pagesProcessed := 0
-	for len(s.reconcileQueue) > 0 && pagesProcessed < maxReconcilePagesPerTick {
+	for len(*queue) > 0 && pagesProcessed < pageBudget {
 		if ctx.Err() != nil {
 			return
 		}
-		cur := s.reconcileQueue[0]
-		s.reconcileQueue = s.reconcileQueue[1:]
+		cur := (*queue)[0]
+		*queue = (*queue)[1:]
 
 		listCtx, cancel := context.WithTimeout(ctx, storageOpTimeout)
-		entries, err := objStore.List(listCtx, cur.prefix, reconcilePageSize, cur.offset)
+		entries, err := targetStore.List(listCtx, cur.prefix, reconcilePageSize, cur.offset)
 		cancel()
 		pagesProcessed++
 		if err != nil {
 			// Push failed cursor to back so other prefixes are not starved.
-			s.reconcileQueue = append(s.reconcileQueue, cur)
+			*queue = append(*queue, cur)
 			continue
 		}
 
 		// If a full page was returned, enqueue the next page at the back for bounded progress.
 		if len(entries) == reconcilePageSize {
-			s.reconcileQueue = append(s.reconcileQueue, reconcileCursor{
+			*queue = append(*queue, reconcileCursor{
 				prefix: cur.prefix,
 				offset: cur.offset + len(entries),
 			})
@@ -378,7 +427,7 @@ func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore
 				return
 			}
 			if entry.IsFolder {
-				s.reconcileQueue = append(s.reconcileQueue, reconcileCursor{
+				*queue = append(*queue, reconcileCursor{
 					prefix: entry.Key,
 					offset: 0,
 				})
@@ -393,14 +442,14 @@ func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore
 			}
 			if art == nil || art.State == store.ArtifactStateDeleted {
 				delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
-				_ = objStore.Delete(delCtx, entry.Key)
+				_ = targetStore.Delete(delCtx, entry.Key)
 				delCancel()
 				continue
 			}
 			if art.State == store.ArtifactStateStaging && !art.LeaseExpiresAt.IsZero() && !now.Before(art.LeaseExpiresAt) {
 				if fenced, fErr := s.db.FenceExpiredStagingToDeletePending(ctx, art.ObjectKey, art.OperationID, now); fErr == nil && fenced {
 					delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
-					if dErr := objStore.Delete(delCtx, art.ObjectKey); dErr == nil {
+					if dErr := targetStore.Delete(delCtx, art.ObjectKey); dErr == nil {
 						_ = s.db.MarkArtifactDeleted(ctx, art.ObjectKey, now)
 					}
 					delCancel()
