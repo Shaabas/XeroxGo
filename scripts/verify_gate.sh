@@ -147,7 +147,13 @@ run_cloud_gate() {
         ok=false
     fi
 
-    if ! go test -v -race -timeout=8m ./cloud-backend/...; then
+    local test_flags=(-v -race -timeout=8m)
+    if [[ -n "${XEROXGO_TEST_POSTGRES_URL:-}" ]]; then
+        echo "XEROXGO_TEST_POSTGRES_URL is configured; serializing Go test packages (-p 1)."
+        test_flags+=(-p 1)
+    fi
+
+    if ! go test "${test_flags[@]}" ./cloud-backend/...; then
         echo "ERROR: cloud-backend race tests failed."
         ok=false
     fi
