@@ -164,7 +164,11 @@ type Client struct {
 	monitoredMu   sync.Mutex
 	monitoredJobs map[string]bool
 	calibrationMu sync.Mutex
-	maintGateMu   sync.RWMutex
+	// maintGateMu serializes maintenance/calibration transitions (Lock) against
+	// durable job admission and BeginJobSpooling (RLock). Lock order:
+	//   maintGateMu -> acqMu -> calibrationMu -> activeMu/monitoredMu/deferredMu/queueMu.
+	// Callers holding maintGateMu.RLock must NEVER call CheckPrinterHealth or telemetry acquisition.
+	maintGateMu sync.RWMutex
 
 	deferredMu   sync.Mutex
 	deferredJobs []contracts.PrintJobCommand
@@ -1659,6 +1663,13 @@ func (c *Client) checkAndAdmitOrder(orderID string, totalDocs int) {
 	// (Hardware faults or uninitialized test queues still proceed to processJob/jobQueue so existing error handling runs.)
 	deferForAdmission, admState := c.shouldDeferForNativeIPPAdmission(context.Background())
 
+	c.maintGateMu.RLock()
+	defer c.maintGateMu.RUnlock()
+	if maintActive, _ := c.isMaintenanceActive(context.Background()); maintActive {
+		log.Printf("[SPOOLER] Blocking order %s admission: kiosk is in preventative maintenance mode", orderID)
+		return
+	}
+
 	// 5. Check in-memory state:
 	// Check if any of the uncompleted jobs are already in activeJobs
 	c.activeMu.Lock()
@@ -1735,154 +1746,169 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 	if strings.TrimSpace(cmd.JobID) == "" {
 		return
 	}
-	c.maintGateMu.RLock()
-	defer c.maintGateMu.RUnlock()
-	if maintActive, _ := c.isMaintenanceActive(context.Background()); maintActive {
-		log.Printf("[SPOOLER] Rejecting incoming job %s: kiosk is in preventative maintenance mode", cmd.JobID)
-		return
-	}
-	// Block new job admission while safety-critical outcomes for the same job or paused/failed state
-	// have not been durably synchronized with the cloud, or if pending outcome query fails.
-	pendingOutcomes, pErr := c.cfg.StateStore.GetPendingOutcomeSyncJobs(context.Background())
-	if pErr != nil {
-		log.Printf("[SPOOLER] Rejecting incoming job %s: failed to check pending outcome sync jobs (%v)", cmd.JobID, pErr)
-		return
-	}
-	for _, po := range pendingOutcomes {
-		if po.Command.JobID == cmd.JobID || po.Status == contracts.JobStatusPausedError || po.Status == contracts.JobStatusFailedRefundable {
-			log.Printf("[SPOOLER] Deferring incoming job %s: pending outcome sync exists for %s (%s)", cmd.JobID, po.Command.JobID, po.Status)
-			return
-		}
-	}
-
-	if err := c.validateDownloadURL(cmd.DownloadURL); err != nil {
-		log.Printf("[SPOOLER] Rejecting incoming job %s: invalid or untrusted download URL: %v", cmd.JobID, err)
-		return
-	}
-	if len(cmd.SHA256Checksum) != 64 {
-		return
-	}
-	if _, err := hex.DecodeString(cmd.SHA256Checksum); err != nil {
-		return
-	}
-	if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage < 1 || cmd.StartFromPage > cmd.TotalPages {
-		return
-	}
-	switch cmd.Duplex {
-	case contracts.DuplexSimplex, contracts.DuplexLongEdge, contracts.DuplexShortEdge:
-	default:
-		return
-	}
 
 	totalDocs := cmd.TotalDocuments
 	if totalDocs < 1 {
 		totalDocs = 1
 	}
-	if cmd.DocumentIndex < 0 || cmd.DocumentIndex >= totalDocs {
-		log.Printf("[SPOOLER] Rejecting incoming job %s: invalid document index %d for total %d", cmd.JobID, cmd.DocumentIndex, totalDocs)
-		return
-	}
 	orderID := strings.TrimSpace(cmd.OrderID)
 	if orderID == "" {
 		orderID = cmd.JobID
 	}
+
+	var dupExisting *state.StoredJob
+	persisted := func() bool {
+		c.maintGateMu.RLock()
+		defer c.maintGateMu.RUnlock()
+		if maintActive, _ := c.isMaintenanceActive(context.Background()); maintActive {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: kiosk is in preventative maintenance mode", cmd.JobID)
+			return false
+		}
+		// Block new job admission while safety-critical outcomes for the same job or paused/failed state
+		// have not been durably synchronized with the cloud, or if pending outcome query fails.
+		pendingOutcomes, pErr := c.cfg.StateStore.GetPendingOutcomeSyncJobs(context.Background())
+		if pErr != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: failed to check pending outcome sync jobs (%v)", cmd.JobID, pErr)
+			return false
+		}
+		for _, po := range pendingOutcomes {
+			if po.Command.JobID == cmd.JobID || po.Status == contracts.JobStatusPausedError || po.Status == contracts.JobStatusFailedRefundable {
+				log.Printf("[SPOOLER] Deferring incoming job %s: pending outcome sync exists for %s (%s)", cmd.JobID, po.Command.JobID, po.Status)
+				return false
+			}
+		}
+
+		if err := c.validateDownloadURL(cmd.DownloadURL); err != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid or untrusted download URL: %v", cmd.JobID, err)
+			return false
+		}
+		if len(cmd.SHA256Checksum) != 64 {
+			return false
+		}
+		if _, err := hex.DecodeString(cmd.SHA256Checksum); err != nil {
+			return false
+		}
+		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage < 1 || cmd.StartFromPage > cmd.TotalPages {
+			return false
+		}
+		switch cmd.Duplex {
+		case contracts.DuplexSimplex, contracts.DuplexLongEdge, contracts.DuplexShortEdge:
+		default:
+			return false
+		}
+
+		if cmd.DocumentIndex < 0 || cmd.DocumentIndex >= totalDocs {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid document index %d for total %d", cmd.JobID, cmd.DocumentIndex, totalDocs)
+			return false
+		}
+		cmd.OrderID = orderID
+		cmd.TotalDocuments = totalDocs
+
+		if c.cfg.StateStore == nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: StateStore not configured", cmd.JobID)
+			return false
+		}
+
+		// Sibling consistency check: query existing jobs for this order
+		siblings, err := c.cfg.StateStore.GetJobsByOrderID(context.Background(), orderID)
+		if err != nil {
+			log.Printf("[SPOOLER] Failed to query local state store for order %s: %v; failing closed", orderID, err)
+			return false
+		}
+
+		for _, sib := range siblings {
+			if sib.Command.JobID == cmd.JobID {
+				continue
+			}
+			if sib.Status == contracts.JobStatusPausedError || sib.Status == contracts.JobStatusFailedRefundable || strings.TrimSpace(sib.ErrorReason) != "" {
+				log.Printf("[SPOOLER] Rejecting job %s: order %s has stopped/failed sibling %s (status=%s, reason=%q)",
+					cmd.JobID, orderID, sib.Command.JobID, sib.Status, sib.ErrorReason)
+				return false
+			}
+			if sib.Command.TotalDocuments != cmd.TotalDocuments {
+				log.Printf("[SPOOLER] Rejecting job %s: conflicting total_documents %d (expected %d from sibling %s)",
+					cmd.JobID, cmd.TotalDocuments, sib.Command.TotalDocuments, sib.Command.JobID)
+				return false
+			}
+			if sib.Command.KioskID != cmd.KioskID {
+				log.Printf("[SPOOLER] Rejecting job %s: conflicting kiosk_id %s (expected %s from sibling %s)",
+					cmd.JobID, cmd.KioskID, sib.Command.KioskID, sib.Command.JobID)
+				return false
+			}
+			if sib.Command.DisplayCode != cmd.DisplayCode {
+				log.Printf("[SPOOLER] Rejecting job %s: conflicting display_code %s (expected %s from sibling %s)",
+					cmd.JobID, cmd.DisplayCode, sib.Command.DisplayCode, sib.Command.JobID)
+				return false
+			}
+			if sib.Command.DocumentIndex == cmd.DocumentIndex {
+				log.Printf("[SPOOLER] Rejecting job %s: conflicting job_id for document index %d (already assigned to %s)",
+					cmd.JobID, cmd.DocumentIndex, sib.Command.JobID)
+				return false
+			}
+		}
+
+		// 1. Check existing durable state in local store
+		existing, err := c.cfg.StateStore.GetJob(context.Background(), cmd.JobID)
+		if err != nil {
+			log.Printf("[SPOOLER] Failed to query local state store for job %s: %v; failing closed", cmd.JobID, err)
+			return false
+		}
+
+		if existing != nil {
+			storedOrderID := existing.Command.OrderID
+			if storedOrderID == "" {
+				storedOrderID = existing.Command.JobID
+			}
+			incomingOrderID := orderID
+			if incomingOrderID == "" {
+				incomingOrderID = cmd.JobID
+			}
+			if storedOrderID != incomingOrderID {
+				log.Printf("[SPOOLER] Rejecting job %s: conflicting order_id %s (stored under %s)", cmd.JobID, incomingOrderID, storedOrderID)
+				return false
+			}
+			if isConflictingDuplicate(existing.Command, cmd) {
+				log.Printf("[SPOOLER] Rejecting conflicting duplicate command for job %s: payload does not match stored job", cmd.JobID)
+				return false
+			}
+			dupExisting = existing
+			return false
+		}
+
+		// 2. New job acceptance (existing == nil)
+		c.deferredMu.Lock()
+		for _, dj := range c.deferredJobs {
+			if dj.JobID == cmd.JobID {
+				c.deferredMu.Unlock()
+				log.Printf("[SPOOLER] Ignoring duplicate incoming command for already deferred job %s", cmd.JobID)
+				return false
+			}
+		}
+		c.deferredMu.Unlock()
+
+		c.activeMu.Lock()
+		if c.activeJobs[cmd.JobID] {
+			c.activeMu.Unlock()
+			return false
+		}
+		c.activeMu.Unlock()
+
+		// 3. Durably persist job in SQLite as DISPATCHED (queued, processing not started)
+		if err := c.cfg.StateStore.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
+			log.Printf("[SPOOLER] Failed to persist initial job %s: %v", cmd.JobID, err)
+			return false
+		}
+		return true
+	}()
+	if dupExisting != nil {
+		c.handleDuplicateDelivery(dupExisting, cmd)
+		return
+	}
+	if !persisted {
+		return
+	}
 	cmd.OrderID = orderID
 	cmd.TotalDocuments = totalDocs
-
-	if c.cfg.StateStore == nil {
-		log.Printf("[SPOOLER] Rejecting incoming job %s: StateStore not configured", cmd.JobID)
-		return
-	}
-
-	// Sibling consistency check: query existing jobs for this order
-	siblings, err := c.cfg.StateStore.GetJobsByOrderID(context.Background(), orderID)
-	if err != nil {
-		log.Printf("[SPOOLER] Failed to query local state store for order %s: %v; failing closed", orderID, err)
-		return
-	}
-
-	for _, sib := range siblings {
-		if sib.Command.JobID == cmd.JobID {
-			continue
-		}
-		if sib.Status == contracts.JobStatusPausedError || sib.Status == contracts.JobStatusFailedRefundable || strings.TrimSpace(sib.ErrorReason) != "" {
-			log.Printf("[SPOOLER] Rejecting job %s: order %s has stopped/failed sibling %s (status=%s, reason=%q)",
-				cmd.JobID, orderID, sib.Command.JobID, sib.Status, sib.ErrorReason)
-			return
-		}
-		if sib.Command.TotalDocuments != cmd.TotalDocuments {
-			log.Printf("[SPOOLER] Rejecting job %s: conflicting total_documents %d (expected %d from sibling %s)",
-				cmd.JobID, cmd.TotalDocuments, sib.Command.TotalDocuments, sib.Command.JobID)
-			return
-		}
-		if sib.Command.KioskID != cmd.KioskID {
-			log.Printf("[SPOOLER] Rejecting job %s: conflicting kiosk_id %s (expected %s from sibling %s)",
-				cmd.JobID, cmd.KioskID, sib.Command.KioskID, sib.Command.JobID)
-			return
-		}
-		if sib.Command.DisplayCode != cmd.DisplayCode {
-			log.Printf("[SPOOLER] Rejecting job %s: conflicting display_code %s (expected %s from sibling %s)",
-				cmd.JobID, cmd.DisplayCode, sib.Command.DisplayCode, sib.Command.JobID)
-			return
-		}
-		if sib.Command.DocumentIndex == cmd.DocumentIndex {
-			log.Printf("[SPOOLER] Rejecting job %s: conflicting job_id for document index %d (already assigned to %s)",
-				cmd.JobID, cmd.DocumentIndex, sib.Command.JobID)
-			return
-		}
-	}
-
-	// 1. Check existing durable state in local store
-	existing, err := c.cfg.StateStore.GetJob(context.Background(), cmd.JobID)
-	if err != nil {
-		log.Printf("[SPOOLER] Failed to query local state store for job %s: %v; failing closed", cmd.JobID, err)
-		return
-	}
-
-	if existing != nil {
-		storedOrderID := existing.Command.OrderID
-		if storedOrderID == "" {
-			storedOrderID = existing.Command.JobID
-		}
-		incomingOrderID := orderID
-		if incomingOrderID == "" {
-			incomingOrderID = cmd.JobID
-		}
-		if storedOrderID != incomingOrderID {
-			log.Printf("[SPOOLER] Rejecting job %s: conflicting order_id %s (stored under %s)", cmd.JobID, incomingOrderID, storedOrderID)
-			return
-		}
-		if isConflictingDuplicate(existing.Command, cmd) {
-			log.Printf("[SPOOLER] Rejecting conflicting duplicate command for job %s: payload does not match stored job", cmd.JobID)
-			return
-		}
-		c.handleDuplicateDelivery(existing, cmd)
-		return
-	}
-
-	// 2. New job acceptance (existing == nil)
-	c.deferredMu.Lock()
-	for _, dj := range c.deferredJobs {
-		if dj.JobID == cmd.JobID {
-			c.deferredMu.Unlock()
-			log.Printf("[SPOOLER] Ignoring duplicate incoming command for already deferred job %s", cmd.JobID)
-			return
-		}
-	}
-	c.deferredMu.Unlock()
-
-	c.activeMu.Lock()
-	if c.activeJobs[cmd.JobID] {
-		c.activeMu.Unlock()
-		return
-	}
-	c.activeMu.Unlock()
-
-	// 3. Durably persist job in SQLite as DISPATCHED (queued, processing not started)
-	if err := c.cfg.StateStore.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
-		log.Printf("[SPOOLER] Failed to persist initial job %s: %v", cmd.JobID, err)
-		return
-	}
 
 	// 4. Send explicit job_ack back to cloud immediately upon durable persistence
 	c.sendJobAck(context.Background(), contracts.JobProgressEvent{
@@ -3812,8 +3838,6 @@ func (c *Client) retryPendingInventoryInvalidationLocked(ctx context.Context) (s
 }
 
 func (c *Client) retryPendingInventoryInvalidation(ctx context.Context) (state.PaperSupplySnapshot, bool) {
-	c.maintGateMu.Lock()
-	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
@@ -3830,8 +3854,6 @@ func (c *Client) reconcileStartupInventoryGuard(ctx context.Context) {
 		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 	}
-	c.maintGateMu.Lock()
-	defer c.maintGateMu.Unlock()
 	c.acqMu.Lock()
 	defer c.acqMu.Unlock()
 	c.calibrationMu.Lock()
