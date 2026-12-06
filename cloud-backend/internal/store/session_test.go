@@ -43,7 +43,7 @@ func TestStore_KioskSessionLifecycle(t *testing.T) {
 		PricePaise:   1500,
 		PINExpiresAt: now.Add(15 * time.Minute),
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("failed to create order: %v", err)
 	}
 
@@ -129,7 +129,7 @@ func TestStore_KioskSessionCancellationAndReclaim(t *testing.T) {
 		PricePaise:   800,
 		PINExpiresAt: now.Add(15 * time.Minute),
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("failed to create order: %v", err)
 	}
 
@@ -194,7 +194,7 @@ func TestStore_KioskSessionExpiration(t *testing.T) {
 		PricePaise:   500,
 		PINExpiresAt: now.Add(10 * time.Minute),
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("failed to create order: %v", err)
 	}
 
@@ -259,7 +259,7 @@ func TestStore_ConcurrentKioskClaims(t *testing.T) {
 		PricePaise:   1000,
 		PINExpiresAt: now.Add(15 * time.Minute),
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("failed to create order: %v", err)
 	}
 

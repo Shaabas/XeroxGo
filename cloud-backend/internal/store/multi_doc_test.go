@@ -79,7 +79,7 @@ func TestMultiDocumentOrderCreationAndRetrieval(t *testing.T) {
 		UpdatedAt:   now,
 	}
 
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -203,7 +203,7 @@ func TestMultiDocumentOrderCreationAtomicity(t *testing.T) {
 		Documents:   badDocs,
 	}
 
-	err := s.CreateOrder(ctx, ord)
+	err := createTestOrder(ctx, s, ord)
 	if err == nil {
 		t.Fatal("expected CreateOrder to fail with invalid document, got nil")
 	}
@@ -273,7 +273,7 @@ func TestCreateOrder_ParentTotalsEnforced(t *testing.T) {
 		TotalSheets: 3,
 		Documents:   docs,
 	}
-	if err := s.CreateOrder(ctx, ordBadPages); err == nil {
+	if err := createTestOrder(ctx, s, ordBadPages); err == nil {
 		t.Fatal("expected error on total_pages mismatch, got nil")
 	}
 
@@ -287,7 +287,7 @@ func TestCreateOrder_ParentTotalsEnforced(t *testing.T) {
 		TotalSheets: 4, // MISMATCH
 		Documents:   docs,
 	}
-	if err := s.CreateOrder(ctx, ordBadSheets); err == nil {
+	if err := createTestOrder(ctx, s, ordBadSheets); err == nil {
 		t.Fatal("expected error on total_sheets mismatch, got nil")
 	}
 
@@ -301,7 +301,7 @@ func TestCreateOrder_ParentTotalsEnforced(t *testing.T) {
 		TotalSheets: 3,
 		Documents:   docs,
 	}
-	if err := s.CreateOrder(ctx, ordBadPrice); err == nil {
+	if err := createTestOrder(ctx, s, ordBadPrice); err == nil {
 		t.Fatal("expected error on price_paise mismatch, got nil")
 	}
 
@@ -315,7 +315,7 @@ func TestCreateOrder_ParentTotalsEnforced(t *testing.T) {
 		TotalSheets: 3,
 		Documents:   docs,
 	}
-	if err := s.CreateOrder(ctx, ordValid); err != nil {
+	if err := createTestOrder(ctx, s, ordValid); err != nil {
 		t.Fatalf("expected valid order with matching totals to succeed, got %v", err)
 	}
 }
@@ -374,7 +374,7 @@ func TestMultiDocumentPayment_AtomicallyCreatesDispatchIntentsInOrder(t *testing
 		UpdatedAt:   now,
 	}
 
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -495,7 +495,7 @@ func TestSingleDocumentPaymentAndDispatch_Succeeds(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -605,7 +605,7 @@ func TestMultiDocumentOrderCompletionInvariant(t *testing.T) {
 		UpdatedAt:   now,
 	}
 
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -823,7 +823,7 @@ func TestMultiDocumentPayment_ConcurrentCaptureCallbacks_ExactlyOnce(t *testing.
 		UpdatedAt:   now,
 	}
 
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -962,7 +962,7 @@ func TestMultiDocumentPayment_FailedTransaction_AtomicallyRollsBack(t *testing.T
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1089,7 +1089,7 @@ func TestMultiDocumentDispatch_Reconnects_PreservesDocumentOrderAndIdentity(t *t
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1199,7 +1199,7 @@ func TestMultiDocumentDispatch_NeverDispatchesUnpaidOrCanceled(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ordUnpaid); err != nil {
+	if err := createTestOrder(ctx, s, ordUnpaid); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1239,7 +1239,7 @@ func TestMultiDocumentDispatch_NeverDispatchesUnpaidOrCanceled(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ordCanceled); err != nil {
+	if err := createTestOrder(ctx, s, ordCanceled); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 	_, err = s.db.Exec(`INSERT INTO dispatch_intents (job_id, order_id, kiosk_id, status, created_at_ns, updated_at_ns) VALUES (?, ?, ?, 'PENDING', ?, ?);`,
@@ -1319,7 +1319,7 @@ func TestMultiDocumentDispatch_ReleasePaidOrder_CreatesIntentsInOrder(t *testing
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1377,7 +1377,7 @@ func TestDispatchIntent_JobScopedMutations_DoesNotAffectSiblings(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 	sess, err := s.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, orderID, 10, 15*time.Minute, now)
@@ -1505,7 +1505,7 @@ func TestCapturePayment_ConflictingPaymentIDReuse_Rejected(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ordA); err != nil {
+	if err := createTestOrder(ctx, s, ordA); err != nil {
 		t.Fatalf("CreateOrder A failed: %v", err)
 	}
 
@@ -1521,7 +1521,7 @@ func TestCapturePayment_ConflictingPaymentIDReuse_Rejected(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ordB); err != nil {
+	if err := createTestOrder(ctx, s, ordB); err != nil {
 		t.Fatalf("CreateOrder B failed: %v", err)
 	}
 
@@ -1599,7 +1599,7 @@ func TestGetPendingDispatchOrders_ChildDocumentReadFailure_FailsSafely(t *testin
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1648,7 +1648,7 @@ func TestGetPendingDispatchOrders_FailedPaymentStatus_NotDispatched(t *testing.T
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1695,7 +1695,7 @@ func TestCapturePayment_AuthorizedStatus_Rejected(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1740,7 +1740,7 @@ func TestCapturePayment_FailedStatus_Rejected(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1779,7 +1779,7 @@ func TestCapturePayment_InvalidAmountAndProvider_Rejected(t *testing.T) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1840,7 +1840,7 @@ func TestCapturePayment_Replay_IncompleteOrConflictingDetails_Rejected(t *testin
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1955,7 +1955,7 @@ func TestGetPendingDispatchOrders_AuthorizedPayment_NotDispatched(t *testing.T) 
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -2006,7 +2006,7 @@ func TestGetPendingDispatchOrders_CapturedPayment_SuccessfullyDispatched(t *test
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -2063,7 +2063,7 @@ func TestCapturePayment_DuplicateRecovery_MissingOrder_FailsSafely(t *testing.T)
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -2124,7 +2124,7 @@ func TestCapturePayment_DuplicateRecovery_GetOrderError_FailsSafely(t *testing.T
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 

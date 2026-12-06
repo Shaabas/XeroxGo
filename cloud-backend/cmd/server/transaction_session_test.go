@@ -42,7 +42,7 @@ func setupTestAppWithOrder(t *testing.T, kioskID, orderID, pin string, status co
 		PricePaise:   pricePaise,
 		PINExpiresAt: pinExpiresAt,
 	}
-	if err := st.CreateOrder(context.Background(), ord); err != nil {
+	if err := createTestOrderWithArtifacts(context.Background(), st, ord); err != nil {
 		t.Fatalf("failed to seed test order: %v", err)
 	}
 

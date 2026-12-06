@@ -44,7 +44,7 @@ func TestPaymentAttempt_StoreLifecycle(t *testing.T) {
 		PricePaise:   pricePaise,
 		PINExpiresAt: time.Now().Add(15 * time.Minute),
 	}
-	if err := st.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, st, ord); err != nil {
 		t.Fatalf("failed to create order: %v", err)
 	}
 

@@ -284,7 +284,7 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 	kioskID := "kiosk-unack-still-conn"
 	seedJob := func(ordID, pin, intentStatus string) {
 		now := time.Now().UTC()
-		if err := st.CreateOrder(ctx, store.Order{
+		if err := createWSOrderWithArtifacts(ctx, st, store.Order{
 			OrderID:      ordID,
 			Status:       contracts.JobStatusPendingPayment,
 			PricePaise:   300,
@@ -305,7 +305,7 @@ func TestUnacknowledgedDispatchRecovery_OnStillConnectedKiosk(t *testing.T) {
 			},
 			CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
-			t.Fatalf("CreateOrder(%s): %v", ordID, err)
+			t.Fatalf("createWSOrderWithArtifacts(%s): %v", ordID, err)
 		}
 		sess, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordID, 50, 2*time.Minute, now)
 		if err != nil {
@@ -499,7 +499,7 @@ func TestUnacknowledgedDispatchRecovery_AckRacingWithRetry(t *testing.T) {
 	jobID := "job-" + ordID
 	now := time.Now().UTC()
 
-	if err := st.CreateOrder(ctx, store.Order{
+	if err := createWSOrderWithArtifacts(ctx, st, store.Order{
 		OrderID:      ordID,
 		Status:       contracts.JobStatusPendingPayment,
 		PricePaise:   300,
@@ -520,7 +520,7 @@ func TestUnacknowledgedDispatchRecovery_AckRacingWithRetry(t *testing.T) {
 		},
 		CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
-		t.Fatalf("CreateOrder: %v", err)
+		t.Fatalf("createWSOrderWithArtifacts: %v", err)
 	}
 	sess, err := st.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordID, 50, 2*time.Minute, now)
 	if err != nil {

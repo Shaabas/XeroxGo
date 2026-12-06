@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
@@ -89,11 +90,10 @@ func TestCreateIngressHandler_ProxySecretEnforcement(t *testing.T) {
 		}
 	}
 
-	// Direct Pi routes, WebSocket, healthz, and signed PDF download routes remain exempt
+	// Direct Pi routes, WebSocket, healthz, and signed per-job PDF download routes remain exempt
 	exemptPaths := []string{
 		"/healthz",
 		"/ws",
-		"/api/orders/ord-123/pdf",
 		"/api/orders/ord-123/jobs/job-456/pdf",
 		"/api/k/kiosk-1/orders/lookup",
 		"/api/k/kiosk-1/pin/lookup",
@@ -116,6 +116,7 @@ func TestCreateIngressHandler_ProxySecretEnforcement(t *testing.T) {
 
 	// Malformed and non-exempt paths must NOT bypass proxy enforcement
 	blockedPaths := []string{
+		"/api/orders/ord-123/pdf",
 		"/api/orders/ord-123/recovery-pin",
 		"/api/k/kiosk-1/orders/ord-1/recovery-pin",
 		"/api/k/kiosk-1/upload",
@@ -309,7 +310,7 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 		Command: contracts.PrintJobCommand{
 			JobID:          "job_d1_01",
 			KioskID:        kioskID,
-			DownloadURL:    "https://xeroxgo.vercel.app/api/orders/" + orderID + "/pdf",
+			DownloadURL:    "https://xeroxgo.vercel.app/api/orders/" + orderID + "/jobs/job_d1_01/pdf",
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -319,7 +320,22 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 			DisplayCode:    pin,
 		},
 	}
-	if err := st.CreateOrder(ctx, ord); err != nil {
+	fakeObj := objectstore.NewFakeStore()
+	objKey, _ := objectstore.OrderJobObjectKey(orderID, "job_d1_01")
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey:      objKey,
+		Kind:           store.ArtifactKindOrderJobPDF,
+		OwnerID:        orderID,
+		SizeBytes:      int64(len(pdfBytes)),
+		SHA256Checksum: pdfChecksum,
+		OperationID:    "op_d1_seed",
+	}); err != nil {
+		t.Fatalf("stage artifact: %v", err)
+	}
+	if err := fakeObj.Put(ctx, objKey, bytes.NewReader(pdfBytes), int64(len(pdfBytes)), "application/pdf"); err != nil {
+		t.Fatalf("put artifact: %v", err)
+	}
+	if err := st.CreateOrderWithArtifacts(ctx, ord, -1, "op_d1_seed", map[string]string{"job_d1_01": objKey}); err != nil {
 		t.Fatalf("seed order: %v", err)
 	}
 
@@ -337,6 +353,7 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 		},
 		db:           st,
 		hub:          hub,
+		objStore:     fakeObj,
 		pinLimiter:   NewPINRateLimiter(st, 5, 2*time.Minute, 2*time.Minute),
 		loginLimiter: newLoginRateLimiter(),
 	}
@@ -457,8 +474,8 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 		t.Fatalf("expected order to transition out of PENDING_PAYMENT after proxied POST /pay, got %s", paidOrd.Status)
 	}
 
-	// 6. Signed PDF download works without X-XeroxGo-Proxy-Secret
-	signedURL := generateSignedDownloadURL("https://xeroxgo.vercel.app", orderID, dlSecret, 10*time.Minute)
+	// 6. Signed per-job PDF download works without X-XeroxGo-Proxy-Secret
+	signedURL := generateSignedJobDownloadURL("https://xeroxgo.vercel.app", orderID, "job_d1_01", dlSecret, 10*time.Minute)
 	signedPath := strings.TrimPrefix(signedURL, "https://xeroxgo.vercel.app")
 	pdfResp, err := http.Get(ts.URL + signedPath)
 	if err != nil {

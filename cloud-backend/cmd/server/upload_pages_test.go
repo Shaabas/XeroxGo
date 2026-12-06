@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -348,9 +346,9 @@ func TestUpload_10PagePDF_Select_2_4_6_Simplex(t *testing.T) {
 		t.Errorf("total_sheets = %v, want 3", resp["total_sheets"])
 	}
 
-	orderID := resp["order_id"].(string)
-	h := sha256.Sum256([]byte(orderID))
-	outputPath := filepath.Join(app.cfg.jobsDir, hex.EncodeToString(h[:])+".pdf")
+	docsList := resp["documents"].([]interface{})
+	dlURL := docsList[0].(map[string]interface{})["download_url"].(string)
+	outputPath := downloadStoredJobPDF(t, app.routes(), dlURL)
 
 	actualPages := getPDFPageCount(t, outputPath)
 	if actualPages != 3 {
@@ -417,9 +415,9 @@ func TestUpload_10PagePDF_Select_2_4_6_Duplex(t *testing.T) {
 		t.Errorf("total_price_paise = %v, want 700", resp["total_price_paise"])
 	}
 
-	orderID := resp["order_id"].(string)
-	h := sha256.Sum256([]byte(orderID))
-	outputPath := filepath.Join(app.cfg.jobsDir, hex.EncodeToString(h[:])+".pdf")
+	docsList := resp["documents"].([]interface{})
+	dlURL := docsList[0].(map[string]interface{})["download_url"].(string)
+	outputPath := downloadStoredJobPDF(t, app.routes(), dlURL)
 
 	// Padded PDF must have 4 pages per copy boundary
 	actualPages := getPDFPageCount(t, outputPath)

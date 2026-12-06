@@ -35,7 +35,7 @@ func TestPackageC2_CloudMaintenanceLifecycle_TimeoutAndReconnectRecovery(t *test
 	}
 
 	// Create an active unpaid session that must be invalidated on StartMaintenance.
-	if err := st.CreateOrder(ctx, store.Order{
+	if err := createWSOrderWithArtifacts(ctx, st, store.Order{
 		OrderID: "ord-unpaid-c2",
 		Command: contracts.PrintJobCommand{
 			JobID: "job-unpaid-c2", OrderID: "ord-unpaid-c2", KioskID: kioskID, DisplayCode: "1234",
@@ -45,7 +45,7 @@ func TestPackageC2_CloudMaintenanceLifecycle_TimeoutAndReconnectRecovery(t *test
 		Status: contracts.JobStatusPendingPayment, TotalPages: 1, TotalSheets: 1, PricePaise: 200,
 		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
 	}); err != nil {
-		t.Fatalf("CreateOrder: %v", err)
+		t.Fatalf("createWSOrderWithArtifacts: %v", err)
 	}
 	if _, err := st.CreateOrGetKioskSession(ctx, kioskID, "ord-unpaid-c2", 5*time.Minute, time.Now().UTC()); err != nil {
 		t.Fatalf("CreateOrGetKioskSession: %v", err)
@@ -652,7 +652,7 @@ func TestPackageC2_CoordinatedRelease_LostReleaseAndEqualTimestampAckRejection(t
 
 	// Subsequent normal printing (create order -> session -> capture -> dispatch) succeeds after release.
 	nowAfter := time.Now().UTC()
-	if err := st.CreateOrder(ctx, store.Order{
+	if err := createWSOrderWithArtifacts(ctx, st, store.Order{
 		OrderID: "ord-after-rel",
 		Command: contracts.PrintJobCommand{
 			JobID: "job-after-rel", OrderID: "ord-after-rel", KioskID: kioskID, DisplayCode: "9999",
@@ -662,7 +662,7 @@ func TestPackageC2_CoordinatedRelease_LostReleaseAndEqualTimestampAckRejection(t
 		Status: contracts.JobStatusPendingPayment, TotalPages: 1, TotalSheets: 1, PricePaise: 200,
 		PINExpiresAt: nowAfter.Add(10 * time.Minute),
 	}); err != nil {
-		t.Fatalf("expected normal CreateOrder to succeed after release: %v", err)
+		t.Fatalf("expected normal createWSOrderWithArtifacts to succeed after release: %v", err)
 	}
 	sessAfter, err := st.CreateOrGetKioskSession(ctx, kioskID, "ord-after-rel", 5*time.Minute, nowAfter)
 	if err != nil {

@@ -54,7 +54,7 @@ func setupSafetyTestApp(t *testing.T, kioskID, orderID, pin string, status contr
 		PINExpiresAt: pinExpiresAt,
 		ClaimToken:   "rec_credential_test_123",
 	}
-	if err := st.CreateOrder(context.Background(), ord); err != nil {
+	if err := createTestOrderWithArtifacts(context.Background(), st, ord); err != nil {
 		t.Fatalf("failed to seed test order: %v", err)
 	}
 
@@ -547,7 +547,7 @@ func TestPaymentSafety_RestartPreservationAndReconciliation(t *testing.T) {
 		PINExpiresAt: pinExpiry,
 		ClaimToken:   "rec_credential_restart_123",
 	}
-	if err := st1.CreateOrder(context.Background(), ord); err != nil {
+	if err := createTestOrderWithArtifacts(context.Background(), st1, ord); err != nil {
 		t.Fatalf("failed to seed test order: %v", err)
 	}
 

@@ -16,7 +16,7 @@ func seedTestUnpaidOrderAndSession(t *testing.T, db *store.Store, kioskID, ordID
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC()
-	if err := db.CreateOrder(ctx, store.Order{
+	if err := createWSOrderWithArtifacts(ctx, db, store.Order{
 		OrderID:      ordID,
 		Status:       contracts.JobStatusPendingPayment,
 		PricePaise:   300,
@@ -35,7 +35,7 @@ func seedTestUnpaidOrderAndSession(t *testing.T, db *store.Store, kioskID, ordID
 		},
 		CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
-		t.Fatalf("CreateOrder(%s) failed: %v", ordID, err)
+		t.Fatalf("createWSOrderWithArtifacts(%s) failed: %v", ordID, err)
 	}
 	sess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordID, 50, 2*time.Minute, now)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
@@ -152,8 +153,9 @@ func setupPaperTestServer(t *testing.T) (*appServer, *httptest.Server, *store.St
 			kioskSecret: []byte(secret),
 			devMode:     false, // Production mode: enforces strict health and presence checks!
 		},
-		db:  st,
-		hub: hub,
+		db:       st,
+		hub:      hub,
+		objStore: objectstore.NewFakeStore(),
 	}
 
 	mux := http.NewServeMux()
@@ -537,7 +539,7 @@ func seedTestOrder(t *testing.T, st *store.Store, orderID, kioskID, pin string, 
 		PricePaise:   pricePaise,
 		PINExpiresAt: pinExpiresAt,
 	}
-	if err := st.CreateOrder(context.Background(), ord); err != nil {
+	if err := createTestOrderWithArtifacts(context.Background(), st, ord); err != nil {
 		t.Fatalf("failed to seed test order: %v", err)
 	}
 }

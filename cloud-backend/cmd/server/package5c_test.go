@@ -209,7 +209,7 @@ func TestPackage5C_AutomaticUnpaidInvalidationAndCaptureSafety(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := app.db.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 	sess, err := app.db.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, ordID, 50, 2*time.Minute, now)
@@ -296,7 +296,7 @@ func TestPackage5C_AutomaticUnpaidInvalidationAndCaptureSafety(t *testing.T) {
 	paidOrd.Documents = []store.OrderDocument{ord.Documents[0]}
 	paidOrd.Documents[0].OrderID = paidOrdID
 	paidOrd.Documents[0].JobID = "job-5c-paid"
-	if err := app.db.CreateOrder(ctx, paidOrd); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, paidOrd); err != nil {
 		t.Fatalf("CreateOrder(paidOrd) failed: %v", err)
 	}
 	// Reconnect healthy briefly to create session and capture payment
@@ -363,7 +363,7 @@ func TestPackage5C_FreshHubRestartInvalidatesPersistedUnpaidCheckout(t *testing.
 
 	// Seed an unpaid checkout session in DB as if active before backend restart
 	ordID := "ord-5c-restart"
-	if err := app1.db.CreateOrder(ctx, store.Order{
+	if err := createTestOrderWithArtifacts(ctx, app1.db, store.Order{
 		OrderID:      ordID,
 		Status:       contracts.JobStatusPendingPayment,
 		PricePaise:   300,
@@ -431,7 +431,7 @@ func TestPackage5C_DelayedTelemetryAuthoritativeExpiry_AndUnresolvedCalibrationI
 
 	now := time.Now().UTC()
 	ordID := "ord-5c-expiry"
-	if err := app.db.CreateOrder(ctx, store.Order{
+	if err := createTestOrderWithArtifacts(ctx, app.db, store.Order{
 		OrderID:      ordID,
 		Status:       contracts.JobStatusPendingPayment,
 		PricePaise:   300,
@@ -517,7 +517,7 @@ func TestPackage5C_StaleTimerAndConnectionReplacementPreservesNewSession(t *test
 
 	now := time.Now().UTC()
 	ordID := "ord-5c-stale-timer"
-	if err := app.db.CreateOrder(ctx, store.Order{
+	if err := createTestOrderWithArtifacts(ctx, app.db, store.Order{
 		OrderID:      ordID,
 		Status:       contracts.JobStatusPendingPayment,
 		PricePaise:   300,
@@ -569,7 +569,7 @@ func TestPackage5C_ConcurrentCaptureVsCancellationOrderings(t *testing.T) {
 		now := time.Now().UTC()
 		ordID := fmt.Sprintf("ord-5c-race-%d", i)
 		tok := fmt.Sprintf("tok-5c-race-%d", i)
-		if err := app.db.CreateOrder(ctx, store.Order{
+		if err := createTestOrderWithArtifacts(ctx, app.db, store.Order{
 			OrderID:      ordID,
 			Status:       contracts.JobStatusPendingPayment,
 			PricePaise:   300,
@@ -732,7 +732,7 @@ func TestPackage5C_RefillResolutionRestoresExpiryTimerAndRejectsStaleEvidence(t 
 			// Evidence still has ~700ms remaining: create an unpaid checkout now.
 			now := time.Now().UTC()
 			ordID := "ord-" + tc.name
-			if err := app.db.CreateOrder(ctx, store.Order{
+			if err := createTestOrderWithArtifacts(ctx, app.db, store.Order{
 				OrderID:      ordID,
 				Status:       contracts.JobStatusPendingPayment,
 				PricePaise:   300,
@@ -793,7 +793,7 @@ func TestPackage5C_ControlledCaptureVsAvailabilityCancellationBothOrderings(t *t
 
 		now := time.Now().UTC()
 		ordID := "ord-5c-order-a"
-		if err := app.db.CreateOrder(ctx, store.Order{
+		if err := createTestOrderWithArtifacts(ctx, app.db, store.Order{
 			OrderID: ordID, Status: contracts.JobStatusPendingPayment, PricePaise: 300, TotalPages: 1, TotalSheets: 1, ColorMode: "BW", PINExpiresAt: now.Add(10 * time.Minute),
 			Documents: []store.OrderDocument{{JobID: "job-5c-order-a", OrderID: ordID, DocumentIndex: 0, OriginalFilename: "doc.pdf", Duplex: contracts.DuplexSimplex, ColorMode: "BW", TotalPages: 1, TotalSheets: 1, Copies: 1, PricePaise: 300}},
 			Command:   contracts.PrintJobCommand{JobID: "job-5c-order-a", OrderID: ordID, KioskID: kioskID, DisplayCode: "8811", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, ColorMode: "BW", StartFromPage: 1},
@@ -849,7 +849,7 @@ func TestPackage5C_ControlledCaptureVsAvailabilityCancellationBothOrderings(t *t
 
 		now := time.Now().UTC()
 		ordID := "ord-5c-order-b"
-		if err := app.db.CreateOrder(ctx, store.Order{
+		if err := createTestOrderWithArtifacts(ctx, app.db, store.Order{
 			OrderID: ordID, Status: contracts.JobStatusPendingPayment, PricePaise: 300, TotalPages: 1, TotalSheets: 1, ColorMode: "BW", PINExpiresAt: now.Add(10 * time.Minute),
 			Documents: []store.OrderDocument{{JobID: "job-5c-order-b", OrderID: ordID, DocumentIndex: 0, OriginalFilename: "doc.pdf", Duplex: contracts.DuplexSimplex, ColorMode: "BW", TotalPages: 1, TotalSheets: 1, Copies: 1, PricePaise: 300}},
 			Command:   contracts.PrintJobCommand{JobID: "job-5c-order-b", OrderID: ordID, KioskID: kioskID, DisplayCode: "8822", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, ColorMode: "BW", StartFromPage: 1},

@@ -33,7 +33,7 @@ func createTestOrderWithSheets(t *testing.T, s *Store, ctx context.Context, orde
 		PricePaise:   int64(sheets * 200),
 		PINExpiresAt: now.Add(10 * time.Minute),
 	}
-	if err := s.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrder(ctx, s, ord); err != nil {
 		t.Fatalf("failed to create order %s: %v", orderID, err)
 	}
 }
@@ -240,7 +240,7 @@ func TestStore_ConcurrentOvercommitmentGuard(t *testing.T) {
 				PricePaise:   1200,
 				PINExpiresAt: now.Add(10 * time.Minute),
 			}
-			err := s.CreateOrderWithPaperCheck(ctx, ord, availableStock)
+			err := createTestOrderWithPaperCheck(ctx, s, ord, availableStock)
 			mu.Lock()
 			defer mu.Unlock()
 			if err == nil {

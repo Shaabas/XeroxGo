@@ -287,7 +287,7 @@ func TestPostgresConcurrency_IntegrationSuite(t *testing.T) {
 					PricePaise:   int64(sheetsPerOrder * 200),
 					PINExpiresAt: now.Add(10 * time.Minute),
 				}
-				errorsList[idx] = s.CreateOrderWithPaperCheck(ctx, ord, availableStock)
+				errorsList[idx] = createTestOrderWithPaperCheck(ctx, s, ord, availableStock)
 			}()
 		}
 		wg.Wait()

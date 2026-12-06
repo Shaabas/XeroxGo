@@ -16,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
@@ -54,6 +55,7 @@ func setupPackage5BTestServer(t *testing.T) (*appServer, *httptest.Server, strin
 		cfg:      cfg,
 		db:       st,
 		hub:      hub,
+		objStore: objectstore.NewFakeStore(),
 		convWake: make(chan struct{}, 10),
 	}
 
@@ -334,7 +336,7 @@ func TestPackage5B_AdmissionRejectsUnsupportedCapabilities(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := app.db.CreateOrder(ctx, order); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, order); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -565,7 +567,7 @@ func TestPackage5B_RefillConfirmationDetailedBinding(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := app.db.CreateOrder(ctx, downwardOrder); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, downwardOrder); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -930,7 +932,7 @@ func TestPackage5B_DemoPayAndDispatchPolicyValidation(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := app.db.CreateOrder(ctx, badOrd); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, badOrd); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 	sess, err := app.db.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, badOrdID, 100, 10*time.Minute, now)
@@ -1270,7 +1272,7 @@ func TestPackage5B_ReservationTransactionAndCalibrationAtomicOrdering(t *testing
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := app.db.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, ord); err != nil {
 		t.Fatalf("CreateOrder failed: %v", err)
 	}
 
@@ -1340,7 +1342,7 @@ func TestPackage5B_ReservationTransactionAndCalibrationAtomicOrdering(t *testing
 	ord2.Documents = []store.OrderDocument{ord.Documents[0]}
 	ord2.Documents[0].OrderID = ord2ID
 	ord2.Documents[0].JobID = "job-atomic-after"
-	if err := app.db.CreateOrder(ctx, ord2); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, app.db, ord2); err != nil {
 		t.Fatalf("CreateOrder(ord2) failed: %v", err)
 	}
 	req2, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/k/%s/orders/%s/claim", ts.URL, kioskID, ord2ID), nil)

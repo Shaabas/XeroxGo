@@ -54,6 +54,47 @@ type Store struct {
 	staffMu                    sync.Mutex
 	beforeLoginLockFn          func()
 	beforeSelfPwdLockFn        func()
+	clockMu                    sync.RWMutex
+	nowFn                      func() time.Time
+}
+
+// SetNowFunc overrides the authoritative clock used inside Store transactions (intended for deterministic tests).
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	s.nowFn = fn
+}
+
+// AuthoritativeNow returns the current UTC time from the configured clock or time.Now().UTC().
+func (s *Store) AuthoritativeNow() time.Time {
+	if s == nil {
+		return time.Now().UTC()
+	}
+	s.clockMu.RLock()
+	fn := s.nowFn
+	s.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Store) authoritativeNow(fallback time.Time) time.Time {
+	if s != nil {
+		s.clockMu.RLock()
+		fn := s.nowFn
+		s.clockMu.RUnlock()
+		if fn != nil {
+			return fn().UTC()
+		}
+	}
+	if !fallback.IsZero() {
+		return fallback.UTC()
+	}
+	return time.Now().UTC()
 }
 
 // DB returns the underlying *sql.DB handle.
@@ -408,14 +449,34 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL,
-    output_path TEXT NOT NULL DEFAULT '',
+    source_object_key TEXT NOT NULL DEFAULT '',
+    result_object_key TEXT NOT NULL DEFAULT '',
+    attempt_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
     expires_at_ns BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);
+CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS document_artifacts (
+    object_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')),
+    owner_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('STAGING', 'AVAILABLE', 'DELETE_PENDING', 'DELETED')),
+    size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0 AND size_bytes <= 50000000),
+    sha256_checksum TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
 
 CREATE TABLE IF NOT EXISTS pin_reservations (
     kiosk_id TEXT NOT NULL,
@@ -525,9 +586,18 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE INDEX IF NOT EXISTS idx_orders_job_id ON orders (job_id);",
 			"CREATE TABLE IF NOT EXISTS order_documents (job_id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE, document_index INTEGER NOT NULL CHECK (document_index >= 0), original_filename TEXT NOT NULL, download_url TEXT NOT NULL, sha256_checksum TEXT NOT NULL, total_pages INTEGER NOT NULL CHECK (total_pages > 0), total_sheets INTEGER NOT NULL CHECK (total_sheets > 0), copies INTEGER NOT NULL CHECK (copies > 0), duplex TEXT NOT NULL, color_mode TEXT NOT NULL DEFAULT 'BW', page_range TEXT NOT NULL DEFAULT '', orientation TEXT NOT NULL DEFAULT 'AUTO', pages_per_sheet INTEGER NOT NULL DEFAULT 1, price_paise BIGINT NOT NULL CHECK (price_paise >= 0), status TEXT NOT NULL, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, UNIQUE(order_id, document_index));",
 			"CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);",
-			"CREATE TABLE IF NOT EXISTS conversions (id TEXT PRIMARY KEY, token TEXT NOT NULL, original_filename TEXT NOT NULL, file_size BIGINT NOT NULL, status TEXT NOT NULL, error_message TEXT NOT NULL DEFAULT '', input_path TEXT NOT NULL, output_path TEXT NOT NULL DEFAULT '', created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, expires_at_ns BIGINT NOT NULL);",
+			"CREATE TABLE IF NOT EXISTS conversions (id TEXT PRIMARY KEY, token TEXT NOT NULL, original_filename TEXT NOT NULL, file_size BIGINT NOT NULL, status TEXT NOT NULL, error_message TEXT NOT NULL DEFAULT '', source_object_key TEXT NOT NULL DEFAULT '', result_object_key TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, expires_at_ns BIGINT NOT NULL);",
+			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS source_object_key TEXT NOT NULL DEFAULT '';",
+			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS result_object_key TEXT NOT NULL DEFAULT '';",
+			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS attempt_id TEXT NOT NULL DEFAULT '';",
+			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS lease_expires_at_ns BIGINT NOT NULL DEFAULT 0;",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);",
+			"CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);",
+			"CREATE TABLE IF NOT EXISTS document_artifacts (object_key TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')), owner_id TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('STAGING', 'AVAILABLE', 'DELETE_PENDING', 'DELETED')), size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0 AND size_bytes <= 50000000), sha256_checksum TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, next_retry_at_ns BIGINT NOT NULL DEFAULT 0);",
+			"CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);",
+			"CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);",
+			"CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);",
 			"CREATE TABLE IF NOT EXISTS pin_reservations (kiosk_id TEXT NOT NULL, pin TEXT NOT NULL, order_id TEXT NOT NULL, expires_at_ns BIGINT NOT NULL, created_at_ns BIGINT NOT NULL, PRIMARY KEY (kiosk_id, pin));",
 			"CREATE INDEX IF NOT EXISTS idx_pin_reservations_order ON pin_reservations (order_id);",
 			"CREATE INDEX IF NOT EXISTS idx_pin_reservations_expiry ON pin_reservations (kiosk_id, expires_at_ns);",
@@ -592,7 +662,7 @@ SELECT COUNT(1) FROM (
 		canonicalTables := []string{
 			"orders", "order_documents", "print_configs", "pricing", "payment_webhooks",
 			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
-			"attendant_kiosks", "kiosk_maintenance", "conversions", "pin_reservations", "pin_rate_limits",
+			"attendant_kiosks", "kiosk_maintenance", "conversions", "document_artifacts", "pin_reservations", "pin_rate_limits",
 			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
 		}
 		var newlyCreated []string
@@ -862,14 +932,34 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL,
-    output_path TEXT NOT NULL DEFAULT '',
+    source_object_key TEXT NOT NULL DEFAULT '',
+    result_object_key TEXT NOT NULL DEFAULT '',
+    attempt_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
     expires_at_ns BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);
+CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS document_artifacts (
+    object_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')),
+    owner_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('STAGING', 'AVAILABLE', 'DELETE_PENDING', 'DELETED')),
+    size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0 AND size_bytes <= 50000000),
+    sha256_checksum TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -1024,14 +1114,34 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL,
-    output_path TEXT NOT NULL DEFAULT '',
+    source_object_key TEXT NOT NULL DEFAULT '',
+    result_object_key TEXT NOT NULL DEFAULT '',
+    attempt_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
     expires_at_ns BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);
+CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS document_artifacts (
+    object_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')),
+    owner_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('STAGING', 'AVAILABLE', 'DELETE_PENDING', 'DELETED')),
+    size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0 AND size_bytes <= 50000000),
+    sha256_checksum TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
 
 CREATE TABLE IF NOT EXISTS pin_reservations (
     kiosk_id TEXT NOT NULL,
@@ -1249,6 +1359,44 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_intents_order ON dispatch_intents (order
 		return fmt.Errorf("open store: sqlite create idx_kiosk_sessions_active_order: %w", err)
 	}
 
+	colsConv := make(map[string]bool)
+	rowsConv, err := db.Query("PRAGMA table_info(conversions);")
+	if err != nil {
+		return fmt.Errorf("open store: sqlite query conversions column info: %w", err)
+	}
+	for rowsConv.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt *string
+		if err := rowsConv.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rowsConv.Close()
+			return fmt.Errorf("open store: sqlite scan conversions column info: %w", err)
+		}
+		colsConv[name] = true
+	}
+	_ = rowsConv.Close()
+
+	convAdditions := []struct {
+		col string
+		ddl string
+	}{
+		{"source_object_key", "ALTER TABLE conversions ADD COLUMN source_object_key TEXT NOT NULL DEFAULT '';"},
+		{"result_object_key", "ALTER TABLE conversions ADD COLUMN result_object_key TEXT NOT NULL DEFAULT '';"},
+		{"attempt_id", "ALTER TABLE conversions ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';"},
+		{"lease_expires_at_ns", "ALTER TABLE conversions ADD COLUMN lease_expires_at_ns BIGINT NOT NULL DEFAULT 0;"},
+	}
+	for _, add := range convAdditions {
+		if len(colsConv) > 0 && !colsConv[add.col] {
+			if _, err := db.Exec(add.ddl); err != nil {
+				return fmt.Errorf("open store: sqlite add conversions.%s: %w", add.col, err)
+			}
+		}
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);"); err != nil {
+		return fmt.Errorf("open store: sqlite create idx_conversions_status_lease: %w", err)
+	}
+
 	return nil
 }
 
@@ -1276,6 +1424,10 @@ func (s *Store) CreateOrderWithPaperCheck(ctx context.Context, order Order, avai
 }
 
 func (s *Store) createOrder(ctx context.Context, order Order, availableStock int) error {
+	return s.createOrderWithHook(ctx, order, availableStock, nil)
+}
+
+func (s *Store) createOrderWithHook(ctx context.Context, order Order, availableStock int, preCommitHook func(ctx context.Context, tx *sql.Tx, ord Order) error) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("create order: store is closed or nil")
 	}
@@ -1605,6 +1757,12 @@ INSERT INTO order_documents (
 		)
 		if err != nil {
 			return fmt.Errorf("create order: insert into order_documents [%d]: %w", doc.DocumentIndex, err)
+		}
+	}
+
+	if preCommitHook != nil {
+		if err := preCommitHook(ctx, tx, order); err != nil {
+			return err
 		}
 	}
 
@@ -2652,47 +2810,6 @@ WHERE job_id = ?;
 	return event, nil
 }
 
-// GetExpiredOrderIDs returns order IDs whose stored PDF artifacts have exceeded retention.
-//   - completedThreshold applies only to orders in COMPLETED status.
-//     Unresolved PAUSED_ERROR orders and FAILED_REFUNDABLE orders (needed for Package 7 refund
-//     reconciliation) are strictly excluded.
-//   - pendingThreshold applies to unpaid orders still in PENDING_PAYMENT.
-func (s *Store) GetExpiredOrderIDs(ctx context.Context, completedThreshold, pendingThreshold time.Time) ([]string, error) {
-	if s == nil || s.db == nil {
-		return nil, fmt.Errorf("get expired orders: store is closed or nil")
-	}
-	if ctx == nil {
-		return nil, fmt.Errorf("get expired orders: context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("get expired orders: %w", err)
-	}
-
-	query := `
-SELECT order_id FROM orders
-WHERE (status = 'COMPLETED' AND updated_at_ns <= ?)
-   OR (status = 'PENDING_PAYMENT' AND created_at_ns <= ?);
-`
-	rows, err := s.db.QueryContext(ctx, s.rebind(query), completedThreshold.UnixNano(), pendingThreshold.UnixNano())
-	if err != nil {
-		return nil, fmt.Errorf("query expired order ids: %w", err)
-	}
-	defer rows.Close()
-
-	var orderIDs []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("scan expired order id: %w", err)
-		}
-		orderIDs = append(orderIDs, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("rows expired order ids: %w", err)
-	}
-	return orderIDs, nil
-}
-
 func isValidJobStatus(s contracts.JobStatus) bool {
 	switch s {
 	case contracts.JobStatusUploaded,
@@ -2827,20 +2944,23 @@ func (s *Store) CreateOrGetKioskSessionWithPaperCheck(ctx context.Context, kiosk
 		sessionExpiry = 5 * time.Minute
 	}
 
-	nowNS := now.UTC().UnixNano()
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create kiosk session: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialize paper commitment checks, session creation, and maintenance per kiosk in PostgreSQL
+	// Serialize order artifact retention (22616) before kiosk paper/session/maintenance (22615)
 	if s.dialect == "postgres" {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22616, hashtext($1));", orderID); err != nil {
+			return nil, fmt.Errorf("create kiosk session: acquire order advisory lock: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", kioskID); err != nil {
 			return nil, fmt.Errorf("create kiosk session: acquire kiosk advisory lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS := now.UTC().UnixNano()
 	if err := s.requireNoActiveMaintenanceTx(ctx, tx, kioskID); err != nil {
 		return nil, err
 	}
@@ -2872,6 +2992,9 @@ WHERE order_id = ?;
 
 	if statusStr == string(contracts.JobStatusPendingPayment) && pinExpiresAtNS > 0 && nowNS >= pinExpiresAtNS {
 		return nil, ErrOrderExpired
+	}
+	if err := s.requireOrderArtifactsAvailableTx(ctx, tx, orderID); err != nil {
+		return nil, err
 	}
 
 	// 2. Check for existing PAYMENT_PENDING sessions for this order
@@ -3391,6 +3514,8 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 			return nil, fmt.Errorf("capture payment: acquire order lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS = now.UTC().UnixNano()
 
 	// 1. Check if payment record already exists
 	var (
@@ -3448,22 +3573,35 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 
 	// 2. Query order
 	var (
-		orderKioskID string
-		statusStr    string
-		pricePaise   int64
-		orderJobID   string
+		orderKioskID   string
+		statusStr      string
+		pricePaise     int64
+		orderJobID     string
+		pinExpiresAtNS int64
 	)
 	queryOrder := s.rebind(`
-SELECT kiosk_id, status, price_paise, job_id
+SELECT kiosk_id, status, price_paise, job_id, pin_expires_at_ns
 FROM orders
 WHERE order_id = ?;
 `)
-	err = tx.QueryRowContext(ctx, queryOrder, p.OrderID).Scan(&orderKioskID, &statusStr, &pricePaise, &orderJobID)
+	err = tx.QueryRowContext(ctx, queryOrder, p.OrderID).Scan(&orderKioskID, &statusStr, &pricePaise, &orderJobID, &pinExpiresAtNS)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrOrderNotFound
 		}
 		return nil, fmt.Errorf("capture payment: query order: %w", err)
+	}
+
+	var pcCount int
+	if pcErr := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(1) FROM print_configs WHERE order_id = ?;`), p.OrderID).Scan(&pcCount); pcErr != nil {
+		return nil, fmt.Errorf("capture payment: check print_config: %w", pcErr)
+	}
+	if pcCount == 0 {
+		return nil, ErrOrderNotFound
+	}
+
+	if err := s.requireOrderArtifactsAvailableTx(ctx, tx, p.OrderID); err != nil {
+		return nil, err
 	}
 
 	// In PostgreSQL, serialize payment capture against session cancellation
@@ -3476,12 +3614,17 @@ WHERE order_id = ?;
 			return nil, fmt.Errorf("capture payment: acquire kiosk advisory lock: %w", err)
 		}
 	}
+	now = s.authoritativeNow(now)
+	nowNS = now.UTC().UnixNano()
 	if err := s.requireNoActiveMaintenanceTx(ctx, tx, targetKiosk); err != nil {
 		return nil, err
 	}
 
-	// Verify session within transaction:
-	// A canceled/expired demo QR must not create a new captured payment.
+	// Verify session within transaction using authoritative post-lock nowNS:
+	// A canceled/expired checkout session must not create a new captured payment,
+	// even if cleanup has not yet marked artifacts DELETE_PENDING.
+	// Late external webhook captures without a session (p.SessionID == "") are still
+	// recorded as PAID_WAITING for customer recovery (without dispatch) while artifacts exist.
 	if p.SessionID != "" {
 		var sessStatus string
 		var sessExpNS int64
@@ -3493,7 +3636,11 @@ WHERE order_id = ?;
 			if sessStatus == string(KioskSessionExpired) || sessExpNS <= nowNS {
 				return nil, fmt.Errorf("%w: session %s has expired", ErrSessionExpired, p.SessionID)
 			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		} else if errors.Is(err, sql.ErrNoRows) {
+			if statusStr == string(contracts.JobStatusPendingPayment) && pinExpiresAtNS > 0 && nowNS >= pinExpiresAtNS {
+				return nil, ErrOrderExpired
+			}
+		} else {
 			return nil, fmt.Errorf("capture payment: query session status: %w", err)
 		}
 	}

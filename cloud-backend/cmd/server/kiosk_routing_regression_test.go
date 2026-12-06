@@ -124,7 +124,7 @@ func createRoutingTestOrder(t *testing.T, st *store.Store, kioskID, orderID, pin
 		CreatedAt:    now,
 	}
 
-	if err := st.CreateOrder(ctx, ord); err != nil {
+	if err := createTestOrderWithArtifacts(ctx, st, ord); err != nil {
 		t.Fatalf("failed to create routing test order: %v", err)
 	}
 }

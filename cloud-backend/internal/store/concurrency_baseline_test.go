@@ -239,7 +239,7 @@ func TestConcurrencyBaseline_PaperOvercommitment_SimultaneousOrders(t *testing.T
 				PricePaise:   int64(sheetsPerOrder * 200),
 				PINExpiresAt: now.Add(10 * time.Minute),
 			}
-			err := s.CreateOrderWithPaperCheck(ctx, ord, availableStock)
+			err := createTestOrderWithPaperCheck(ctx, s, ord, availableStock)
 			results[index] = claimRes{orderID: id, err: err}
 		}(ordID, pin, idx)
 	}

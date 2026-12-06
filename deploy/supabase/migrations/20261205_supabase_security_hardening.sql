@@ -48,7 +48,8 @@ DECLARE
         'staff_sessions',
         'kiosks',
         'attendant_kiosks',
-        'kiosk_maintenance'
+        'kiosk_maintenance',
+        'document_artifacts'
     ];
 BEGIN
     -- 1. Preflight assertions (fail closed)

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"math"
 	"math/big"
@@ -26,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/pricing"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
@@ -50,11 +50,23 @@ type appServer struct {
 	cfg                   *serverConfig
 	db                    *store.Store
 	hub                   *ws.Hub
+	objStore              objectstore.Store
+	objStoreMu            sync.Mutex
+	reconcileMu           sync.Mutex
+	reconcileQueue        []reconcileCursor
+	retentionCycleBudget  time.Duration
 	convWake              chan struct{}
 	pinLimiter            *PINRateLimiter
 	loginLimiter          *loginRateLimiter
 	loginLimiterOnce      sync.Once
 	beforeReserveCommitFn func()
+}
+
+func (s *appServer) nowUTC() time.Time {
+	if s != nil && s.db != nil {
+		return s.db.AuthoritativeNow()
+	}
+	return time.Now().UTC()
 }
 
 func (app *appServer) policy() contracts.ProductCapabilityPolicy {
@@ -140,11 +152,7 @@ func (s *appServer) generateUniquePIN(ctx context.Context, kioskID string) (stri
 // customerPINValidity defines the exact 10-minute lifetime of mobile-issued unpaid PINs.
 const customerPINValidity = 10 * time.Minute
 
-func (s *appServer) createOrderWithPINRetry(ctx context.Context, order *store.Order, maxAttempts int) error {
-	return s.createOrderWithPINRetryAndPaperCheck(ctx, order, maxAttempts, -1)
-}
-
-func (s *appServer) createOrderWithPINRetryAndPaperCheck(ctx context.Context, order *store.Order, maxAttempts, availableStock int) error {
+func (s *appServer) createOrderWithArtifactsAndPINRetry(ctx context.Context, order *store.Order, maxAttempts, availableStock int, operationID string, objectKeysByJobID map[string]string) error {
 	if s.db == nil {
 		return errors.New("database not initialized")
 	}
@@ -157,11 +165,7 @@ func (s *appServer) createOrderWithPINRetryAndPaperCheck(ctx context.Context, or
 			return fmt.Errorf("generate pin: %w", err)
 		}
 		order.Command.DisplayCode = pin
-		if availableStock >= 0 {
-			err = s.db.CreateOrderWithPaperCheck(ctx, *order, availableStock)
-		} else {
-			err = s.db.CreateOrder(ctx, *order)
-		}
+		err = s.db.CreateOrderWithArtifacts(ctx, *order, availableStock, operationID, objectKeysByJobID)
 		if err == nil {
 			return nil
 		}
@@ -171,26 +175,6 @@ func (s *appServer) createOrderWithPINRetryAndPaperCheck(ctx context.Context, or
 		return err
 	}
 	return errors.New("unable to reserve unique PIN after maximum collision retries")
-}
-
-func generateSignedDownloadURL(baseURL, orderID string, secret []byte, ttl time.Duration) string {
-	expires := time.Now().Add(ttl).Unix()
-	msg := fmt.Sprintf("%s\n%d", orderID, expires)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(msg))
-	sig := hex.EncodeToString(mac.Sum(nil))
-	return fmt.Sprintf("%s/api/orders/%s/pdf?expires=%d&sig=%s", baseURL, orderID, expires, sig)
-}
-
-func verifySignedDownloadURL(orderID string, expires int64, sig string, secret []byte) bool {
-	if time.Now().Unix() > expires {
-		return false
-	}
-	msg := fmt.Sprintf("%s\n%d", orderID, expires)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(msg))
-	expected := hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(strings.ToLower(expected)))
 }
 
 func generateSignedJobDownloadURL(baseURL, orderID, jobID string, secret []byte, ttl time.Duration) string {
@@ -211,32 +195,6 @@ func verifySignedJobDownloadURL(orderID, jobID string, expires int64, sig string
 	mac.Write([]byte(msg))
 	expected := hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(strings.ToLower(expected)))
-}
-
-func linkOrCopyFile(src, dst string) error {
-	if err := os.Link(src, dst); err == nil {
-		return nil
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, in)
-	closeErr := out.Close()
-	if copyErr != nil {
-		_ = os.Remove(dst)
-		return copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(dst)
-		return closeErr
-	}
-	return nil
 }
 
 func (s *appServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -345,18 +303,37 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	orderID := "ord_" + orderHex
 
+	objStore, err := s.getObjectStore()
+	if err != nil {
+		http.Error(w, "document storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
 	baseURL := s.getBaseURL(r)
 
-	var createdJobFiles []string
-	var success bool
-	defer func() {
-		if !success {
-			for _, p := range createdJobFiles {
-				_ = os.Remove(p)
-			}
-		}
-	}()
+	tmpRoot := s.cfg.jobsDir
+	if strings.TrimSpace(tmpRoot) == "" {
+		tmpRoot = os.TempDir()
+	}
+	if err := os.MkdirAll(tmpRoot, 0700); err != nil {
+		http.Error(w, "failed to prepare workspace", http.StatusInternalServerError)
+		return
+	}
+	tmpWorkDir, err := os.MkdirTemp(tmpRoot, "upload_work_*")
+	if err != nil {
+		http.Error(w, "failed to create isolated workspace", http.StatusInternalServerError)
+		return
+	}
+	defer os.RemoveAll(tmpWorkDir)
 
+	type preparedUploadJob struct {
+		jobID     string
+		objectKey string
+		tmpPath   string
+		sizeBytes int64
+		sha256    string
+	}
+	var preparedJobs []preparedUploadJob
 	var docs []store.OrderDocument
 	var totalOrderPricePaise int64
 	var totalOrderPages int
@@ -405,16 +382,38 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		jobID := "job_" + jobHex
+		objKey, err := objectstore.OrderJobObjectKey(orderID, jobID)
+		if err != nil {
+			http.Error(w, "failed to build object key", http.StatusInternalServerError)
+			return
+		}
+		tmpPDFPath := filepath.Join(tmpWorkDir, jobID+".pdf")
 
-		hJob := sha256.Sum256([]byte(jobID))
-		jobPDFPath := filepath.Join(s.cfg.jobsDir, hex.EncodeToString(hJob[:])+".pdf")
-		createdJobFiles = append(createdJobFiles, jobPDFPath)
-
-		res, err := s.executeNormalizationAndPricing(r.Context(), prep.PDFPath, jobPDFPath, docOpts, pricing)
+		res, err := s.executeNormalizationAndPricing(r.Context(), prep.PDFPath, tmpPDFPath, docOpts, pricing)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("normalization failed for %q: %v", originalFilename, err), http.StatusBadRequest)
 			return
 		}
+		sizeBytes, actualSHA, err := computeFileSizeAndSHA256(tmpPDFPath)
+		if err != nil {
+			if errors.Is(err, objectstore.ErrTooLarge) {
+				http.Error(w, fmt.Sprintf("normalized PDF for %q exceeds 50 MB limit", originalFilename), http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, fmt.Sprintf("failed to verify normalized PDF for %q: %v", originalFilename, err), http.StatusInternalServerError)
+			return
+		}
+		if !strings.EqualFold(actualSHA, res.NormResult.SHA256Checksum) {
+			http.Error(w, fmt.Sprintf("checksum mismatch for %q", originalFilename), http.StatusInternalServerError)
+			return
+		}
+		preparedJobs = append(preparedJobs, preparedUploadJob{
+			jobID:     jobID,
+			objectKey: objKey,
+			tmpPath:   tmpPDFPath,
+			sizeBytes: sizeBytes,
+			sha256:    actualSHA,
+		})
 
 		jobDownloadURL := generateSignedJobDownloadURL(baseURL, orderID, jobID, s.cfg.downloadSecret, 24*time.Hour)
 
@@ -450,19 +449,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// For single-document orders, also create the order-level PDF link/file for backward compatibility with existing tests
-	if !isMultiFile && len(docs) == 1 {
-		hOrd := sha256.Sum256([]byte(orderID))
-		orderPDFPath := filepath.Join(s.cfg.jobsDir, hex.EncodeToString(hOrd[:])+".pdf")
-		createdJobFiles = append(createdJobFiles, orderPDFPath)
-		hJob := sha256.Sum256([]byte(docs[0].JobID))
-		jobPDFPath := filepath.Join(s.cfg.jobsDir, hex.EncodeToString(hJob[:])+".pdf")
-		if err := linkOrCopyFile(jobPDFPath, orderPDFPath); err != nil {
-			http.Error(w, fmt.Sprintf("failed to create order-level artifact: %v", err), http.StatusInternalServerError)
-			return
-		}
-	}
-
 	overallDuplex := contracts.DuplexSimplex
 	if anyDuplex {
 		overallDuplex = contracts.DuplexLongEdge
@@ -477,8 +463,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to generate recovery credential", http.StatusInternalServerError)
 		return
 	}
-
-	pinExpiresAt := time.Now().UTC().Add(customerPINValidity)
 
 	cmd := contracts.PrintJobCommand{
 		JobID:            docs[0].JobID,
@@ -499,16 +483,57 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	order := store.Order{
-		OrderID:      orderID,
-		Command:      cmd,
-		Status:       contracts.JobStatusPendingPayment,
-		PricePaise:   totalOrderPricePaise,
-		ColorMode:    overallColor,
-		TotalPages:   totalOrderPages,
-		TotalSheets:  totalOrderSheets,
-		Documents:    docs,
-		PINExpiresAt: pinExpiresAt,
-		ClaimToken:   claimToken,
+		OrderID:     orderID,
+		Command:     cmd,
+		Status:      contracts.JobStatusPendingPayment,
+		PricePaise:  totalOrderPricePaise,
+		ColorMode:   overallColor,
+		TotalPages:  totalOrderPages,
+		TotalSheets: totalOrderSheets,
+		Documents:   docs,
+		ClaimToken:  claimToken,
+	}
+
+	opHex, err := randomHex(16)
+	if err != nil {
+		http.Error(w, "failed to generate operation id", http.StatusInternalServerError)
+		return
+	}
+	operationID := "op_" + opHex
+	stagingLease := time.Now().UTC().Add(stagingLeaseDuration)
+	objectKeysByJobID := make(map[string]string, len(preparedJobs))
+	var stagedKeys []string
+	fenceStagedOnAbort := func() {
+		nowAbort := time.Now().UTC()
+		for _, k := range stagedKeys {
+			_, _ = s.db.AbortStagingToDeletePending(context.Background(), k, operationID, nowAbort)
+		}
+	}
+
+	// Register staging artifact identities and upload canonical PDFs BEFORE acquiring kiosk reservation locks.
+	for _, pj := range preparedJobs {
+		if err := s.db.StageArtifact(r.Context(), store.DocumentArtifact{
+			ObjectKey:      pj.objectKey,
+			Kind:           store.ArtifactKindOrderJobPDF,
+			OwnerID:        orderID,
+			SizeBytes:      pj.sizeBytes,
+			SHA256Checksum: pj.sha256,
+			OperationID:    operationID,
+			LeaseExpiresAt: stagingLease,
+		}); err != nil {
+			fenceStagedOnAbort()
+			http.Error(w, "failed to stage document artifact", http.StatusInternalServerError)
+			return
+		}
+		stagedKeys = append(stagedKeys, pj.objectKey)
+		objectKeysByJobID[pj.jobID] = pj.objectKey
+
+		if err := uploadVerifiedFileToStore(r.Context(), objStore, pj.objectKey, pj.tmpPath, "application/pdf", pj.sizeBytes); err != nil {
+			fenceStagedOnAbort()
+			log.Printf("[UPLOAD] Durable object upload failed for %s: %v", pj.objectKey, err)
+			http.Error(w, "failed to persist document artifact", http.StatusBadGateway)
+			return
+		}
 	}
 
 	// Validate fresh kiosk/printer health and estimated paper stock before issuing PIN,
@@ -517,6 +542,7 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	availableStock, condErr := s.checkPrinterCondition(kioskID)
 	if condErr != nil {
 		unlockReserve()
+		fenceStagedOnAbort()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(condErr.StatusCode)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -530,8 +556,14 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		s.beforeReserveCommitFn()
 	}
 
-	if err := s.createOrderWithPINRetryAndPaperCheck(r.Context(), &order, 25, availableStock); err != nil {
+	// Calculate the original 10-minute PIN expiry AFTER all required object uploads complete,
+	// at the order-acceptance boundary, so storage network operations do not consume PIN validity.
+	pinExpiresAt := time.Now().UTC().Add(customerPINValidity)
+	order.PINExpiresAt = pinExpiresAt
+
+	if err := s.createOrderWithArtifactsAndPINRetry(r.Context(), &order, 25, availableStock, operationID, objectKeysByJobID); err != nil {
 		unlockReserve()
+		fenceStagedOnAbort()
 		if errors.Is(err, store.ErrInsufficientPaper) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
@@ -546,7 +578,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	unlockReserve()
-	success = true
 	displayCode := order.Command.DisplayCode
 
 	w.Header().Set("Content-Type", "application/json")
@@ -586,37 +617,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (s *appServer) streamPDF(w http.ResponseWriter, pdfPath, expectedChecksum string) {
-	f, err := os.Open(pdfPath)
-	if err != nil {
-		http.Error(w, "document artifact not found", http.StatusNotFound)
-		return
-	}
-	defer f.Close()
-
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
-		http.Error(w, "failed to verify document integrity", http.StatusInternalServerError)
-		return
-	}
-	calcSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedChecksum != "" && strings.ToLower(calcSHA) != strings.ToLower(expectedChecksum) {
-		http.Error(w, "artifact integrity check failed", http.StatusInternalServerError)
-		return
-	}
-
-	stat, _ := f.Stat()
-	if stat != nil {
-		w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
-	}
-	w.Header().Set("Content-Type", "application/pdf")
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		http.Error(w, "seek error", http.StatusInternalServerError)
-		return
-	}
-	_, _ = io.Copy(w, f)
-}
-
 func (s *appServer) handleDownloadPDF(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -646,82 +646,45 @@ func (s *appServer) handleDownloadPDF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if this is a per-job download route: /api/orders/{orderID}/jobs/{jobID}/pdf
-	if strings.Contains(trimmed, "/jobs/") {
-		parts := strings.Split(trimmed, "/jobs/")
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			http.Error(w, "invalid job download path", http.StatusBadRequest)
-			return
-		}
-		orderID := strings.TrimSpace(parts[0])
-		jobID := strings.TrimSpace(parts[1])
-
-		if !verifySignedJobDownloadURL(orderID, jobID, expires, sig, s.cfg.downloadSecret) {
-			http.Error(w, "invalid or expired download URL", http.StatusUnauthorized)
-			return
-		}
-
-		doc, err := s.db.GetOrderDocument(r.Context(), jobID)
-		if err != nil || doc == nil {
-			http.Error(w, "document not found", http.StatusNotFound)
-			return
-		}
-
-		// Security: prevent exposing other orders' documents
-		if doc.OrderID != orderID {
-			http.Error(w, "document does not belong to specified order", http.StatusForbidden)
-			return
-		}
-
-		h := sha256.Sum256([]byte(jobID))
-		pdfPath := filepath.Join(s.cfg.jobsDir, hex.EncodeToString(h[:])+".pdf")
-		s.streamPDF(w, pdfPath, doc.SHA256Checksum)
+	// Canonical per-job download route: /api/orders/{orderID}/jobs/{jobID}/pdf
+	parts := strings.Split(trimmed, "/jobs/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		http.NotFound(w, r)
 		return
 	}
+	orderID := strings.TrimSpace(parts[0])
+	jobID := strings.TrimSpace(parts[1])
 
-	// Order-level download route: /api/orders/{orderID}/pdf
-	orderID := strings.TrimSpace(trimmed)
-	if orderID == "" {
-		http.Error(w, "order id required", http.StatusBadRequest)
-		return
-	}
-
-	if !verifySignedDownloadURL(orderID, expires, sig, s.cfg.downloadSecret) {
+	if !verifySignedJobDownloadURL(orderID, jobID, expires, sig, s.cfg.downloadSecret) {
 		http.Error(w, "invalid or expired download URL", http.StatusUnauthorized)
 		return
 	}
 
-	order, err := s.db.GetOrder(r.Context(), orderID)
-	if err != nil || order == nil {
-		http.Error(w, "order not found", http.StatusNotFound)
+	doc, err := s.db.GetOrderDocument(r.Context(), jobID)
+	if err != nil || doc == nil {
+		http.Error(w, "document not found", http.StatusNotFound)
 		return
 	}
 
-	if len(order.Documents) > 1 {
-		http.Error(w, "multi-document order requires per-job download URL", http.StatusBadRequest)
+	// Security: prevent exposing other orders' documents
+	if doc.OrderID != orderID {
+		http.Error(w, "document does not belong to specified order", http.StatusForbidden)
 		return
 	}
 
-	var expectedChecksum string
-	var pdfPath string
-
-	if len(order.Documents) == 1 {
-		expectedChecksum = order.Documents[0].SHA256Checksum
-		jobID := order.Documents[0].JobID
-		hJob := sha256.Sum256([]byte(jobID))
-		candJobPath := filepath.Join(s.cfg.jobsDir, hex.EncodeToString(hJob[:])+".pdf")
-		if _, err := os.Stat(candJobPath); err == nil {
-			pdfPath = candJobPath
-		}
+	objKey, err := objectstore.OrderJobObjectKey(orderID, jobID)
+	if err != nil {
+		http.Error(w, "invalid artifact key", http.StatusBadRequest)
+		return
 	}
 
-	if pdfPath == "" {
-		expectedChecksum = order.Command.SHA256Checksum
-		hOrd := sha256.Sum256([]byte(orderID))
-		pdfPath = filepath.Join(s.cfg.jobsDir, hex.EncodeToString(hOrd[:])+".pdf")
+	art, err := s.db.CheckOrderJobDownloadAuthorized(r.Context(), orderID, jobID, objKey, time.Now().UTC())
+	if err != nil {
+		http.Error(w, "document artifact unavailable", http.StatusNotFound)
+		return
 	}
 
-	s.streamPDF(w, pdfPath, expectedChecksum)
+	s.serveVerifiedArtifact(w, r, objKey, art.SizeBytes, doc.SHA256Checksum, "")
 }
 
 // handleDocumentPreview handles POST /api/documents/preview.
@@ -1166,6 +1129,7 @@ func main() {
 		}
 	}
 
+	storeDB.SetNowFunc(func() time.Time { return time.Now().UTC() })
 	hub := ws.NewHub(storeDB)
 	kioskSecretBytes, err := resolveKioskSecret(os.Getenv("XEROXGO_KIOSK_SECRET"), devMode)
 	if err != nil {
@@ -1185,6 +1149,23 @@ func main() {
 		log.Fatalf("Fatal: %v", err)
 	}
 
+	storageCfg, err := objectstore.ResolveConfigFromEnv(devMode)
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
+	var objStore objectstore.Store
+	if storageCfg.StorageURL != "" {
+		objStore, err = objectstore.NewSupabaseStore(storageCfg, nil)
+		if err != nil {
+			log.Fatalf("Fatal: failed to initialize Supabase object store: %v", err)
+		}
+	} else {
+		objStore, err = objectstore.NewLocalStore(filepath.Join(filepath.Dir(jobsDir), "dev_objectstore"))
+		if err != nil {
+			log.Fatalf("Fatal: failed to initialize local development object store: %v", err)
+		}
+	}
+
 	cfg := &serverConfig{
 		addr:           addr,
 		dbPath:         dbPath,
@@ -1201,6 +1182,7 @@ func main() {
 		cfg:          cfg,
 		db:           storeDB,
 		hub:          hub,
+		objStore:     objStore,
 		convWake:     make(chan struct{}, 1),
 		pinLimiter:   pinLimiter,
 		loginLimiter: newLoginRateLimiter(),
@@ -1220,6 +1202,7 @@ func main() {
 	defer stop()
 
 	go app.startConversionWorker(sigCtx)
+	go app.startRetentionCleanupWorker(sigCtx)
 
 	serverErrCh := make(chan error, 1)
 	go func() {
@@ -1314,8 +1297,6 @@ func (app *appServer) routes() *http.ServeMux {
 				app.handleOrderStatus(w, r)
 			case "recovery-pin":
 				app.handleRecoveryPIN(w, r)
-			case "pdf":
-				app.handleDownloadPDF(w, r)
 			default:
 				http.NotFound(w, r)
 			}
@@ -1381,9 +1362,6 @@ func isDirectIngressExemptPath(path string) bool {
 	}
 	if strings.HasPrefix(path, "/api/orders/") {
 		parts := strings.Split(strings.TrimPrefix(path, "/api/orders/"), "/")
-		if len(parts) == 2 && isValidRouteSegment(parts[0]) && parts[1] == "pdf" {
-			return true
-		}
 		if len(parts) == 4 && isValidRouteSegment(parts[0]) && parts[1] == "jobs" && isValidRouteSegment(parts[2]) && parts[3] == "pdf" {
 			return true
 		}

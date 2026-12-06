@@ -63,7 +63,7 @@ func createTestOrder(t *testing.T, db *store.Store, orderID, jobID, kioskID, pin
 		UpdatedAt:    now,
 		PINExpiresAt: expiry,
 	}
-	if err := db.CreateOrder(context.Background(), ord); err != nil {
+	if err := createTestOrderWithArtifacts(context.Background(), db, ord); err != nil {
 		t.Fatalf("failed to create test order: %v", err)
 	}
 	return ord
@@ -101,7 +101,18 @@ func TestPIN_AtomicUniquenessAndCollisionRetry(t *testing.T) {
 	// Fill a known PIN on kiosk-01
 	createTestOrder(t, db, "ord_coll_1", "job_coll_1", "kiosk-01", "1234", contracts.JobStatusPendingPayment, time.Now().Add(15*time.Minute))
 
-	// Create another order using createOrderWithPINRetry: must automatically avoid "1234" and succeed
+	// Create another order using createOrderWithArtifactsAndPINRetry: must automatically avoid "1234" and succeed
+	objKey := "orders/ord_coll_2/job_coll_2.pdf"
+	if err := db.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey:      objKey,
+		Kind:           store.ArtifactKindOrderJobPDF,
+		OwnerID:        "ord_coll_2",
+		SizeBytes:      100,
+		SHA256Checksum: "abc",
+		OperationID:    "op_coll_2",
+	}); err != nil {
+		t.Fatalf("StageArtifact failed: %v", err)
+	}
 	newOrd := store.Order{
 		OrderID: "ord_coll_2",
 		Command: contracts.PrintJobCommand{
@@ -122,11 +133,11 @@ func TestPIN_AtomicUniquenessAndCollisionRetry(t *testing.T) {
 		PINExpiresAt: time.Now().UTC().Add(15 * time.Minute),
 	}
 
-	if err := app.createOrderWithPINRetry(ctx, &newOrd, 25); err != nil {
-		t.Fatalf("createOrderWithPINRetry failed: %v", err)
+	if err := app.createOrderWithArtifactsAndPINRetry(ctx, &newOrd, 25, -1, "op_coll_2", map[string]string{"job_coll_2": objKey}); err != nil {
+		t.Fatalf("createOrderWithArtifactsAndPINRetry failed: %v", err)
 	}
 	if newOrd.Command.DisplayCode == "1234" {
-		t.Fatalf("createOrderWithPINRetry collided with existing active PIN")
+		t.Fatalf("createOrderWithArtifactsAndPINRetry collided with existing active PIN")
 	}
 	if len(newOrd.Command.DisplayCode) != 4 {
 		t.Fatalf("expected 4-digit PIN, got %s", newOrd.Command.DisplayCode)

@@ -41,7 +41,7 @@ func TestPackage6B_CloudOrderPauseFailAndDispatchCancellation(t *testing.T) {
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
 	}
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID:      orderID,
 		Command:      cmd,
 		Status:       contracts.JobStatusPendingPayment,
@@ -182,7 +182,7 @@ func TestPackage6B_CloudAggregationUnresolvedSiblingsAndRetention(t *testing.T) 
 		DownloadURL: "http://localhost/0.pdf", SHA256Checksum: "0000", TotalPages: 4, TotalSheets: 4,
 		Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID: orderID, Command: cmd, Status: contracts.JobStatusPendingPayment,
 		PricePaise: 800, TotalPages: 4, TotalSheets: 4, Documents: docs, PINExpiresAt: now.Add(10 * time.Minute),
 	}); err != nil {
@@ -223,15 +223,9 @@ func TestPackage6B_CloudAggregationUnresolvedSiblingsAndRetention(t *testing.T) 
 		t.Fatalf("expected acknowledged failed dispatch intent CANCELED, got %q (err=%v)", dStatus, err)
 	}
 
-	// PAUSED_ERROR must be excluded from retention cleanup
-	expired, err := st.GetExpiredOrderIDs(ctx, now.Add(48*time.Hour), now.Add(48*time.Hour))
-	if err != nil {
-		t.Fatalf("GetExpiredOrderIDs: %v", err)
-	}
-	for _, eid := range expired {
-		if eid == orderID {
-			t.Fatalf("PAUSED_ERROR order %s must be excluded from GetExpiredOrderIDs", orderID)
-		}
+	// PAUSED_ERROR must be retained by transaction-bound retention
+	if _, dec, err := st.AuthorizeOrderArtifactDeletion(ctx, orderID, now.Add(48*time.Hour)); err != nil || !dec.Retain {
+		t.Fatalf("PAUSED_ERROR order %s must be retained, got dec=%+v err=%v", orderID, dec, err)
 	}
 
 	// Once doc 1 is also resolved to FAILED_REFUNDABLE, order transitions to FAILED_REFUNDABLE and session closes
@@ -246,15 +240,13 @@ func TestPackage6B_CloudAggregationUnresolvedSiblingsAndRetention(t *testing.T) 
 		t.Fatalf("expected order status FAILED_REFUNDABLE after all docs resolved, got %s", ord.Status)
 	}
 
-	// FAILED_REFUNDABLE must also be excluded from retention cleanup until Package 7 refund reconciliation
-	expiredAfterFail, err := st.GetExpiredOrderIDs(ctx, now.Add(48*time.Hour), now.Add(48*time.Hour))
-	if err != nil {
-		t.Fatalf("GetExpiredOrderIDs after FAILED_REFUNDABLE: %v", err)
+	// Terminal FAILED_REFUNDABLE authorizes printable artifact deletion while preserving order & refund metadata
+	if _, decFail, err := st.AuthorizeOrderArtifactDeletion(ctx, orderID, now.Add(48*time.Hour)); err != nil || decFail.Retain {
+		t.Fatalf("FAILED_REFUNDABLE order %s should authorize printable artifact deletion, got dec=%+v err=%v", orderID, decFail, err)
 	}
-	for _, eid := range expiredAfterFail {
-		if eid == orderID {
-			t.Fatalf("FAILED_REFUNDABLE order %s must be excluded from GetExpiredOrderIDs", orderID)
-		}
+	ordAfter, _ := st.GetOrder(ctx, orderID)
+	if ordAfter == nil || ordAfter.Status != contracts.JobStatusFailedRefundable {
+		t.Fatalf("expected FAILED_REFUNDABLE order metadata preserved after artifact deletion authorization, got %+v", ordAfter)
 	}
 }
 
@@ -278,7 +270,7 @@ func TestPackage6B_ConcurrentDispatchAuthorizationAndFailureFinalization(t *test
 		DownloadURL: "http://localhost/0.pdf", SHA256Checksum: "0000", TotalPages: 4, TotalSheets: 4, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID: orderID, Command: cmd, Status: contracts.JobStatusPendingPayment, PricePaise: 800,
 		TotalPages: 4, TotalSheets: 4, Documents: docs, PINExpiresAt: now.Add(10 * time.Minute),
 	}); err != nil {
@@ -369,7 +361,7 @@ func TestPackage6B_AuthorizeAndMarkDispatchSent_FastAckAndSendFailure_Postgres(t
 		DownloadURL: "http://localhost/0.pdf", SHA256Checksum: "0000", TotalPages: 4, TotalSheets: 4, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID: orderID, Command: cmd, Status: contracts.JobStatusPendingPayment, PricePaise: 800,
 		TotalPages: 4, TotalSheets: 4, Documents: docs, PINExpiresAt: now.Add(10 * time.Minute),
 	}); err != nil {

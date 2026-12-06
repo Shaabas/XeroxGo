@@ -27,7 +27,7 @@ func TestPackageC2_DurableMaintenanceBlocksAllTransactionBoundaries(t *testing.T
 
 	// Pre-create an unpaid order + session and a PAID_WAITING order (then complete them before starting maintenance).
 	ordCapture := fmt.Sprintf("ord-c2-cap-%d", now.UnixNano())
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID: ordCapture,
 		Command: contracts.PrintJobCommand{
 			JobID: "job-" + ordCapture, OrderID: ordCapture, KioskID: kioskID, DisplayCode: "1111",
@@ -53,7 +53,7 @@ func TestPackageC2_DurableMaintenanceBlocksAllTransactionBoundaries(t *testing.T
 	}
 
 	// 1. CreateOrder must fail with ErrMaintenanceConflict.
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID: "ord-blocked-create-" + kioskID,
 		Command: contracts.PrintJobCommand{
 			JobID: "job-blocked-create-" + kioskID, OrderID: "ord-blocked-create-" + kioskID, KioskID: kioskID, DisplayCode: "2222",
@@ -112,7 +112,7 @@ func TestPackageC2_ConcurrentMaintenanceStartVsPaymentCapture(t *testing.T) {
 	}
 
 	ordID := fmt.Sprintf("ord-c2-race-%d", now.UnixNano())
-	if err := st.CreateOrder(ctx, Order{
+	if err := createTestOrder(ctx, st, Order{
 		OrderID: ordID,
 		Command: contracts.PrintJobCommand{
 			JobID: "job-" + ordID, OrderID: ordID, KioskID: kioskID, DisplayCode: "3333",

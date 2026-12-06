@@ -51,8 +51,8 @@ func TestCloudHub_ConnectionBoundHealth_StartsUnverified_ReconcilesOnlyOnVerifie
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := db.CreateOrder(ctx, ord); err != nil {
-		t.Fatalf("CreateOrder failed: %v", err)
+	if err := createWSOrderWithArtifacts(ctx, db, ord); err != nil {
+		t.Fatalf("createWSOrderWithArtifacts failed: %v", err)
 	}
 	sess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-rec-conn", ord.OrderID, 10, 10*time.Minute, now)
 	if err != nil {
@@ -296,8 +296,8 @@ func TestCloudHub_Correction3And4_FreshnessResetCadenceAndSendTimeCheck(t *testi
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := db.CreateOrder(ctx, ord); err != nil {
-		t.Fatalf("CreateOrder failed: %v", err)
+	if err := createWSOrderWithArtifacts(ctx, db, ord); err != nil {
+		t.Fatalf("createWSOrderWithArtifacts failed: %v", err)
 	}
 	kSess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-c4", ord.OrderID, 10, 10*time.Minute, now)
 	if err != nil {
@@ -482,8 +482,8 @@ func TestCloudHub_PendingDispatchRetry_WithoutReconnection(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := db.CreateOrder(ctx, ord); err != nil {
-		t.Fatalf("CreateOrder failed: %v", err)
+	if err := createWSOrderWithArtifacts(ctx, db, ord); err != nil {
+		t.Fatalf("createWSOrderWithArtifacts failed: %v", err)
 	}
 	kSess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-retry", ord.OrderID, 10, 10*time.Minute, now)
 	if err != nil {
@@ -675,8 +675,13 @@ func TestCloudHub_ConcurrentReplacement_ActiveSessionIsolation(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	_ = db.CreateOrder(ctx, ord)
-	kSess, _ := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-iso", ord.OrderID, 10, 10*time.Minute, now)
+	if err := createWSOrderWithArtifacts(ctx, db, ord); err != nil {
+		t.Fatalf("createWSOrderWithArtifacts failed: %v", err)
+	}
+	kSess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-iso", ord.OrderID, 10, 10*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSessionWithPaperCheck failed: %v", err)
+	}
 	_, _ = db.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
 		PaymentID:   "pay-iso",
 		OrderID:     ord.OrderID,
@@ -796,8 +801,8 @@ func TestCloudHub_ReconcileDispatch_SendFailureNoDeadlockAndRetries(t *testing.T
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := db.CreateOrder(ctx, ord); err != nil {
-		t.Fatalf("CreateOrder failed: %v", err)
+	if err := createWSOrderWithArtifacts(ctx, db, ord); err != nil {
+		t.Fatalf("createWSOrderWithArtifacts failed: %v", err)
 	}
 	kSess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-reconcile-deadlock", ord.OrderID, 10, 10*time.Minute, now)
 	if err != nil {
@@ -939,8 +944,13 @@ func TestCloudHub_InitialResetSerializedWithReplacement(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	_ = db.CreateOrder(ctx, ord)
-	kSess, _ := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-reset-ser", ord.OrderID, 10, 10*time.Minute, now)
+	if err := createWSOrderWithArtifacts(ctx, db, ord); err != nil {
+		t.Fatalf("createWSOrderWithArtifacts failed: %v", err)
+	}
+	kSess, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, "kiosk-reset-ser", ord.OrderID, 10, 10*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSessionWithPaperCheck failed: %v", err)
+	}
 	_, _ = db.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
 		PaymentID:   "pay-reset-ser",
 		OrderID:     ord.OrderID,
@@ -976,4 +986,47 @@ func TestCloudHub_InitialResetSerializedWithReplacement(t *testing.T) {
 	if st != "ACKNOWLEDGED" {
 		t.Fatalf("replaced session must not reset successor session intent, got %s", st)
 	}
+}
+
+func createWSOrderWithArtifacts(ctx context.Context, db *store.Store, ord store.Order) error {
+	opID := "op_ws_" + ord.OrderID
+	objKeys := make(map[string]string)
+	if len(ord.Documents) > 0 {
+		for _, doc := range ord.Documents {
+			key := "orders/" + ord.OrderID + "/" + doc.JobID + ".pdf"
+			sha := doc.SHA256Checksum
+			if sha == "" {
+				sha = "ws_test_sha"
+			}
+			if err := db.StageArtifact(ctx, store.DocumentArtifact{
+				ObjectKey:      key,
+				Kind:           store.ArtifactKindOrderJobPDF,
+				OwnerID:        ord.OrderID,
+				SizeBytes:      1024,
+				SHA256Checksum: sha,
+				OperationID:    opID,
+			}); err != nil {
+				return err
+			}
+			objKeys[doc.JobID] = key
+		}
+	} else if ord.Command.JobID != "" {
+		key := "orders/" + ord.OrderID + "/" + ord.Command.JobID + ".pdf"
+		sha := ord.Command.SHA256Checksum
+		if sha == "" {
+			sha = "ws_test_sha"
+		}
+		if err := db.StageArtifact(ctx, store.DocumentArtifact{
+			ObjectKey:      key,
+			Kind:           store.ArtifactKindOrderJobPDF,
+			OwnerID:        ord.OrderID,
+			SizeBytes:      1024,
+			SHA256Checksum: sha,
+			OperationID:    opID,
+		}); err != nil {
+			return err
+		}
+		objKeys[ord.Command.JobID] = key
+	}
+	return db.CreateOrderWithArtifacts(ctx, ord, -1, opID, objKeys)
 }
