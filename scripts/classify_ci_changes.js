@@ -143,6 +143,9 @@ function classifyChangedFiles(lines, options = {}) {
 
     if (/^(cloud-backend|deploy\/supabase)\//.test(filePath)) {
       result.cloud = true;
+      if (/^cloud-backend\/.*staff_auth/.test(filePath)) {
+        result.frontend = true;
+      }
     } else if (/^(kiosk-daemon|deploy\/rpi-os)\//.test(filePath)) {
       // cloud-backend/cmd/server/multi_doc_e2e_test.go builds & runs kiosk-daemon
       result.kiosk = true;
@@ -154,6 +157,12 @@ function classifyChangedFiles(lines, options = {}) {
       result.cloud = true;
     } else if (/^frontend\//.test(filePath)) {
       result.frontend = true;
+      if (/^frontend\/(login\.html|admin\.html|attendant\.html|(js|css)\/(staff_|login\.|admin\.|attendant\.))/.test(filePath)) {
+        result.cloud = true;
+      }
+    } else if (/^tests\//.test(filePath)) {
+      result.frontend = true;
+      result.cloud = true;
     } else if (docOnlyTriggers.some((re) => re.test(filePath))) {
       // Docs-only changes still run `core` lightweight gate.
     } else {

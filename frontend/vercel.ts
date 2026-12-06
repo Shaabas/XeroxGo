@@ -28,6 +28,11 @@ const config: VercelConfig = {
       continue: true,
     },
     // No-cache headers for dynamic HTML/JS/CSS portals
+    { src: '/login(.*)', headers: NO_CACHE_HEADERS, continue: true },
+    { src: '/js/login.js(.*)', headers: NO_CACHE_HEADERS, continue: true },
+    { src: '/js/staff_api.js(.*)', headers: NO_CACHE_HEADERS, continue: true },
+    { src: '/js/staff_session.js(.*)', headers: NO_CACHE_HEADERS, continue: true },
+    { src: '/css/staff_auth.css(.*)', headers: NO_CACHE_HEADERS, continue: true },
     { src: '/admin(.*)', headers: NO_CACHE_HEADERS, continue: true },
     { src: '/js/admin.js(.*)', headers: NO_CACHE_HEADERS, continue: true },
     { src: '/css/admin.css(.*)', headers: NO_CACHE_HEADERS, continue: true },
@@ -58,6 +63,7 @@ const config: VercelConfig = {
     // Serve static files from filesystem
     { handle: 'filesystem' },
     // Clean-URL portal rewrites
+    { src: '^/login(?:/.*)?$', dest: '/login.html' },
     { src: '^/admin(?:/.*)?$', dest: '/admin.html' },
     { src: '^/attendant(?:/.*)?$', dest: '/attendant.html' },
     { src: '^/k/[^/]+/?$', dest: '/index.html' },

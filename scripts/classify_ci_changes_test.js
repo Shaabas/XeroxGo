@@ -31,7 +31,7 @@ function initTempRepo(t) {
 }
 
 test('frontend-only changes run only core + frontend', () => {
-  const res = classifyChangedFiles(['frontend/js/admin.js', 'frontend/admin.html']);
+  const res = classifyChangedFiles(['frontend/js/portal.js', 'frontend/index.html']);
   assert.deepEqual({ full: res.full, core: res.core, cloud: res.cloud, kiosk: res.kiosk, emulator: res.emulator, frontend: res.frontend }, {
     full: false, core: true, cloud: false, kiosk: false, emulator: false, frontend: true
   });
@@ -158,4 +158,18 @@ test('temporary git repo: component-scoped, rename, deletion, and fallback compa
   const badRes = classifyGitRevisionRange(dir, '0000000000000000000000000000000000000000', renameHead);
   assert.equal(badRes.full, true);
   assert.equal(badRes.reason, 'git-revision-comparison-failed');
+});
+
+test('staff auth contract changes on either backend or frontend trigger both cloud and frontend', () => {
+  const backendAuth = classifyChangedFiles(['cloud-backend/cmd/server/staff_auth_handler.go']);
+  assert.equal(backendAuth.cloud, true);
+  assert.equal(backendAuth.frontend, true);
+
+  const frontendAuth = classifyChangedFiles(['frontend/js/staff_session.js']);
+  assert.equal(frontendAuth.cloud, true);
+  assert.equal(frontendAuth.frontend, true);
+
+  const integrationTest = classifyChangedFiles(['tests/staff_auth_browser_test.js']);
+  assert.equal(integrationTest.cloud, true);
+  assert.equal(integrationTest.frontend, true);
 });

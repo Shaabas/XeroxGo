@@ -1,0 +1,237 @@
+(function (root) {
+  'use strict';
+
+  const api = (typeof module !== 'undefined' && module.exports)
+    ? require('./staff_api.js')
+    : root.XeroxGoStaffAPI;
+
+  const AUTH_STATE = {
+    CHECKING: 'checking',
+    AUTHENTICATED: 'authenticated',
+    UNAUTHENTICATED: 'unauthenticated',
+    SERVICE_UNAVAILABLE: 'service_unavailable'
+  };
+
+  function getDefaultRouteForRole(role) {
+    if (role === 'ADMIN') return '/admin';
+    if (role === 'ATTENDANT') return '/attendant';
+    return null;
+  }
+
+  function sanitizeNextRoute(rawNext) {
+    if (typeof rawNext !== 'string') return null;
+    const trimmed = rawNext.trim();
+    if (trimmed === '/admin' || trimmed === '/attendant') {
+      return trimmed;
+    }
+    return null;
+  }
+
+  function canRoleAccessRoute(role, route) {
+    if (role === 'ADMIN') {
+      return route === '/admin' || route === '/attendant';
+    }
+    if (role === 'ATTENDANT') {
+      return route === '/attendant';
+    }
+    return false;
+  }
+
+  function resolvePostLoginDestination(role, rawNext) {
+    const safeNext = sanitizeNextRoute(rawNext);
+    if (safeNext && canRoleAccessRoute(role, safeNext)) {
+      return safeNext;
+    }
+    return getDefaultRouteForRole(role);
+  }
+
+  function isServiceError(err) {
+    if (!err) return false;
+    return err.code === 'NETWORK_ERROR' ||
+      err.code === 'SERVICE_UNAVAILABLE' ||
+      err.status === 0 ||
+      err.status >= 500;
+  }
+
+  async function resolveWorkspaceAccess(options) {
+    const opts = options || {};
+    const targetRoute = opts.targetRoute === '/admin' ? '/admin' : '/attendant';
+    const fetchSessionFn = opts.fetchSessionImpl || ((f) => api.fetchStaffSession(f));
+
+    try {
+      const user = await fetchSessionFn(opts.fetchImpl);
+      if (canRoleAccessRoute(user.role, targetRoute)) {
+        return {
+          state: AUTH_STATE.AUTHENTICATED,
+          user,
+          redirectTo: null,
+          error: null
+        };
+      }
+      const permittedRoute = getDefaultRouteForRole(user.role);
+      return {
+        state: permittedRoute ? AUTH_STATE.AUTHENTICATED : AUTH_STATE.UNAUTHENTICATED,
+        user: permittedRoute ? user : null,
+        redirectTo: permittedRoute || '/login',
+        error: null
+      };
+    } catch (err) {
+      if (isServiceError(err)) {
+        return {
+          state: AUTH_STATE.SERVICE_UNAVAILABLE,
+          user: null,
+          redirectTo: null,
+          error: err.message || 'Authentication service is temporarily unavailable.'
+        };
+      }
+      return {
+        state: AUTH_STATE.UNAUTHENTICATED,
+        user: null,
+        redirectTo: `/login?next=${encodeURIComponent(targetRoute)}`,
+        error: null
+      };
+    }
+  }
+
+  async function resolveLoginPageAccess(options) {
+    const opts = options || {};
+    const fetchSessionFn = opts.fetchSessionImpl || ((f) => api.fetchStaffSession(f));
+
+    try {
+      const user = await fetchSessionFn(opts.fetchImpl);
+      const dest = resolvePostLoginDestination(user.role, opts.rawNext);
+      if (dest) {
+        return {
+          state: AUTH_STATE.AUTHENTICATED,
+          user,
+          redirectTo: dest,
+          error: null
+        };
+      }
+      return {
+        state: AUTH_STATE.UNAUTHENTICATED,
+        user: null,
+        redirectTo: null,
+        error: 'Account role is not authorized for staff portals.'
+      };
+    } catch (err) {
+      if (isServiceError(err)) {
+        return {
+          state: AUTH_STATE.SERVICE_UNAVAILABLE,
+          user: null,
+          redirectTo: null,
+          error: err.message || 'Unable to verify existing session. You may still sign in.'
+        };
+      }
+      return {
+        state: AUTH_STATE.UNAUTHENTICATED,
+        user: null,
+        redirectTo: null,
+        error: null
+      };
+    }
+  }
+
+  async function performLogout(options) {
+    const opts = options || {};
+    const logoutFn = opts.logoutImpl || ((f) => api.logoutStaff(f));
+    try {
+      await logoutFn(opts.fetchImpl);
+      return { ok: true, redirectTo: '/login', error: null };
+    } catch (err) {
+      if (err && (err.status === 401 || err.code === 'UNAUTHENTICATED')) {
+        return { ok: true, redirectTo: '/login', error: null };
+      }
+      return {
+        ok: false,
+        redirectTo: null,
+        error: (err && err.message) ? err.message : 'Failed to sign out. Please try again.'
+      };
+    }
+  }
+
+  async function performPasswordChange(options) {
+    const opts = options || {};
+    const changeFn = opts.changePasswordImpl || ((p, f) => api.changeStaffPassword(p, f));
+    await changeFn({
+      currentPassword: opts.currentPassword,
+      newPassword: opts.newPassword
+    }, opts.fetchImpl);
+    return {
+      ok: true,
+      redirectTo: '/login?reason=password_changed'
+    };
+  }
+
+  function createLoginController(options) {
+    const opts = options || {};
+    const loginFn = opts.loginImpl || ((c, f) => api.loginStaff(c, f));
+    let inFlight = false;
+
+    return {
+      isSubmitting: () => inFlight,
+      async submit({ username, password, rawNext }) {
+        if (inFlight) {
+          return { ignored: true };
+        }
+        const trimmedUser = String(username || '').trim();
+        const rawPass = String(password || '');
+        if (!trimmedUser || !rawPass) {
+          return {
+            ok: false,
+            error: 'Username and password are required.',
+            redirectTo: null
+          };
+        }
+
+        inFlight = true;
+        try {
+          const user = await loginFn({ username: trimmedUser, password: rawPass }, opts.fetchImpl);
+          const redirectTo = resolvePostLoginDestination(user.role, rawNext);
+          if (!redirectTo) {
+            return {
+              ok: false,
+              error: 'Account role is not authorized for staff portals.',
+              redirectTo: null
+            };
+          }
+          return {
+            ok: true,
+            user,
+            redirectTo,
+            error: null
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error: (err && err.message) ? err.message : 'Sign in failed.',
+            redirectTo: null,
+            code: err && err.code
+          };
+        } finally {
+          inFlight = false;
+        }
+      }
+    };
+  }
+
+  const exported = {
+    AUTH_STATE,
+    getDefaultRouteForRole,
+    sanitizeNextRoute,
+    canRoleAccessRoute,
+    resolvePostLoginDestination,
+    resolveWorkspaceAccess,
+    resolveLoginPageAccess,
+    performLogout,
+    performPasswordChange,
+    createLoginController
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exported;
+  }
+  if (root && typeof root === 'object') {
+    root.XeroxGoStaffSession = exported;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

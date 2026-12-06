@@ -83,13 +83,10 @@
 
   const els = {
     loader: document.getElementById("app-loader"),
-    authView: document.getElementById("auth-view"),
+    serviceView: document.getElementById("service-unavailable-view"),
+    serviceMsg: document.getElementById("service-unavailable-msg"),
+    serviceRetryBtn: document.getElementById("service-retry-btn"),
     portalView: document.getElementById("portal-view"),
-    loginForm: document.getElementById("login-form"),
-    loginUser: document.getElementById("login-username"),
-    loginPass: document.getElementById("login-password"),
-    loginErr: document.getElementById("login-error"),
-    loginSubmit: document.getElementById("login-submit"),
     staffRole: document.getElementById("staff-role-badge"),
     staffUser: document.getElementById("staff-username"),
     adminLink: document.getElementById("admin-link"),
@@ -291,18 +288,23 @@
     }
   }
 
-  function showAuthView() {
+  function showServiceUnavailable(msg) {
     state.user = null;
     stopPolling();
     els.loader.classList.add("hidden");
     els.portalView.classList.add("hidden");
-    els.authView.classList.remove("hidden");
+    if (els.serviceMsg && msg) {
+      els.serviceMsg.textContent = msg;
+    }
+    if (els.serviceView) {
+      els.serviceView.classList.remove("hidden");
+    }
   }
 
   function showPortalView(user) {
     state.user = user;
     els.loader.classList.add("hidden");
-    els.authView.classList.add("hidden");
+    if (els.serviceView) els.serviceView.classList.add("hidden");
     els.portalView.classList.remove("hidden");
     els.staffUser.textContent = user.username;
     els.staffRole.textContent = user.role;
@@ -332,27 +334,23 @@
     }
   }
 
-  els.loginForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    showBanner(els.loginErr, "", "error");
-    els.loginSubmit.disabled = true;
-    try {
-      const data = await apiFetch("/api/staff/login", {
-        method: "POST",
-        body: JSON.stringify({ username: els.loginUser.value.trim(), password: els.loginPass.value }),
-      });
-      els.loginPass.value = "";
-      showPortalView(data.user);
-    } catch (err) {
-      showBanner(els.loginErr, err.message, "error");
-    } finally {
-      els.loginSubmit.disabled = false;
-    }
-  });
+  if (els.serviceRetryBtn) {
+    els.serviceRetryBtn.addEventListener("click", () => {
+      if (els.serviceView) els.serviceView.classList.add("hidden");
+      els.loader.classList.remove("hidden");
+      initSession();
+    });
+  }
 
   els.logoutBtn.addEventListener("click", async () => {
-    await apiFetch("/api/staff/logout", { method: "POST", body: "{}" }).catch(() => {});
-    showAuthView();
+    els.logoutBtn.disabled = true;
+    const res = await window.XeroxGoStaffSession.performLogout();
+    if (res.ok && res.redirectTo) {
+      window.location.replace(res.redirectTo);
+      return;
+    }
+    els.logoutBtn.disabled = false;
+    showBanner(els.globalBanner, res.error || "Failed to sign out. Please try again.", "error");
   });
 
   els.refreshBtn.addEventListener("click", () => loadKiosks());
@@ -416,16 +414,15 @@
     els.pwSubmit.disabled = true;
     showBanner(els.pwFeedback, "", "info");
     try {
-      await apiFetch("/api/staff/password", {
-        method: "POST",
-        body: JSON.stringify({ current_password: els.pwCur.value, new_password: els.pwNew.value }),
+      const res = await window.XeroxGoStaffSession.performPasswordChange({
+        currentPassword: els.pwCur.value,
+        newPassword: els.pwNew.value,
       });
       els.pwCur.value = "";
       els.pwNew.value = "";
-      showBanner(els.pwFeedback, "Password updated.", "success");
+      window.location.replace(res.redirectTo);
     } catch (err) {
       showBanner(els.pwFeedback, err.message, "error");
-    } finally {
       els.pwSubmit.disabled = false;
     }
   });
@@ -438,16 +435,23 @@
     }
   });
 
-  (async function init() {
-    try {
-      const me = await apiFetch("/api/staff/me");
-      if (me && me.user) {
-        showPortalView(me.user);
-      } else {
-        showAuthView();
+  async function initSession() {
+    const session = window.XeroxGoStaffSession;
+    const res = await session.resolveWorkspaceAccess({ targetRoute: "/attendant" });
+    if (res.state === session.AUTH_STATE.AUTHENTICATED) {
+      if (res.redirectTo) {
+        window.location.replace(res.redirectTo);
+        return;
       }
-    } catch {
-      showAuthView();
+      showPortalView(res.user);
+      return;
     }
-  })();
+    if (res.state === session.AUTH_STATE.SERVICE_UNAVAILABLE) {
+      showServiceUnavailable(res.error);
+      return;
+    }
+    window.location.replace(res.redirectTo || "/login?next=%2Fattendant");
+  }
+
+  initSession();
 })();

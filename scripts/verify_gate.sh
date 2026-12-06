@@ -253,6 +253,22 @@ run_frontend_gate() {
         gate6_passed=false
     fi
 
+    if ! node --check frontend/js/staff_api.js; then
+        echo "ERROR: node --check frontend/js/staff_api.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check frontend/js/staff_session.js; then
+        echo "ERROR: node --check frontend/js/staff_session.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check frontend/js/login.js; then
+        echo "ERROR: node --check frontend/js/login.js failed."
+        gate6_passed=false
+    fi
+    if ! node --check tests/staff_auth_browser_test.js; then
+        echo "ERROR: node --check tests/staff_auth_browser_test.js failed."
+        gate6_passed=false
+    fi
     if ! node --check frontend/js/vercel_test.js; then
         echo "ERROR: node --check frontend/js/vercel_test.js failed."
         gate6_passed=false
@@ -276,6 +292,12 @@ run_frontend_gate() {
     echo "Running CI classifier test suites..."
     if ! node --test scripts/classify_ci_changes_test.js scripts/evaluate_ci_gates_test.js; then
         echo "ERROR: CI classifier tests failed."
+        gate6_passed=false
+    fi
+
+    echo "Running staff auth Playwright browser integration suite..."
+    if ! node --test tests/staff_auth_browser_test.js; then
+        echo "ERROR: Staff auth browser integration suite failed."
         gate6_passed=false
     fi
 

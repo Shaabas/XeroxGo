@@ -552,94 +552,46 @@
     if (loader) loader.remove();
   }
 
-  // --- Session Validation (Standard Initialization Gate: No FOUC / Login Flash) ---
-  async function checkSession() {
-    try {
-      const res = await apiRequest('/api/staff/me');
-      if (res.ok) {
-        const userData = await parseResponseJSON(res);
-        if (userData.role !== 'ADMIN') {
-          removeAppLoader();
-          showAuthPage('Administrator access required for this dashboard.');
-          return;
-        }
-        removeAppLoader();
-        mountDashboard(userData);
-      } else {
-        removeAppLoader();
-        showAuthPage();
-      }
-    } catch (_) {
-      removeAppLoader();
-      showAuthPage();
+  function showServiceUnavailable(message) {
+    removeAppLoader();
+    const view = document.getElementById('service-unavailable-view');
+    const msgEl = document.getElementById('service-unavailable-msg');
+    const retryBtn = document.getElementById('service-retry-btn');
+    if (msgEl && message) {
+      msgEl.textContent = message;
+    }
+    if (view) view.classList.remove('hidden');
+    if (retryBtn && !retryBtn._hasListener) {
+      retryBtn._hasListener = true;
+      retryBtn.addEventListener('click', () => {
+        if (view) view.classList.add('hidden');
+        checkSession();
+      });
     }
   }
 
-  function showAuthPage(initialError) {
-    removeAppLoader();
-    const authPage = document.getElementById('auth-page');
-    if (authPage) authPage.classList.remove('hidden');
-
-    const form = document.getElementById('login-form');
-    const errBox = document.getElementById('login-error');
-    const pwdInput = document.getElementById('login-password');
-    const userInput = document.getElementById('login-username');
-    const submitBtn = document.getElementById('login-submit-btn');
-
-    if (initialError && errBox) {
-      errBox.textContent = initialError;
-      errBox.classList.remove('hidden');
-    }
-
-    if (!form || form._hasListener) return;
-    form._hasListener = true;
-
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      errBox.classList.add('hidden');
-      errBox.textContent = '';
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Signing in...';
-
-      const username = userInput.value.trim();
-      const password = pwdInput.value;
-
-      try {
-        const res = await apiRequest('/api/staff/login', {
-          method: 'POST',
-          body: { username, password }
-        });
-
-        const data = await parseResponseJSON(res);
-        if (res.ok && data.ok) {
-          pwdInput.value = '';
-          if (data.role !== 'ADMIN') {
-            try { await apiRequest('/api/staff/logout', { method: 'POST' }); } catch (_) {}
-            errBox.textContent = 'Administrator access required for this dashboard.';
-            errBox.classList.remove('hidden');
-            return;
-          }
-          authPage.classList.add('hidden');
-          mountDashboard(data);
-        } else {
-          errBox.textContent = data.error || 'Invalid credentials';
-          errBox.classList.remove('hidden');
-          pwdInput.focus();
-        }
-      } catch (err) {
-        errBox.textContent = 'Connection error: ' + err.message;
-        errBox.classList.remove('hidden');
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Sign In';
+  // --- Session Validation (Standard Initialization Gate: No FOUC / Login Flash) ---
+  async function checkSession() {
+    const session = window.XeroxGoStaffSession;
+    const res = await session.resolveWorkspaceAccess({ targetRoute: '/admin' });
+    if (res.state === session.AUTH_STATE.AUTHENTICATED) {
+      if (res.redirectTo) {
+        window.location.replace(res.redirectTo);
+        return;
       }
-    });
+      removeAppLoader();
+      mountDashboard(res.user);
+      return;
+    }
+    if (res.state === session.AUTH_STATE.SERVICE_UNAVAILABLE) {
+      showServiceUnavailable(res.error);
+      return;
+    }
+    window.location.replace(res.redirectTo || '/login?next=%2Fadmin');
   }
 
   // --- Mount Dashboard ---
   function mountDashboard(userData) {
-    const authPage = document.getElementById('auth-page');
-    if (authPage) authPage.classList.add('hidden');
 
     const template = document.getElementById('dashboard-template');
     if (!template) return;
@@ -707,10 +659,14 @@
 
     // Sign out handler
     logoutBtn.addEventListener('click', async () => {
-      try {
-        await apiRequest('/api/staff/logout', { method: 'POST' });
-      } catch (_) {}
-      window.location.reload();
+      logoutBtn.disabled = true;
+      const res = await window.XeroxGoStaffSession.performLogout();
+      if (res.ok && res.redirectTo) {
+        window.location.replace(res.redirectTo);
+        return;
+      }
+      logoutBtn.disabled = false;
+      showToast(res.error || 'Failed to sign out. Please try again.');
     });
 
 
