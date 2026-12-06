@@ -34,7 +34,7 @@ func TestPackage6A_BaselineDurabilityAndResumedMonitoringIdempotency(t *testing.
 		TotalDocuments: 1,
 		KioskID:        "kiosk-6a",
 		DisplayCode:    "6060",
-		DownloadURL:    "https://example.invalid/doc.pdf",
+		DownloadURL: "/api/k/kiosk-6a/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages:     3,
 		TotalSheets:    3,
@@ -179,8 +179,9 @@ func TestPackage6A_AmbiguousSubmissionNeverReplays(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
+		CloudURL:         wsURLFromHTTP(pdfSrv.URL),
 		KioskID:          "kiosk-6a-ambig",
+		KioskSecret:      "test-secret",
 		StateStore:       st,
 		CUPSQueue:        "HPTank",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
@@ -201,7 +202,7 @@ func TestPackage6A_AmbiguousSubmissionNeverReplays(t *testing.T) {
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-6a-ambig", OrderID: "ord-6a-ambig", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-6a-ambig", DisplayCode: "6161", DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: checksum,
+		KioskID: "kiosk-6a-ambig", DisplayCode: "6161", DownloadURL: canonicalTestDownloadURL("kiosk-6a-ambig", "ord-6a-ambig", "job-6a-ambig"), SHA256Checksum: checksum,
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, ColorMode: "BW", StartFromPage: 1,
 	}
 	ctx := context.Background()
@@ -230,7 +231,7 @@ func TestPackage6A_StartupReconciliation_CannotBypassBaselineOrVerification(t *t
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-6a-nobase", OrderID: "ord-6a-nobase", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-6a", DisplayCode: "7777", DownloadURL: "https://example.invalid/doc.pdf",
+		KioskID: "kiosk-6a", DisplayCode: "7777", DownloadURL: "/api/k/kiosk-6a/orders/ord-6a-nobase/jobs/job-6a-nobase/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {

@@ -40,7 +40,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	var flipDuringDownload atomic.Bool
 	var client *Client
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloadHits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pdf") { downloadHits.Add(1) }
 		if flipDuringDownload.CompareAndSwap(true, false) && client != nil {
 			adm.Store(0)
 			client.refreshPrinterHealthTelemetry(context.Background())
@@ -65,7 +65,8 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	var printedOrder []string
 	var printedMu sync.Mutex
 	client, err = NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL: wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret: "test-secret",
 		KioskID:                "kiosk-adm-gate",
 		StateStore:             st,
 		DownloadDir:            tmpDir,
@@ -115,7 +116,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 		OrderID:        "ord-untouched-notacc",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-adm-gate",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-adm-gate/orders/ord-untouched-notacc/jobs/job-untouched-notacc/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -147,7 +148,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 		OrderID:        "ord-spooling-notacc",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-adm-gate",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-adm-gate/orders/ord-spooling-notacc/jobs/job-spooling-notacc/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -199,7 +200,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 		OrderID:        "ord-def-idle-screen",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-adm-gate",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-adm-gate/orders/ord-def-idle-screen/jobs/job-def-idle-screen/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -267,7 +268,7 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloadHits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pdf") { downloadHits.Add(1) }
 		_, _ = w.Write(pdfBytes)
 	}))
 	defer pdfSrv.Close()
@@ -280,7 +281,7 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 			DocumentIndex:  i,
 			TotalDocuments: 2,
 			KioskID:        "kiosk-boot-adm",
-			DownloadURL:    pdfSrv.URL + "/doc.pdf",
+			DownloadURL:    canonicalTestDownloadURL("kiosk-boot-adm", "ord-boot", jid),
 			SHA256Checksum: pdfSum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -298,7 +299,8 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	var mu sync.Mutex
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL: wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret: "test-secret",
 		KioskID:                "kiosk-boot-adm",
 		StateStore:             st,
 		DownloadDir:            tmpDir,
@@ -385,7 +387,7 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 			DocumentIndex:  i,
 			TotalDocuments: 3,
 			KioskID:        "kiosk-boot-adm",
-			DownloadURL:    pdfSrv.URL + "/doc.pdf",
+			DownloadURL:    canonicalTestDownloadURL("kiosk-boot-adm", "ord-mdoc", "job-mdoc-"+string(rune('0'+i))),
 			SHA256Checksum: pdfSum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -501,7 +503,8 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 	}
 
 	client, err = NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL: wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret: "test-secret",
 		KioskID:                "kiosk-cups-presub-flip",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
@@ -552,7 +555,7 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 		OrderID:        "ord-cups-presub-flip",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-cups-presub-flip",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-cups-presub-flip/orders/ord-cups-presub-flip/jobs/job-cups-presub-flip/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -712,8 +715,9 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 
 	var client *Client
 	client, err = NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
 		KioskID:                "kiosk-active-notacc",
+		KioskSecret:            "test-secret",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
 		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
@@ -812,7 +816,7 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 		OrderID:        "ord-active-notacc-01",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-active-notacc",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-active-notacc/orders/ord-active-notacc-01/jobs/job-active-notacc-01/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -850,7 +854,7 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 		OrderID:        "ord-resumed-notacc-02",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-active-notacc",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-active-notacc/orders/ord-resumed-notacc-02/jobs/job-resumed-notacc-02/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -899,7 +903,8 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 	var mu sync.Mutex
 	subCounts := make(map[string]int)
 	client, err := NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL: wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret: "test-secret",
 		KioskID:                "kiosk-conc-adm",
 		StateStore:             st,
 		DownloadDir:            tmpDir,
@@ -928,7 +933,7 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 		OrderID:        "ord-conc-def",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-conc-adm",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-conc-adm/orders/ord-conc-def/jobs/job-conc-def/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -941,7 +946,7 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 		OrderID:        "ord-conc-in",
 		TotalDocuments: 1,
 		KioskID:        "kiosk-conc-adm",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-conc-adm/orders/ord-conc-in/jobs/job-conc-in/pdf",
 		SHA256Checksum: pdfSum,
 		TotalPages:     1,
 		TotalSheets:    1,

@@ -288,8 +288,9 @@ func TestSpoolerCanonical_MidPrintExpiry_ConservativeUncertaintyPause_WithoutFab
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:           "ws://127.0.0.1:1/ws",
+		CloudURL:           wsURLFromHTTP(pdfSrv.URL),
 		KioskID:            "kiosk-mid-exp",
+		KioskSecret:        "test-secret",
 		StateStore:         st,
 		CUPSQueue:          "HPTank",
 		CUPSRunner:         runner,
@@ -319,8 +320,9 @@ func TestSpoolerCanonical_MidPrintExpiry_ConservativeUncertaintyPause_WithoutFab
 
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job-exp-mid-01",
+		OrderID:        "ord-exp-mid-01",
 		KioskID:        "kiosk-mid-exp",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-mid-exp", "ord-exp-mid-01", "job-exp-mid-01"),
 		SHA256Checksum: pdfSum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -505,7 +507,7 @@ func TestSpoolerCanonical_DurableExecutionBarrier_BlocksDrainAndSubmissionAfterH
 	pausedCmd := contracts.PrintJobCommand{
 		JobID:          "job-unresolved-paused",
 		KioskID:        "kiosk-barrier",
-		DownloadURL:    "http://127.0.0.1:1/old.pdf",
+		DownloadURL: "/api/k/kiosk-barrier/orders/job-unresolved-paused/jobs/job-unresolved-paused/pdf",
 		SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -560,8 +562,9 @@ func TestSpoolerCanonical_DurableExecutionBarrier_BlocksDrainAndSubmissionAfterH
 	// MUST NOT admit work while execution-safety barrier is unresolved.
 	newCmd := contracts.PrintJobCommand{
 		JobID:          "job-new-deferred",
+		OrderID:        "ord-new-deferred",
 		KioskID:        "kiosk-barrier",
-		DownloadURL:    pdfSrv.URL + "/new.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-barrier", "ord-new-deferred", "job-new-deferred"),
 		SHA256Checksum: pdfSum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -822,7 +825,7 @@ func TestSpoolerCanonical_Correction2_ScreenSafetyAndActiveHealthyPrint(t *testi
 	activeCmd := contracts.PrintJobCommand{
 		JobID:          "job-active-healthy",
 		KioskID:        "kiosk-c2-screen",
-		DownloadURL:    "http://127.0.0.1:1/a.pdf",
+		DownloadURL: "/api/k/kiosk-c2-screen/orders/job-active-healthy/jobs/job-active-healthy/pdf",
 		SHA256Checksum: strings.Repeat("b", 64),
 		TotalPages:     2,
 		TotalSheets:    2,

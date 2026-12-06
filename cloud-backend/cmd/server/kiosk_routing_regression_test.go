@@ -41,9 +41,8 @@ func setupRoutingRegressionServer(t *testing.T) (*appServer, *httptest.Server, *
 		addr:           ":0",
 		dbPath:         dbPath,
 		jobsDir:        filepath.Join(tempDir, "jobs"),
-		devMode:        true,
-		downloadSecret: []byte("dev_secret_download_1234567890"),
-		kioskSecret:    []byte(kioskSecret),
+		devMode:     true,
+		kioskSecret: []byte(kioskSecret),
 	}
 
 	app := &appServer{

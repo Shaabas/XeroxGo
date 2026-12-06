@@ -129,7 +129,7 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 	// Verify incoming job is blocked during maintenance.
 	client.handleIncomingJob(contracts.PrintJobCommand{
 		JobID: "job-blocked-c2", KioskID: "kiosk-c2-pi", DisplayCode: "5555",
-		DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("a", 64),
+		DownloadURL: "/api/k/kiosk-c2-pi/orders/job-blocked-c2/jobs/job-blocked-c2/pdf", SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	})
 	if j, _ := st.GetJob(ctx, "job-blocked-c2"); j != nil {
@@ -377,7 +377,7 @@ func TestPackageC2_PiMaintenance_UnboundRefillQueueEvidenceAndNoRefundableFabric
 	// Verify processJob blocked by maintenance never emits or persists FAILED_REFUNDABLE.
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-no-fab", OrderID: "ord-no-fab", KioskID: "kiosk-c2-guards", DisplayCode: "1234",
-		DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("a", 64),
+		DownloadURL: "/api/k/kiosk-c2-guards/orders/ord-no-fab/jobs/job-no-fab/pdf", SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {

@@ -20,11 +20,9 @@ services:
       - key: PORT
         value: 10000
       # Production default: fail closed on missing secrets (XEROXGO_PROXY_SECRET,
-      # XEROXGO_KIOSK_SECRET, XEROXGO_DOWNLOAD_SECRET, etc.).
+      # XEROXGO_KIOSK_SECRET, etc.).
       - key: XEROXGO_DEV_MODE
         value: "0"
-      - key: XEROXGO_DOWNLOAD_SECRET
-        generateValue: true
       - key: XEROXGO_KIOSK_SECRET
         sync: false
       # Must match Vercel project env var XEROXGO_PROXY_SECRET for /api/* and /pay/* rewrites.

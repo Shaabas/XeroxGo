@@ -82,6 +82,7 @@ func TestMultiDoc_OutOfOrderArrivalAndSequencing(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-multi-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -104,7 +105,7 @@ func TestMultiDoc_OutOfOrderArrivalAndSequencing(t *testing.T) {
 			TotalDocuments: 3,
 			KioskID:        "kiosk-multi-1",
 			DisplayCode:    "8888",
-			DownloadURL:    fileServer.URL + "/" + jobID + ".pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-multi-1", orderID, jobID),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -167,6 +168,7 @@ func TestMultiDoc_SiblingConsistencyValidation(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://127.0.0.1:9090/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-multi-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -186,7 +188,7 @@ func TestMultiDoc_SiblingConsistencyValidation(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-multi-test",
 		DisplayCode:    "5555",
-		DownloadURL:    "http://127.0.0.1:9090/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-multi-test", "ord_sibling_test", "job_sib_0"),
 		SHA256Checksum: validChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -245,6 +247,7 @@ func TestMultiDoc_DeduplicationWithoutReprint(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://127.0.0.1:9090/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-multi-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -264,7 +267,7 @@ func TestMultiDoc_DeduplicationWithoutReprint(t *testing.T) {
 		TotalDocuments: 1,
 		KioskID:        "kiosk-multi-test",
 		DisplayCode:    "1234",
-		DownloadURL:    "http://127.0.0.1:9090/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-multi-test", "ord_dedup_test", "job_dedup_01"),
 		SHA256Checksum: validChecksum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -330,6 +333,7 @@ func TestMultiDoc_SingleCopyReplicationViaCUPS(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-copies-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -350,7 +354,7 @@ func TestMultiDoc_SingleCopyReplicationViaCUPS(t *testing.T) {
 		TotalDocuments: 1,
 		KioskID:        "kiosk-copies-test",
 		DisplayCode:    "7777",
-		DownloadURL:    fileServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-copies-test", "ord_copies_test", "job_copies_01"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     2,
 		TotalSheets:    6, // 2 pages * 3 copies = 6 sheets
@@ -408,6 +412,7 @@ func TestMultiDoc_HardwareFaultPausesOrder(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-fault-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -429,7 +434,7 @@ func TestMultiDoc_HardwareFaultPausesOrder(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-fault-test",
 		DisplayCode:    "3333",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-fault-test", orderID, "job_fault_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -444,7 +449,7 @@ func TestMultiDoc_HardwareFaultPausesOrder(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-fault-test",
 		DisplayCode:    "3333",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-fault-test", orderID, "job_fault_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -515,6 +520,7 @@ func TestMultiDoc_OrderLevelPaperCheck(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-paper-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -537,7 +543,7 @@ func TestMultiDoc_OrderLevelPaperCheck(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-paper-test",
 		DisplayCode:    "4444",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-paper-test", orderID, "job_paper_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -552,7 +558,7 @@ func TestMultiDoc_OrderLevelPaperCheck(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-paper-test",
 		DisplayCode:    "4444",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-paper-test", orderID, "job_paper_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -624,7 +630,7 @@ func TestMultiDoc_StartupRecoveryUnsubmitted(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-recov-test",
 		DisplayCode:    "1111",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-recov-test", orderID, "job_recov_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -639,7 +645,7 @@ func TestMultiDoc_StartupRecoveryUnsubmitted(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-recov-test",
 		DisplayCode:    "1111",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-recov-test", orderID, "job_recov_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -659,6 +665,7 @@ func TestMultiDoc_StartupRecoveryUnsubmitted(t *testing.T) {
 	// Start a fresh client
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-recov-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -736,6 +743,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:                 strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:                  "kiosk-comp-test",
 		StateStore:               store,
 		DownloadDir:              tmpDir,
@@ -759,7 +767,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-comp-test",
 		DisplayCode:    "2222",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-comp-test", orderID, "job_comp_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -774,7 +782,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-comp-test",
 		DisplayCode:    "2222",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-comp-test", orderID, "job_comp_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -847,7 +855,7 @@ func TestMultiDoc_DuplicateDispatchAfterRestart(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-dup-restart",
 		DisplayCode:    "1111",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-dup-restart", orderID, "job_dup_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -862,7 +870,7 @@ func TestMultiDoc_DuplicateDispatchAfterRestart(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-dup-restart",
 		DisplayCode:    "1111",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-dup-restart", orderID, "job_dup_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -903,6 +911,7 @@ func TestMultiDoc_DuplicateDispatchAfterRestart(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-dup-restart",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -989,6 +998,7 @@ func TestMultiDoc_DuplicateDispatchOnReconnection(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-reconnect-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1010,7 +1020,7 @@ func TestMultiDoc_DuplicateDispatchOnReconnection(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-reconnect-test",
 		DisplayCode:    "3333",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-reconnect-test", orderID, "job_recon_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1025,7 +1035,7 @@ func TestMultiDoc_DuplicateDispatchOnReconnection(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-reconnect-test",
 		DisplayCode:    "3333",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-reconnect-test", orderID, "job_recon_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1105,6 +1115,7 @@ func TestMultiDoc_PartialCompletionAndRepeatedAdmission(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-repeat-admit",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1126,7 +1137,7 @@ func TestMultiDoc_PartialCompletionAndRepeatedAdmission(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-repeat-admit",
 		DisplayCode:    "4444",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-repeat-admit", orderID, "job_repeat_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1141,7 +1152,7 @@ func TestMultiDoc_PartialCompletionAndRepeatedAdmission(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-repeat-admit",
 		DisplayCode:    "4444",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-repeat-admit", orderID, "job_repeat_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1219,6 +1230,7 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-uncertain",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1240,7 +1252,7 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-uncertain",
 		DisplayCode:    "5555",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-uncertain", orderID, "job_uncert_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1255,7 +1267,7 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-uncertain",
 		DisplayCode:    "5555",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-uncertain", orderID, "job_uncert_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1342,6 +1354,7 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:       strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:        "kiosk-existing-cups",
 		StateStore:     store,
 		DownloadDir:    tmpDir,
@@ -1366,7 +1379,7 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 		TotalDocuments: 1,
 		KioskID:        "kiosk-existing-cups",
 		DisplayCode:    "6666",
-		DownloadURL:    fileServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-existing-cups", "ord_existing_cups", "job_existing_cups"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1425,6 +1438,7 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-color-caps",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1453,7 +1467,7 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 		TotalDocuments: 1,
 		KioskID:        "kiosk-color-caps",
 		DisplayCode:    "7777",
-		DownloadURL:    fileServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-color-caps", "ord_color_caps", "job_color_unsupported"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1492,7 +1506,7 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 		TotalDocuments: 1,
 		KioskID:        "kiosk-color-caps",
 		DisplayCode:    "8888",
-		DownloadURL:    fileServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-color-caps", "ord_mono_caps", "job_mono_unsupported"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1548,6 +1562,7 @@ func TestMultiDoc_FailClosedOnStoreErrorsAndInconsistency(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-fail-closed",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1570,7 +1585,7 @@ func TestMultiDoc_FailClosedOnStoreErrorsAndInconsistency(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-fail-closed",
 		DisplayCode:    "9999",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-fail-closed", orderID, "job_inconsist_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1585,7 +1600,7 @@ func TestMultiDoc_FailClosedOnStoreErrorsAndInconsistency(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-fail-closed",
 		DisplayCode:    "9999",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-fail-closed", orderID, "job_inconsist_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1643,6 +1658,7 @@ func TestMultiDoc_QueueSaturation_FIFOOrder(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-sat-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1670,7 +1686,7 @@ func TestMultiDoc_QueueSaturation_FIFOOrder(t *testing.T) {
 			TotalDocuments: totalDocs,
 			KioskID:        "kiosk-sat-1",
 			DisplayCode:    "5555",
-			DownloadURL:    fileServer.URL + fmt.Sprintf("/doc%d.pdf", i),
+			DownloadURL: canonicalTestDownloadURL("kiosk-sat-1", orderID, fmt.Sprintf("job_sat_%d", i)),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -1732,6 +1748,7 @@ func TestMultiDoc_DeferredOrder_Sequencing(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-def-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1760,7 +1777,7 @@ func TestMultiDoc_DeferredOrder_Sequencing(t *testing.T) {
 			TotalDocuments: 3,
 			KioskID:        "kiosk-def-1",
 			DisplayCode:    "1111",
-			DownloadURL:    fileServer.URL + fmt.Sprintf("/docA_%d.pdf", i),
+			DownloadURL: canonicalTestDownloadURL("kiosk-def-1", orderA, fmt.Sprintf("job_A_%d", i)),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -1838,7 +1855,7 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 			TotalDocuments: totalDocs,
 			KioskID:        "kiosk-startup-1",
 			DisplayCode:    "3333",
-			DownloadURL:    fileServer.URL + fmt.Sprintf("/doc%d.pdf", i),
+			DownloadURL: canonicalTestDownloadURL("kiosk-startup-1", orderID, fmt.Sprintf("job_startup_%d", i)),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -1871,6 +1888,7 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-startup-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1978,7 +1996,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			TotalDocuments: 2,
 			KioskID:        "kiosk-inj-1",
 			DisplayCode:    "7777",
-			DownloadURL:    fileServer.URL + "/doc0.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-inj-1", orderID, "job_inj_0"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -1993,7 +2011,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			TotalDocuments: 2,
 			KioskID:        "kiosk-inj-1",
 			DisplayCode:    "7777",
-			DownloadURL:    fileServer.URL + "/doc1.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-inj-1", orderID, "job_inj_1"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -2011,6 +2029,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-inj-1",
 			StateStore:    fStore,
 			DownloadDir:   tmpDir,
@@ -2088,7 +2107,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 			TotalDocuments: 1,
 			KioskID:        "kiosk-inj-2",
 			DisplayCode:    "7778",
-			DownloadURL:    fileServer.URL + "/doc0.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-inj-2", orderID, "job_inj_empty_0"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -2105,6 +2124,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-inj-2",
 			StateStore:    fStore,
 			DownloadDir:   tmpDir,
@@ -2196,6 +2216,7 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-large-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -2232,7 +2253,7 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 			TotalDocuments: totalDocs,
 			KioskID:        "kiosk-large-1",
 			DisplayCode:    "8888",
-			DownloadURL:    fileServer.URL + fmt.Sprintf("/doc%d.pdf", i),
+			DownloadURL: canonicalTestDownloadURL("kiosk-large-1", orderID, fmt.Sprintf("job_large_%d", i)),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -2312,6 +2333,7 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-final-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -2339,7 +2361,7 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 		TotalDocuments: 3,
 		KioskID:        "kiosk-final-1",
 		DisplayCode:    "9991",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -2354,7 +2376,7 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 		TotalDocuments: 3,
 		KioskID:        "kiosk-final-1",
 		DisplayCode:    "9991",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -2369,7 +2391,7 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 		TotalDocuments: 3,
 		KioskID:        "kiosk-final-1",
 		DisplayCode:    "9991",
-		DownloadURL:    fileServer.URL + "/doc2.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_2"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -2483,7 +2505,7 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 			TotalDocuments: totalDocs,
 			KioskID:        "kiosk-rec-lg-1",
 			DisplayCode:    "4444",
-			DownloadURL:    fileServer.URL + fmt.Sprintf("/doc%d.pdf", idx),
+			DownloadURL: canonicalTestDownloadURL("kiosk-rec-lg-1", orderID, fmt.Sprintf("job_rec_lg_%d", idx)),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -2508,6 +2530,7 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 	// Start client with constrained queue capacity = 2
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-rec-lg-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -2665,6 +2688,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:         strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
+		KioskSecret: "test-secret",
 		KioskID:          "kiosk-cups-opts",
 		StateStore:       store,
 		DownloadDir:      tmpDir,
@@ -2710,7 +2734,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-cups-opts",
 		DisplayCode:    "1111",
-		DownloadURL:    fileServer.URL + "/doc0.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderID, "job_opts_0"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    2,
@@ -2726,7 +2750,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-cups-opts",
 		DisplayCode:    "1111",
-		DownloadURL:    fileServer.URL + "/doc1.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderID, "job_opts_1"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -2792,7 +2816,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-cups-opts",
 		DisplayCode:    "2222",
-		DownloadURL:    fileServer.URL + "/doc_tamper.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderTamper, "job_tamper_0"),
 		SHA256Checksum: "0000000000000000000000000000000000000000000000000000000000000000", // Tampered
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -2808,7 +2832,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 		TotalDocuments: 2,
 		KioskID:        "kiosk-cups-opts",
 		DisplayCode:    "2222",
-		DownloadURL:    fileServer.URL + "/doc_tamper_valid.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderTamper, "job_tamper_1"),
 		SHA256Checksum: pdfChecksum, // Valid
 		TotalPages:     1,
 		TotalSheets:    1,

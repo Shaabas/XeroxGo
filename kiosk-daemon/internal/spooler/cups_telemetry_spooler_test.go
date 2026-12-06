@@ -63,8 +63,9 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 	}
 
 	client, err = NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
 		KioskID:                "kiosk-local-cups-adm",
+		KioskSecret:            "test-secret",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
 		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
@@ -115,7 +116,7 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 	nextFlipMode.Store(0)
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-cups-no", OrderID: "ord-cups-no", TotalDocuments: 1, KioskID: "kiosk-local-cups-adm",
-		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		DownloadURL: canonicalTestDownloadURL("kiosk-local-cups-adm", "ord-cups-no", "job-cups-no"), SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd1)
@@ -133,7 +134,7 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 	nextFlipMode.Store(1)
 	cmd2 := contracts.PrintJobCommand{
 		JobID: "job-cups-unk", OrderID: "ord-cups-unk", TotalDocuments: 1, KioskID: "kiosk-local-cups-adm",
-		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		DownloadURL: canonicalTestDownloadURL("kiosk-local-cups-adm", "ord-cups-unk", "job-cups-unk"), SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	_ = st.SaveJob(ctx, cmd2, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd2)
@@ -243,8 +244,9 @@ func TestSpoolerCanonical_ActivePrint_RealStructuredCUPSRunner(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
 		KioskID:                "kiosk-real-cups-ipp",
+		KioskSecret:            "test-secret",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
 		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
@@ -293,7 +295,7 @@ func TestSpoolerCanonical_ActivePrint_RealStructuredCUPSRunner(t *testing.T) {
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-real-cups-ipp-01", OrderID: "ord-real-cups-ipp-01", TotalDocuments: 1, KioskID: "kiosk-real-cups-ipp",
-		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		DownloadURL: canonicalTestDownloadURL("kiosk-real-cups-ipp", "ord-real-cups-ipp-01", "job-real-cups-ipp-01"), SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd)
@@ -398,7 +400,9 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloadHits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			downloadHits.Add(1)
+		}
 		_, _ = w.Write(pdfBytes)
 	}))
 	defer pdfSrv.Close()
@@ -423,8 +427,9 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 
 	var client *Client
 	client, err = NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
 		KioskID:                "kiosk-local-hook",
+		KioskSecret:            "test-secret",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
 		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
@@ -463,7 +468,7 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 	client.CheckPrinterHealth(ctx)
 	cmdDef := contracts.PrintJobCommand{
 		JobID: "job-local-def", OrderID: "ord-local-def", TotalDocuments: 1, KioskID: "kiosk-local-hook",
-		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		DownloadURL: canonicalTestDownloadURL("kiosk-local-hook", "ord-local-def", "job-local-def"), SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	_ = st.SaveJob(ctx, cmdDef, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmdDef)
@@ -483,7 +488,7 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 	localCUPSMode.Store(3) // next SNMPPoller call inside PrintPDFWithCUPSHooksCustom flips 3 -> 0
 	cmdHook := contracts.PrintJobCommand{
 		JobID: "job-local-hook", OrderID: "ord-local-hook", TotalDocuments: 1, KioskID: "kiosk-local-hook",
-		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		DownloadURL: canonicalTestDownloadURL("kiosk-local-hook", "ord-local-hook", "job-local-hook"), SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	_ = st.SaveJob(ctx, cmdHook, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmdHook)
@@ -515,7 +520,9 @@ func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) 
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloadHits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			downloadHits.Add(1)
+		}
 		_, _ = w.Write(pdfBytes)
 	}))
 	defer pdfSrv.Close()
@@ -554,8 +561,9 @@ func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) 
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
 		KioskID:                "kiosk-local-rec",
+		KioskSecret:            "test-secret",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
 		NativeIPPURI:           "ipp://192.168.1.50:631/ipp/print",
@@ -605,7 +613,7 @@ func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) 
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-local-rec-01", OrderID: "ord-local-rec-01", TotalDocuments: 1, KioskID: "kiosk-local-rec",
-		DownloadURL: pdfSrv.URL + "/doc.pdf", SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		DownloadURL: canonicalTestDownloadURL("kiosk-local-rec", "ord-local-rec-01", "job-local-rec-01"), SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)

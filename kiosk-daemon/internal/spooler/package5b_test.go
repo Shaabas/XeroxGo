@@ -139,8 +139,9 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 
 	submitted := 0
 	client, err := NewClient(ClientConfig{
-		CloudURL:       "ws://127.0.0.1:8080/ws",
+		CloudURL:       wsURLFromHTTP(pdfSrv.URL),
 		KioskID:        "kiosk-5b-cap",
+		KioskSecret:    "test-secret",
 		StateStore:     st,
 		CUPSQueue:      "HPTank1020w",
 		DownloadDir:    tmpDir,
@@ -168,9 +169,10 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 	ctx := context.Background()
 	colorCmd := contracts.PrintJobCommand{
 		JobID:          "job-5b-color",
+		OrderID:        "ord-5b-color",
 		KioskID:        "kiosk-5b-cap",
 		DisplayCode:    "1111",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-5b-cap", "ord-5b-color", "job-5b-color"),
 		SHA256Checksum: checksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -219,8 +221,9 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 
 	submitted := 0
 	client, err := NewClient(ClientConfig{
-		CloudURL:       "ws://127.0.0.1:8080/ws",
+		CloudURL:       wsURLFromHTTP(pdfSrv.URL),
 		KioskID:        "kiosk-5b-uncalib",
+		KioskSecret:    "test-secret",
 		StateStore:     st,
 		CUPSQueue:      "HPTank1020w",
 		DownloadDir:    tmpDir,
@@ -248,9 +251,10 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 	ctx := context.Background()
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job-uncalibrated",
+		OrderID:        "ord-uncalibrated",
 		KioskID:        "kiosk-5b-uncalib",
 		DisplayCode:    "2222",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-5b-uncalib", "ord-uncalibrated", "job-uncalibrated"),
 		SHA256Checksum: checksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -451,8 +455,9 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 	var physCap int
 	submitted := 0
 	client, err := NewClient(ClientConfig{
-		CloudURL:      "ws://127.0.0.1:8080/ws",
+		CloudURL:      wsURLFromHTTP(pdfSrv.URL),
 		KioskID:       "kiosk-5b-bounds",
+		KioskSecret:   "test-secret",
 		StateStore:    st,
 		CUPSQueue:     "HPTank1020w",
 		DownloadDir:   tmpDir,
@@ -517,9 +522,10 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 	// Job requiring 30 sheets (> effective 25) must be rejected before physical submission even though SQLite has 100.
 	client.processJob(ctx, contracts.PrintJobCommand{
 		JobID:          "job-exceeds-physical-cap",
+		OrderID:        "ord-exceeds-physical-cap",
 		KioskID:        "kiosk-5b-bounds",
 		DisplayCode:    "3333",
-		DownloadURL:    pdfSrv.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-5b-bounds", "ord-exceeds-physical-cap", "job-exceeds-physical-cap"),
 		SHA256Checksum: checksum,
 		TotalPages:     30,
 		TotalSheets:    30,

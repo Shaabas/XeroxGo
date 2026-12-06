@@ -115,6 +115,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 
 	validCfg := ClientConfig{
 		CloudURL:      "ws://127.0.0.1:8080/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-001",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9100",
@@ -191,8 +192,9 @@ func TestDownloadPDFVerifiesSHA256(t *testing.T) {
 	defer server.Close()
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:      "ws://127.0.0.1:8080/ws",
+		CloudURL:      wsURLFromHTTP(server.URL),
 		KioskID:       "kiosk-001",
+		KioskSecret:   "test-secret",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9100",
 		DownloadDir:   tmpDir,
@@ -204,14 +206,16 @@ func TestDownloadPDFVerifiesSHA256(t *testing.T) {
 	}
 
 	jobID := "job-sha256-test"
+	orderID := "ord-sha256-test"
 	h := sha256.Sum256([]byte(jobID))
 	finalName := hex.EncodeToString(h[:]) + ".pdf"
 	finalPath := filepath.Join(tmpDir, finalName)
 
 	cmdGood := contracts.PrintJobCommand{
 		JobID:          jobID,
+		OrderID:        orderID,
 		KioskID:        "kiosk-001",
-		DownloadURL:    server.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-001", orderID, jobID),
 		SHA256Checksum: goodSHA,
 	}
 
@@ -261,9 +265,31 @@ func TestDownloadPDFRejectsNon200AndOversizedResponses(t *testing.T) {
 	}
 	defer store.Close()
 
-	client, err := NewClient(ClientConfig{
-		CloudURL:      "ws://127.0.0.1:8080/ws",
+	// 1. Non-200 and oversized responses via single server routing (race-free CloudURL)
+	var limitBytes int64
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "j-404"):
+			http.NotFound(w, r)
+		case strings.Contains(r.URL.Path, "j-500"):
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "j-oversized"):
+			w.Header().Set("Content-Length", "300000000") // 300 MB > 250 MiB
+			w.WriteHeader(http.StatusOK)
+		case strings.Contains(r.URL.Path, "j-stream-oversized"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("x", 128)))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer testServer.Close()
+	_ = limitBytes
+
+	dlClient, err := NewClient(ClientConfig{
+		CloudURL:      wsURLFromHTTP(testServer.URL),
 		KioskID:       "kiosk-001",
+		KioskSecret:   "test-secret",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9100",
 		DownloadDir:   tmpDir,
@@ -274,65 +300,45 @@ func TestDownloadPDFRejectsNon200AndOversizedResponses(t *testing.T) {
 		t.Fatalf("NewClient failed: %v", err)
 	}
 
-	// 1. Non-200 responses
-	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/404" {
-			http.NotFound(w, r)
-		} else {
-			http.Error(w, "internal server error", http.StatusInternalServerError)
-		}
-	}))
-	defer statusServer.Close()
-
 	targetPath := filepath.Join(tmpDir, "should_not_exist.pdf")
 	cmd404 := contracts.PrintJobCommand{
 		JobID:          "j-404",
-		DownloadURL:    statusServer.URL + "/404",
+		OrderID:        "ord-404",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-001", "ord-404", "j-404"),
 		SHA256Checksum: strings.Repeat("a", 64),
 	}
-	if err := client.downloadAndVerify(context.Background(), cmd404, targetPath); err == nil {
+	if err := dlClient.downloadAndVerify(context.Background(), cmd404, targetPath); err == nil {
 		t.Fatal("expected error on 404, got nil")
 	}
 
 	cmd500 := contracts.PrintJobCommand{
 		JobID:          "j-500",
-		DownloadURL:    statusServer.URL + "/500",
+		OrderID:        "ord-500",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-001", "ord-500", "j-500"),
 		SHA256Checksum: strings.Repeat("a", 64),
 	}
-	if err := client.downloadAndVerify(context.Background(), cmd500, targetPath); err == nil {
+	if err := dlClient.downloadAndVerify(context.Background(), cmd500, targetPath); err == nil {
 		t.Fatal("expected error on 500, got nil")
 	}
 
-	// 2. Declared Content-Length exceeding 250 MiB limit
-	declaredOversizedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "300000000") // 300 MB > 250 MiB
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer declaredOversizedServer.Close()
-
 	cmdOversized := contracts.PrintJobCommand{
 		JobID:          "j-oversized",
-		DownloadURL:    declaredOversizedServer.URL,
+		OrderID:        "ord-oversized",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-001", "ord-oversized", "j-oversized"),
 		SHA256Checksum: strings.Repeat("b", 64),
 	}
-	if err := client.downloadAndVerify(context.Background(), cmdOversized, targetPath); err == nil {
+	if err := dlClient.downloadAndVerify(context.Background(), cmdOversized, targetPath); err == nil {
 		t.Fatal("expected error on declared Content-Length > 250 MiB, got nil")
 	}
 
-	// 3. Streamed payload exceeding limit without Content-Length
-	streamOversizedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(strings.Repeat("x", 128)))
-	}))
-	defer streamOversizedServer.Close()
-
-	client.maxDownloadBytes = 50 // small test limit
+	dlClient.maxDownloadBytes = 50 // small test limit
 	cmdStreamOversized := contracts.PrintJobCommand{
 		JobID:          "j-stream-oversized",
-		DownloadURL:    streamOversizedServer.URL,
+		OrderID:        "ord-stream-oversized",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-001", "ord-stream-oversized", "j-stream-oversized"),
 		SHA256Checksum: strings.Repeat("c", 64),
 	}
-	if err := client.downloadAndVerify(context.Background(), cmdStreamOversized, targetPath); err == nil {
+	if err := dlClient.downloadAndVerify(context.Background(), cmdStreamOversized, targetPath); err == nil {
 		t.Fatal("expected error when streaming exceeds limit, got nil")
 	}
 
@@ -402,9 +408,10 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-e2e-001",
+		OrderID:        "job-e2e-001",
 		KioskID:        "kiosk-e2e",
 		DisplayCode:    "8844",
-		DownloadURL:    pdfServer.URL + "/job.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-e2e", "job-e2e-001", "job-e2e-001"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -414,6 +421,11 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 	}
 
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -457,6 +469,7 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 	// 5. Build Client
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-e2e",
 		StateStore:    store,
 		PrinterAddr:   ln.Addr().String(),
@@ -648,9 +661,10 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-disconnect-001",
+		OrderID:        "job-disconnect-001",
 		KioskID:        "kiosk-e",
 		DisplayCode:    "1122",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-disconnect-001", "job-disconnect-001"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -660,6 +674,11 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 	}
 
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -674,6 +693,7 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-e",
 		StateStore:    store,
 		PrinterAddr:   printerLn.Addr().String(),
@@ -757,6 +777,7 @@ func TestClientReconnectsWithBackoff(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-f",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -853,6 +874,7 @@ func TestClientHeartbeat(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-g",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -946,6 +968,7 @@ func TestClientRefill_OverWebSocket(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-refill-ws",
 		StateStore:    st,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -1037,7 +1060,7 @@ func TestClientRejectsWrongKioskJob(t *testing.T) {
 		JobID:          "job-wrong-kiosk",
 		KioskID:        "kiosk-wrong",
 		DisplayCode:    "9999",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-wrong", "job-wrong-kiosk", "job-wrong-kiosk"),
 		SHA256Checksum: strings.Repeat("0", 64),
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1061,6 +1084,7 @@ func TestClientRejectsWrongKioskJob(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-right",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -1141,9 +1165,10 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-dup-001",
+		OrderID:        "job-dup-001",
 		KioskID:        "kiosk-i",
 		DisplayCode:    "5555",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-i", "job-dup-001", "job-dup-001"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1154,6 +1179,11 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 
 	sendDup := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -1180,6 +1210,7 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-i",
 		StateStore:    store,
 		PrinterAddr:   printerLn.Addr().String(),
@@ -1271,7 +1302,7 @@ func TestClientStartupRecovery(t *testing.T) {
 			JobID:          "job-rec-0",
 			KioskID:        "kiosk-j",
 			DisplayCode:    "0000",
-			DownloadURL:    pdfServer.URL + "/doc.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-j", "job-rec-0", "job-rec-0"),
 			SHA256Checksum: pdfSum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -1287,7 +1318,8 @@ func TestClientStartupRecovery(t *testing.T) {
 
 		completedCh := make(chan string, 1)
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
+			CloudURL: wsURLFromHTTP(pdfServer.URL),
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-j",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -1368,7 +1400,7 @@ func TestClientStartupRecovery(t *testing.T) {
 			JobID:          "job-rec-partial",
 			KioskID:        "kiosk-j",
 			DisplayCode:    "3333",
-			DownloadURL:    pdfServer.URL + "/doc.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-j", "job-rec-partial", "job-rec-partial"),
 			SHA256Checksum: pdfSum,
 			TotalPages:     3,
 			TotalSheets:    3,
@@ -1396,6 +1428,7 @@ func TestClientStartupRecovery(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-j",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -1466,6 +1499,7 @@ func TestClientCancellationStopsOwnedGoroutines(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://127.0.0.1:8080/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-k",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9100",
@@ -1536,9 +1570,10 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 
 	jobCmd := contracts.PrintJobCommand{
 		JobID:          "job-cups-001",
+		OrderID:        "job-cups-001",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "5566",
-		DownloadURL:    pdfServer.URL + "/cups.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-cups", "job-cups-001", "job-cups-001"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1551,6 +1586,11 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 	var eventsMu sync.Mutex
 
 	cloudServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -1581,6 +1621,7 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      cloudWSURL,
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-cups",
 		StateStore:    store,
 		CUPSQueue:     "DCPT310",
@@ -1657,6 +1698,11 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 	}
 
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -1666,8 +1712,9 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 		// Send job command
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-idle-reset",
+			OrderID:        "job-idle-reset",
 			KioskID:        "kiosk-idle",
-			DownloadURL:    dlServer.URL + "/doc.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-idle", "job-idle-reset", "job-idle-reset"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -1694,6 +1741,7 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 
 	cfg := ClientConfig{
 		CloudURL:                 wsURL,
+		KioskSecret: "test-secret",
 		KioskID:                  "kiosk-idle",
 		StateStore:               store,
 		CUPSQueue:                "DCPT310",
@@ -1751,6 +1799,7 @@ func TestSpooler_SNMPTargetSelectionPolicy(t *testing.T) {
 
 	baseCfg := ClientConfig{
 		CloudURL:      "ws://127.0.0.1:8080/ws",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-target-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1925,6 +1974,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		var completedCalled bool
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -1999,6 +2049,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		var callbackInvoked bool
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    wrappedStore,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2065,6 +2116,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		var callbackInvoked bool
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2164,6 +2216,7 @@ func TestJobPDFCleanup(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2220,9 +2273,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-a",
+			OrderID:        "job-scenario-a",
 			KioskID:        "kiosk-a",
 			DisplayCode:    "0001",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-a", "job-scenario-a", "job-scenario-a"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     2,
 			TotalSheets:    1,
@@ -2269,6 +2323,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-a",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2346,9 +2401,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-b",
+			OrderID:        "job-scenario-b",
 			KioskID:        "kiosk-b",
 			DisplayCode:    "0002",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-b", "job-scenario-b", "job-scenario-b"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     2,
 			TotalSheets:    1,
@@ -2405,6 +2461,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-b",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2515,9 +2572,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-c",
+			OrderID:        "job-scenario-c",
 			KioskID:        "kiosk-c",
 			DisplayCode:    "0003",
-			DownloadURL:    pdfServer.URL + "/doc.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-c", "job-scenario-c", "job-scenario-c"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -2531,6 +2589,11 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		var ackCount atomic.Int32
 		var dupSpoolingProgressCount atomic.Int32
 		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 			c, err := websocket.Accept(w, r, nil)
 			if err != nil {
 				return
@@ -2571,6 +2634,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-c",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -2648,9 +2712,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-d",
+			OrderID:        "job-scenario-d",
 			KioskID:        "kiosk-d",
 			DisplayCode:    "0004",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-d", "job-scenario-d", "job-scenario-d"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     4,
 			TotalSheets:    2,
@@ -2707,6 +2772,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-d",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2778,9 +2844,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-e",
+			OrderID:        "job-scenario-e",
 			KioskID:        "kiosk-e",
 			DisplayCode:    "0005",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-scenario-e", "job-scenario-e"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     6,
 			TotalSheets:    3,
@@ -2836,6 +2903,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-e",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2907,9 +2975,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		originalCmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-f",
+			OrderID:        "job-scenario-f",
 			KioskID:        "kiosk-f",
 			DisplayCode:    "0006",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-f", "job-scenario-f", "job-scenario-f"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     5,
 			TotalSheets:    3,
@@ -2960,6 +3029,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-f",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -3020,9 +3090,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-g",
+			OrderID:        "job-scenario-g",
 			KioskID:        "kiosk-g",
 			DisplayCode:    "0007",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-g", "job-scenario-g", "job-scenario-g"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     2,
 			TotalSheets:    1,
@@ -3065,6 +3136,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-g",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -3183,9 +3255,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-h",
+			OrderID:        "job-scenario-h",
 			KioskID:        "kiosk-h",
 			DisplayCode:    "0008",
-			DownloadURL:    pdfServer.URL + "/doc.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-h", "job-scenario-h", "job-scenario-h"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -3198,6 +3271,11 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		reconnectedAck := make(chan wireMessage, 1)
 
 		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfContent)
+			return
+		}
 			connNum := connectionCount.Add(1)
 			c, err := websocket.Accept(w, r, nil)
 			if err != nil {
@@ -3242,6 +3320,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-h",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -3300,9 +3379,10 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID:          "job-scenario-i",
+			OrderID:        "job-scenario-i",
 			KioskID:        "kiosk-i",
 			DisplayCode:    "0009",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-i", "job-scenario-i", "job-scenario-i"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     2,
 			TotalSheets:    1,
@@ -3347,6 +3427,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-i",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -3440,16 +3521,14 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 func testPDFServer(t *testing.T) (string, string) {
 	t.Helper()
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
-	hasher := sha256.Sum256(pdfContent)
-	pdfChecksum := hex.EncodeToString(hasher[:])
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	sum := sha256.Sum256(pdfBytes)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(pdfContent)
+		_, _ = w.Write(pdfBytes)
 	}))
-	t.Cleanup(server.Close)
-	return server.URL + "/job.pdf", pdfChecksum
+	t.Cleanup(srv.Close)
+	return wsURLFromHTTP(srv.URL), hex.EncodeToString(sum[:])
 }
 
 // Test L — TestCUPSSubmissionPersistence
@@ -3474,7 +3553,7 @@ func TestCUPSSubmissionPersistence(t *testing.T) {
 			JobID:          "job-presub-fail",
 			KioskID:        "kiosk-a",
 			DisplayCode:    "1001",
-			DownloadURL:    pdfURL,
+			DownloadURL: canonicalTestDownloadURL("kiosk-a", "job-presub-fail", "job-presub-fail"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -3508,7 +3587,8 @@ func TestCUPSSubmissionPersistence(t *testing.T) {
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
+			CloudURL: pdfURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-a",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -3556,7 +3636,7 @@ func TestCUPSSubmissionPersistence(t *testing.T) {
 			JobID:          "job-success-sub",
 			KioskID:        "kiosk-b",
 			DisplayCode:    "1002",
-			DownloadURL:    pdfURL,
+			DownloadURL: canonicalTestDownloadURL("kiosk-b", "job-success-sub", "job-success-sub"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -3635,7 +3715,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
+			CloudURL: pdfURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-b",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -3691,7 +3772,7 @@ job-media-sheets-completed (integer) = 1
 			JobID:          "job-postsub-fail",
 			KioskID:        "kiosk-c",
 			DisplayCode:    "1003",
-			DownloadURL:    pdfURL,
+			DownloadURL: canonicalTestDownloadURL("kiosk-c", "job-postsub-fail", "job-postsub-fail"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -3731,7 +3812,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:   "ws://127.0.0.1:8080/ws",
+			CloudURL: pdfURL,
+			KioskSecret: "test-secret",
 			KioskID:    "kiosk-c",
 			StateStore: store,
 			CUPSQueue:  "DCPT310",
@@ -3793,7 +3875,7 @@ job-media-sheets-completed (integer) = 1
 			JobID:          "job-lp-fail",
 			KioskID:        "kiosk-d",
 			DisplayCode:    "1004",
-			DownloadURL:    pdfURL,
+			DownloadURL: canonicalTestDownloadURL("kiosk-d", "job-lp-fail", "job-lp-fail"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -3814,7 +3896,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:   "ws://127.0.0.1:8080/ws",
+			CloudURL: pdfURL,
+			KioskSecret: "test-secret",
 			KioskID:    "kiosk-d",
 			StateStore: store,
 			CUPSQueue:  "DCPT310",
@@ -3874,7 +3957,7 @@ job-media-sheets-completed (integer) = 1
 			JobID:          "job-unparseable-id",
 			KioskID:        "kiosk-e",
 			DisplayCode:    "1005",
-			DownloadURL:    pdfURL,
+			DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-unparseable-id", "job-unparseable-id"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -3895,7 +3978,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:   "ws://127.0.0.1:8080/ws",
+			CloudURL: pdfURL,
+			KioskSecret: "test-secret",
 			KioskID:    "kiosk-e",
 			StateStore: store,
 			CUPSQueue:  "DCPT310",
@@ -3953,7 +4037,7 @@ job-media-sheets-completed (integer) = 1
 			JobID:          "job-crash-after-intent",
 			KioskID:        "kiosk-f",
 			DisplayCode:    "1006",
-			DownloadURL:    "https://storage.example.com/job.pdf",
+			DownloadURL: canonicalTestDownloadURL("kiosk-f", "job-crash-after-intent", "job-crash-after-intent"),
 			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			TotalPages:     2,
 			TotalSheets:    1,
@@ -3997,6 +4081,7 @@ job-media-sheets-completed (integer) = 1
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-f",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -4129,7 +4214,7 @@ job-media-sheets-completed (integer) = 1
 			JobID:          "job-mock-fail",
 			KioskID:        "kiosk-mock",
 			DisplayCode:    "1007",
-			DownloadURL:    pdfURL,
+			DownloadURL: canonicalTestDownloadURL("kiosk-mock", "job-mock-fail", "job-mock-fail"),
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -4153,7 +4238,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL:      "ws://127.0.0.1:8080/ws",
+			CloudURL: pdfURL,
+			KioskSecret: "test-secret",
 			KioskID:       "kiosk-mock",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -4266,7 +4352,7 @@ func TestCUPSHoldOutcomeHandling(t *testing.T) {
 				JobID:          "job-" + tc.name,
 				KioskID:        "kiosk-hold-test",
 				DisplayCode:    "8888",
-				DownloadURL:    pdfURL,
+				DownloadURL: canonicalTestDownloadURL("kiosk-hold-test", "job-" + tc.name, "job-" + tc.name),
 				SHA256Checksum: pdfChecksum,
 				TotalPages:     1,
 				TotalSheets:    1,
@@ -4316,7 +4402,8 @@ func TestCUPSHoldOutcomeHandling(t *testing.T) {
 			}
 
 			client, err := NewClient(ClientConfig{
-				CloudURL:   "ws://127.0.0.1:8080/ws",
+				CloudURL: pdfURL,
+				KioskSecret: "test-secret",
 				KioskID:    "kiosk-hold-test",
 				StateStore: store,
 				CUPSQueue:  "DCPT310",
@@ -5034,6 +5121,7 @@ func TestClient_SafeURL_RemovesEmbeddedUserInfoAndFragment(t *testing.T) {
 	defer st.Close()
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://account:secretpass@example.invalid/ws?token=hidden#fragmentsecret",
+		KioskSecret: "test-secret",
 		KioskID:       "kiosk-safe-url",
 		StateStore:    st,
 		PrinterAddr:   "127.0.0.1:9100",
@@ -5226,7 +5314,7 @@ func TestClient_IncompleteJobSync_ReconnectWhileSendMuLocked(t *testing.T) {
 	pausedCmd := contracts.PrintJobCommand{
 		JobID:          "paused-job-test-001",
 		KioskID:        "kiosk-paused-sync-test",
-		DownloadURL:    "https://example.com/test.pdf",
+		DownloadURL: canonicalTestDownloadURL("kiosk-paused-sync-test", "paused-job-test-001", "paused-job-test-001"),
 		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 		TotalPages:     3,
 		TotalSheets:    3,

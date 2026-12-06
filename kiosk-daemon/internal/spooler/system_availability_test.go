@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,7 +95,6 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 		IdleQRContent:          "https://kiosk.test/qr",
 		ConfiguredTrayCapacity: 250,
 		DownloadDir:            tmpDir,
-		TrustedOrigins:         []string{"127.0.0.1"},
 		HTTPClient:             srv.Client(),
 		StateStore:             st,
 		ScreenSink:             func(*image.RGBA) error { return nil },
@@ -162,13 +162,15 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 	mu.Unlock()
 	client.refreshPrinterHealthTelemetry(ctx)
 
+	client.cfg.CloudURL = wsURLFromHTTP(srv.URL)
+	client.cfg.KioskSecret = "test-secret"
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job_own_1",
 		OrderID:        "ord-own",
 		DocumentIndex:  0,
 		TotalDocuments: 1,
 		KioskID:        "kiosk-own-def",
-		DownloadURL:    srv.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-own-def", "ord-own", "job_own_1"),
 		SHA256Checksum: checksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -462,7 +464,7 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 
 	var downloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloads.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/pdf") { downloads.Add(1) }
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pdfBytes)
 	}))
@@ -491,13 +493,13 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 	defer pinCtrl.Stop()
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:               "ws://127.0.0.1:1/ws",
+		CloudURL:               wsURLFromHTTP(srv.URL),
 		KioskID:                "kiosk-2doc-pin",
+		KioskSecret:            "test-secret",
 		CUPSQueue:              "MockPrinter",
 		IdleQRContent:          "https://kiosk.test/qr",
 		ConfiguredTrayCapacity: 250,
 		DownloadDir:            tmpDir,
-		TrustedOrigins:         []string{"127.0.0.1"},
 		HTTPClient:             srv.Client(),
 		StateStore:             st,
 		ScreenSink:             func(*image.RGBA) error { return nil },
@@ -563,7 +565,7 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 		DocumentIndex:  0,
 		TotalDocuments: 2,
 		KioskID:        "kiosk-2doc-pin",
-		DownloadURL:    srv.URL + "/b0.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-2doc-pin", "ord-other-B", "job_B_0"),
 		SHA256Checksum: checksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -574,7 +576,7 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 	cmdB1 := cmdB0
 	cmdB1.JobID = "job_B_1"
 	cmdB1.DocumentIndex = 1
-	cmdB1.DownloadURL = srv.URL + "/b1.pdf"
+	cmdB1.DownloadURL = canonicalTestDownloadURL("kiosk-2doc-pin", "ord-other-B", "job_B_1")
 
 	for _, c := range []contracts.PrintJobCommand{cmdB0, cmdB1} {
 		if err := st.SaveJob(ctx, c, contracts.JobStatusDispatched); err != nil {

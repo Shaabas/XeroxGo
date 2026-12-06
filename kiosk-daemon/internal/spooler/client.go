@@ -128,7 +128,6 @@ type ClientConfig struct {
 	PaymentURLBase               string
 	SoundPlayer                  audio.Player
 	OnJobCompleted               func(jobID string)
-	TrustedOrigins               []string
 	NativeIPPURI                 string
 	SNMPMonitorFactory           printer.DynamicSessionFactory
 	MockCUPSState                func(ctx context.Context, queue string) (printer.IPPPrinterStateResult, error)
@@ -1753,7 +1752,8 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 	}
 	orderID := strings.TrimSpace(cmd.OrderID)
 	if orderID == "" {
-		orderID = cmd.JobID
+		log.Printf("[SPOOLER] Rejecting incoming job %s: missing explicit OrderID", cmd.JobID)
+		return
 	}
 
 	var dupExisting *state.StoredJob
@@ -1778,31 +1778,34 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 			}
 		}
 
-		if err := c.validateDownloadURL(cmd.DownloadURL); err != nil {
-			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid or untrusted download URL: %v", cmd.JobID, err)
+		if cmd.DocumentIndex < 0 || cmd.DocumentIndex >= totalDocs {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid document index %d for total %d", cmd.JobID, cmd.DocumentIndex, totalDocs)
 			return false
 		}
 		if len(cmd.SHA256Checksum) != 64 {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid SHA256 checksum length", cmd.JobID)
 			return false
 		}
 		if _, err := hex.DecodeString(cmd.SHA256Checksum); err != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid hexadecimal SHA256 checksum", cmd.JobID)
 			return false
 		}
 		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage < 1 || cmd.StartFromPage > cmd.TotalPages {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid page/sheet/copy bounds", cmd.JobID)
 			return false
 		}
 		switch cmd.Duplex {
 		case contracts.DuplexSimplex, contracts.DuplexLongEdge, contracts.DuplexShortEdge:
 		default:
-			return false
-		}
-
-		if cmd.DocumentIndex < 0 || cmd.DocumentIndex >= totalDocs {
-			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid document index %d for total %d", cmd.JobID, cmd.DocumentIndex, totalDocs)
+			log.Printf("[SPOOLER] Rejecting incoming job %s: unsupported duplex mode %q", cmd.JobID, cmd.Duplex)
 			return false
 		}
 		cmd.OrderID = orderID
 		cmd.TotalDocuments = totalDocs
+		if _, err := c.resolveAndValidateDownloadURL(cmd); err != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid or untrusted download URL: %v", cmd.JobID, err)
+			return false
+		}
 
 		if c.cfg.StateStore == nil {
 			log.Printf("[SPOOLER] Rejecting incoming job %s: StateStore not configured", cmd.JobID)
@@ -2218,109 +2221,72 @@ func (c *Client) jobWorker(ctx context.Context) {
 	}
 }
 
-// extractOrderIDFromDownloadURL parses rawURL and extracts {order_id} if the path matches /api/orders/{order_id}/pdf
-// or /api/orders/{order_id}/jobs/{job_id}/pdf.
-// It returns empty string if the URL is malformed, not an orders endpoint, or has empty path segments.
-func extractOrderIDFromDownloadURL(rawURL string) string {
-	if strings.TrimSpace(rawURL) == "" {
-		return ""
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	cleanPath := strings.Trim(u.Path, "/")
-	parts := strings.Split(cleanPath, "/")
-	// Expected: ["api", "orders", "{order_id}", "pdf"]
-	if len(parts) == 4 && parts[0] == "api" && parts[1] == "orders" && parts[3] == "pdf" {
-		orderID := strings.TrimSpace(parts[2])
-		if orderID != "" {
-			return orderID
-		}
-	}
-	// Expected: ["api", "orders", "{order_id}", "jobs", "{job_id}", "pdf"]
-	if len(parts) == 6 && parts[0] == "api" && parts[1] == "orders" && parts[3] == "jobs" && parts[5] == "pdf" {
-		orderID := strings.TrimSpace(parts[2])
-		if orderID != "" {
-			return orderID
-		}
-	}
-	return ""
-}
-
 func isJobForActiveOrder(cmd contracts.PrintJobCommand, activeOrderID string) bool {
 	if activeOrderID == "" {
 		return false
 	}
-	if cmd.OrderID != "" && cmd.OrderID == activeOrderID {
-		return true
-	}
-	if cmd.JobID == activeOrderID || cmd.JobID == "job_"+activeOrderID {
-		return true
-	}
-	extracted := extractOrderIDFromDownloadURL(cmd.DownloadURL)
-	return extracted != "" && extracted == activeOrderID
+	return cmd.OrderID != "" && cmd.OrderID == activeOrderID
 }
 
-func (c *Client) isTrustedOrigin(u *url.URL) bool {
-	if u == nil || u.Host == "" {
-		return false
-	}
-	targetHost := strings.ToLower(u.Host)
-	targetHostname := strings.ToLower(u.Hostname())
-
-	// 1. Configured CloudURL host or hostname
-	if cloudU, err := url.Parse(c.cfg.CloudURL); err == nil && cloudU.Host != "" {
-		cloudHost := strings.ToLower(cloudU.Host)
-		cloudHostname := strings.ToLower(cloudU.Hostname())
-		if targetHost == cloudHost || targetHostname == cloudHostname {
-			return true
-		}
-		// If cloudURL is on loopback (dev/test), allow other loopback targets
-		if cloudHostname == "127.0.0.1" || cloudHostname == "localhost" || cloudHostname == "::1" {
-			if targetHostname == "127.0.0.1" || targetHostname == "localhost" || targetHostname == "::1" {
-				return true
-			}
-		}
-	}
-
-	// 2. Explicitly configured trusted origins
-	for _, o := range c.cfg.TrustedOrigins {
-		o = strings.ToLower(strings.TrimSpace(o))
-		if o != "" && (targetHost == o || targetHostname == o) {
-			return true
-		}
-	}
-
-	// 3. Permitted standard test domains in test suites
-	if targetHostname == "example.invalid" || strings.HasSuffix(targetHostname, ".example.invalid") || strings.HasSuffix(targetHostname, ".test") || targetHostname == "storage.example.com" {
-		return true
-	}
-
-	return false
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-func (c *Client) validateDownloadURL(rawURL string) error {
-	if strings.TrimSpace(rawURL) == "" {
-		return errors.New("download URL is empty")
+func isValidDownloadSegment(seg string) bool {
+	return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, "/\\?#")
+}
+
+// resolveAndValidateDownloadURL enforces the canonical relative download path
+// /api/k/{kiosk_id}/orders/{order_id}/jobs/{job_id}/pdf and resolves it against CloudURL.
+func (c *Client) resolveAndValidateDownloadURL(cmd contracts.PrintJobCommand) (string, error) {
+	rawURL := strings.TrimSpace(cmd.DownloadURL)
+	if rawURL == "" {
+		return "", errors.New("download URL is empty")
+	}
+	if strings.ContainsAny(rawURL, "?#\\") || strings.Contains(rawURL, "..") || strings.HasPrefix(rawURL, "//") {
+		return "", errors.New("download URL must be a clean canonical relative path without query, fragment, or traversal")
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("invalid download URL: %w", err)
+		return "", fmt.Errorf("invalid download URL: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("unsupported download URL scheme %q", u.Scheme)
+	if u.IsAbs() || u.Scheme != "" || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("external absolute URLs, credentials, queries, and fragments are not permitted")
 	}
-	if u.User != nil {
-		return errors.New("download URL cannot contain user credentials")
+
+	kioskID := strings.TrimSpace(c.cfg.KioskID)
+	if cmd.KioskID != "" && cmd.KioskID != kioskID {
+		return "", fmt.Errorf("download command kiosk_id %q does not match configured kiosk %q", cmd.KioskID, kioskID)
 	}
-	if u.Host == "" {
-		return errors.New("download URL missing host")
+	orderID := strings.TrimSpace(cmd.OrderID)
+	jobID := strings.TrimSpace(cmd.JobID)
+	if !isValidDownloadSegment(kioskID) || !isValidDownloadSegment(orderID) || !isValidDownloadSegment(jobID) {
+		return "", errors.New("invalid kiosk, order, or job identifier for download path")
 	}
-	if !c.isTrustedOrigin(u) {
-		return fmt.Errorf("download URL origin %q is not trusted", u.Host)
+
+	expectedPath := fmt.Sprintf("/api/k/%s/orders/%s/jobs/%s/pdf", kioskID, orderID, jobID)
+	if rawURL != expectedPath || u.Path != expectedPath {
+		return "", fmt.Errorf("download path %q does not match canonical path %q", rawURL, expectedPath)
 	}
-	return nil
+
+	cloudU, err := url.Parse(strings.TrimSpace(c.cfg.CloudURL))
+	if err != nil || cloudU.Host == "" {
+		return "", errors.New("cloud URL is not configured")
+	}
+	var scheme string
+	switch strings.ToLower(cloudU.Scheme) {
+	case "wss":
+		scheme = "https"
+	case "ws":
+		scheme = "http"
+	default:
+		return "", fmt.Errorf("unsupported cloud URL scheme %q", cloudU.Scheme)
+	}
+	if scheme != "https" && !isLoopbackHostname(cloudU.Hostname()) {
+		return "", errors.New("non-loopback authenticated downloads require HTTPS")
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, cloudU.Host, expectedPath), nil
 }
 
 func (c *Client) healthSnapshot(ctx context.Context, ensure bool) contracts.PrinterHealth {
@@ -5878,16 +5844,27 @@ func (c *Client) scheduleResetToIdle(d time.Duration) {
 }
 
 func (c *Client) downloadAndVerify(ctx context.Context, cmd contracts.PrintJobCommand, finalPath string) error {
-	if err := c.validateDownloadURL(cmd.DownloadURL); err != nil {
+	targetURL, err := c.resolveAndValidateDownloadURL(cmd)
+	if err != nil {
 		return fmt.Errorf("validate download URL: %w", err)
 	}
+	secret := strings.TrimSpace(c.cfg.KioskSecret)
+	if secret == "" {
+		return errors.New("kiosk secret is required for authenticated document download")
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cmd.DownloadURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return fmt.Errorf("create download request: %w", err)
 	}
+	req.Header.Set("Authorization", "Bearer "+secret)
 
-	resp, err := c.cfg.HTTPClient.Do(req)
+	dlClient := *c.cfg.HTTPClient
+	dlClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("redirects are not permitted for authenticated document downloads")
+	}
+
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("execute download request: %w", err)
 	}

@@ -189,7 +189,7 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pa-sticky", OrderID: "ord-pa-sticky", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pa", DisplayCode: "1111", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		KioskID: "kiosk-pa", DisplayCode: "1111", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-sticky/jobs/job-pa-sticky/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -270,7 +270,7 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 	// 3. Durable evidence persistence failure fails closed and blocks certification & unsafe admission
 	cmd2 := contracts.PrintJobCommand{
 		JobID: "job-pa-pfail", OrderID: "ord-pa-pfail", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pa", DisplayCode: "2222", DownloadURL: "http://127.0.0.1:1/b.pdf",
+		KioskID: "kiosk-pa", DisplayCode: "2222", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-pfail/jobs/job-pa-pfail/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -328,7 +328,7 @@ func TestPackageA_CanceledJob_NativeQueueOccupiedVsEmpty(t *testing.T) {
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pa-cancel", OrderID: "ord-pa-cancel", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pa", DisplayCode: "3333", DownloadURL: "http://127.0.0.1:1/c.pdf",
+		KioskID: "kiosk-pa", DisplayCode: "3333", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-cancel/jobs/job-pa-cancel/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -417,7 +417,7 @@ func TestPackageA_VerifiedProgressNeverDoubleDeductedAcrossResume(t *testing.T) 
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pa-nodeduct", OrderID: "ord-pa-nodeduct", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pa", DisplayCode: "4444", DownloadURL: "http://127.0.0.1:1/d.pdf",
+		KioskID: "kiosk-pa", DisplayCode: "4444", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-nodeduct/jobs/job-pa-nodeduct/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 3, TotalSheets: 3, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -515,13 +515,13 @@ func TestPackageA_MultiDocCompletionDelay_SettlesAndPrintsNextDocument(t *testin
 	// Set up doc 0 as already submitted and CUPS-completed, with doc 1 untouched DISPATCHED.
 	cmd0 := contracts.PrintJobCommand{
 		JobID: "job-mdoc-delay-0", OrderID: "ord-mdoc-delay", DocumentIndex: 0, TotalDocuments: 2,
-		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "http://127.0.0.1:1/0.pdf",
+		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "/api/k/kiosk-pa/orders/ord-mdoc-delay/jobs/job-mdoc-delay-0/pdf",
 		SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-mdoc-delay-1", OrderID: "ord-mdoc-delay", DocumentIndex: 1, TotalDocuments: 2,
-		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "http://127.0.0.1:1/1.pdf",
+		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "/api/k/kiosk-pa/orders/ord-mdoc-delay/jobs/job-mdoc-delay-1/pdf",
 		SHA256Checksum: strings.Repeat("f", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -585,13 +585,13 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 
 		cmd0 := contracts.PrintJobCommand{
 			JobID: "job-gt6-0", OrderID: "ord-gt6", DocumentIndex: 0, TotalDocuments: 2,
-			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "http://127.0.0.1:1/0.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "/api/k/kiosk-pa/orders/ord-gt6/jobs/job-gt6-0/pdf",
 			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
 		cmd1 := contracts.PrintJobCommand{
 			JobID: "job-gt6-1", OrderID: "ord-gt6", DocumentIndex: 1, TotalDocuments: 2,
-			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "http://127.0.0.1:1/1.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "/api/k/kiosk-pa/orders/ord-gt6/jobs/job-gt6-1/pdf",
 			SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -668,7 +668,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID: "job-attr-pfail", OrderID: "ord-attr-pfail", DocumentIndex: 0, TotalDocuments: 1,
-			KioskID: "kiosk-pa", DisplayCode: "6002", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6002", DownloadURL: "/api/k/kiosk-pa/orders/ord-attr-pfail/jobs/job-attr-pfail/pdf",
 			SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -728,7 +728,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		// Case 1: Missing job_evidence row (via MarkJobSubmitting without baseline) cannot certify completion
 		cmdNoEv := contracts.PrintJobCommand{
 			JobID: "job-no-ev", OrderID: "ord-no-ev", DocumentIndex: 0, TotalDocuments: 1,
-			KioskID: "kiosk-pa", DisplayCode: "6003", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6003", DownloadURL: "/api/k/kiosk-pa/orders/ord-no-ev/jobs/job-no-ev/pdf",
 			SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -806,7 +806,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID: "job-attr-barrier", OrderID: "ord-attr-barrier", DocumentIndex: 0, TotalDocuments: 1,
-			KioskID: "kiosk-pa", DisplayCode: "6004", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6004", DownloadURL: "/api/k/kiosk-pa/orders/ord-attr-barrier/jobs/job-attr-barrier/pdf",
 			SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -882,7 +882,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		// 4. Restart safety: unresolved evidence_verification_pending guard after restart blocks automatic certification.
 		cmdGuard := contracts.PrintJobCommand{
 			JobID: "job-guard-restart", OrderID: "ord-guard-restart", DocumentIndex: 0, TotalDocuments: 1,
-			KioskID: "kiosk-pa", DisplayCode: "6005", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6005", DownloadURL: "/api/k/kiosk-pa/orders/ord-guard-restart/jobs/job-guard-restart/pdf",
 			SHA256Checksum: strings.Repeat("f", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -960,7 +960,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 
 		cmd := contracts.PrintJobCommand{
 			JobID: "job-settle-only", OrderID: "ord-settle-only", DocumentIndex: 0, TotalDocuments: 1,
-			KioskID: "kiosk-pa", DisplayCode: "6006", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6006", DownloadURL: "/api/k/kiosk-pa/orders/ord-settle-only/jobs/job-settle-only/pdf",
 			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -1036,13 +1036,13 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 
 		cmd0 := contracts.PrintJobCommand{
 			JobID: "job-fh-0", OrderID: "ord-fh", DocumentIndex: 0, TotalDocuments: 2,
-			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "/api/k/kiosk-pa/orders/ord-fh/jobs/job-fh-0/pdf",
 			SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
 		cmd1 := contracts.PrintJobCommand{
 			JobID: "job-fh-1", OrderID: "ord-fh", DocumentIndex: 1, TotalDocuments: 2,
-			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "http://127.0.0.1:1/b.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "/api/k/kiosk-pa/orders/ord-fh/jobs/job-fh-1/pdf",
 			SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
@@ -1129,13 +1129,13 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 
 		cmd0 := contracts.PrintJobCommand{
 			JobID: "job-psh-0", OrderID: "ord-psh", DocumentIndex: 0, TotalDocuments: 2,
-			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "http://127.0.0.1:1/a.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "/api/k/kiosk-pa/orders/ord-psh/jobs/job-psh-0/pdf",
 			SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}
 		cmd1 := contracts.PrintJobCommand{
 			JobID: "job-psh-1", OrderID: "ord-psh", DocumentIndex: 1, TotalDocuments: 2,
-			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "http://127.0.0.1:1/b.pdf",
+			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "/api/k/kiosk-pa/orders/ord-psh/jobs/job-psh-1/pdf",
 			SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 		}

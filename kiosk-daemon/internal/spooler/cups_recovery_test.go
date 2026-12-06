@@ -80,8 +80,9 @@ func TestCUPS_SuccessfulSubmissionAndIdempotentTracking(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
+		CloudURL:         wsURLFromHTTP(pdfServer.URL),
 		KioskID:          "kiosk-cups",
+		KioskSecret:      "test-secret",
 		StateStore:       store,
 		CUPSQueue:        "DCPT310",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
@@ -101,9 +102,10 @@ func TestCUPS_SuccessfulSubmissionAndIdempotentTracking(t *testing.T) {
 
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job-cups-success",
+		OrderID:        "ord-cups-success",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "8888",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-cups", "ord-cups-success", "job-cups-success"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -153,7 +155,7 @@ func TestCUPS_AmbiguousSubmissionCrashedDuringLP(t *testing.T) {
 		JobID:          "job-ambig-01",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "1111",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-ambig-01/jobs/job-ambig-01/pdf",
 		SHA256Checksum: strings.Repeat("0", 64),
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -183,6 +185,7 @@ func TestCUPS_AmbiguousSubmissionCrashedDuringLP(t *testing.T) {
 	client, err := NewClient(ClientConfig{
 		CloudURL:         "ws://127.0.0.1:8080/ws",
 		KioskID:          "kiosk-cups",
+		KioskSecret:      "test-secret",
 		StateStore:       store,
 		CUPSQueue:        "DCPT310",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
@@ -243,7 +246,7 @@ func TestCUPS_RestartReconcilesActiveJobInQueue(t *testing.T) {
 		JobID:          "job-active-rec",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "2222",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-active-rec/jobs/job-active-rec/pdf",
 		SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -309,6 +312,7 @@ func TestCUPS_RestartReconcilesActiveJobInQueue(t *testing.T) {
 	client, err := NewClient(ClientConfig{
 		CloudURL:         "ws://127.0.0.1:8080/ws",
 		KioskID:          "kiosk-cups",
+		KioskSecret:      "test-secret",
 		StateStore:       store,
 		CUPSQueue:        "DCPT310",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
@@ -371,7 +375,7 @@ func TestCUPS_RestartReconcilesAlreadyCompletedJob(t *testing.T) {
 		JobID:          "job-already-done",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "3333",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-already-done/jobs/job-already-done/pdf",
 		SHA256Checksum: strings.Repeat("b", 64),
 		TotalPages:     2,
 		TotalSheets:    2,
@@ -481,7 +485,7 @@ func TestCUPS_DuplicateCommandsIgnored(t *testing.T) {
 		JobID:          "job-dup-01",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "5555",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-dup-01/jobs/job-dup-01/pdf",
 		SHA256Checksum: strings.Repeat("c", 64),
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -507,6 +511,7 @@ func TestCUPS_DuplicateCommandsIgnored(t *testing.T) {
 	client, err := NewClient(ClientConfig{
 		CloudURL:         "ws://127.0.0.1:8080/ws",
 		KioskID:          "kiosk-cups",
+		KioskSecret:      "test-secret",
 		StateStore:       store,
 		CUPSQueue:        "DCPT310",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
@@ -546,7 +551,7 @@ func TestCUPS_RetriedDispatch_NeverDuplicatesSubmission(t *testing.T) {
 		JobID:          "job-cups-dup-test",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "9999",
-		DownloadURL:    "https://storage.example.com/doc.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-cups-dup-test/jobs/job-cups-dup-test/pdf",
 		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 		TotalPages:     2,
 		TotalSheets:    1,
@@ -626,7 +631,7 @@ func TestCUPS_RestartWithCompletedJob_ReconcilesRemainingSheets(t *testing.T) {
 		JobID:          "job-rec-sheets-01",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "4444",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-rec-sheets-01/jobs/job-rec-sheets-01/pdf",
 		SHA256Checksum: strings.Repeat("c", 64),
 		TotalPages:     10,
 		TotalSheets:    5,
@@ -759,7 +764,7 @@ func TestCUPS_RestartWithCompletedJob_PrinterHardwareError_PausesForReconciliati
 		JobID:          "job-rec-err-01",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "5555",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-rec-err-01/jobs/job-rec-err-01/pdf",
 		SHA256Checksum: strings.Repeat("d", 64),
 		TotalPages:     10,
 		TotalSheets:    5,
@@ -877,7 +882,7 @@ func TestCUPS_RestartWithCompletedJob_InsufficientStock_PausesForReconciliation(
 		JobID:          "job-rec-nostock-01",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "6666",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-rec-nostock-01/jobs/job-rec-nostock-01/pdf",
 		SHA256Checksum: strings.Repeat("e", 64),
 		TotalPages:     10,
 		TotalSheets:    5,
@@ -992,9 +997,10 @@ func TestSpooler_PrePrintInventoryCheck_HonorsCloudTotalSheets(t *testing.T) {
 	// N-Up duplex job: 4 document pages imposed onto 2 physical sheets
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job-nup-duplex",
+		OrderID:        "ord-nup-duplex",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "7777",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-cups", "ord-nup-duplex", "job-nup-duplex"),
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     4,
 		TotalSheets:    2, // Authoritative cloud sheets
@@ -1046,8 +1052,9 @@ func TestSpooler_PrePrintInventoryCheck_HonorsCloudTotalSheets(t *testing.T) {
 	}
 
 	client, err := NewClient(ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
+		CloudURL:         wsURLFromHTTP(pdfServer.URL),
 		KioskID:          "kiosk-cups",
+		KioskSecret:      "test-secret",
 		StateStore:       store,
 		CUPSQueue:        "DCPT310",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",
@@ -1109,7 +1116,7 @@ func TestSpooler_DuplicateCompletion_NeverDoubleDeducts(t *testing.T) {
 		JobID:          "job-dup-comp-01",
 		KioskID:        "kiosk-cups",
 		DisplayCode:    "8888",
-		DownloadURL:    "https://example.invalid/print.pdf",
+		DownloadURL: "/api/k/kiosk-cups/orders/job-dup-comp-01/jobs/job-dup-comp-01/pdf",
 		SHA256Checksum: strings.Repeat("0", 64),
 		TotalPages:     4,
 		TotalSheets:    4,
@@ -1125,6 +1132,7 @@ func TestSpooler_DuplicateCompletion_NeverDoubleDeducts(t *testing.T) {
 	client, err := NewClient(ClientConfig{
 		CloudURL:         "ws://127.0.0.1:8080/ws",
 		KioskID:          "kiosk-cups",
+		KioskSecret:      "test-secret",
 		StateStore:       store,
 		CUPSQueue:        "DCPT310",
 		NativeIPPURI:     "ipp://192.168.1.50:631/ipp/print",

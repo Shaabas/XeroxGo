@@ -125,14 +125,21 @@ func TestIngressHandlerProxySecret(t *testing.T) {
 		}
 	})
 
-	t.Run("Production mode exempts signed per-job PDF download route without proxy secret", func(t *testing.T) {
+	t.Run("Production mode exempts authenticated kiosk per-job PDF download route without proxy secret", func(t *testing.T) {
 		h := createIngressHandler(dummyMux, secret, false)
-		req := httptest.NewRequest(http.MethodGet, "/api/orders/order-123/jobs/job-456/pdf", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/k/kiosk-123/orders/order-123/jobs/job-456/pdf", nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK for per-job pdf download route, got %d", rec.Code)
+		}
+
+		legacyReq := httptest.NewRequest(http.MethodGet, "/api/orders/order-123/jobs/job-456/pdf", nil)
+		legacyRec := httptest.NewRecorder()
+		h.ServeHTTP(legacyRec, legacyReq)
+		if legacyRec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 Not Found for removed signed pdf download route, got %d", legacyRec.Code)
 		}
 	})
 
@@ -209,24 +216,6 @@ func TestResolveKioskSecret_ProductionFailsClosed(t *testing.T) {
 	}
 	if string(devCustom) != "custom_dev_secret" {
 		t.Fatalf("expected 'custom_dev_secret', got %q", string(devCustom))
-	}
-}
-
-func TestResolveDownloadSecret_ProductionValidation(t *testing.T) {
-	// Production mode requires at least 16 chars
-	if _, err := resolveDownloadSecret("", false); err == nil {
-		t.Fatal("expected error for empty download secret in production mode")
-	}
-	if _, err := resolveDownloadSecret("short", false); err == nil {
-		t.Fatal("expected error for short download secret (<16 chars) in production mode")
-	}
-	if sec, err := resolveDownloadSecret("valid_download_secret_16chars", false); err != nil || string(sec) != "valid_download_secret_16chars" {
-		t.Fatalf("expected valid secret in production, got sec=%q err=%v", string(sec), err)
-	}
-
-	// Dev mode defaults when empty
-	if sec, err := resolveDownloadSecret("", true); err != nil || string(sec) != "dev_download_secret_32_bytes_long_123" {
-		t.Fatalf("expected default dev download secret, got sec=%q err=%v", string(sec), err)
 	}
 }
 

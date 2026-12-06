@@ -90,11 +90,11 @@ func TestCreateIngressHandler_ProxySecretEnforcement(t *testing.T) {
 		}
 	}
 
-	// Direct Pi routes, WebSocket, healthz, and signed per-job PDF download routes remain exempt
+	// Direct Pi routes, WebSocket, healthz, and authenticated kiosk PDF download routes remain exempt
 	exemptPaths := []string{
 		"/healthz",
 		"/ws",
-		"/api/orders/ord-123/jobs/job-456/pdf",
+		"/api/k/kiosk-1/orders/ord-123/jobs/job-456/pdf",
 		"/api/k/kiosk-1/orders/lookup",
 		"/api/k/kiosk-1/pin/lookup",
 		"/api/k/kiosk-1/orders/ord-1/claim",
@@ -117,6 +117,7 @@ func TestCreateIngressHandler_ProxySecretEnforcement(t *testing.T) {
 	// Malformed and non-exempt paths must NOT bypass proxy enforcement
 	blockedPaths := []string{
 		"/api/orders/ord-123/pdf",
+		"/api/orders/ord-123/jobs/job-456/pdf",
 		"/api/orders/ord-123/recovery-pin",
 		"/api/k/kiosk-1/orders/ord-1/recovery-pin",
 		"/api/k/kiosk-1/upload",
@@ -286,7 +287,6 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 	pin := "4829"
 	kioskSecret := "d1-test-kiosk-secret-32-bytes-ok"
 	proxySecret := "d1-test-proxy-secret-32-bytes-ok"
-	dlSecret := []byte("d1-test-download-secret-32-bytes")
 
 	jobsDir := filepath.Join(tmpDir, "jobs")
 	if err := os.MkdirAll(jobsDir, 0700); err != nil {
@@ -344,12 +344,11 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 
 	app := &appServer{
 		cfg: &serverConfig{
-			jobsDir:        jobsDir,
-			devMode:        false,
-			downloadSecret: dlSecret,
-			kioskSecret:    []byte(kioskSecret),
-			proxySecret:    proxySecret,
-			publicURL:      "https://xeroxgo.vercel.app",
+			jobsDir:     jobsDir,
+			devMode:     false,
+			kioskSecret: []byte(kioskSecret),
+			proxySecret: proxySecret,
+			publicURL:   "https://xeroxgo.vercel.app",
 		},
 		db:           st,
 		hub:          hub,
@@ -474,16 +473,17 @@ func TestRealRouter_ProductionIngressEndToEnd(t *testing.T) {
 		t.Fatalf("expected order to transition out of PENDING_PAYMENT after proxied POST /pay, got %s", paidOrd.Status)
 	}
 
-	// 6. Signed per-job PDF download works without X-XeroxGo-Proxy-Secret
-	signedURL := generateSignedJobDownloadURL("https://xeroxgo.vercel.app", orderID, "job_d1_01", dlSecret, 10*time.Minute)
-	signedPath := strings.TrimPrefix(signedURL, "https://xeroxgo.vercel.app")
-	pdfResp, err := http.Get(ts.URL + signedPath)
+	// 6. Authenticated kiosk per-job PDF download works without X-XeroxGo-Proxy-Secret
+	authDLPath := fmt.Sprintf("/api/k/%s/orders/%s/jobs/job_d1_01/pdf", kioskID, orderID)
+	pdfReq, _ := http.NewRequest(http.MethodGet, ts.URL+authDLPath, nil)
+	pdfReq.Header.Set("Authorization", "Bearer "+kioskSecret)
+	pdfResp, err := http.DefaultClient.Do(pdfReq)
 	if err != nil {
-		t.Fatalf("signed PDF download failed: %v", err)
+		t.Fatalf("authenticated PDF download failed: %v", err)
 	}
 	pdfResp.Body.Close()
 	if pdfResp.StatusCode != http.StatusOK {
-		t.Fatalf("signed PDF download status = %d, want 200", pdfResp.StatusCode)
+		t.Fatalf("authenticated PDF download status = %d, want 200", pdfResp.StatusCode)
 	}
 
 	// 7. Malformed paths without X-XeroxGo-Proxy-Secret are rejected (404)
