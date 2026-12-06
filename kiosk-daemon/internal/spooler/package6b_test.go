@@ -1271,12 +1271,24 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 		t.Fatalf("SaveJob(cmd1): %v", err)
 	}
 
+	const testKioskSecret = "test-kiosk-secret"
+	var downloadRequested atomic.Bool
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/k/kiosk-1/orders/ord-restart-unsub/jobs/job-ru-0/pdf" &&
+			r.Header.Get("Authorization") == "Bearer "+testKioskSecret {
+			downloadRequested.Store(true)
+		}
+		http.Error(w, "simulated download failure", http.StatusInternalServerError)
+	}))
+	defer dlSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(dlSrv.URL, "http") + "/ws"
+
 	wrapped1 := &failAllFailurePersistenceStore{
 		StateStore: st1,
 		failJobID:  cmd0.JobID,
 	}
 	client1, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: wrapped1, CUPSQueue: "DCPT310",
+		CloudURL: wsURL, KioskID: "kiosk-1", KioskSecret: testKioskSecret, StateStore: wrapped1, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		MockHealth:       testHealthyMockHealth,
 		CapabilityPolicy: &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
@@ -1287,6 +1299,9 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 
 	// Processing starts (DISPATCHED -> SPOOLING), download fails, and all failure persistence writes fail.
 	client1.processJob(ctx, cmd0)
+	if !downloadRequested.Load() {
+		t.Fatalf("expected authenticated download request to reach test server")
+	}
 	if !wrapped1.recordedSpool.Load() {
 		t.Fatalf("expected BeginJobSpooling to durably record SPOOLING before failure")
 	}
@@ -1306,7 +1321,7 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 	var healthChecked atomic.Bool
 	var startupScreenSynced atomic.Bool
 	client2, err := NewClient(ClientConfig{
-		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: st2, CUPSQueue: "DCPT310",
+		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", KioskSecret: testKioskSecret, StateStore: st2, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
 		HealthPollInterval: 10 * time.Second,
 		ScreenSink: func(img *image.RGBA) error {
@@ -1354,9 +1369,15 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	if !startupScreenSynced.Load() {
+		t.Fatalf("expected startupScreenSynced before intentional cancellation")
+	}
 	runCancel()
 	select {
-	case <-runDone:
+	case runErr := <-runDone:
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("client2.Run returned unexpected error: %v", runErr)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for client2.Run shutdown")
 	}
