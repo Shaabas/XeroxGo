@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
+	"xeroxgo/kiosk-daemon/internal/input"
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/ui_ipc"
 	"xeroxgo/pkg/contracts"
@@ -619,4 +622,299 @@ func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testi
 			t.Fatalf("guarded ad refresh/carousel rendered ModeIdle over active protected modes")
 		}
 	}
+}
+
+func TestD23b_PINControllerAndAdRender_NoDeadlockAndPINRetainsOwnership(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_pin_race.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	simInput := input.NewSimulatedSource(64)
+	defer simInput.Close()
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				if _, _, err := c.Read(r.Context()); err != nil {
+					return
+				}
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer wsSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http") + "/ws"
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:             wsURL,
+		KioskID:              "kiosk-pin-ad-race",
+		KioskSecret:          "secret",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		InputSource:          simInput,
+		InactivityTimeout:    10 * time.Second,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	runCtx, runCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(runCtx)
+	}()
+
+	// Wait for initial healthy startup readiness so PIN controller is enabled.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ready, _, _ := client.isServiceReadyForIdle(runCtx); ready {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Send keypad input to enter PIN transaction while concurrently driving ad refreshes.
+	simInput.EmitDigits("1")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.PINController() != nil && client.PINController().HasActiveTransaction() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if client.PINController() == nil || !client.PINController().HasActiveTransaction() {
+		t.Fatalf("expected PIN controller to enter active transaction")
+	}
+
+	client.renderHistoryMu.Lock()
+	historyStart := len(client.renderHistory)
+	client.renderHistoryMu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		simInput.EmitDigits("23")
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			client.currentModeMu.Lock()
+			gen := client.adSlideGen
+			client.currentModeMu.Unlock()
+			client.onAdSlidesUpdated(runCtx, gen)
+		}
+	}()
+
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("deadlock detected racing PIN input against ad rendering")
+	}
+
+	if !client.PINController().HasActiveTransaction() {
+		t.Fatalf("expected PIN controller to retain active transaction")
+	}
+	client.currentModeMu.Lock()
+	mode := client.currentMode
+	client.currentModeMu.Unlock()
+	if mode != ui_ipc.ModePINEntry {
+		t.Fatalf("expected screen mode to remain ModePINEntry, got %s", mode)
+	}
+
+	client.renderHistoryMu.Lock()
+	for _, s := range client.renderHistory[historyStart:] {
+		if s.Mode == ui_ipc.ModeIdle {
+			client.renderHistoryMu.Unlock()
+			t.Fatalf("ad refresh rendered ModeIdle while PIN transaction was active")
+		}
+	}
+	client.renderHistoryMu.Unlock()
+
+	runCancel()
+	<-runDone
+}
+
+func TestD23b_AdPublicationDuringCarouselTransition_DropsOlderFrames(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_carousel_gen.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:             "ws://127.0.0.1:1/ws",
+		KioskID:              "kiosk-carousel-gen",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	client.currentModeMu.Lock()
+	client.currentMode = ui_ipc.ModeIdle
+	oldGen := client.adSlideGen
+	client.currentModeMu.Unlock()
+
+	// Publish a newer slide generation while a carousel transition from oldGen is in flight.
+	newSlide := image.NewRGBA(image.Rect(0, 0, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight))
+	prepared := ui_ipc.PreparePreparedAds([]*image.RGBA{newSlide})
+	client.renderMu.Lock()
+	client.currentModeMu.Lock()
+	ui_ipc.PublishPreparedAds(prepared)
+	client.adSlideIndex = 0
+	client.adSlideGen++
+	client.currentModeMu.Unlock()
+	client.renderMu.Unlock()
+
+	client.renderHistoryMu.Lock()
+	before := len(client.renderHistory)
+	client.renderHistoryMu.Unlock()
+
+	// Both intermediate and final frames carrying oldGen must be dropped.
+	_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
+		Mode:           ui_ipc.ModeIdle,
+		QRContent:      client.cfg.IdleQRContent,
+		Message:        "Ready to print",
+		AdSlideIndex:   1,
+		TransitionFrom: 0,
+		TransitionProg: 0.5,
+	}, oldGen)
+	_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
+		Mode:           ui_ipc.ModeIdle,
+		QRContent:      client.cfg.IdleQRContent,
+		Message:        "Ready to print",
+		AdSlideIndex:   1,
+		TransitionFrom: -1,
+		TransitionProg: 1.0,
+	}, oldGen)
+
+	client.renderHistoryMu.Lock()
+	after := len(client.renderHistory)
+	client.renderHistoryMu.Unlock()
+	if after != before {
+		t.Fatalf("expected older-generation carousel frames to be dropped, got %d new renders", after-before)
+	}
+}
+
+func TestD23b_ManifestTimeout_PublishesPartialOrRestoresDefaultGradients(t *testing.T) {
+	defer ui_ipc.ConfigurePreparedAds(nil)
+
+	pGood := "/api/ads/images/" + testAdHash1 + ".png"
+	pHang := "/api/ads/images/" + testAdHash2 + ".png"
+	goodPNG := encodeSolidPNG(t, 400, 300, color.RGBA{R: 15, G: 180, B: 90, A: 255})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case pGood:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(goodPNG)
+		case pHang:
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_timeout.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	client, err := NewClient(ClientConfig{
+		CloudURL:             wsURL,
+		KioskID:              "kiosk-timeout",
+		StateStore:           st,
+		CUPSQueue:            "DCPT310",
+		DownloadDir:          tmpDir,
+		IdleQRContent:        "https://example.com/qr",
+		IdleCarouselInterval: 10 * time.Second,
+		HealthPollInterval:   10 * time.Second,
+		ScreenSink:           noopSink,
+		MockHealth:           testHealthyMockHealth,
+		CapabilityPolicy:     &printer.PrinterCapabilityPolicy{AllowColor: true, AllowDuplex: true, RequireA4: true, AllowMultiCopy: true},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.adManifestTimeout = 150 * time.Millisecond
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(runCtx)
+	}()
+
+	// 1. Publish 1 valid custom slide.
+	client.handleSyncAds([]contracts.AdItem{
+		{ID: "ad-good", KioskImageURL: pGood, IsActive: true},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ui_ipc.GetAdSlideCount() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ui_ipc.GetAdSlideCount() != 1 {
+		t.Fatalf("expected 1 custom slide before timeout test, got %d", ui_ipc.GetAdSlideCount())
+	}
+
+	// 2. Replace with a manifest whose image request times out: must restore 3 default gradient cards.
+	client.handleSyncAds([]contracts.AdItem{
+		{ID: "ad-hang", KioskImageURL: pHang, IsActive: true},
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ui_ipc.GetAdSlideCount() == 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ui_ipc.GetAdSlideCount() != 3 {
+		t.Fatalf("expected timed-out manifest with 0 valid slides to restore 3 default gradients, got %d", ui_ipc.GetAdSlideCount())
+	}
+
+	runCancel()
+	<-runDone
 }

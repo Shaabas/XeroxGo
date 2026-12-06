@@ -249,14 +249,27 @@ func (c *Client) adPrepWorker(ctx context.Context) {
 			gen := c.adPrepGen
 			c.adPrepPending = nil
 			c.adPrepHasPending = false
-			prepCtx, prepCancel := context.WithTimeout(ctx, adManifestPrepTimeout)
+			prepTimeout := adManifestPrepTimeout
+			if c.adManifestTimeout > 0 {
+				prepTimeout = c.adManifestTimeout
+			}
+			prepCtx, prepCancel := context.WithTimeout(ctx, prepTimeout)
 			c.adPrepCancel = prepCancel
 			c.adPrepMu.Unlock()
 
 			slides := c.prepareManifestSlides(prepCtx, manifest)
 			prepErr := prepCtx.Err()
 			prepCancel()
-			if prepErr != nil || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				c.adPrepMu.Lock()
+				c.adPrepCancel = nil
+				c.adPrepMu.Unlock()
+				return
+			}
+			// If canceled by anything other than deadline expiry (e.g., supersession),
+			// skip publication; current-manifest deadline expiry still publishes any
+			// completed slides (or default gradients if none succeeded).
+			if prepErr != nil && !errors.Is(prepErr, context.DeadlineExceeded) {
 				c.adPrepMu.Lock()
 				c.adPrepCancel = nil
 				c.adPrepMu.Unlock()
@@ -270,6 +283,7 @@ func (c *Client) adPrepWorker(ctx context.Context) {
 				c.onBeforeAdPublish()
 			}
 
+			c.renderMu.Lock()
 			c.adPrepMu.Lock()
 			c.adPrepCancel = nil
 			superseded := (gen != c.adPrepGen) || c.adPrepHasPending
@@ -283,6 +297,7 @@ func (c *Client) adPrepWorker(ctx context.Context) {
 				c.currentModeMu.Unlock()
 			}
 			c.adPrepMu.Unlock()
+			c.renderMu.Unlock()
 
 			if superseded || ctx.Err() != nil {
 				continue

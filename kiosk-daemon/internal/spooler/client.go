@@ -210,6 +210,7 @@ type Client struct {
 	adPrepHasPending  bool
 	adPrepCancel      context.CancelFunc
 	adPrepWake        chan struct{}
+	adManifestTimeout time.Duration
 	onBeforeAdPublish func()
 
 	faultMu               sync.Mutex
@@ -6081,6 +6082,10 @@ func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
 }
 
 func (c *Client) renderIdleAdFrame(ctx context.Context, state ui_ipc.ScreenState, expectedAdGen uint64) error {
+	// Check PIN transaction ownership OUTSIDE renderMu to preserve pin.Controller.mu -> renderMu lock order.
+	if c.pinController != nil && c.pinController.HasActiveTransaction() {
+		return nil
+	}
 	return c.renderScreenWithSourceAndAdGuard(ctx, state, errorSourceDirect, ui_ipc.ModeIdle, true, true, expectedAdGen, false, false)
 }
 
@@ -6118,9 +6123,6 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 			return nil
 		}
 		if c.activeJobCount.Load() > 0 {
-			return nil
-		}
-		if c.pinController != nil && c.pinController.HasActiveTransaction() {
 			return nil
 		}
 	}
@@ -6254,12 +6256,12 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			c.currentModeMu.Lock()
 			slideCount := ui_ipc.GetAdSlideCount()
 			if slideCount <= 1 {
+				c.currentModeMu.Unlock()
 				continue
 			}
-
-			c.currentModeMu.Lock()
 			isIdle := (c.currentMode == ui_ipc.ModeIdle)
 			gen := c.adSlideGen
 			fromIdx := c.adSlideIndex % slideCount

@@ -343,11 +343,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		activeAds, err := h.db.GetActiveAds(adDBCtx)
 		adDBCancel()
 		if err == nil && len(activeAds) > 0 {
-			adWriteCtx, adWriteCancel := context.WithTimeout(ctx, 2*time.Second)
-			sess.sendMu.Lock()
-			_ = wsjson.Write(adWriteCtx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
-			sess.sendMu.Unlock()
-			adWriteCancel()
+			if tryLockMutex(ctx, &sess.sendMu, 200*time.Millisecond) {
+				adWriteCtx, adWriteCancel := context.WithTimeout(ctx, 2*time.Second)
+				_ = wsjson.Write(adWriteCtx, conn, wireMessage{Type: "sync_ads", Ads: activeAds})
+				sess.sendMu.Unlock()
+				adWriteCancel()
+			}
 		}
 		h.adSyncMu.Unlock()
 	}
@@ -1279,12 +1280,35 @@ func (h *Hub) BroadcastSyncAds(ctx context.Context, ads []contracts.AdItem) {
 
 	msg := wireMessage{Type: "sync_ads", Ads: effectiveAds}
 	for _, sess := range sessions {
+		if !tryLockMutex(ctx, &sess.sendMu, 200*time.Millisecond) {
+			log.Printf("[HUB] BroadcastSyncAds skipped slow session %q: send lock busy", sess.kioskID)
+			continue
+		}
 		writeCtx, writeCancel := context.WithTimeout(ctx, 2*time.Second)
-		sess.sendMu.Lock()
 		_ = wsjson.Write(writeCtx, sess.conn, msg)
 		sess.sendMu.Unlock()
 		writeCancel()
 	}
+}
+
+func tryLockMutex(ctx context.Context, mu *sync.Mutex, timeout time.Duration) bool {
+	if mu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			if mu.TryLock() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (h *Hub) validateProgressInventoryLocked(sess *kioskSession, inv *contracts.InventorySnapshot) error {
