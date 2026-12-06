@@ -273,9 +273,8 @@ func TestDocumentPricing_PreviewAndUploadParity(t *testing.T) {
 				t.Errorf("expected 64-char hex SHA256 checksum in order.Command, got %q", order.Command.SHA256Checksum)
 			}
 
-			// Verify actual saved job PDF in jobsDir matches preview padded page count
-			jobHash := sha256ChecksumString(orderID)
-			savedPDFPath := filepath.Join(app.cfg.jobsDir, jobHash+".pdf")
+			// Verify actual stored job PDF matches preview padded page count
+			savedPDFPath := downloadStoredJobPDF(t, app.routes(), order.Command.DownloadURL)
 			savedPageCount := getPDFPageCount(t, savedPDFPath)
 			if savedPageCount != prevPaddedPages {
 				t.Errorf("Saved PDF page count (%d) does not match preview padded pages (%d)", savedPageCount, prevPaddedPages)
@@ -392,7 +391,7 @@ func TestDocumentPricing_MultiFileCollationOrderAndPadding(t *testing.T) {
 	if dAlpha.OriginalFilename != "DocAlpha_2p.pdf" || dAlpha.TotalPages != 2 || dAlpha.TotalSheets != 2 || dAlpha.PricePaise != 400 {
 		t.Errorf("dAlpha mismatch: %+v", dAlpha)
 	}
-	dAlphaPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(dAlpha.JobID)+".pdf")
+	dAlphaPath := downloadStoredJobPDF(t, app.routes(), dAlpha.DownloadURL)
 	if getPDFPageCount(t, dAlphaPath) != 2 {
 		t.Errorf("dAlpha PDF pages = %d, want 2", getPDFPageCount(t, dAlphaPath))
 	}
@@ -408,7 +407,7 @@ func TestDocumentPricing_MultiFileCollationOrderAndPadding(t *testing.T) {
 	if dBeta.OriginalFilename != "DocBeta_3p.pdf" || dBeta.TotalPages != 3 || dBeta.TotalSheets != 2 || dBeta.PricePaise != 350 {
 		t.Errorf("dBeta mismatch: %+v", dBeta)
 	}
-	dBetaPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(dBeta.JobID)+".pdf")
+	dBetaPath := downloadStoredJobPDF(t, app.routes(), dBeta.DownloadURL)
 	if getPDFPageCount(t, dBetaPath) != 4 {
 		t.Errorf("dBeta PDF pages = %d, want 4 (with duplex padding)", getPDFPageCount(t, dBetaPath))
 	}
@@ -427,7 +426,7 @@ func TestDocumentPricing_MultiFileCollationOrderAndPadding(t *testing.T) {
 	if dGamma.OriginalFilename != "DocGamma_1p.pdf" || dGamma.TotalPages != 1 || dGamma.TotalSheets != 1 || dGamma.PricePaise != 200 {
 		t.Errorf("dGamma mismatch: %+v", dGamma)
 	}
-	dGammaPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(dGamma.JobID)+".pdf")
+	dGammaPath := downloadStoredJobPDF(t, app.routes(), dGamma.DownloadURL)
 	if getPDFPageCount(t, dGammaPath) != 1 {
 		t.Errorf("dGamma PDF pages = %d, want 1", getPDFPageCount(t, dGammaPath))
 	}

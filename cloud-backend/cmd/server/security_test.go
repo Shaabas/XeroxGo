@@ -125,14 +125,14 @@ func TestIngressHandlerProxySecret(t *testing.T) {
 		}
 	})
 
-	t.Run("Production mode exempts signed PDF download route without proxy secret", func(t *testing.T) {
+	t.Run("Production mode exempts signed per-job PDF download route without proxy secret", func(t *testing.T) {
 		h := createIngressHandler(dummyMux, secret, false)
-		req := httptest.NewRequest(http.MethodGet, "/api/orders/order-123/pdf", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/order-123/jobs/job-456/pdf", nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 OK for pdf download route, got %d", rec.Code)
+			t.Fatalf("expected 200 OK for per-job pdf download route, got %d", rec.Code)
 		}
 	})
 

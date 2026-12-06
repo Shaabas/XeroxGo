@@ -16,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
@@ -54,6 +55,7 @@ func setupPackage5BTestServer(t *testing.T) (*appServer, *httptest.Server, strin
 		cfg:      cfg,
 		db:       st,
 		hub:      hub,
+		objStore: objectstore.NewFakeStore(),
 		convWake: make(chan struct{}, 10),
 	}
 

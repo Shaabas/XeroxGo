@@ -183,8 +183,14 @@ CREATE TABLE IF NOT EXISTS conversions (
     file_size BIGINT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
-    input_path TEXT NOT NULL,
+    input_path TEXT NOT NULL DEFAULT '',
     output_path TEXT NOT NULL DEFAULT '',
+    source_object_key TEXT NOT NULL DEFAULT '',
+    result_object_key TEXT NOT NULL DEFAULT '',
+    attempt_id TEXT NOT NULL DEFAULT '',
+    attempt_seq BIGINT NOT NULL DEFAULT 0,
+    worker_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     created_at_ns BIGINT NOT NULL,
     updated_at_ns BIGINT NOT NULL,
     expires_at_ns BIGINT NOT NULL
@@ -192,6 +198,24 @@ CREATE TABLE IF NOT EXISTS conversions (
 
 CREATE INDEX IF NOT EXISTS idx_conversions_status_created ON conversions(status, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_conversions_expires ON conversions(expires_at_ns);
+CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS document_artifacts (
+    object_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')),
+    owner_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('STAGING', 'AVAILABLE', 'DELETE_PENDING', 'DELETED')),
+    size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0 AND size_bytes <= 50000000),
+    sha256_checksum TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
 
 CREATE TABLE IF NOT EXISTS kiosk_sessions (
     session_id TEXT PRIMARY KEY,
@@ -287,6 +311,7 @@ DECLARE
         'attendant_kiosks',
         'kiosk_maintenance',
         'conversions',
+        'document_artifacts',
         'kiosk_sessions',
         'payments',
         'dispatch_intents',

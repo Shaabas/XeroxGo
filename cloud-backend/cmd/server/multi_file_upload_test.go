@@ -19,6 +19,21 @@ import (
 	"time"
 )
 
+func downloadStoredJobPDF(t *testing.T, mux http.Handler, downloadURL string) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, downloadURL, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200: %s", downloadURL, rec.Code, rec.Body.String())
+	}
+	outPath := filepath.Join(t.TempDir(), "downloaded.pdf")
+	if err := os.WriteFile(outPath, rec.Body.Bytes(), 0600); err != nil {
+		t.Fatalf("write downloaded pdf: %v", err)
+	}
+	return outPath
+}
+
 func TestMultiFileUploadAndOrderCreation(t *testing.T) {
 	app, mux := setupUploadTestServer(t)
 	_ = app
@@ -139,7 +154,7 @@ func TestMultiFileUploadAndOrderCreation(t *testing.T) {
 	if doc1.DocumentIndex != 0 || doc1.TotalPages != 3 || doc1.TotalSheets != 2 || doc1.PricePaise != 350 {
 		t.Errorf("doc1 mismatch: %+v", doc1)
 	}
-	d1PDFPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(doc1.JobID)+".pdf")
+	d1PDFPath := downloadStoredJobPDF(t, app.routes(), doc1.DownloadURL)
 	cmdCheck1 := exec.Command("qpdf", "--check", d1PDFPath)
 	if out, err := cmdCheck1.CombinedOutput(); err != nil {
 		t.Fatalf("qpdf --check failed on doc1: %s: %v", strings.TrimSpace(string(out)), err)
@@ -153,7 +168,7 @@ func TestMultiFileUploadAndOrderCreation(t *testing.T) {
 	if doc2.DocumentIndex != 1 || doc2.TotalPages != 2 || doc2.TotalSheets != 2 || doc2.PricePaise != 400 {
 		t.Errorf("doc2 mismatch: %+v", doc2)
 	}
-	d2PDFPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(doc2.JobID)+".pdf")
+	d2PDFPath := downloadStoredJobPDF(t, app.routes(), doc2.DownloadURL)
 	cmdCheck2 := exec.Command("qpdf", "--check", d2PDFPath)
 	if out, err := cmdCheck2.CombinedOutput(); err != nil {
 		t.Fatalf("qpdf --check failed on doc2: %s: %v", strings.TrimSpace(string(out)), err)
@@ -167,7 +182,7 @@ func TestMultiFileUploadAndOrderCreation(t *testing.T) {
 	if doc3.DocumentIndex != 2 || doc3.TotalPages != 1 || doc3.TotalSheets != 1 || doc3.PricePaise != 200 {
 		t.Errorf("doc3 mismatch: %+v", doc3)
 	}
-	d3PDFPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(doc3.JobID)+".pdf")
+	d3PDFPath := downloadStoredJobPDF(t, app.routes(), doc3.DownloadURL)
 	cmdCheck3 := exec.Command("qpdf", "--check", d3PDFPath)
 	if out, err := cmdCheck3.CombinedOutput(); err != nil {
 		t.Fatalf("qpdf --check failed on doc3: %s: %v", strings.TrimSpace(string(out)), err)
@@ -368,7 +383,7 @@ func TestMultiFileUploadWithOrientationAndNUp(t *testing.T) {
 	if doc1.DocumentIndex != 0 || doc1.TotalPages != 2 || doc1.TotalSheets != 2 || doc1.PricePaise != 400 {
 		t.Errorf("doc1 mismatch: %+v", doc1)
 	}
-	d1PDFPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(doc1.JobID)+".pdf")
+	d1PDFPath := downloadStoredJobPDF(t, app.routes(), doc1.DownloadURL)
 	if out, err := exec.Command("qpdf", "--check", d1PDFPath).CombinedOutput(); err != nil {
 		t.Fatalf("qpdf --check failed on doc1: %s: %v", strings.TrimSpace(string(out)), err)
 	}
@@ -381,7 +396,7 @@ func TestMultiFileUploadWithOrientationAndNUp(t *testing.T) {
 	if doc2.DocumentIndex != 1 || doc2.TotalPages != 2 || doc2.TotalSheets != 1 || doc2.PricePaise != 150 {
 		t.Errorf("doc2 mismatch: %+v", doc2)
 	}
-	d2PDFPath := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(doc2.JobID)+".pdf")
+	d2PDFPath := downloadStoredJobPDF(t, app.routes(), doc2.DownloadURL)
 	if out, err := exec.Command("qpdf", "--check", d2PDFPath).CombinedOutput(); err != nil {
 		t.Fatalf("qpdf --check failed on doc2: %s: %v", strings.TrimSpace(string(out)), err)
 	}
@@ -485,13 +500,12 @@ func TestMultiFileUpload_PerJobSecureDownload(t *testing.T) {
 		}
 	}
 
-	// 5. Calling order-level /api/orders/{orderID}/pdf on multi-doc order is rejected (400)
-	orderLevelURL := generateSignedDownloadURL("http://example.com", orderID, app.cfg.downloadSecret, 24*time.Hour)
-	olReq := httptest.NewRequest(http.MethodGet, orderLevelURL, nil)
+	// 5. Legacy order-level /api/orders/{orderID}/pdf route is removed (404)
+	olReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://example.com/api/orders/%s/pdf?expires=%d&sig=deadbeef", orderID, time.Now().Add(time.Hour).Unix()), nil)
 	olRec := httptest.NewRecorder()
 	mux.ServeHTTP(olRec, olReq)
-	if olRec.Code != http.StatusBadRequest {
-		t.Errorf("order-level download on multi-doc order expected 400, got %d", olRec.Code)
+	if olRec.Code != http.StatusNotFound {
+		t.Errorf("legacy order-level download expected 404, got %d", olRec.Code)
 	}
 }
 
@@ -671,8 +685,8 @@ func TestMultiFileUpload_CopiesPreservedExactlyOnce(t *testing.T) {
 		t.Errorf("PricePaise = %d, want 1200", doc.PricePaise)
 	}
 
-	// Verify that the PDF on disk is EXACTLY 1 copy (2 pages), NOT duplicated 3 times (6 pages)!
-	docPathOnDisk := filepath.Join(app.cfg.jobsDir, sha256ChecksumString(doc.JobID)+".pdf")
+	// Verify that the stored PDF is EXACTLY 1 copy (2 pages), NOT duplicated 3 times (6 pages)!
+	docPathOnDisk := downloadStoredJobPDF(t, app.routes(), doc.DownloadURL)
 	if pages := getPDFPageCount(t, docPathOnDisk); pages != 2 {
 		t.Errorf("PDF on disk has %d pages, want 2 (hardware replication exactly once)", pages)
 	}
