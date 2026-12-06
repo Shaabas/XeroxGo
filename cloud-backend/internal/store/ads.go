@@ -204,17 +204,17 @@ func validateAdForSave(ad *contracts.AdItem) (mobileKey, kioskKey string, err er
 	return mobileKey, kioskKey, nil
 }
 
-func (s *Store) requireAvailableAdArtifactTx(ctx context.Context, tx *sql.Tx, key string) error {
+func (s *Store) requireAvailableAdArtifactTx(ctx context.Context, tx *sql.Tx, rawURL, key string, nowNS int64) error {
 	if key == "" {
 		return nil
 	}
 	var kind, state string
-	var sizeBytes int64
+	var sizeBytes, updatedNS int64
 	err := tx.QueryRowContext(ctx, s.rebind(`
-SELECT kind, state, size_bytes
+SELECT kind, state, size_bytes, updated_at_ns
 FROM document_artifacts
 WHERE object_key = ?;
-`), key).Scan(&kind, &state, &sizeBytes)
+`), key).Scan(&kind, &state, &sizeBytes, &updatedNS)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: %s not found", ErrAdArtifactInvalid, key)
@@ -223,6 +223,21 @@ WHERE object_key = ?;
 	}
 	if kind != ArtifactKindAdImage || state != ArtifactStateAvailable || sizeBytes <= 0 {
 		return fmt.Errorf("%w: %s is %s/%s", ErrAdArtifactInvalid, key, kind, state)
+	}
+
+	cutoffNS := nowNS - int64(time.Hour)
+	if updatedNS <= cutoffNS {
+		var refCount int
+		if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT COUNT(*)
+FROM ads
+WHERE mobile_image_url = ? OR kiosk_image_url = ?;
+`), rawURL, rawURL).Scan(&refCount); err != nil {
+			return fmt.Errorf("check ad artifact references %s: %w", key, err)
+		}
+		if refCount == 0 {
+			return fmt.Errorf("%w: %s expired before attachment", ErrAdArtifactInvalid, key)
+		}
 	}
 	return nil
 }
@@ -291,11 +306,12 @@ func (s *Store) SaveAd(ctx context.Context, ad contracts.AdItem) error {
 	}
 	defer unlock()
 
-	if err := s.requireAvailableAdArtifactTx(ctx, tx, mobileKey); err != nil {
+	nowNs := s.authoritativeNow(time.Time{}).UTC().UnixNano()
+	if err := s.requireAvailableAdArtifactTx(ctx, tx, ad.MobileImageURL, mobileKey, nowNs); err != nil {
 		return err
 	}
 	if kioskKey != "" && kioskKey != mobileKey {
-		if err := s.requireAvailableAdArtifactTx(ctx, tx, kioskKey); err != nil {
+		if err := s.requireAvailableAdArtifactTx(ctx, tx, ad.KioskImageURL, kioskKey, nowNs); err != nil {
 			return err
 		}
 	}
@@ -310,7 +326,6 @@ WHERE id = ?;
 		return fmt.Errorf("save ad: query existing: %w", err)
 	}
 
-	nowNs := s.authoritativeNow(time.Time{}).UTC().UnixNano()
 	activeInt := 0
 	if ad.IsActive {
 		activeInt = 1

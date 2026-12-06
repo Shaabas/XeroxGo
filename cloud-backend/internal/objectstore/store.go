@@ -204,6 +204,22 @@ func ValidateKey(key string) error {
 	}
 }
 
+// IsDocumentKey reports whether key is a valid customer document or conversion key.
+func IsDocumentKey(key string) bool {
+	if err := ValidateKey(key); err != nil {
+		return false
+	}
+	return strings.HasPrefix(key, "orders/") || strings.HasPrefix(key, "conversions/")
+}
+
+// IsAssetKey reports whether key is a valid advertisement asset key.
+func IsAssetKey(key string) bool {
+	if err := ValidateKey(key); err != nil {
+		return false
+	}
+	return strings.HasPrefix(key, "ads/")
+}
+
 // IsValidAdImageFilename reports whether name matches {32-lowercase-hex}.{png|jpg|webp}.
 func IsValidAdImageFilename(name string) bool {
 	dot := strings.IndexByte(name, '.')

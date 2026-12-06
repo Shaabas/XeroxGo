@@ -134,6 +134,9 @@ func downloadObjectToTempFile(ctx context.Context, objStore objectstore.Store, w
 	if objStore == nil {
 		return "", 0, objectstore.ErrConfigMissing
 	}
+	if !objectstore.IsDocumentKey(key) {
+		return "", 0, objectstore.ErrInvalidKey
+	}
 	dlCtx, cancel := context.WithTimeout(ctx, storageOpTimeout)
 	defer cancel()
 
@@ -191,6 +194,10 @@ func downloadObjectToTempFile(ctx context.Context, objStore objectstore.Store, w
 // serveVerifiedArtifact retrieves an object from private storage into a bounded temporary file,
 // verifies complete size and SHA-256 before writing HTTP 200, and sets Cache-Control: private, no-store.
 func (s *appServer) serveVerifiedArtifact(w http.ResponseWriter, r *http.Request, objKey string, expectedSize int64, expectedSHA string, contentDisposition string) {
+	if !objectstore.IsDocumentKey(objKey) {
+		http.Error(w, "invalid document artifact key", http.StatusBadRequest)
+		return
+	}
 	objStore, err := s.getObjectStore()
 	if err != nil {
 		http.Error(w, "document storage unavailable", http.StatusServiceUnavailable)
@@ -260,27 +267,49 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 	if s == nil || s.db == nil || ctx.Err() != nil {
 		return
 	}
-	objStore, err := s.getObjectStore()
-	if err != nil {
+	objStore, docErr := s.getObjectStore()
+	assetsStore, assetsErr := s.getAssetsStore()
+	if docErr != nil && assetsErr != nil {
 		return
 	}
 
-	cycleCtx, cycleCancel := context.WithTimeout(ctx, s.getRetentionCycleBudget())
-	defer cycleCancel()
+	totalBudget := s.getRetentionCycleBudget()
+	docBudget := totalBudget
+	assetBudget := time.Duration(0)
+	if assetsErr == nil && assetsStore != nil {
+		if docErr == nil && objStore != nil {
+			docBudget = (totalBudget * 3) / 4
+			assetBudget = totalBudget - docBudget
+			if docBudget < 50*time.Millisecond {
+				docBudget = 50 * time.Millisecond
+			}
+			if assetBudget < 50*time.Millisecond {
+				assetBudget = 50 * time.Millisecond
+			}
+		} else {
+			assetBudget = totalBudget
+		}
+	}
 
+	if docErr == nil && objStore != nil {
+		docCtx, docCancel := context.WithTimeout(ctx, docBudget)
+		s.runDocumentCleanupPhase(ctx, docCtx, objStore)
+		docCancel()
+	}
+
+	if assetsErr == nil && assetsStore != nil && ctx.Err() == nil {
+		assetCtx, assetCancel := context.WithTimeout(ctx, assetBudget)
+		s.runAssetCleanupPhase(ctx, assetCtx, assetsStore)
+		assetCancel()
+	}
+}
+
+func (s *appServer) runDocumentCleanupPhase(parentCtx, cycleCtx context.Context, objStore objectstore.Store) {
 	now := s.nowUTC()
 
 	// 1. Mark expired conversion jobs and their artifacts DELETE_PENDING.
 	if _, err := s.db.AuthorizeExpiredConversionsCleanup(cycleCtx, now); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		log.Printf("[RETENTION] expired conversions cleanup error: %v", err)
-	}
-	if cycleCtx.Err() != nil {
-		return
-	}
-
-	// 1b. Mark abandoned AD_IMAGE artifacts (unattached >= 1h after publication) DELETE_PENDING.
-	if _, err := s.db.AuthorizeAbandonedAdImagesCleanup(cycleCtx, s.nowUTC(), 100); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("[RETENTION] abandoned ad images cleanup error: %v", err)
 	}
 	if cycleCtx.Err() != nil {
 		return
@@ -326,76 +355,92 @@ func (s *appServer) runRetentionAndReconciliationOnce(ctx context.Context) {
 		return
 	}
 
-	assetsStore, assetsErr := s.getAssetsStore()
-
-	// 4. Execute Storage deletions for all due DELETE_PENDING artifacts, routed to the owning bucket.
-	due, err := s.db.ListArtifactsDueForDeletion(cycleCtx, s.nowUTC(), 100)
+	// 4. Execute Storage deletions for all due DELETE_PENDING document artifacts.
+	dueDocs, err := s.db.ListDocumentArtifactsDueForDeletion(cycleCtx, s.nowUTC(), 100)
 	if err != nil {
 		if !errors.Is(err, context.DeadlineExceeded) {
-			log.Printf("[RETENTION] list due deletions error: %v", err)
+			log.Printf("[RETENTION] list due document deletions error: %v", err)
 		}
 	} else {
-		for _, art := range due {
-			if cycleCtx.Err() != nil {
-				return
-			}
-			targetStore := objStore
-			if art.Kind == store.ArtifactKindAdImage {
-				if assetsErr != nil || assetsStore == nil {
-					continue
-				}
-				targetStore = assetsStore
-			}
-			delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
-			delErr := targetStore.Delete(delCtx, art.ObjectKey)
-			cancel()
-			if delErr != nil {
-				failAt := s.nowUTC()
-				log.Printf("[RETENTION] delete object %s failed (will retry): %v", art.ObjectKey, delErr)
-				// Use a bounded retry DB context derived from parent ctx (not expired cycleCtx) so durable retry scheduling is preserved.
-				retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = s.db.ScheduleArtifactDeletionRetry(retryCtx, art.ObjectKey, failAt.Add(deletionRetryBackoff), failAt)
-				retryCancel()
-				continue
-			}
-			markCtx, markCancel := context.WithTimeout(ctx, 5*time.Second)
-			if err := s.db.MarkArtifactDeleted(markCtx, art.ObjectKey, s.nowUTC()); err != nil {
-				log.Printf("[RETENTION] mark deleted %s failed: %v", art.ObjectKey, err)
-			}
-			markCancel()
-		}
+		s.deletePendingArtifactsInBucket(parentCtx, cycleCtx, objStore, dueDocs, objectstore.IsDocumentKey)
 	}
 	if cycleCtx.Err() != nil {
 		return
 	}
 
-	// 5. Bounded nested-folder + paginated storage reconciliation across ticks for both buckets.
-	s.reconcileDelayedStorageObjects(cycleCtx, objStore, assetsStore, s.nowUTC())
-}
-
-func (s *appServer) reconcileDelayedStorageObjects(ctx context.Context, objStore, assetsStore objectstore.Store, now time.Time) {
+	// 5. Bounded nested-folder + paginated storage reconciliation for documents bucket.
 	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
-
 	if len(s.reconcileQueue) == 0 {
 		s.reconcileQueue = []reconcileCursor{
 			{prefix: "orders", offset: 0},
 			{prefix: "conversions", offset: 0},
 		}
 	}
-	if len(s.reconcileAssetsQueue) == 0 && assetsStore != nil {
+	s.reconcileBucketQueue(cycleCtx, objStore, &s.reconcileQueue, maxReconcilePagesPerTick, objectstore.IsDocumentKey, s.nowUTC())
+	s.reconcileMu.Unlock()
+}
+
+func (s *appServer) runAssetCleanupPhase(parentCtx, cycleCtx context.Context, assetsStore objectstore.Store) {
+	// 1. Mark abandoned AD_IMAGE artifacts (unattached >= 1h after publication) DELETE_PENDING.
+	if _, err := s.db.AuthorizeAbandonedAdImagesCleanup(cycleCtx, s.nowUTC(), 100); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[RETENTION] abandoned ad images cleanup error: %v", err)
+	}
+	if cycleCtx.Err() != nil {
+		return
+	}
+
+	// 2. Execute Storage deletions for all due DELETE_PENDING AD_IMAGE artifacts.
+	dueAds, err := s.db.ListAdArtifactsDueForDeletion(cycleCtx, s.nowUTC(), 100)
+	if err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[RETENTION] list due ad deletions error: %v", err)
+		}
+	} else {
+		s.deletePendingArtifactsInBucket(parentCtx, cycleCtx, assetsStore, dueAds, objectstore.IsAssetKey)
+	}
+	if cycleCtx.Err() != nil {
+		return
+	}
+
+	// 3. Bounded storage reconciliation for assets bucket.
+	s.reconcileMu.Lock()
+	if len(s.reconcileAssetsQueue) == 0 {
 		s.reconcileAssetsQueue = []reconcileCursor{
 			{prefix: "ads", offset: 0},
 		}
 	}
+	s.reconcileBucketQueue(cycleCtx, assetsStore, &s.reconcileAssetsQueue, maxReconcilePagesPerTick, objectstore.IsAssetKey, s.nowUTC())
+	s.reconcileMu.Unlock()
+}
 
-	s.reconcileBucketQueue(ctx, objStore, &s.reconcileQueue, maxReconcilePagesPerTick, now)
-	if assetsStore != nil && ctx.Err() == nil {
-		s.reconcileBucketQueue(ctx, assetsStore, &s.reconcileAssetsQueue, maxReconcilePagesPerTick, now)
+func (s *appServer) deletePendingArtifactsInBucket(parentCtx, cycleCtx context.Context, targetStore objectstore.Store, due []store.DocumentArtifact, keyAllowed func(string) bool) {
+	for _, art := range due {
+		if cycleCtx.Err() != nil {
+			return
+		}
+		if !keyAllowed(art.ObjectKey) {
+			continue
+		}
+		delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
+		delErr := targetStore.Delete(delCtx, art.ObjectKey)
+		cancel()
+		if delErr != nil {
+			failAt := s.nowUTC()
+			log.Printf("[RETENTION] delete object %s failed (will retry): %v", art.ObjectKey, delErr)
+			retryCtx, retryCancel := context.WithTimeout(parentCtx, 5*time.Second)
+			_ = s.db.ScheduleArtifactDeletionRetry(retryCtx, art.ObjectKey, failAt.Add(deletionRetryBackoff), failAt)
+			retryCancel()
+			continue
+		}
+		markCtx, markCancel := context.WithTimeout(parentCtx, 5*time.Second)
+		if err := s.db.MarkArtifactDeleted(markCtx, art.ObjectKey, s.nowUTC()); err != nil {
+			log.Printf("[RETENTION] mark deleted %s failed: %v", art.ObjectKey, err)
+		}
+		markCancel()
 	}
 }
 
-func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore objectstore.Store, queue *[]reconcileCursor, pageBudget int, now time.Time) {
+func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore objectstore.Store, queue *[]reconcileCursor, pageBudget int, keyAllowed func(string) bool, now time.Time) {
 	pagesProcessed := 0
 	for len(*queue) > 0 && pagesProcessed < pageBudget {
 		if ctx.Err() != nil {
@@ -433,7 +478,7 @@ func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore object
 				})
 				continue
 			}
-			if err := objectstore.ValidateKey(entry.Key); err != nil {
+			if !keyAllowed(entry.Key) {
 				continue
 			}
 			art, err := s.db.GetArtifact(ctx, entry.Key)

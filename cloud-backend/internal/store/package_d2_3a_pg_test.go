@@ -23,7 +23,8 @@ func TestD23a_PG_AdLifecycleLockAndCleanupSerialization(t *testing.T) {
 	mURL := "/api/ads/images/" + mHex + ".png"
 	kURL := "/api/ads/images/" + kHex + ".jpg"
 
-	pubTime := time.Now().UTC().Add(-2 * time.Hour)
+	now := time.Now().UTC()
+	pubTime := now.Add(-30 * time.Minute)
 	for _, item := range []struct {
 		key string
 		id  string
@@ -39,6 +40,7 @@ func TestD23a_PG_AdLifecycleLockAndCleanupSerialization(t *testing.T) {
 			SizeBytes:      128,
 			SHA256Checksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			OperationID:    item.op,
+			LeaseExpiresAt: now.Add(5 * time.Minute),
 		}); err != nil {
 			t.Fatalf("StageArtifact(%s): %v", item.key, err)
 		}
@@ -50,7 +52,7 @@ func TestD23a_PG_AdLifecycleLockAndCleanupSerialization(t *testing.T) {
 	adID := fmt.Sprintf("ad-pg-%d", suffix)
 	var wg sync.WaitGroup
 	wg.Add(2)
-	var saveErr error
+	var saveErr, cleanupErr error
 	go func() {
 		defer wg.Done()
 		saveErr = s.SaveAd(ctx, contracts.AdItem{
@@ -63,28 +65,50 @@ func TestD23a_PG_AdLifecycleLockAndCleanupSerialization(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = s.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC(), 100)
+		_, cleanupErr = s.AuthorizeAbandonedAdImagesCleanup(ctx, now.Add(2*time.Hour), 100)
 	}()
 	wg.Wait()
 
-	mArt, _ := s.GetArtifact(ctx, mKey)
+	if cleanupErr != nil {
+		t.Fatalf("AuthorizeAbandonedAdImagesCleanup failed: %v", cleanupErr)
+	}
+
+	mArt, mErr := s.GetArtifact(ctx, mKey)
+	if mErr != nil {
+		t.Fatalf("GetArtifact(%s): %v", mKey, mErr)
+	}
+	kArt, kErr := s.GetArtifact(ctx, kKey)
+	if kErr != nil {
+		t.Fatalf("GetArtifact(%s): %v", kKey, kErr)
+	}
+
 	if saveErr == nil {
 		if mArt == nil || mArt.State != ArtifactStateAvailable {
 			t.Fatalf("PG SaveAd succeeded but %s is %+v", mKey, mArt)
 		}
+		if kArt == nil || kArt.State != ArtifactStateAvailable {
+			t.Fatalf("PG SaveAd succeeded but %s is %+v", kKey, kArt)
+		}
 		if err := s.DeleteAd(ctx, adID); err != nil {
 			t.Fatalf("DeleteAd(%s): %v", adID, err)
 		}
-		mAfter, _ := s.GetArtifact(ctx, mKey)
-		if mAfter == nil || mAfter.State != ArtifactStateDeletePending {
-			t.Fatalf("PG DeleteAd should mark %s DELETE_PENDING, got %+v", mKey, mAfter)
+		mAfter, err := s.GetArtifact(ctx, mKey)
+		if err != nil || mAfter == nil || mAfter.State != ArtifactStateDeletePending {
+			t.Fatalf("PG DeleteAd should mark %s DELETE_PENDING, got %+v (err=%v)", mKey, mAfter, err)
+		}
+		kAfter, err := s.GetArtifact(ctx, kKey)
+		if err != nil || kAfter == nil || kAfter.State != ArtifactStateDeletePending {
+			t.Fatalf("PG DeleteAd should mark %s DELETE_PENDING, got %+v (err=%v)", kKey, kAfter, err)
 		}
 	} else {
 		if !errors.Is(saveErr, ErrAdArtifactInvalid) {
 			t.Fatalf("unexpected PG SaveAd error: %v", saveErr)
 		}
 		if mArt == nil || mArt.State != ArtifactStateDeletePending {
-			t.Fatalf("PG cleanup won race, expected DELETE_PENDING, got %+v", mArt)
+			t.Fatalf("PG cleanup won race, expected %s DELETE_PENDING, got %+v", mKey, mArt)
+		}
+		if kArt == nil || kArt.State != ArtifactStateDeletePending {
+			t.Fatalf("PG cleanup won race, expected %s DELETE_PENDING, got %+v", kKey, kArt)
 		}
 	}
 }

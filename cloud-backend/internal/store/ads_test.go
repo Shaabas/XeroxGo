@@ -100,6 +100,7 @@ func TestAdsAndAdminAuth(t *testing.T) {
 			SizeBytes:      128,
 			SHA256Checksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			OperationID:    opID,
+			LeaseExpiresAt: time.Now().UTC().Add(5 * time.Minute),
 		}); err != nil {
 			t.Fatalf("StageArtifact(%s): %v", key, err)
 		}

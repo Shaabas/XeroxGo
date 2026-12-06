@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -241,6 +242,7 @@ func TestD23a_UploadAuthValidationFormatsAndBucketIsolation(t *testing.T) {
 	if err := st.StageArtifact(context.Background(), store.DocumentArtifact{
 		ObjectKey: docKey, Kind: store.ArtifactKindOrderJobPDF, OwnerID: "ord_1",
 		SizeBytes: 16, SHA256Checksum: strings.Repeat("a", 64), OperationID: "op_doc",
+		LeaseExpiresAt: time.Now().UTC().Add(5 * time.Minute),
 	}); err != nil {
 		t.Fatalf("StageArtifact: %v", err)
 	}
@@ -276,7 +278,9 @@ func TestD23a_CRUDValidationFallbackAndLifecycleRetention(t *testing.T) {
 		var out struct {
 			ImageURL string `json:"image_url"`
 		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal upload response: %v", err)
+		}
 		return out.ImageURL
 	}
 
@@ -432,12 +436,19 @@ func TestD23a_IngressExemptionsFailedUploadDeletionAndReconciliation(t *testing.
 	// Create a DELETE_PENDING AD_IMAGE whose first Delete fails, then succeeds on retry.
 	delKey := "ads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"
 	assetsObj.PutDirect(delKey, encodeTestPNG(4, 4), "image/png")
-	_ = st.StageArtifact(ctx, store.DocumentArtifact{
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
 		ObjectKey: delKey, Kind: store.ArtifactKindAdImage, OwnerID: "b",
 		SizeBytes: 64, SHA256Checksum: strings.Repeat("b", 64), OperationID: "op_b",
-	})
-	_ = st.PublishArtifact(ctx, delKey, store.ArtifactKindAdImage, "b", "op_b", 64, strings.Repeat("b", 64), time.Now().UTC().Add(-2*time.Hour))
-	_, _ = st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC(), 10)
+		LeaseExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("StageArtifact(delKey): %v", err)
+	}
+	if err := st.PublishArtifact(ctx, delKey, store.ArtifactKindAdImage, "b", "op_b", 64, strings.Repeat("b", 64), time.Now().UTC().Add(-2*time.Hour)); err != nil {
+		t.Fatalf("PublishArtifact(delKey): %v", err)
+	}
+	if n, err := st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC(), 10); err != nil || n != 1 {
+		t.Fatalf("AuthorizeAbandonedAdImagesCleanup: n=%d err=%v", n, err)
+	}
 
 	assetsObj.OnDelete = func(ctx context.Context, key string) error {
 		if key == delKey {
@@ -477,12 +488,16 @@ func TestD23a_ConcurrentSaveVsCleanup(t *testing.T) {
 	var mOut, kOut struct {
 		ImageURL string `json:"image_url"`
 	}
-	_ = json.Unmarshal(recM.Body.Bytes(), &mOut)
-	_ = json.Unmarshal(recK.Body.Bytes(), &kOut)
+	if err := json.Unmarshal(recM.Body.Bytes(), &mOut); err != nil {
+		t.Fatalf("unmarshal mOut: %v", err)
+	}
+	if err := json.Unmarshal(recK.Body.Bytes(), &kOut); err != nil {
+		t.Fatalf("unmarshal kOut: %v", err)
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	var saveErr error
+	var saveErr, cleanupErr error
 	go func() {
 		defer wg.Done()
 		saveErr = st.SaveAd(ctx, contracts.AdItem{
@@ -495,21 +510,200 @@ func TestD23a_ConcurrentSaveVsCleanup(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC().Add(2*time.Hour), 100)
+		_, cleanupErr = st.AuthorizeAbandonedAdImagesCleanup(ctx, time.Now().UTC().Add(2*time.Hour), 100)
 	}()
 	wg.Wait()
 
-	// Either SaveAd succeeded BEFORE cleanup (so artifacts stay AVAILABLE) OR cleanup marked them DELETE_PENDING BEFORE SaveAd (so SaveAd failed with ErrAdArtifactInvalid). Never both!
+	if cleanupErr != nil {
+		t.Fatalf("AuthorizeAbandonedAdImagesCleanup: %v", cleanupErr)
+	}
+
+	// Either SaveAd succeeded BEFORE cleanup (so both artifacts stay AVAILABLE) OR cleanup marked them DELETE_PENDING BEFORE SaveAd (so SaveAd failed with ErrAdArtifactInvalid). Never both!
 	_, mKey, _ := objectstore.ParseAdImageURL(mOut.ImageURL)
-	mArt, _ := st.GetArtifact(ctx, mKey)
+	_, kKey, _ := objectstore.ParseAdImageURL(kOut.ImageURL)
+	mArt, err := st.GetArtifact(ctx, mKey)
+	if err != nil {
+		t.Fatalf("GetArtifact(%s): %v", mKey, err)
+	}
+	kArt, err := st.GetArtifact(ctx, kKey)
+	if err != nil {
+		t.Fatalf("GetArtifact(%s): %v", kKey, err)
+	}
 	if saveErr == nil {
 		if mArt == nil || mArt.State != store.ArtifactStateAvailable {
-			t.Fatalf("SaveAd succeeded but artifact is not AVAILABLE: %+v", mArt)
+			t.Fatalf("SaveAd succeeded but mArt is not AVAILABLE: %+v", mArt)
+		}
+		if kArt == nil || kArt.State != store.ArtifactStateAvailable {
+			t.Fatalf("SaveAd succeeded but kArt is not AVAILABLE: %+v", kArt)
 		}
 	} else {
+		if !errors.Is(saveErr, store.ErrAdArtifactInvalid) {
+			t.Fatalf("unexpected SaveAd error: %v", saveErr)
+		}
 		if mArt == nil || mArt.State != store.ArtifactStateDeletePending {
-			t.Fatalf("SaveAd failed (%v) but artifact is not DELETE_PENDING: %+v", saveErr, mArt)
+			t.Fatalf("SaveAd failed (%v) but mArt is not DELETE_PENDING: %+v", saveErr, mArt)
+		}
+		if kArt == nil || kArt.State != store.ArtifactStateDeletePending {
+			t.Fatalf("SaveAd failed (%v) but kArt is not DELETE_PENDING: %+v", saveErr, kArt)
 		}
 	}
 	_ = io.Discard
+}
+
+func TestD23a_LeaseExpiryAmbiguousPublishLatePutSlowBucketsAndExpiredUnattached(t *testing.T) {
+	docsObj := objectstore.NewFakeStore()
+	assetsObj := objectstore.NewFakeStore()
+	app, st, adminCookies, _ := setupD23aAppServer(t, docsObj, assetsObj)
+	mux := app.routes()
+	ctx := context.Background()
+
+	// 1. Publication after staging lease expiry is rejected; idempotent re-publish of committed AVAILABLE succeeds.
+	baseNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time { return baseNow })
+	defer st.SetNowFunc(nil)
+
+	expKey := "ads/11111111111111111111111111111111.png"
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: expKey, Kind: store.ArtifactKindAdImage, OwnerID: "11111111111111111111111111111111",
+		SizeBytes: 64, SHA256Checksum: strings.Repeat("1", 64), OperationID: "op_exp",
+		LeaseExpiresAt: baseNow.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("StageArtifact(expKey): %v", err)
+	}
+	baseNow = baseNow.Add(6 * time.Minute)
+	if err := st.PublishArtifact(ctx, expKey, store.ArtifactKindAdImage, "11111111111111111111111111111111", "op_exp", 64, strings.Repeat("1", 64), baseNow); !errors.Is(err, store.ErrArtifactConflict) {
+		t.Fatalf("expected ErrArtifactConflict after lease expiry, got %v", err)
+	}
+	baseNow = baseNow.Add(-6 * time.Minute)
+
+	okKey := "ads/22222222222222222222222222222222.png"
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: okKey, Kind: store.ArtifactKindAdImage, OwnerID: "22222222222222222222222222222222",
+		SizeBytes: 64, SHA256Checksum: strings.Repeat("2", 64), OperationID: "op_ok",
+		LeaseExpiresAt: baseNow.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("StageArtifact(okKey): %v", err)
+	}
+	if err := st.PublishArtifact(ctx, okKey, store.ArtifactKindAdImage, "22222222222222222222222222222222", "op_ok", 64, strings.Repeat("2", 64), baseNow); err != nil {
+		t.Fatalf("PublishArtifact(okKey): %v", err)
+	}
+	// Ambiguous re-publish of the exact same committed operation succeeds without disturbing AVAILABLE.
+	if err := st.PublishArtifact(ctx, okKey, store.ArtifactKindAdImage, "22222222222222222222222222222222", "op_ok", 64, strings.Repeat("2", 64), baseNow); err != nil {
+		t.Fatalf("idempotent re-publish failed: %v", err)
+	}
+
+	// 2. Failed-upload abandonment with late PUT in assetsObj -> AbortStagingToDeletePending + cleanup deletes object.
+	var latePutKey string
+	assetsObj.OnPut = func(ctx context.Context, key string, data []byte, contentType string) error {
+		latePutKey = key
+		assetsObj.PutDirect(key, data, contentType)
+		return context.DeadlineExceeded
+	}
+	failRec := uploadMultipartAdImage(t, mux, adminCookies, "image", "late.png", encodeTestPNG(8, 8))
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on failed/late upload, got %d: %s", failRec.Code, failRec.Body.String())
+	}
+	assetsObj.OnPut = nil
+	if latePutKey == "" {
+		t.Fatal("expected latePutKey to be captured")
+	}
+	artLate, err := st.GetArtifact(ctx, latePutKey)
+	if err != nil || artLate == nil || artLate.State != store.ArtifactStateDeletePending {
+		t.Fatalf("aborted upload must immediately transition STAGING -> DELETE_PENDING, got %+v (err=%v)", artLate, err)
+	}
+	app.runRetentionAndReconciliationOnce(ctx)
+	if _, err := assetsObj.Head(ctx, latePutKey); err == nil {
+		t.Fatal("expected late-PUT aborted object to be deleted by cleanup")
+	}
+	if artAfter, _ := st.GetArtifact(ctx, latePutKey); artAfter == nil || artAfter.State != store.ArtifactStateDeleted {
+		t.Fatalf("expected latePutKey state DELETED after cleanup, got %+v", artAfter)
+	}
+
+	// 3. Expired unattached artwork rejected BEFORE cleanup runs, while referenced artwork remains valid indefinitely.
+	recM := uploadMultipartAdImage(t, mux, adminCookies, "image", "m.png", encodeTestPNG(8, 8))
+	recK := uploadMultipartAdImage(t, mux, adminCookies, "image", "k.png", encodeTestPNG(8, 8))
+	recUnattached := uploadMultipartAdImage(t, mux, adminCookies, "image", "unatt.png", encodeTestPNG(8, 8))
+	if recM.Code != http.StatusOK || recK.Code != http.StatusOK || recUnattached.Code != http.StatusOK {
+		t.Fatalf("uploads failed: m=%d k=%d unatt=%d", recM.Code, recK.Code, recUnattached.Code)
+	}
+	var mOut, kOut, uOut struct {
+		ImageURL string `json:"image_url"`
+	}
+	if err := json.Unmarshal(recM.Body.Bytes(), &mOut); err != nil {
+		t.Fatalf("unmarshal mOut: %v", err)
+	}
+	if err := json.Unmarshal(recK.Body.Bytes(), &kOut); err != nil {
+		t.Fatalf("unmarshal kOut: %v", err)
+	}
+	if err := json.Unmarshal(recUnattached.Body.Bytes(), &uOut); err != nil {
+		t.Fatalf("unmarshal uOut: %v", err)
+	}
+
+	if err := st.SaveAd(ctx, contracts.AdItem{
+		ID: "ad-retained", Title: "Retained Ad",
+		MobileImageURL: mOut.ImageURL, KioskImageURL: kOut.ImageURL,
+		SortOrder: 1, IsActive: true,
+	}); err != nil {
+		t.Fatalf("SaveAd(ad-retained): %v", err)
+	}
+
+	// Advance clock +2 hours WITHOUT running cleanup.
+	baseNow = baseNow.Add(2 * time.Hour)
+	// Expired unattached upload uOut must be rejected!
+	if err := st.SaveAd(ctx, contracts.AdItem{
+		ID: "ad-expired-ref", Title: "Expired Ref",
+		MobileImageURL: uOut.ImageURL, KioskImageURL: kOut.ImageURL,
+		SortOrder: 2, IsActive: true,
+	}); !errors.Is(err, store.ErrAdArtifactInvalid) {
+		t.Fatalf("expected ErrAdArtifactInvalid for expired unattached image, got %v", err)
+	}
+	// Referenced artwork on ad-retained remains valid indefinitely (>2h)!
+	if err := st.SaveAd(ctx, contracts.AdItem{
+		ID: "ad-retained", Title: "Retained Ad Updated",
+		MobileImageURL: mOut.ImageURL, KioskImageURL: kOut.ImageURL,
+		SortOrder: 1, IsActive: true,
+	}); err != nil {
+		t.Fatalf("expected referenced artwork to remain valid after >2h: %v", err)
+	}
+
+	// 4. Slow/unavailable storage isolation between documents and assets buckets.
+	app.retentionCycleBudget = 160 * time.Millisecond
+
+	docDueKey := "orders/ord_slow_test/job_slow.pdf"
+	docsObj.PutDirect(docDueKey, []byte("%PDF-1.4\nslow\n"), "application/pdf")
+	if err := st.StageArtifact(ctx, store.DocumentArtifact{
+		ObjectKey: docDueKey, Kind: store.ArtifactKindOrderJobPDF, OwnerID: "ord_slow_test",
+		SizeBytes: 14, SHA256Checksum: strings.Repeat("c", 64), OperationID: "op_doc_slow",
+		LeaseExpiresAt: baseNow.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("StageArtifact(docDueKey): %v", err)
+	}
+	if err := st.PublishArtifact(ctx, docDueKey, store.ArtifactKindOrderJobPDF, "ord_slow_test", "op_doc_slow", 14, strings.Repeat("c", 64), baseNow); err != nil {
+		t.Fatalf("PublishArtifact(docDueKey): %v", err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE document_artifacts SET state = 'DELETE_PENDING', next_retry_at_ns = ? WHERE object_key = ?;`, baseNow.UnixNano(), docDueKey); err != nil {
+		t.Fatalf("mark docDueKey DELETE_PENDING: %v", err)
+	}
+
+	// Slow assetsStore must NOT block document cleanup!
+	assetsObj.OnDelete = func(ctx context.Context, key string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	app.runRetentionAndReconciliationOnce(ctx)
+	if docArt, _ := st.GetArtifact(ctx, docDueKey); docArt == nil || docArt.State != store.ArtifactStateDeleted {
+		t.Fatalf("expected docDueKey DELETED despite slow assetsStore, got %+v", docArt)
+	}
+
+	// Slow docsStore must NOT block asset cleanup!
+	assetsObj.OnDelete = nil
+	docsObj.OnList = func(ctx context.Context, prefix string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	app.runRetentionAndReconciliationOnce(ctx)
+	_, uKey, _ := objectstore.ParseAdImageURL(uOut.ImageURL)
+	if uArt, _ := st.GetArtifact(ctx, uKey); uArt == nil || uArt.State != store.ArtifactStateDeleted {
+		t.Fatalf("expected expired unattached asset %s DELETED despite slow docsStore, got %+v", uKey, uArt)
+	}
 }

@@ -17,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "golang.org/x/image/webp"
 
@@ -285,7 +286,7 @@ func (app *appServer) handleAdminUploadImage(w http.ResponseWriter, r *http.Requ
 	assetID := hex.EncodeToString(idBytes)
 	filename := assetID + ext
 	objKey, err := objectstore.AdImageObjectKey(filename)
-	if err != nil {
+	if err != nil || !objectstore.IsAssetKey(objKey) {
 		writeJSONError(w, http.StatusInternalServerError, "failed to build asset key")
 		return
 	}
@@ -316,7 +317,8 @@ func (app *appServer) handleAdminUploadImage(w http.ResponseWriter, r *http.Requ
 	opID := "adup_" + hex.EncodeToString(opBytes)
 	now := app.nowUTC()
 
-	if err := app.db.StageArtifact(r.Context(), store.DocumentArtifact{
+	stageCtx, stageCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	err = app.db.StageArtifact(stageCtx, store.DocumentArtifact{
 		ObjectKey:      objKey,
 		Kind:           store.ArtifactKindAdImage,
 		OwnerID:        assetID,
@@ -324,21 +326,48 @@ func (app *appServer) handleAdminUploadImage(w http.ResponseWriter, r *http.Requ
 		SHA256Checksum: sha256Hex,
 		OperationID:    opID,
 		LeaseExpiresAt: now.Add(stagingLeaseDuration),
-	}); err != nil {
+	})
+	stageCancel()
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to register asset staging")
 		return
 	}
 
 	if err := uploadVerifiedFileToStore(r.Context(), assetsStore, objKey, tmpPath, contentType, sizeBytes); err != nil {
-		_, _ = app.db.FenceExpiredStagingToDeletePending(context.Background(), objKey, opID, app.nowUTC())
+		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_, _ = app.db.AbortStagingToDeletePending(abortCtx, objKey, opID, app.nowUTC())
+		abortCancel()
 		writeJSONError(w, http.StatusBadGateway, "failed to persist image to durable storage")
 		return
 	}
 
-	if err := app.db.PublishArtifact(r.Context(), objKey, store.ArtifactKindAdImage, assetID, opID, sizeBytes, sha256Hex, app.nowUTC()); err != nil {
-		_, _ = app.db.FenceExpiredStagingToDeletePending(context.Background(), objKey, opID, app.nowUTC())
-		writeJSONError(w, http.StatusInternalServerError, "failed to publish image artifact")
-		return
+	pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	pubErr := app.db.PublishArtifact(pubCtx, objKey, store.ArtifactKindAdImage, assetID, opID, sizeBytes, sha256Hex, app.nowUTC())
+	pubCancel()
+	if pubErr != nil {
+		// Handle ambiguous publication outcomes without deleting a committed AVAILABLE artifact.
+		chkCtx, chkCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		existing, gErr := app.db.GetArtifact(chkCtx, objKey)
+		chkCancel()
+		if gErr == nil && existing != nil &&
+			existing.State == store.ArtifactStateAvailable &&
+			existing.Kind == store.ArtifactKindAdImage &&
+			existing.OwnerID == assetID &&
+			existing.OperationID == opID &&
+			existing.SizeBytes == sizeBytes &&
+			strings.EqualFold(existing.SHA256Checksum, sha256Hex) {
+			pubErr = nil
+		} else {
+			abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			_, _ = app.db.AbortStagingToDeletePending(abortCtx, objKey, opID, app.nowUTC())
+			abortCancel()
+			if errors.Is(pubErr, store.ErrArtifactConflict) {
+				writeJSONError(w, http.StatusConflict, "upload staging lease expired before publication")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "failed to publish image artifact")
+			return
+		}
 	}
 
 	imageURL := fmt.Sprintf("/api/ads/images/%s", filename)
@@ -376,7 +405,7 @@ func (app *appServer) handleServeAdImage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	objKey, err := objectstore.AdImageObjectKey(filename)
-	if err != nil {
+	if err != nil || !objectstore.IsAssetKey(objKey) {
 		http.NotFound(w, r)
 		return
 	}

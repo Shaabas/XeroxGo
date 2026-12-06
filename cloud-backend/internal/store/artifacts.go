@@ -124,19 +124,33 @@ INSERT INTO document_artifacts (
 	return nil
 }
 
-// PublishArtifact transitions a fenced STAGING artifact to AVAILABLE after upload verification.
+// PublishArtifact transitions a fenced STAGING artifact with a positive, unexpired staging lease
+// to AVAILABLE after upload verification. If the exact same operation already committed AVAILABLE,
+// it succeeds idempotently without disturbing the committed artifact.
 func (s *Store) PublishArtifact(ctx context.Context, objectKey, kind, ownerID, expectedOpID string, sizeBytes int64, sha256Hex string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
+	objectKey = strings.TrimSpace(objectKey)
+	kind = strings.TrimSpace(kind)
+	ownerID = strings.TrimSpace(ownerID)
+	expectedOpID = strings.TrimSpace(expectedOpID)
+	sha256Hex = strings.TrimSpace(sha256Hex)
+
 	now = s.authoritativeNow(now)
 	nowNS := now.UTC().UnixNano()
 	res, err := s.db.ExecContext(ctx, s.rebind(`
 UPDATE document_artifacts
 SET state = ?, size_bytes = ?, sha256_checksum = ?, lease_expires_at_ns = 0, updated_at_ns = ?
-WHERE object_key = ? AND kind = ? AND owner_id = ? AND operation_id = ? AND state = ?;
-`), ArtifactStateAvailable, sizeBytes, strings.TrimSpace(sha256Hex), nowNS,
-		strings.TrimSpace(objectKey), strings.TrimSpace(kind), strings.TrimSpace(ownerID), strings.TrimSpace(expectedOpID), ArtifactStateStaging)
+WHERE object_key = ?
+  AND kind = ?
+  AND owner_id = ?
+  AND operation_id = ?
+  AND state = ?
+  AND lease_expires_at_ns > 0
+  AND lease_expires_at_ns > ?;
+`), ArtifactStateAvailable, sizeBytes, sha256Hex, nowNS,
+		objectKey, kind, ownerID, expectedOpID, ArtifactStateStaging, nowNS)
 	if err != nil {
 		return fmt.Errorf("publish artifact %q: %w", objectKey, err)
 	}
@@ -145,6 +159,16 @@ WHERE object_key = ? AND kind = ? AND owner_id = ? AND operation_id = ? AND stat
 		return fmt.Errorf("publish artifact %q rows: %w", objectKey, err)
 	}
 	if n == 0 {
+		existing, gErr := s.GetArtifact(ctx, objectKey)
+		if gErr == nil && existing != nil &&
+			existing.State == ArtifactStateAvailable &&
+			existing.Kind == kind &&
+			existing.OwnerID == ownerID &&
+			existing.OperationID == expectedOpID &&
+			existing.SizeBytes == sizeBytes &&
+			strings.EqualFold(existing.SHA256Checksum, sha256Hex) {
+			return nil
+		}
 		return ErrArtifactConflict
 	}
 	return nil
@@ -630,6 +654,20 @@ LIMIT ?;
 
 // ListArtifactsDueForDeletion returns DELETE_PENDING artifacts whose next_retry_at_ns <= now.
 func (s *Store) ListArtifactsDueForDeletion(ctx context.Context, now time.Time, limit int) ([]DocumentArtifact, error) {
+	return s.listArtifactsDueForDeletionFiltered(ctx, "", now, limit)
+}
+
+// ListDocumentArtifactsDueForDeletion returns DELETE_PENDING document/conversion artifacts due for deletion.
+func (s *Store) ListDocumentArtifactsDueForDeletion(ctx context.Context, now time.Time, limit int) ([]DocumentArtifact, error) {
+	return s.listArtifactsDueForDeletionFiltered(ctx, " AND kind IN ('ORDER_JOB_PDF', 'CONVERSION_SOURCE', 'CONVERSION_RESULT')", now, limit)
+}
+
+// ListAdArtifactsDueForDeletion returns DELETE_PENDING AD_IMAGE artifacts due for deletion.
+func (s *Store) ListAdArtifactsDueForDeletion(ctx context.Context, now time.Time, limit int) ([]DocumentArtifact, error) {
+	return s.listArtifactsDueForDeletionFiltered(ctx, " AND kind = 'AD_IMAGE'", now, limit)
+}
+
+func (s *Store) listArtifactsDueForDeletionFiltered(ctx context.Context, kindClause string, now time.Time, limit int) ([]DocumentArtifact, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
@@ -641,7 +679,7 @@ func (s *Store) ListArtifactsDueForDeletion(ctx context.Context, now time.Time, 
 SELECT object_key, kind, owner_id, state, size_bytes, sha256_checksum,
        operation_id, lease_expires_at_ns, created_at_ns, updated_at_ns, next_retry_at_ns
 FROM document_artifacts
-WHERE state = ? AND next_retry_at_ns <= ?
+WHERE state = ? AND next_retry_at_ns <= ?`+kindClause+`
 ORDER BY next_retry_at_ns ASC
 LIMIT ?;
 `), ArtifactStateDeletePending, nowNS, limit)

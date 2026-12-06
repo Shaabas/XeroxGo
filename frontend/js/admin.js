@@ -2,6 +2,66 @@
 (function () {
   'use strict';
 
+  function createAdEditorState() {
+    let modalSessionToken = 0;
+    let editingId = '';
+    let editingSortOrder = 0;
+    let inFlightUploads = 0;
+
+    return {
+      openCreate() {
+        modalSessionToken += 1;
+        editingId = '';
+        editingSortOrder = 0;
+        inFlightUploads = 0;
+        return modalSessionToken;
+      },
+      openEdit(ad) {
+        modalSessionToken += 1;
+        editingId = (ad && ad.id) ? String(ad.id) : '';
+        editingSortOrder = (ad && typeof ad.sort_order === 'number' && Number.isFinite(ad.sort_order)) ? ad.sort_order : 0;
+        inFlightUploads = 0;
+        return modalSessionToken;
+      },
+      close() {
+        modalSessionToken += 1;
+        inFlightUploads = 0;
+        return modalSessionToken;
+      },
+      beginUpload() {
+        inFlightUploads += 1;
+        return modalSessionToken;
+      },
+      finishUpload(token) {
+        if (token !== modalSessionToken) {
+          return { stale: true, inFlight: inFlightUploads };
+        }
+        inFlightUploads = Math.max(0, inFlightUploads - 1);
+        return { stale: false, inFlight: inFlightUploads };
+      },
+      canSave() {
+        return inFlightUploads === 0;
+      },
+      getSortOrder() {
+        return editingSortOrder;
+      },
+      buildSavePayload(fields) {
+        const payload = {
+          title: String((fields && fields.title) || '').trim(),
+          mobile_image_url: String((fields && fields.mobile_image_url) || '').trim(),
+          kiosk_image_url: String((fields && fields.kiosk_image_url) || '').trim(),
+          link_url: String((fields && fields.link_url) || '').trim(),
+          sort_order: editingSortOrder,
+          is_active: Boolean(fields && fields.is_active)
+        };
+        if (editingId) {
+          payload.id = editingId;
+        }
+        return payload;
+      }
+    };
+  }
+
   // --- Estimator Math & Parsing Helpers ---
   function parsePositiveInteger(val) {
     if (val === null || val === undefined) return null;
@@ -557,6 +617,14 @@
     let previewTimer = null;
     let activePreviewTab = 'mobile';
     let isEditingInModal = false;
+    const adEditorState = createAdEditorState();
+    const modalSaveBtn = document.getElementById('modal-save-btn');
+
+    function syncSaveButtonUploadLock() {
+      if (modalSaveBtn) {
+        modalSaveBtn.disabled = !adEditorState.canSave();
+      }
+    }
 
     let ordersFilter = {
       page: 0,
@@ -1372,6 +1440,8 @@
     // Modal Form handlers
     function openCreateModal() {
       isEditingInModal = true;
+      adEditorState.openCreate();
+      syncSaveButtonUploadLock();
       if (modalHeading) modalHeading.textContent = 'New Ad';
       if (adIdInput) adIdInput.value = '';
       if (adTitleInput) adTitleInput.value = '';
@@ -1388,6 +1458,8 @@
 
     function openEditModal(ad) {
       isEditingInModal = true;
+      adEditorState.openEdit(ad);
+      syncSaveButtonUploadLock();
       if (modalHeading) modalHeading.textContent = 'Edit Ad';
       if (adIdInput) adIdInput.value = ad.id;
       if (adTitleInput) adTitleInput.value = ad.title;
@@ -1403,6 +1475,8 @@
 
     function closeModal() {
       isEditingInModal = false;
+      adEditorState.close();
+      syncSaveButtonUploadLock();
       if (adModal) adModal.classList.add('hidden');
       initPreviewCarousel();
     }
@@ -1442,6 +1516,8 @@
         const formData = new FormData();
         formData.append('image', file);
 
+        const uploadToken = adEditorState.beginUpload();
+        syncSaveButtonUploadLock();
         btn.disabled = true;
         btn.textContent = 'Uploading...';
 
@@ -1452,14 +1528,22 @@
           });
 
           const data = await parseResponseJSON(res);
+          const done = adEditorState.finishUpload(uploadToken);
+          if (done.stale) {
+            return;
+          }
           if (!res.ok) throw new Error(data.error || 'Upload failed');
 
           setArtworkThumb(urlInput, thumbEl, data.image_url);
           syncFormToLivePreview();
           showToast('Image uploaded');
         } catch (err) {
-          alert('Upload error: ' + err.message);
+          const done = adEditorState.finishUpload(uploadToken);
+          if (!done.stale) {
+            alert('Upload error: ' + err.message);
+          }
         } finally {
+          syncSaveButtonUploadLock();
           btn.disabled = false;
           btn.textContent = defaultLabel;
         }
@@ -1472,6 +1556,10 @@
     if (adForm) {
       adForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (!adEditorState.canSave()) {
+          alert('Please wait for artwork uploads to finish before saving.');
+          return;
+        }
         const saveBtn = document.getElementById('modal-save-btn');
         if (saveBtn) {
           saveBtn.disabled = true;
@@ -1479,13 +1567,13 @@
         }
 
         const id = adIdInput.value;
-        const payload = {
+        const payload = adEditorState.buildSavePayload({
           title: adTitleInput.value.trim(),
           mobile_image_url: (adMobileImageUrlInput && adMobileImageUrlInput.value.trim()) || '',
           kiosk_image_url: (adKioskImageUrlInput && adKioskImageUrlInput.value.trim()) || '',
           link_url: adLinkInput.value.trim(),
           is_active: adIsActiveInput.checked
-        };
+        });
 
         if (payload.is_active && (!payload.mobile_image_url || !payload.kiosk_image_url)) {
           alert('Both mobile artwork and kiosk artwork are required before activating an advertisement.');
@@ -1843,7 +1931,8 @@
       parsePositiveInteger,
       parseRupeesToPaise,
       calculateEstimate,
-      initPricingController
+      initPricingController,
+      createAdEditorState
     };
   }
   if (typeof window !== 'undefined') {
