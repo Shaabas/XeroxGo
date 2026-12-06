@@ -26,6 +26,7 @@ var (
 	ErrArtifactConflict    = errors.New("artifact state conflict")
 	ErrArtifactUnavailable = errors.New("artifact unavailable")
 	ErrArtifactNotFound    = errors.New("artifact not found")
+	ErrDownloadForbidden   = errors.New("download forbidden")
 )
 
 // DocumentArtifact represents durable ownership and lifecycle state for a stored object.
@@ -402,33 +403,99 @@ WHERE owner_id = ? AND kind = ? AND state = ?;
 	return pending, decision, nil
 }
 
-// CheckOrderJobDownloadAuthorized verifies both canonical retention eligibility and that the
-// specific job artifact is AVAILABLE. Denies access immediately when retention ends.
-func (s *Store) CheckOrderJobDownloadAuthorized(ctx context.Context, orderID, jobID string, objectKey string, now time.Time) (*DocumentArtifact, error) {
+// AuthorizeKioskJobDownload verifies kiosk, order, document, dispatch-intent ownership,
+// verified payment, active execution status, D2.1 retention eligibility, and AVAILABLE artifact state
+// against authoritative database state without holding database locks during storage transfers.
+func (s *Store) AuthorizeKioskJobDownload(ctx context.Context, kioskID, orderID, jobID, objectKey string, now time.Time) (*OrderDocument, *DocumentArtifact, error) {
 	if s == nil || s.db == nil {
-		return nil, errors.New("store not initialized")
+		return nil, nil, errors.New("store not initialized")
 	}
+	kioskID = strings.TrimSpace(kioskID)
+	orderID = strings.TrimSpace(orderID)
+	jobID = strings.TrimSpace(jobID)
+	objectKey = strings.TrimSpace(objectKey)
+	if kioskID == "" || orderID == "" || jobID == "" || objectKey == "" {
+		return nil, nil, fmt.Errorf("%w: missing required download identifier", ErrDownloadForbidden)
+	}
+
+	var orderKioskID, orderStatusStr string
+	err := s.db.QueryRowContext(ctx, s.rebind(`
+SELECT kiosk_id, status
+FROM orders
+WHERE order_id = ?;
+`), orderID).Scan(&orderKioskID, &orderStatusStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, ErrOrderNotFound
+		}
+		return nil, nil, fmt.Errorf("authorize download: query order: %w", err)
+	}
+	if orderKioskID != kioskID {
+		return nil, nil, fmt.Errorf("%w: order %s does not belong to kiosk %s", ErrDownloadForbidden, orderID, kioskID)
+	}
+	switch contracts.JobStatus(orderStatusStr) {
+	case contracts.JobStatusDispatched, contracts.JobStatusSpooling, contracts.JobStatusPrinting:
+	default:
+		return nil, nil, fmt.Errorf("%w: order status %s is not active execution", ErrDownloadForbidden, orderStatusStr)
+	}
+
+	doc, err := s.GetOrderDocument(ctx, jobID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("authorize download: query document: %w", err)
+	}
+	if doc == nil {
+		return nil, nil, ErrArtifactNotFound
+	}
+	if doc.OrderID != orderID {
+		return nil, nil, fmt.Errorf("%w: document %s does not belong to order %s", ErrDownloadForbidden, jobID, orderID)
+	}
+
+	var intentOrderID, intentKioskID, intentStatus string
+	err = s.db.QueryRowContext(ctx, s.rebind(`
+SELECT order_id, kiosk_id, status
+FROM dispatch_intents
+WHERE job_id = ?;
+`), jobID).Scan(&intentOrderID, &intentKioskID, &intentStatus)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, fmt.Errorf("%w: no dispatch intent for job %s", ErrDownloadForbidden, jobID)
+		}
+		return nil, nil, fmt.Errorf("authorize download: query dispatch intent: %w", err)
+	}
+	if intentOrderID != orderID || intentKioskID != kioskID {
+		return nil, nil, fmt.Errorf("%w: dispatch intent ownership mismatch", ErrDownloadForbidden)
+	}
+	switch intentStatus {
+	case "PENDING", "SENT", "ACKNOWLEDGED":
+	default:
+		return nil, nil, fmt.Errorf("%w: dispatch intent status %s not authorized", ErrDownloadForbidden, intentStatus)
+	}
+
+	now = s.authoritativeNow(now)
 	nowNS := now.UTC().UnixNano()
 	in, err := s.readOrderRetentionInputTx(ctx, s.db, orderID, nowNS)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if !in.HasVerifiedPayment {
+		return nil, nil, fmt.Errorf("%w: verified payment required", ErrDownloadForbidden)
 	}
 	decision := EvaluateOrderRetention(*in)
 	if !decision.Retain {
-		return nil, fmt.Errorf("%w: retention ended (%s)", ErrArtifactUnavailable, decision.Reason)
+		return nil, nil, fmt.Errorf("%w: retention ended (%s)", ErrArtifactUnavailable, decision.Reason)
 	}
 
 	art, err := s.GetArtifact(ctx, objectKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if art == nil {
-		return nil, ErrArtifactNotFound
+		return nil, nil, ErrArtifactNotFound
 	}
-	if art.OwnerID != orderID || art.Kind != ArtifactKindOrderJobPDF || art.State != ArtifactStateAvailable {
-		return nil, fmt.Errorf("%w: artifact state is %s", ErrArtifactUnavailable, art.State)
+	if art.OwnerID != orderID || art.Kind != ArtifactKindOrderJobPDF || art.State != ArtifactStateAvailable || art.SizeBytes <= 0 {
+		return nil, nil, fmt.Errorf("%w: artifact state is %s", ErrArtifactUnavailable, art.State)
 	}
-	return art, nil
+	return doc, art, nil
 }
 
 // ListCandidateOrdersForArtifactCleanup finds orders that still have non-deleted ORDER_JOB_PDF

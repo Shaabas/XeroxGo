@@ -747,111 +747,85 @@ func TestPINFlow_ConfirmInitiatesPaymentAndRendersDynamicQR(t *testing.T) {
 }
 
 func TestSpooler_ExactURLPathCorrelation(t *testing.T) {
-	// 1. extractOrderIDFromDownloadURL exact matching tests
-	tests := []struct {
-		name     string
-		url      string
-		expected string
-	}{
-		{"valid standard order URL", "http://localhost:8080/api/orders/ord_123/pdf", "ord_123"},
-		{"valid per-job order URL", "http://localhost:8080/api/orders/ord_123/jobs/job_456/pdf", "ord_123"},
-		{"valid https per-job order URL", "https://cloud.xeroxgo.demo/api/orders/ord_abc-xyz_99/jobs/job_def-789/pdf", "ord_abc-xyz_99"},
-		{"valid https order URL", "https://cloud.xeroxgo.demo/api/orders/ord_abc-xyz_99/pdf", "ord_abc-xyz_99"},
-		{"prefix collision rejected", "http://localhost:8080/api/orders/ord_123_evil/pdf", "ord_123_evil"},
-		{"query collision rejected", "http://localhost:8080/api/orders/ord_123?ext=pdf", ""},
-		{"extra path segments rejected", "http://localhost:8080/api/orders/ord_123/pdf/extra", ""},
-		{"missing pdf segment rejected", "http://localhost:8080/api/orders/ord_123", ""},
-		{"query parameter containing path rejected", "http://localhost:8080/api/other?q=/api/orders/ord_123/pdf", ""},
-		{"recovery URL returns empty string", "http://localhost:8080/api/recovery/rec_456/pdf", ""},
-		{"malformed URL returns empty string", "http://[::1:invalid/api/orders/ord_123/pdf", ""},
-		{"empty string returns empty string", "", ""},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := extractOrderIDFromDownloadURL(tc.url)
-			if got != tc.expected {
-				t.Errorf("extractOrderIDFromDownloadURL(%q) = %q, want %q", tc.url, got, tc.expected)
-			}
-		})
-	}
-
-	// 2. isJobForActiveOrder tests
+	// isJobForActiveOrder uses explicit OrderID only (no URL-derived identity fallbacks)
 	activeOrder := "ord_active_target"
 
-	// Match by JobID
-	if !isJobForActiveOrder(contracts.PrintJobCommand{JobID: activeOrder}, activeOrder) {
-		t.Errorf("expected isJobForActiveOrder to match when JobID == activeOrderID")
+	if !isJobForActiveOrder(contracts.PrintJobCommand{OrderID: activeOrder, JobID: "job_1"}, activeOrder) {
+		t.Errorf("expected isJobForActiveOrder to match explicit OrderID")
 	}
-
-	// Match by exact download URL path segment
-	if !isJobForActiveOrder(contracts.PrintJobCommand{
+	if isJobForActiveOrder(contracts.PrintJobCommand{JobID: activeOrder}, activeOrder) {
+		t.Errorf("expected isJobForActiveOrder to reject JobID-only match without OrderID")
+	}
+	if isJobForActiveOrder(contracts.PrintJobCommand{
 		JobID:       "job_unique_uuid_1",
-		DownloadURL: "http://127.0.0.1:8080/api/orders/ord_active_target/pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/ord_active_target/jobs/job_unique_uuid_1/pdf",
 	}, activeOrder) {
-		t.Errorf("expected isJobForActiveOrder to match by exact parsed path segment")
+		t.Errorf("expected isJobForActiveOrder to reject URL-only match without explicit OrderID")
 	}
-
-	// Reject substring / prefix false positives
 	if isJobForActiveOrder(contracts.PrintJobCommand{
+		OrderID:     "ord_other",
 		JobID:       "job_unique_uuid_2",
-		DownloadURL: "http://127.0.0.1:8080/api/orders/ord_active_target_evil/pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/ord_active_target/jobs/job_unique_uuid_2/pdf",
 	}, activeOrder) {
-		t.Errorf("expected isJobForActiveOrder to reject prefix false match")
-	}
-
-	// Reject recovery URLs pretending to be order IDs
-	if isJobForActiveOrder(contracts.PrintJobCommand{
-		JobID:       "job_unique_uuid_3",
-		DownloadURL: "http://127.0.0.1:8080/api/recovery/ord_active_target/pdf",
-	}, activeOrder) {
-		t.Errorf("expected isJobForActiveOrder to reject recovery URL false match")
+		t.Errorf("expected isJobForActiveOrder to reject mismatched OrderID")
 	}
 }
 
-func TestSpooler_TrustedOriginValidation(t *testing.T) {
-	client := &Client{
+func TestSpooler_CanonicalDownloadURLValidation(t *testing.T) {
+	loopbackClient := &Client{
 		cfg: ClientConfig{
-			CloudURL:       "http://127.0.0.1:8080/ws",
-			TrustedOrigins: []string{"cdn.xeroxgo.demo", "storage.internal:8443"},
+			CloudURL: "ws://127.0.0.1:8080/ws",
+			KioskID:  "kiosk-1",
+		},
+	}
+	wssClient := &Client{
+		cfg: ClientConfig{
+			CloudURL: "wss://cloud.xeroxgo.demo/ws",
+			KioskID:  "kiosk-1",
+		},
+	}
+	nonLoopbackWSClient := &Client{
+		cfg: ClientConfig{
+			CloudURL: "ws://cloud.xeroxgo.demo/ws",
+			KioskID:  "kiosk-1",
 		},
 	}
 
-	// Trusted origins
-	validURLs := []string{
-		"http://127.0.0.1:8080/api/orders/ord1/pdf",
-		"http://localhost:8080/api/orders/ord1/pdf",
-		"http://127.0.0.1:9090/api/orders/ord1/pdf",
-		"https://cdn.xeroxgo.demo/api/orders/ord1/pdf",
-		"https://storage.internal:8443/api/orders/ord1/pdf",
-		"https://storage.example.com/api/orders/ord1/pdf",
-		"https://test.example.invalid/api/orders/ord1/pdf",
+	validCmd := contracts.PrintJobCommand{
+		KioskID:     "kiosk-1",
+		OrderID:     "ord1",
+		JobID:       "job1",
+		DownloadURL: "/api/k/kiosk-1/orders/ord1/jobs/job1/pdf",
+	}
+	if got, err := loopbackClient.resolveAndValidateDownloadURL(validCmd); err != nil || got != "http://127.0.0.1:8080/api/k/kiosk-1/orders/ord1/jobs/job1/pdf" {
+		t.Errorf("loopback ws->http resolution = (%q, %v)", got, err)
+	}
+	if got, err := wssClient.resolveAndValidateDownloadURL(validCmd); err != nil || got != "https://cloud.xeroxgo.demo/api/k/kiosk-1/orders/ord1/jobs/job1/pdf" {
+		t.Errorf("wss->https resolution = (%q, %v)", got, err)
+	}
+	if _, err := nonLoopbackWSClient.resolveAndValidateDownloadURL(validCmd); err == nil {
+		t.Errorf("expected non-loopback ws CloudURL to be rejected for authenticated download")
 	}
 
-	for _, u := range validURLs {
-		if err := client.validateDownloadURL(u); err != nil {
-			t.Errorf("expected %q to be trusted, got error: %v", u, err)
-		}
-	}
-
-	// Untrusted / Malformed origins
 	invalidURLs := []struct {
-		url     string
-		wantErr string
+		name string
+		cmd  contracts.PrintJobCommand
 	}{
-		{"", "download URL is empty"},
-		{"http://evil-attacker.com/api/orders/ord1/pdf", "not trusted"},
-		{"ftp://127.0.0.1:8080/api/orders/ord1/pdf", "unsupported download URL scheme"},
-		{"http://user:pass@127.0.0.1:8080/api/orders/ord1/pdf", "cannot contain user credentials"},
-		{"://bad-url", "invalid download URL"},
+		{"empty", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: ""}},
+		{"external_absolute", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "https://evil-attacker.com/api/k/kiosk-1/orders/ord1/jobs/job1/pdf"}},
+		{"scheme_relative", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "//evil-attacker.com/api/k/kiosk-1/orders/ord1/jobs/job1/pdf"}},
+		{"query_params", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/k/kiosk-1/orders/ord1/jobs/job1/pdf?expires=123&sig=abc"}},
+		{"fragment", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/k/kiosk-1/orders/ord1/jobs/job1/pdf#frag"}},
+		{"traversal", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/k/kiosk-1/orders/ord1/jobs/../job1/pdf"}},
+		{"wrong_kiosk", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/k/kiosk-other/orders/ord1/jobs/job1/pdf"}},
+		{"wrong_order", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/k/kiosk-1/orders/ord2/jobs/job1/pdf"}},
+		{"wrong_job", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/k/kiosk-1/orders/ord1/jobs/job2/pdf"}},
+		{"legacy_signed_path", contracts.PrintJobCommand{OrderID: "ord1", JobID: "job1", DownloadURL: "/api/orders/ord1/jobs/job1/pdf"}},
 	}
 
 	for _, tc := range invalidURLs {
-		err := client.validateDownloadURL(tc.url)
-		if err == nil {
-			t.Errorf("expected error for URL %q, got nil", tc.url)
-		} else if !strings.Contains(err.Error(), tc.wantErr) {
-			t.Errorf("for URL %q expected error containing %q, got %q", tc.url, tc.wantErr, err.Error())
+		if _, err := wssClient.resolveAndValidateDownloadURL(tc.cmd); err == nil {
+			t.Errorf("%s: expected error for URL %q, got nil", tc.name, tc.cmd.DownloadURL)
 		}
 	}
 }
@@ -989,8 +963,9 @@ func TestSpooler_UnrelatedJobBeforeActive_NoDeadlock(t *testing.T) {
 	// 5. Unrelated job arrives FIRST while customer is looking at QR payment screen
 	unrelatedCmd := contracts.PrintJobCommand{
 		JobID:          "job_unrelated_first",
+		OrderID:        "ord_unrelated_other",
 		KioskID:        "kiosk-deadlock-test",
-		DownloadURL:    ts.URL + "/api/orders/ord_unrelated_other/pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-deadlock-test", "ord_unrelated_other", "job_unrelated_first"),
 		SHA256Checksum: checksum,
 		TotalPages:     1,
 		TotalSheets:    1,
@@ -1012,8 +987,9 @@ func TestSpooler_UnrelatedJobBeforeActive_NoDeadlock(t *testing.T) {
 	// 6. Active customer's job arrives SECOND
 	activeCmd := contracts.PrintJobCommand{
 		JobID:          "job_active_customer",
+		OrderID:        "ord_active_deadlock",
 		KioskID:        "kiosk-deadlock-test",
-		DownloadURL:    ts.URL + "/api/orders/ord_active_deadlock/pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-deadlock-test", "ord_active_deadlock", "job_active_customer"),
 		SHA256Checksum: checksum,
 		TotalPages:     1,
 		TotalSheets:    1,

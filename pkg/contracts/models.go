@@ -149,7 +149,7 @@ type PrintJobCommand struct {
 	ColorMode        string     `json:"color_mode,omitempty"`        // "BW" or "COLOR"
 	KioskID          string     `json:"kiosk_id"`
 	DisplayCode      string     `json:"display_code"`    // 4-char code shown on HDMI screen (e.g. "A74X")
-	DownloadURL      string     `json:"download_url"`    // Signed URL to download normalized PDF
+	DownloadURL      string     `json:"download_url"`    // Canonical relative endpoint to download normalized PDF
 	SHA256Checksum   string     `json:"sha256_checksum"` // Verified by Pi before printing
 	TotalPages       int        `json:"total_pages"`     // Logical PDF pages per copy after normalization
 	TotalSheets      int        `json:"total_sheets"`    // Physical A4 sheets required (sheetsPerCopy * copies)

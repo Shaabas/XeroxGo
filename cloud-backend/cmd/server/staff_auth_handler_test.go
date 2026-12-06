@@ -42,7 +42,6 @@ func setupStaffAuthTestServer(t *testing.T, devMode bool, proxySecret string) (*
 		dbPath:         dbPath,
 		jobsDir:        tmpDir,
 		devMode:        devMode,
-		downloadSecret: []byte("test_dl_secret_1234567890"),
 		proxySecret:    proxySecret,
 	}
 

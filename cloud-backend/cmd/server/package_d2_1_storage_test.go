@@ -46,12 +46,12 @@ func setupD21AppServer(t *testing.T, objStore objectstore.Store) (*appServer, *s
 
 	app := &appServer{
 		cfg: &serverConfig{
-			addr:           "127.0.0.1:0",
-			dbPath:         dbPath,
-			jobsDir:        jobsDir,
-			downloadSecret: []byte("d21_test_download_secret_32_bytes"),
-			devMode:        true,
-			duplexEnabled:  true,
+			addr:          "127.0.0.1:0",
+			dbPath:        dbPath,
+			jobsDir:       jobsDir,
+			kioskSecret:   []byte("d21_test_kiosk_secret_32_bytes_ok"),
+			devMode:       true,
+			duplexEnabled: true,
 		},
 		db:           st,
 		hub:          ws.NewHub(st),
@@ -114,7 +114,27 @@ func TestD21_AcceptedOrderSurvivesRestartAndWorkdirLoss(t *testing.T) {
 	}
 	restartedMux := restartedApp.routes()
 
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ord, _ := st.GetOrder(ctx, upResp.OrderID)
+	sess, err := st.CreateOrGetKioskSession(ctx, ord.Command.KioskID, upResp.OrderID, 5*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSession: %v", err)
+	}
+	if _, err := st.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+		PaymentID:   "pay_d21_restart",
+		OrderID:     upResp.OrderID,
+		KioskID:     ord.Command.KioskID,
+		SessionID:   sess.SessionID,
+		AmountPaise: ord.PricePaise,
+		Status:      "CAPTURED",
+		Provider:    "DEMO",
+	}, now); err != nil {
+		t.Fatalf("CapturePaymentAndCheckDispatch: %v", err)
+	}
+
 	dlReq := httptest.NewRequest(http.MethodGet, upResp.Documents[0].DownloadURL, nil)
+	dlReq.Header.Set("Authorization", "Bearer d21_test_kiosk_secret_32_bytes_ok")
 	dlRec := httptest.NewRecorder()
 	restartedMux.ServeHTTP(dlRec, dlReq)
 	if dlRec.Code != http.StatusOK {
@@ -393,6 +413,7 @@ func TestD21_IntegrityRejectionAndDeletionRetryBackoff(t *testing.T) {
 		SHA256Checksum: goodSHA,
 		OperationID:    "op_int",
 	})
+	dlPath := fmt.Sprintf("/api/k/kiosk-int/orders/%s/jobs/%s/pdf", orderID, jobID)
 	_ = st.CreateOrderWithArtifacts(ctx, store.Order{
 		OrderID:      orderID,
 		Status:       contracts.JobStatusPaidWaiting,
@@ -402,7 +423,7 @@ func TestD21_IntegrityRejectionAndDeletionRetryBackoff(t *testing.T) {
 			JobID:          jobID,
 			OrderID:        orderID,
 			KioskID:        "kiosk-int",
-			DownloadURL:    generateSignedJobDownloadURL("http://example.com", orderID, jobID, app.cfg.downloadSecret, time.Hour),
+			DownloadURL:    dlPath,
 			SHA256Checksum: goodSHA,
 			TotalPages:     1,
 			TotalSheets:    1,
@@ -412,12 +433,28 @@ func TestD21_IntegrityRejectionAndDeletionRetryBackoff(t *testing.T) {
 			DisplayCode:    "9999",
 		},
 	}, -1, "op_int", map[string]string{jobID: objKey})
+	sess, err := st.CreateOrGetKioskSession(ctx, "kiosk-int", orderID, 5*time.Minute, now)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSession: %v", err)
+	}
+	if _, err := st.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+		PaymentID:   "pay_int_1",
+		OrderID:     orderID,
+		KioskID:     "kiosk-int",
+		SessionID:   sess.SessionID,
+		AmountPaise: 500,
+		Status:      "CAPTURED",
+		Provider:    "DEMO",
+	}, now); err != nil {
+		t.Fatalf("CapturePaymentAndCheckDispatch: %v", err)
+	}
 
 	// Corrupt/truncated object in storage must be rejected (500), never served as 200
 	fakeObj.PutDirect(objKey, []byte("%PDF-bad"), "application/pdf")
-	dlURL := generateSignedJobDownloadURL("http://example.com", orderID, jobID, app.cfg.downloadSecret, time.Hour)
 	rec := httptest.NewRecorder()
-	app.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, dlURL, nil))
+	dlReq := httptest.NewRequest(http.MethodGet, dlPath, nil)
+	dlReq.Header.Set("Authorization", "Bearer d21_test_kiosk_secret_32_bytes_ok")
+	app.routes().ServeHTTP(rec, dlReq)
 	if rec.Code == http.StatusOK {
 		t.Fatal("expected corrupt/truncated artifact download to be rejected, got 200")
 	}

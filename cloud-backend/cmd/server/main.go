@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,7 +40,6 @@ type serverConfig struct {
 	duplexEnabled  bool
 	colorEnabled   bool
 	policy         *contracts.ProductCapabilityPolicy
-	downloadSecret []byte
 	kioskSecret    []byte
 	proxySecret    string
 	publicURL      string
@@ -177,26 +176,6 @@ func (s *appServer) createOrderWithArtifactsAndPINRetry(ctx context.Context, ord
 	return errors.New("unable to reserve unique PIN after maximum collision retries")
 }
 
-func generateSignedJobDownloadURL(baseURL, orderID, jobID string, secret []byte, ttl time.Duration) string {
-	expires := time.Now().Add(ttl).Unix()
-	msg := fmt.Sprintf("%s\n%s\n%d", orderID, jobID, expires)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(msg))
-	sig := hex.EncodeToString(mac.Sum(nil))
-	return fmt.Sprintf("%s/api/orders/%s/jobs/%s/pdf?expires=%d&sig=%s", baseURL, orderID, jobID, expires, sig)
-}
-
-func verifySignedJobDownloadURL(orderID, jobID string, expires int64, sig string, secret []byte) bool {
-	if time.Now().Unix() > expires {
-		return false
-	}
-	msg := fmt.Sprintf("%s\n%s\n%d", orderID, jobID, expires)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(msg))
-	expected := hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(strings.ToLower(expected)))
-}
-
 func (s *appServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -309,8 +288,6 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseURL := s.getBaseURL(r)
-
 	tmpRoot := s.cfg.jobsDir
 	if strings.TrimSpace(tmpRoot) == "" {
 		tmpRoot = os.TempDir()
@@ -415,7 +392,7 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sha256:    actualSHA,
 		})
 
-		jobDownloadURL := generateSignedJobDownloadURL(baseURL, orderID, jobID, s.cfg.downloadSecret, 24*time.Hour)
+		jobDownloadURL := fmt.Sprintf("/api/k/%s/orders/%s/jobs/%s/pdf", kioskID, orderID, jobID)
 
 		doc := store.OrderDocument{
 			JobID:            jobID,
@@ -617,58 +594,23 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (s *appServer) handleDownloadPDF(w http.ResponseWriter, r *http.Request) {
+func (s *appServer) handleKioskDownloadPDF(w http.ResponseWriter, r *http.Request, kioskID, orderID, jobID string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	prefix := "/api/orders/"
-	suffix := "/pdf"
-	if !strings.HasPrefix(r.URL.Path, prefix) || !strings.HasSuffix(r.URL.Path, suffix) {
-		http.NotFound(w, r)
+	if s.cfg == nil || len(s.cfg.kioskSecret) == 0 {
+		http.Error(w, "kiosk authentication not configured", http.StatusServiceUnavailable)
 		return
 	}
-
-	trimmed := strings.TrimPrefix(r.URL.Path, prefix)
-	trimmed = strings.TrimSuffix(trimmed, suffix)
-	trimmed = strings.Trim(trimmed, "/")
-
-	expiresStr := r.URL.Query().Get("expires")
-	sig := r.URL.Query().Get("sig")
-	if expiresStr == "" || sig == "" {
-		http.Error(w, "missing authentication signature", http.StatusUnauthorized)
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		http.Error(w, "missing bearer token", http.StatusUnauthorized)
 		return
 	}
-	expires, err := strconv.ParseInt(expiresStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid expiration", http.StatusUnauthorized)
-		return
-	}
-
-	// Canonical per-job download route: /api/orders/{orderID}/jobs/{jobID}/pdf
-	parts := strings.Split(trimmed, "/jobs/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		http.NotFound(w, r)
-		return
-	}
-	orderID := strings.TrimSpace(parts[0])
-	jobID := strings.TrimSpace(parts[1])
-
-	if !verifySignedJobDownloadURL(orderID, jobID, expires, sig, s.cfg.downloadSecret) {
-		http.Error(w, "invalid or expired download URL", http.StatusUnauthorized)
-		return
-	}
-
-	doc, err := s.db.GetOrderDocument(r.Context(), jobID)
-	if err != nil || doc == nil {
-		http.Error(w, "document not found", http.StatusNotFound)
-		return
-	}
-
-	// Security: prevent exposing other orders' documents
-	if doc.OrderID != orderID {
-		http.Error(w, "document does not belong to specified order", http.StatusForbidden)
+	token := strings.TrimPrefix(auth, "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(token), s.cfg.kioskSecret) != 1 {
+		http.Error(w, "invalid kiosk credentials", http.StatusUnauthorized)
 		return
 	}
 
@@ -678,8 +620,12 @@ func (s *appServer) handleDownloadPDF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	art, err := s.db.CheckOrderJobDownloadAuthorized(r.Context(), orderID, jobID, objKey, time.Now().UTC())
+	doc, art, err := s.db.AuthorizeKioskJobDownload(r.Context(), kioskID, orderID, jobID, objKey, s.nowUTC())
 	if err != nil {
+		if errors.Is(err, store.ErrDownloadForbidden) {
+			http.Error(w, "download forbidden", http.StatusForbidden)
+			return
+		}
 		http.Error(w, "document artifact unavailable", http.StatusNotFound)
 		return
 	}
@@ -974,19 +920,6 @@ func initPricing(ctx context.Context, s *store.Store, isPostgres bool, devMode b
 	return nil
 }
 
-func resolveDownloadSecret(dlSecretEnv string, devMode bool) ([]byte, error) {
-	if !devMode {
-		if len(dlSecretEnv) < 16 {
-			return nil, errors.New("production mode requires non-empty XEROXGO_DOWNLOAD_SECRET of at least 16 characters")
-		}
-		return []byte(dlSecretEnv), nil
-	}
-	if dlSecretEnv == "" {
-		return []byte("dev_download_secret_32_bytes_long_123"), nil
-	}
-	return []byte(dlSecretEnv), nil
-}
-
 func resolveKioskSecret(kioskSecretEnv string, devMode bool) ([]byte, error) {
 	if kioskSecretEnv == "" {
 		if devMode {
@@ -1075,11 +1008,6 @@ func main() {
 
 	devMode := os.Getenv("XEROXGO_DEV_MODE") == "1" || os.Getenv("DEV_MODE") == "1"
 
-	dlSecretBytes, err := resolveDownloadSecret(os.Getenv("XEROXGO_DOWNLOAD_SECRET"), devMode)
-	if err != nil {
-		log.Fatalf("Fatal: %v", err)
-	}
-
 	isPostgres := strings.HasPrefix(dbPath, "postgres://") || strings.HasPrefix(dbPath, "postgresql://")
 	isNewSQLite := false
 	if !isPostgres {
@@ -1167,14 +1095,13 @@ func main() {
 	}
 
 	cfg := &serverConfig{
-		addr:           addr,
-		dbPath:         dbPath,
-		jobsDir:        jobsDir,
-		devMode:        devMode,
-		downloadSecret: dlSecretBytes,
-		kioskSecret:    kioskSecretBytes,
-		proxySecret:    proxySecret,
-		publicURL:      publicURL,
+		addr:        addr,
+		dbPath:      dbPath,
+		jobsDir:     jobsDir,
+		devMode:     devMode,
+		kioskSecret: kioskSecretBytes,
+		proxySecret: proxySecret,
+		publicURL:   publicURL,
 	}
 
 	pinLimiter := NewPINRateLimiter(storeDB, 5, 2*time.Minute, 2*time.Minute)
@@ -1284,6 +1211,12 @@ func (app *appServer) routes() *http.ServeMux {
 			default:
 				http.NotFound(w, r)
 			}
+		case 6:
+			if parts[1] == "orders" && isValidRouteSegment(parts[2]) && parts[3] == "jobs" && isValidRouteSegment(parts[4]) && parts[5] == "pdf" {
+				app.handleKioskDownloadPDF(w, r, parts[0], parts[2], parts[4])
+				return
+			}
+			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1300,8 +1233,6 @@ func (app *appServer) routes() *http.ServeMux {
 			default:
 				http.NotFound(w, r)
 			}
-		case len(parts) == 4 && isValidRouteSegment(parts[0]) && parts[1] == "jobs" && isValidRouteSegment(parts[2]) && parts[3] == "pdf":
-			app.handleDownloadPDF(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1360,13 +1291,6 @@ func isDirectIngressExemptPath(path string) bool {
 	if path == "/healthz" || path == "/ws" {
 		return true
 	}
-	if strings.HasPrefix(path, "/api/orders/") {
-		parts := strings.Split(strings.TrimPrefix(path, "/api/orders/"), "/")
-		if len(parts) == 4 && isValidRouteSegment(parts[0]) && parts[1] == "jobs" && isValidRouteSegment(parts[2]) && parts[3] == "pdf" {
-			return true
-		}
-		return false
-	}
 	if strings.HasPrefix(path, "/api/k/") {
 		parts := strings.Split(strings.TrimPrefix(path, "/api/k/"), "/")
 		if len(parts) < 3 || !isValidRouteSegment(parts[0]) {
@@ -1384,6 +1308,8 @@ func isDirectIngressExemptPath(path string) bool {
 				return parts[3] == "initiate-payment" || parts[3] == "cancel" || parts[3] == "cancel-session"
 			}
 			return false
+		case 6:
+			return parts[1] == "orders" && isValidRouteSegment(parts[2]) && parts[3] == "jobs" && isValidRouteSegment(parts[4]) && parts[5] == "pdf"
 		default:
 			return false
 		}

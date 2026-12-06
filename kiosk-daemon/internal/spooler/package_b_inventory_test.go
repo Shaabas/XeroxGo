@@ -399,7 +399,7 @@ func TestPackageB_ProgressOutcomeReplayAndAck_AttachAuthoritativeInventoryWithou
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pb-1", OrderID: "ord-pb-1", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pb-prog", DisplayCode: "7001", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		KioskID: "kiosk-pb-prog", DisplayCode: "7001", DownloadURL: "/api/k/kiosk-pb-prog/orders/ord-pb-1/jobs/job-pb-1/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -506,7 +506,7 @@ func TestPackageB_ProgressFailsClosedOnInventoryReadFailure(t *testing.T) {
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pb-fc", OrderID: "ord-pb-fc", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pb-fc", DisplayCode: "7002", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		KioskID: "kiosk-pb-fc", DisplayCode: "7002", DownloadURL: "/api/k/kiosk-pb-fc/orders/ord-pb-fc/jobs/job-pb-fc/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -558,7 +558,7 @@ func TestPackageB_CurrentHealthSnapshot_ConsistentInventoryTriple(t *testing.T) 
 	}
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pb-triple", OrderID: "ord-pb-triple", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pb-triple", DisplayCode: "7003", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		KioskID: "kiosk-pb-triple", DisplayCode: "7003", DownloadURL: "/api/k/kiosk-pb-triple/orders/ord-pb-triple/jobs/job-pb-triple/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}
@@ -706,7 +706,7 @@ func TestPackageB_DepletionConcurrentWithConsumption_StillInvalidates(t *testing
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-pb-conc", OrderID: "ord-pb-conc", DocumentIndex: 0, TotalDocuments: 1,
-		KioskID: "kiosk-pb-conc", DisplayCode: "7004", DownloadURL: "http://127.0.0.1:1/a.pdf",
+		KioskID: "kiosk-pb-conc", DisplayCode: "7004", DownloadURL: "/api/k/kiosk-pb-conc/orders/ord-pb-conc/jobs/job-pb-conc/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
 	}

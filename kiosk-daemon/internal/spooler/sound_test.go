@@ -47,7 +47,7 @@ func TestSpooler_CompletionSoundTriggeredExactlyOnce(t *testing.T) {
 	defer pdfServer.Close()
 
 	cfg := ClientConfig{
-		CloudURL:                 "ws://127.0.0.1:9999/ws", // Won't connect, testing processJob directly
+		CloudURL:                 wsURLFromHTTP(pdfServer.URL),
 		KioskID:                  "kiosk-sound-test",
 		KioskSecret:              "secret",
 		StateStore:               st,
@@ -80,8 +80,9 @@ func TestSpooler_CompletionSoundTriggeredExactlyOnce(t *testing.T) {
 
 	cmd := contracts.PrintJobCommand{
 		JobID:          "job_sound_001",
+		OrderID:        "ord_sound_001",
 		KioskID:        "kiosk-sound-test",
-		DownloadURL:    pdfServer.URL + "/mock.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-sound-test", "ord_sound_001", "job_sound_001"),
 		SHA256Checksum: expectedSHA,
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
@@ -107,8 +108,9 @@ func TestSpooler_CompletionSoundTriggeredExactlyOnce(t *testing.T) {
 	// 2. Run a failed job (wrong sha256) and verify PlayCompletion is NOT called again
 	failedCmd := contracts.PrintJobCommand{
 		JobID:          "job_sound_fail",
+		OrderID:        "ord_sound_fail",
 		KioskID:        "kiosk-sound-test",
-		DownloadURL:    pdfServer.URL + "/mock.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-sound-test", "ord_sound_fail", "job_sound_fail"),
 		SHA256Checksum: "0000000000000000000000000000000000000000000000000000000000000000",
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,

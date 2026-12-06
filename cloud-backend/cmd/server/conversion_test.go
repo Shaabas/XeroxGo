@@ -40,7 +40,6 @@ func setupTestServer(t *testing.T) (*appServer, *http.ServeMux) {
 		dbPath:         dbPath,
 		jobsDir:        jobsDir,
 		devMode:        true,
-		downloadSecret: []byte("test_secret_key_1234567890"),
 	}
 
 	hub := ws.NewHub(s)

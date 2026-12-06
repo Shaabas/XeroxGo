@@ -866,13 +866,15 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 	}))
 	defer srv.Close()
 
+	client.cfg.CloudURL = wsURLFromHTTP(srv.URL)
+	client.cfg.KioskSecret = "test-secret"
 	newCmd := contracts.PrintJobCommand{
 		JobID:          "job-post-recovery-1",
 		OrderID:        "ord-post-recovery-1",
 		DocumentIndex:  0,
 		TotalDocuments: 1,
 		KioskID:        "kiosk-hp-jam",
-		DownloadURL:    srv.URL + "/doc.pdf",
+		DownloadURL:    canonicalTestDownloadURL("kiosk-hp-jam", "ord-post-recovery-1", "job-post-recovery-1"),
 		SHA256Checksum: hex.EncodeToString(sum[:]),
 		TotalPages:     2,
 		TotalSheets:    2,

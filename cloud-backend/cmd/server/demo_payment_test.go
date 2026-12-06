@@ -41,9 +41,8 @@ func setupDemoTestServer(t *testing.T) (*appServer, *httptest.Server, *store.Sto
 		addr:           ":0",
 		dbPath:         dbPath,
 		jobsDir:        filepath.Join(tempDir, "jobs"),
-		devMode:        true,
-		downloadSecret: []byte("dev_secret_download_1234567890"),
-		kioskSecret:    []byte("dev_secret_kiosk_1234567890"),
+		devMode:     true,
+		kioskSecret: []byte("dev_secret_kiosk_1234567890"),
 	}
 
 	app := &appServer{

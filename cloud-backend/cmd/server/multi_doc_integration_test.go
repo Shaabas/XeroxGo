@@ -50,14 +50,12 @@ func setupMultiDocCloudTestServerCustom(t *testing.T, wrapHandler func(http.Hand
 
 	kioskSecret := "kiosk-sec-multi-integ-12345"
 	webhookSecret := "whsec_multi_integ_test_32_bytes_ok"
-	downloadSecret := []byte("dl_sec_multi_integ_test_32_bytes")
 
 	cfg := &serverConfig{
 		addr:           "localhost:0",
 		dbPath:         dbPath,
 		jobsDir:        jobsDir,
 		kioskSecret:    []byte(kioskSecret),
-		downloadSecret: downloadSecret,
 		devMode:        true,
 		duplexEnabled:  true,
 		colorEnabled:   true,
@@ -336,10 +334,15 @@ func TestMultiDoc_Cloud_FullFlowAndPricing(t *testing.T) {
 		}
 
 		// Verify download URL works and downloads valid PDF with matching SHA256 checksum
-		dlReq, _ := http.NewRequest(http.MethodGet, cmd.DownloadURL, nil)
+		dlReq, _ := http.NewRequest(http.MethodGet, ts.URL+cmd.DownloadURL, nil)
+		dlReq.Header.Set("Authorization", "Bearer "+string(app.cfg.kioskSecret))
 		dlResp, dlErr := http.DefaultClient.Do(dlReq)
-		if dlErr != nil || dlResp.StatusCode != http.StatusOK {
-			t.Fatalf("failed to download PDF for doc %d: err=%v, code=%d", i, dlErr, dlResp.StatusCode)
+		if dlErr != nil {
+			t.Fatalf("failed to download PDF for doc %d: err=%v", i, dlErr)
+		}
+		if dlResp.StatusCode != http.StatusOK {
+			dlResp.Body.Close()
+			t.Fatalf("failed to download PDF for doc %d: code=%d", i, dlResp.StatusCode)
 		}
 		pdfBytes, _ := io.ReadAll(dlResp.Body)
 		dlResp.Body.Close()

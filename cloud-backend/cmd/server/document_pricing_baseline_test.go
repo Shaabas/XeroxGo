@@ -14,10 +14,51 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
+	"xeroxgo/pkg/contracts"
 )
+
+func authorizeAndDownloadJobPDF(t *testing.T, app *appServer, orderID, downloadURL string) string {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ord, err := app.db.GetOrder(ctx, orderID)
+	if err != nil || ord == nil {
+		t.Fatalf("GetOrder(%s): %v", orderID, err)
+	}
+	if ord.Status == contracts.JobStatusPendingPayment {
+		sess, err := app.db.CreateOrGetKioskSession(ctx, ord.Command.KioskID, orderID, 5*time.Minute, now)
+		if err != nil {
+			t.Fatalf("CreateOrGetKioskSession(%s): %v", orderID, err)
+		}
+		if _, err := app.db.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+			PaymentID:   "pay_dl_" + orderID,
+			OrderID:     orderID,
+			KioskID:     ord.Command.KioskID,
+			SessionID:   sess.SessionID,
+			AmountPaise: ord.PricePaise,
+			Status:      "CAPTURED",
+			Provider:    "DEMO",
+		}, now); err != nil {
+			t.Fatalf("CapturePaymentAndCheckDispatch(%s): %v", orderID, err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, downloadURL, nil)
+	req.Header.Set("Authorization", "Bearer "+string(app.cfg.kioskSecret))
+	rec := httptest.NewRecorder()
+	app.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200: %s", downloadURL, rec.Code, rec.Body.String())
+	}
+	outPath := filepath.Join(t.TempDir(), "downloaded.pdf")
+	if err := os.WriteFile(outPath, rec.Body.Bytes(), 0600); err != nil {
+		t.Fatalf("write downloaded pdf: %v", err)
+	}
+	return outPath
+}
 
 // setupDocPricingBaselineServer sets up an isolated test server with all
 // document ingestion, preview, upload, order, and pricing routes registered.
@@ -37,13 +78,13 @@ func setupDocPricingBaselineServer(t *testing.T) (*appServer, *http.ServeMux) {
 	}
 
 	cfg := &serverConfig{
-		addr:           "localhost:0",
-		dbPath:         dbPath,
-		jobsDir:        jobsDir,
-		downloadSecret: []byte("test_secret_key_1234567890"),
-		devMode:        true,
-		duplexEnabled:  true,
-		colorEnabled:   true,
+		addr:          "localhost:0",
+		dbPath:        dbPath,
+		jobsDir:       jobsDir,
+		devMode:       true,
+		duplexEnabled: true,
+		colorEnabled:  true,
+		kioskSecret:   []byte("test_kiosk_secret_baseline_32_bytes"),
 	}
 
 	hub := ws.NewHub(s)
@@ -274,7 +315,7 @@ func TestDocumentPricing_PreviewAndUploadParity(t *testing.T) {
 			}
 
 			// Verify actual stored job PDF matches preview padded page count
-			savedPDFPath := downloadStoredJobPDF(t, app.routes(), order.Command.DownloadURL)
+			savedPDFPath := authorizeAndDownloadJobPDF(t, app, orderID, order.Command.DownloadURL)
 			savedPageCount := getPDFPageCount(t, savedPDFPath)
 			if savedPageCount != prevPaddedPages {
 				t.Errorf("Saved PDF page count (%d) does not match preview padded pages (%d)", savedPageCount, prevPaddedPages)
@@ -391,7 +432,7 @@ func TestDocumentPricing_MultiFileCollationOrderAndPadding(t *testing.T) {
 	if dAlpha.OriginalFilename != "DocAlpha_2p.pdf" || dAlpha.TotalPages != 2 || dAlpha.TotalSheets != 2 || dAlpha.PricePaise != 400 {
 		t.Errorf("dAlpha mismatch: %+v", dAlpha)
 	}
-	dAlphaPath := downloadStoredJobPDF(t, app.routes(), dAlpha.DownloadURL)
+	dAlphaPath := authorizeAndDownloadJobPDF(t, app, orderID, dAlpha.DownloadURL)
 	if getPDFPageCount(t, dAlphaPath) != 2 {
 		t.Errorf("dAlpha PDF pages = %d, want 2", getPDFPageCount(t, dAlphaPath))
 	}
@@ -407,7 +448,7 @@ func TestDocumentPricing_MultiFileCollationOrderAndPadding(t *testing.T) {
 	if dBeta.OriginalFilename != "DocBeta_3p.pdf" || dBeta.TotalPages != 3 || dBeta.TotalSheets != 2 || dBeta.PricePaise != 350 {
 		t.Errorf("dBeta mismatch: %+v", dBeta)
 	}
-	dBetaPath := downloadStoredJobPDF(t, app.routes(), dBeta.DownloadURL)
+	dBetaPath := authorizeAndDownloadJobPDF(t, app, orderID, dBeta.DownloadURL)
 	if getPDFPageCount(t, dBetaPath) != 4 {
 		t.Errorf("dBeta PDF pages = %d, want 4 (with duplex padding)", getPDFPageCount(t, dBetaPath))
 	}
@@ -426,7 +467,7 @@ func TestDocumentPricing_MultiFileCollationOrderAndPadding(t *testing.T) {
 	if dGamma.OriginalFilename != "DocGamma_1p.pdf" || dGamma.TotalPages != 1 || dGamma.TotalSheets != 1 || dGamma.PricePaise != 200 {
 		t.Errorf("dGamma mismatch: %+v", dGamma)
 	}
-	dGammaPath := downloadStoredJobPDF(t, app.routes(), dGamma.DownloadURL)
+	dGammaPath := authorizeAndDownloadJobPDF(t, app, orderID, dGamma.DownloadURL)
 	if getPDFPageCount(t, dGammaPath) != 1 {
 		t.Errorf("dGamma PDF pages = %d, want 1", getPDFPageCount(t, dGammaPath))
 	}
@@ -591,6 +632,7 @@ func TestDocumentPricing_PriceImmutabilityPostCreation(t *testing.T) {
 	lookupBody := fmt.Sprintf(`{"pin": %q}`, pin)
 	lookupReq := httptest.NewRequest(http.MethodPost, "/api/k/kiosk_immut/orders/lookup", strings.NewReader(lookupBody))
 	lookupReq.Header.Set("Content-Type", "application/json")
+	lookupReq.Header.Set("Authorization", "Bearer test_kiosk_secret_baseline_32_bytes")
 	lookupRec := httptest.NewRecorder()
 	mux.ServeHTTP(lookupRec, lookupReq)
 
@@ -607,6 +649,7 @@ func TestDocumentPricing_PriceImmutabilityPostCreation(t *testing.T) {
 	// 5. Verify order claim at kiosk retains the original price
 	claimURL := fmt.Sprintf("/api/k/kiosk_immut/orders/%s/claim", orderID)
 	claimReq := httptest.NewRequest(http.MethodPost, claimURL, nil)
+	claimReq.Header.Set("Authorization", "Bearer test_kiosk_secret_baseline_32_bytes")
 	claimRec := httptest.NewRecorder()
 	mux.ServeHTTP(claimRec, claimReq)
 

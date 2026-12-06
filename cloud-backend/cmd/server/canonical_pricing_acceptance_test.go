@@ -44,7 +44,6 @@ func setupAcceptanceTestServer(t *testing.T) (*appServer, *http.ServeMux, string
 		addr:           "localhost:0",
 		dbPath:         dbPath,
 		jobsDir:        jobsDir,
-		downloadSecret: []byte("test_secret_key_1234567890"),
 		devMode:        true,
 		duplexEnabled:  true,
 		policy:         &fullPolicy,

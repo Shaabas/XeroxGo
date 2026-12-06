@@ -43,7 +43,6 @@ func setupPackage5BTestServer(t *testing.T) (*appServer, *httptest.Server, strin
 		dbPath:         dbPath,
 		jobsDir:        jobsDir,
 		kioskSecret:    []byte(kioskSecret),
-		downloadSecret: []byte("p5b-download-secret-123456"),
 		devMode:        false,
 		duplexEnabled:  false,
 	}

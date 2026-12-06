@@ -564,7 +564,7 @@ func TestLiveMonitoredReadinessEvaluation_DoesNotBlockOnActiveMu(t *testing.T) {
 		JobID:          "job-live-mon-lock-free",
 		OrderID:        "ord-live-mon-lock-free",
 		KioskID:        "kiosk-err-refresh-1",
-		DownloadURL:    "http://127.0.0.1:1/a.pdf",
+		DownloadURL: "/api/k/kiosk-err-refresh-1/orders/ord-live-mon-lock-free/jobs/job-live-mon-lock-free/pdf",
 		SHA256Checksum: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		TotalPages:     2,
 		TotalSheets:    2,

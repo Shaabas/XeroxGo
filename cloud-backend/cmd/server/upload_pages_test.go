@@ -66,9 +66,9 @@ func setupUploadTestServer(t *testing.T) (*appServer, *http.ServeMux) {
 		addr:           "localhost:0",
 		dbPath:         dbPath,
 		jobsDir:        jobsDir,
-		downloadSecret: []byte("test_secret_key_1234567890"),
-		devMode:        true,
-		duplexEnabled:  true,
+		devMode:       true,
+		duplexEnabled: true,
+		kioskSecret:   []byte("test_upload_kiosk_secret_32_bytes"),
 	}
 
 	hub := ws.NewHub(s)
@@ -348,7 +348,7 @@ func TestUpload_10PagePDF_Select_2_4_6_Simplex(t *testing.T) {
 
 	docsList := resp["documents"].([]interface{})
 	dlURL := docsList[0].(map[string]interface{})["download_url"].(string)
-	outputPath := downloadStoredJobPDF(t, app.routes(), dlURL)
+	outputPath := authorizeAndDownloadJobPDF(t, app, resp["order_id"].(string), dlURL)
 
 	actualPages := getPDFPageCount(t, outputPath)
 	if actualPages != 3 {
@@ -417,7 +417,7 @@ func TestUpload_10PagePDF_Select_2_4_6_Duplex(t *testing.T) {
 
 	docsList := resp["documents"].([]interface{})
 	dlURL := docsList[0].(map[string]interface{})["download_url"].(string)
-	outputPath := downloadStoredJobPDF(t, app.routes(), dlURL)
+	outputPath := authorizeAndDownloadJobPDF(t, app, resp["order_id"].(string), dlURL)
 
 	// Padded PDF must have 4 pages per copy boundary
 	actualPages := getPDFPageCount(t, outputPath)

@@ -97,7 +97,7 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-jam-override",
 			KioskID:        "kiosk-jam",
-			DownloadURL:    dlServer.URL + "/doc.pdf",
+			DownloadURL: "/api/k/kiosk-jam/orders/job-jam-override/jobs/job-jam-override/pdf",
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     3,
 			TotalSheets:    3,
@@ -121,6 +121,7 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 
 	cfg := ClientConfig{
 		CloudURL:                 "ws" + strings.TrimPrefix(wsServer.URL, "http"),
+		KioskSecret:              "test-secret",
 		KioskID:                  "kiosk-jam",
 		StateStore:               store,
 		CUPSQueue:                "HPTank",
@@ -427,7 +428,7 @@ func TestHealthScreen_Recovery_RefreshesScreenWithoutReprintingOrCompleting(t *t
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("a", 64),
 	}
 	_ = store.SaveJob(ctx, interruptedCmd, contracts.JobStatusPausedError)
@@ -690,7 +691,7 @@ func TestHealthScreen_SimultaneousProgressAndFault_RaceFree(t *testing.T) {
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-race-simul",
 			KioskID:        "kiosk-race",
-			DownloadURL:    dlServer.URL + "/doc.pdf",
+			DownloadURL: "/api/k/kiosk-race/orders/job-race-simul/jobs/job-race-simul/pdf",
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     3,
 			TotalSheets:    3,
@@ -714,6 +715,7 @@ func TestHealthScreen_SimultaneousProgressAndFault_RaceFree(t *testing.T) {
 
 	cfg := ClientConfig{
 		CloudURL:           "ws" + strings.TrimPrefix(wsServer.URL, "http"),
+		KioskSecret:        "test-secret",
 		KioskID:            "kiosk-race",
 		StateStore:         store,
 		CUPSQueue:          "HPTank",
@@ -820,7 +822,7 @@ func TestHealthScreen_DuplicateErrorHandling_ExactlyOnce(t *testing.T) {
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-dup-error",
 			KioskID:        "kiosk-dup",
-			DownloadURL:    dlServer.URL + "/doc.pdf",
+			DownloadURL: "/api/k/kiosk-dup/orders/job-dup-error/jobs/job-dup-error/pdf",
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     3,
 			TotalSheets:    3,
@@ -844,6 +846,7 @@ func TestHealthScreen_DuplicateErrorHandling_ExactlyOnce(t *testing.T) {
 
 	cfg := ClientConfig{
 		CloudURL:           "ws" + strings.TrimPrefix(wsServer.URL, "http"),
+		KioskSecret:        "test-secret",
 		KioskID:            "kiosk-dup",
 		StateStore:         store,
 		CUPSQueue:          "HPTank",
@@ -1012,7 +1015,7 @@ func TestHealthScreen_JamDuringCUPS_PreservesCUPSJobWithoutCancel(t *testing.T) 
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "job-preserve-cups",
 			KioskID:        "kiosk-pres",
-			DownloadURL:    dlServer.URL + "/doc.pdf",
+			DownloadURL: "/api/k/kiosk-pres/orders/job-preserve-cups/jobs/job-preserve-cups/pdf",
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     3,
 			TotalSheets:    3,
@@ -1046,6 +1049,7 @@ func TestHealthScreen_JamDuringCUPS_PreservesCUPSJobWithoutCancel(t *testing.T) 
 
 	cfg := ClientConfig{
 		CloudURL:           "ws" + strings.TrimPrefix(wsServer.URL, "http"),
+		KioskSecret:        "test-secret",
 		KioskID:            "kiosk-pres",
 		StateStore:         store,
 		CUPSQueue:          "HPTank",
@@ -1305,7 +1309,7 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 		jobCmd := contracts.PrintJobCommand{
 			JobID:          "ord_coord_456",
 			KioskID:        "kiosk-coord",
-			DownloadURL:    dlServer.URL + "/doc.pdf",
+			DownloadURL: "/api/k/kiosk-coord/orders/ord_coord_456/jobs/ord_coord_456/pdf",
 			SHA256Checksum: pdfChecksum,
 			TotalPages:     3,
 			TotalSheets:    3,
@@ -1329,6 +1333,7 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 
 	cfg := ClientConfig{
 		CloudURL:           "ws" + strings.TrimPrefix(wsServer.URL, "http"),
+		KioskSecret:        "test-secret",
 		KioskID:            "kiosk-coord",
 		StateStore:         store,
 		CUPSQueue:          "HPTank",
@@ -1425,7 +1430,7 @@ func TestHealthScreen_IndependentCUPSRecovery_ReconcilesSheetsWithoutAutoComplet
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("b", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -1557,7 +1562,7 @@ func TestHealthScreen_IndependentCUPSResume_HoldsActiveJob(t *testing.T) {
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("c", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -1853,7 +1858,7 @@ func TestHealthScreen_HoldCommandFailure_PreservesPausedErrorAndReportsRisk(t *t
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("d", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -1972,7 +1977,7 @@ func TestHealthScreen_JobRemainingProcessingAfterHold_PreservesPausedError(t *te
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("e", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -2093,7 +2098,7 @@ func TestHealthScreen_UncertainHeldState_PreservesPausedError(t *testing.T) {
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("f", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -2201,7 +2206,7 @@ func TestHealthScreen_CompletedCUPSWithoutPhysicalProof_NeverSynthesizesTotalShe
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("0", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -2322,7 +2327,7 @@ func TestHealthScreen_StartupRecovery_ReconcilesWithoutAutoCompletingOrSynthesiz
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("1", 64),
 	}
 	// Seed job in PAUSED_ERROR status (interrupted by fault, daemon restarted)
@@ -2454,7 +2459,7 @@ func TestHealthScreen_UnverifiedCUPSCounters_CannotDecrementInventoryOrFabricate
 		Copies:         1,
 		Duplex:         contracts.DuplexSimplex,
 		StartFromPage:  1,
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 		SHA256Checksum: strings.Repeat("7", 64),
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -2604,7 +2609,7 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 		JobID:          "job-partial-odo-01",
 		KioskID:        "kiosk-odo",
 		DisplayCode:    "1234",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-odo/orders/job-partial-odo-01/jobs/job-partial-odo-01/pdf",
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     8,
 		TotalSheets:    4,
@@ -2652,7 +2657,8 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 	}
 
 	cfg := ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
+		CloudURL: wsURLFromHTTP(pdfServer.URL),
+		KioskSecret: "test-secret",
 		KioskID:          "kiosk-odo",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
@@ -2744,7 +2750,7 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 		JobID:          "job-missing-odo-01",
 		KioskID:        "kiosk-noodo",
 		DisplayCode:    "5678",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-noodo/orders/job-missing-odo-01/jobs/job-missing-odo-01/pdf",
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     6,
 		TotalSheets:    3,
@@ -2776,7 +2782,8 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 
 	// No SNMP poller configured: odometer is missing
 	cfg := ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
+		CloudURL: wsURLFromHTTP(pdfServer.URL),
+		KioskSecret: "test-secret",
 		KioskID:          "kiosk-noodo",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
@@ -2847,7 +2854,7 @@ func TestCompletionAccounting_RestartRecovery_WithoutPhysicalProof_PreservesPaus
 		JobID:          "job-rec-noproof-01",
 		KioskID:        "kiosk-rec",
 		DisplayCode:    "9999",
-		DownloadURL:    "https://storage.test/dummy.pdf",
+		DownloadURL: "/api/k/kiosk-rec/orders/job-rec-noproof-01/jobs/job-rec-noproof-01/pdf",
 		SHA256Checksum: strings.Repeat("f", 64),
 		TotalPages:     10,
 		TotalSheets:    5,
@@ -2993,7 +3000,7 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 		JobID:          "job-full-odo-01",
 		KioskID:        "kiosk-full",
 		DisplayCode:    "4321",
-		DownloadURL:    pdfServer.URL + "/doc.pdf",
+		DownloadURL: "/api/k/kiosk-full/orders/job-full-odo-01/jobs/job-full-odo-01/pdf",
 		SHA256Checksum: pdfChecksum,
 		TotalPages:     8,
 		TotalSheets:    4,
@@ -3041,7 +3048,8 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 	}
 
 	cfg := ClientConfig{
-		CloudURL:         "ws://127.0.0.1:8080/ws",
+		CloudURL: wsURLFromHTTP(pdfServer.URL),
+		KioskSecret: "test-secret",
 		KioskID:          "kiosk-full",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
