@@ -20,7 +20,7 @@ services:
       - key: PORT
         value: 10000
       # Production default: fail closed on missing secrets (XEROXGO_PROXY_SECRET,
-      # XEROXGO_KIOSK_SECRET, XEROXGO_DOWNLOAD_SECRET, STAFF_AUTH_SECRET, etc.).
+      # XEROXGO_KIOSK_SECRET, XEROXGO_DOWNLOAD_SECRET, etc.).
       - key: XEROXGO_DEV_MODE
         value: "0"
       - key: XEROXGO_DOWNLOAD_SECRET
