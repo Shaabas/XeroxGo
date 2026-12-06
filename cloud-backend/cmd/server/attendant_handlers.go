@@ -144,8 +144,8 @@ func (app *appServer) buildAttendantKioskDTO(ctx context.Context, k store.Kiosk,
 		dto.Eligibility.StartReason = "maintenance is already active"
 	case dto.Maintenance.State == contracts.MaintenanceStarting:
 		dto.Eligibility.StartReason = "maintenance start is already in progress"
-	case dto.Maintenance.State == contracts.MaintenanceEnding || dto.Maintenance.State == contracts.MaintenanceEndUncertain:
-		dto.Eligibility.StartReason = "maintenance end is unresolved"
+	case dto.Maintenance.State == contracts.MaintenanceEnding || dto.Maintenance.State == contracts.MaintenanceEndUncertain || dto.Maintenance.State == contracts.MaintenanceReleasePending:
+		dto.Eligibility.StartReason = "maintenance end or release is unresolved"
 	case !connected:
 		dto.Eligibility.StartReason = "kiosk is offline"
 	case !hasHealth || !dto.TelemetryFresh:
@@ -160,6 +160,7 @@ func (app *appServer) buildAttendantKioskDTO(ctx context.Context, k store.Kiosk,
 	switch {
 	case dto.Maintenance.State == contracts.MaintenanceStarting ||
 		dto.Maintenance.State == contracts.MaintenanceEnding ||
+		dto.Maintenance.State == contracts.MaintenanceReleasePending ||
 		dto.Maintenance.State == contracts.MaintenanceStartUncertain ||
 		dto.Maintenance.State == contracts.MaintenanceEndUncertain:
 		dto.Eligibility.RefillReason = "maintenance transition is unresolved"
@@ -177,7 +178,10 @@ func (app *appServer) buildAttendantKioskDTO(ctx context.Context, k store.Kiosk,
 
 	// End eligibility
 	switch {
-	case dto.Maintenance.State != contracts.MaintenanceActive && dto.Maintenance.State != contracts.MaintenanceEndUncertain && dto.Maintenance.State != contracts.MaintenanceEnding:
+	case dto.Maintenance.State != contracts.MaintenanceActive &&
+		dto.Maintenance.State != contracts.MaintenanceEndUncertain &&
+		dto.Maintenance.State != contracts.MaintenanceEnding &&
+		dto.Maintenance.State != contracts.MaintenanceReleasePending:
 		dto.Eligibility.EndReason = "maintenance is not active"
 	case !connected:
 		dto.Eligibility.EndReason = "kiosk is offline"

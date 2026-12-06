@@ -200,17 +200,54 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 		t.Fatal("expected maintenance still active during RELEASE_PENDING")
 	}
 
-	// 6. Cloud maintenance_release commits NONE, preserves completion evidence, and rejects delayed duplicate start for maint-1.
-	client2.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+	// 6. Pi restart during RELEASE_PENDING retains interlock; stale telemetry blocks release; fresh telemetry + maintenance_release commits NONE.
+	_ = st2.Close()
+	st3, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen state.Open(3): %v", err)
+	}
+	defer st3.Close()
+	client3, err := NewClient(ClientConfig{
+		CloudURL: wsURL, KioskID: "kiosk-c2-pi", StateStore: st3, CUPSQueue: "HPTank",
+		CUPSRunner: withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://192.168.1.50/ipp/print\n"), nil
+			}
+			return []byte(""), nil
+		}),
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(3): %v", err)
+	}
+	client3.connMu.Lock()
+	client3.conn = conn
+	client3.connMu.Unlock()
+	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceReleasePending {
+		t.Fatalf("expected RELEASE_PENDING preserved across Pi restart, got %+v", m)
+	}
+
+	// Stale telemetry at release commit time must reject and keep RELEASE_PENDING.
+	setHealthySnapshot(client3, time.Now().UTC().Add(-20*time.Second))
+	client3.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
+		Type: "maintenance_release", RequestID: "req-rel-stale", MaintenanceSessionID: "maint-1",
+	})
+	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceReleasePending {
+		t.Fatalf("expected stale telemetry to block release commit, got %+v", m)
+	}
+
+	// Fresh telemetry + maintenance_release commits NONE, preserves completion evidence, and rejects delayed duplicate start for maint-1.
+	setHealthySnapshot(client3, time.Now().UTC())
+	client3.handleMaintenanceReleaseMessage(ctx, conn, wireMessage{
 		Type: "maintenance_release", RequestID: "req-rel-ok", MaintenanceSessionID: "maint-1",
 	})
-	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone || m.LastCompletedSessionID != "maint-1" {
+	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone || m.LastCompletedSessionID != "maint-1" {
 		t.Fatalf("expected maintenance NONE with preserved LastCompletedSessionID, got %+v", m)
 	}
-	client2.handleMaintenanceStartMessage(ctx, conn, wireMessage{
+	client3.handleMaintenanceStartMessage(ctx, conn, wireMessage{
 		Type: "maintenance_start", RequestID: "req-dup-completed", MaintenanceSessionID: "maint-1", StartedBy: "attendant1",
 	})
-	if m, _ := st2.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone {
+	if m, _ := st3.GetMaintenanceState(ctx); m.State != contracts.MaintenanceNone {
 		t.Fatalf("delayed duplicate start for completed session must not reactivate, got %+v", m)
 	}
 }

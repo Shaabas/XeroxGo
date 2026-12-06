@@ -455,11 +455,11 @@ func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kio
 	if !accepted {
 		return
 	}
-	if maintState == contracts.MaintenanceNone &&
+	if maintState == contracts.MaintenanceReleasePending &&
 		incoming != nil &&
 		incoming.MaintenanceState == contracts.MaintenanceReleasePending &&
-		incoming.LastCompletedMaintenanceSession != "" {
-		go h.sendMaintenanceReleaseAsync(kioskID, sess, incoming.LastCompletedMaintenanceSession)
+		incoming.MaintenanceSessionID != "" {
+		go h.sendMaintenanceReleaseAsync(kioskID, sess, incoming.MaintenanceSessionID)
 		return
 	}
 	if maintState != contracts.MaintenanceNone {
@@ -757,6 +757,9 @@ func (h *Hub) isSessionReadyForDispatch(sess *kioskSession, now time.Time) (bool
 	}
 	if sess.kioskID != "" && h.isKioskInMaintenanceMem(sess.kioskID) {
 		return false, "kiosk is in preventative maintenance mode"
+	}
+	if copied != nil && (copied.health.MaintenanceActive || (copied.health.MaintenanceState != "" && copied.health.MaintenanceState != contracts.MaintenanceNone)) {
+		return false, "kiosk telemetry reports active preventative maintenance"
 	}
 	return isHealthEntryReady(copied, now)
 }

@@ -361,8 +361,8 @@ func (s *Store) BeginMaintenanceStart(ctx context.Context, kioskID, sessionID, o
 		cur.UpdatedAtNS = nowNS
 	case contracts.MaintenanceActive:
 		return nil, fmt.Errorf("%w: maintenance session %s is already ACTIVE", ErrMaintenanceConflict, cur.SessionID)
-	case contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain:
-		return nil, fmt.Errorf("%w: maintenance end for session %s is unresolved", ErrMaintenanceConflict, cur.SessionID)
+	case contracts.MaintenanceEnding, contracts.MaintenanceEndUncertain, contracts.MaintenanceReleasePending:
+		return nil, fmt.Errorf("%w: maintenance end/release for session %s is unresolved", ErrMaintenanceConflict, cur.SessionID)
 	default:
 		return nil, fmt.Errorf("%w: unexpected maintenance state %q", ErrMaintenanceConflict, cur.State)
 	}
@@ -534,10 +534,51 @@ func (s *Store) BeginMaintenanceEnd(ctx context.Context, kioskID, expectedSessio
 	return cur, nil
 }
 
-// CompleteMaintenanceEnd transitions an ENDING/END_UNCERTAIN session with matching sessionID and opID to NONE,
-// validating inside the transaction that finalInvSeq is strictly newer than StartInventorySeq.
+// AuthorizeMaintenanceRelease transitions an ENDING or END_UNCERTAIN session with matching
+// sessionID and opID to durable RELEASE_PENDING, retaining session identity, opID, and final
+// calibrated inventory revision without clearing the durable maintenance interlock.
+func (s *Store) AuthorizeMaintenanceRelease(ctx context.Context, kioskID, sessionID, opID string, finalInvSeq uint64) (*KioskMaintenance, error) {
+	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	cur, err := s.getKioskMaintenanceTx(ctx, tx, kioskID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
+		return nil, fmt.Errorf("%w: stale maintenance release auth session/op (%q/%q != %q/%q)", ErrMaintenanceConflict, sessionID, opID, cur.SessionID, cur.OpID)
+	}
+	if cur.State != contracts.MaintenanceEnding && cur.State != contracts.MaintenanceEndUncertain && cur.State != contracts.MaintenanceReleasePending {
+		return nil, fmt.Errorf("%w: cannot authorize release from state %s", ErrMaintenanceConflict, cur.State)
+	}
+	if finalInvSeq == 0 || finalInvSeq <= cur.StartInventorySeq {
+		return nil, fmt.Errorf("%w: maintenance release requires calibrated inventory seq (%d) > start seq (%d)", ErrMaintenanceBlocked, finalInvSeq, cur.StartInventorySeq)
+	}
+	if cur.State == contracts.MaintenanceReleasePending && finalInvSeq < cur.LastCalibratedSeq {
+		return nil, fmt.Errorf("%w: stale release inventory seq %d < %d", ErrMaintenanceConflict, finalInvSeq, cur.LastCalibratedSeq)
+	}
+	cur.State = contracts.MaintenanceReleasePending
+	if finalInvSeq > cur.LastCalibratedSeq {
+		cur.LastCalibratedSeq = finalInvSeq
+	}
+	cur.LastError = ""
+	cur.UpdatedAtNS = time.Now().UTC().UnixNano()
+	if err := s.upsertMaintenanceTx(ctx, tx, *cur); err != nil {
+		return nil, fmt.Errorf("authorize maintenance release: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit authorize maintenance release: %w", err)
+	}
+	return cur, nil
+}
+
+// CompleteMaintenanceRelease transitions an already-authorized RELEASE_PENDING session
+// (with matching sessionID, opID, and finalInvSeq >= LastCalibratedSeq > StartInventorySeq) to NONE.
 // Returns (state, transitioned, err) where transitioned is false if already NONE (no-op).
-func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, opID string, finalInvSeq uint64) (*KioskMaintenance, bool, error) {
+func (s *Store) CompleteMaintenanceRelease(ctx context.Context, kioskID, sessionID, opID string, finalInvSeq uint64) (*KioskMaintenance, bool, error) {
 	tx, cleanup, err := s.beginKioskMaintenanceTx(ctx, kioskID)
 	if err != nil {
 		return nil, false, err
@@ -552,13 +593,13 @@ func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, 
 		return cur, false, nil
 	}
 	if cur.SessionID != sessionID || (opID != "" && cur.OpID != opID) {
-		return nil, false, fmt.Errorf("%w: stale maintenance end session/op (%q/%q != %q/%q)", ErrMaintenanceConflict, sessionID, opID, cur.SessionID, cur.OpID)
+		return nil, false, fmt.Errorf("%w: stale maintenance release session/op (%q/%q != %q/%q)", ErrMaintenanceConflict, sessionID, opID, cur.SessionID, cur.OpID)
 	}
-	if cur.State != contracts.MaintenanceEnding && cur.State != contracts.MaintenanceEndUncertain {
-		return nil, false, fmt.Errorf("%w: cannot complete maintenance end from state %s", ErrMaintenanceConflict, cur.State)
+	if cur.State != contracts.MaintenanceReleasePending {
+		return nil, false, fmt.Errorf("%w: maintenance release requires durable RELEASE_PENDING authorization, got %s", ErrMaintenanceConflict, cur.State)
 	}
-	if finalInvSeq == 0 || finalInvSeq <= cur.StartInventorySeq {
-		return nil, false, fmt.Errorf("%w: maintenance end requires calibrated inventory seq (%d) > start seq (%d)", ErrMaintenanceBlocked, finalInvSeq, cur.StartInventorySeq)
+	if finalInvSeq == 0 || finalInvSeq <= cur.StartInventorySeq || finalInvSeq < cur.LastCalibratedSeq {
+		return nil, false, fmt.Errorf("%w: maintenance release inventory seq (%d) invalid against start=%d calibrated=%d", ErrMaintenanceBlocked, finalInvSeq, cur.StartInventorySeq, cur.LastCalibratedSeq)
 	}
 	cur.State = contracts.MaintenanceNone
 	cur.SessionID = ""
@@ -570,10 +611,10 @@ func (s *Store) CompleteMaintenanceEnd(ctx context.Context, kioskID, sessionID, 
 	cur.StartedAtNS = 0
 	cur.UpdatedAtNS = time.Now().UTC().UnixNano()
 	if err := s.upsertMaintenanceTx(ctx, tx, *cur); err != nil {
-		return nil, false, fmt.Errorf("complete maintenance end: %w", err)
+		return nil, false, fmt.Errorf("complete maintenance release: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, false, fmt.Errorf("commit complete maintenance end: %w", err)
+		return nil, false, fmt.Errorf("commit complete maintenance release: %w", err)
 	}
 	return cur, true, nil
 }
@@ -640,11 +681,27 @@ func (s *Store) ReconcileMaintenanceFromPi(ctx context.Context, kioskID, piState
 		changed = true
 
 	case (cur.State == contracts.MaintenanceEnding || cur.State == contracts.MaintenanceEndUncertain) &&
-		(piState == contracts.MaintenanceNone || (piState == contracts.MaintenanceReleasePending && piSessionID == cur.SessionID)) &&
+		piState == contracts.MaintenanceReleasePending &&
 		cur.SessionID != "" &&
+		piSessionID == cur.SessionID &&
 		piLastCompletedSess == cur.SessionID &&
 		piLastCompletedInvSeq > cur.StartInventorySeq:
-		// Pi durably recorded session-specific maintenance completion (or RELEASE_PENDING) with post-start calibration.
+		// Pi entered RELEASE_PENDING; authorize cloud RELEASE_PENDING (do NOT transition directly to NONE).
+		cur.State = contracts.MaintenanceReleasePending
+		if piLastCompletedInvSeq > cur.LastCalibratedSeq {
+			cur.LastCalibratedSeq = piLastCompletedInvSeq
+		}
+		cur.LastError = ""
+		cur.UpdatedAtNS = nowNS
+		changed = true
+
+	case cur.State == contracts.MaintenanceReleasePending &&
+		piState == contracts.MaintenanceNone &&
+		cur.SessionID != "" &&
+		piLastCompletedSess == cur.SessionID &&
+		piLastCompletedInvSeq > cur.StartInventorySeq &&
+		piLastCompletedInvSeq >= cur.LastCalibratedSeq:
+		// Matching Pi NONE completion evidence finalizes an already-authorized RELEASE_PENDING operation.
 		cur.State = contracts.MaintenanceNone
 		cur.SessionID = ""
 		cur.OpID = ""

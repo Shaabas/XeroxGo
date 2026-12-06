@@ -380,15 +380,84 @@ func (c *Client) handleMaintenanceReleaseMessage(ctx context.Context, conn *webs
 	c.calibrationMu.Lock()
 	defer c.calibrationMu.Unlock()
 
-	released, err := c.cfg.StateStore.CommitMaintenanceRelease(ctx, sessID)
+	curMaint, err := c.cfg.StateStore.GetMaintenanceState(ctx)
 	if err != nil {
-		sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to commit durable maintenance release: %v", err))
+		sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to read durable maintenance state: %v", err))
+		return
+	}
+	if curMaint.State == contracts.MaintenanceNone {
+		if curMaint.LastCompletedSessionID == sessID && curMaint.LastCompletedInvSeq > 0 {
+			invSnap, invErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+			if invErr != nil {
+				sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to verify paper supply: %v", invErr))
+				return
+			}
+			h := c.updateSnapshotInventoryFromDurableLocked(ctx, invSnap)
+			h.MaintenanceActive = false
+			h.MaintenanceSessionID = ""
+			h.MaintenanceState = contracts.MaintenanceNone
+			h.LastCompletedMaintenanceSession = curMaint.LastCompletedSessionID
+			h.LastCompletedMaintenanceInvSeq = curMaint.LastCompletedInvSeq
+			sendAck(true, contracts.MaintenanceNone, invSnap.InventorySeq, &h, "")
+			return
+		}
+		sendAck(false, contracts.MaintenanceNone, 0, nil, "no maintenance session is pending release")
+		return
+	}
+	if curMaint.SessionID != sessID || curMaint.State != contracts.MaintenanceReleasePending {
+		sendAck(false, curMaint.State, 0, nil, fmt.Sprintf("cannot release maintenance from state=%s session=%q (requested=%q)", curMaint.State, curMaint.SessionID, sessID))
+		return
+	}
+	if c.isPersistenceBlocked() {
+		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, firstNonEmptyString(c.persistenceBlockReason(), "durable persistence barrier active"))
+		return
+	}
+	if reason, err := c.hasAnyLocalWorkLocked(ctx); err != nil {
+		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, err.Error())
+		return
+	} else if reason != "" {
+		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, reason)
+		return
+	}
+	invSnap, err := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		sendAck(false, contracts.MaintenanceReleasePending, 0, nil, fmt.Sprintf("failed to verify paper supply: %v", err))
+		return
+	}
+	if !invSnap.Calibrated || invSnap.InventorySeq <= curMaint.StartSeq {
+		sendAck(false, contracts.MaintenanceReleasePending, invSnap.InventorySeq, nil,
+			fmt.Sprintf("exact paper calibration newer than maintenance start (seq=%d > %d) is required before release", invSnap.InventorySeq, curMaint.StartSeq))
+		return
+	}
+	now := time.Now().UTC()
+	snap := c.CurrentHealthSnapshot(ctx)
+	snap.MaintenanceActive = false
+	snap.MaintenanceSessionID = ""
+	snap.MaintenanceState = contracts.MaintenanceNone
+	c.snapshotMu.RLock()
+	hasSample := c.latestSnap.HasSample
+	acqAt := c.latestSnap.AcquiredAt
+	c.snapshotMu.RUnlock()
+	if !hasSample || now.Sub(acqAt) > DefaultTelemetryMaxAge {
+		sendAck(false, contracts.MaintenanceReleasePending, invSnap.InventorySeq, nil, "fresh canonical hardware telemetry required before release")
+		return
+	}
+	if c.isHardwareFaultActive() {
+		sendAck(false, contracts.MaintenanceReleasePending, invSnap.InventorySeq, nil, firstNonEmptyString(c.getFaultReason(), "active hardware fault"))
+		return
+	}
+	if okAvail, availReason := contracts.IsHealthAvailable(snap, now, DefaultTelemetryMaxAge); !okAvail {
+		sendAck(false, contracts.MaintenanceReleasePending, invSnap.InventorySeq, nil, availReason)
+		return
+	}
+	if err := c.verifyBothQueuesEmptyForMaintenance(ctx); err != nil {
+		sendAck(false, contracts.MaintenanceReleasePending, invSnap.InventorySeq, nil, err.Error())
 		return
 	}
 
-	invSnap, err := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+	released, err := c.cfg.StateStore.CommitMaintenanceRelease(ctx, sessID)
 	if err != nil {
-		sendAck(false, contracts.MaintenanceEndUncertain, 0, nil, fmt.Sprintf("failed to read paper supply after release: %v", err))
+		sendAck(false, contracts.MaintenanceEndUncertain, invSnap.InventorySeq, nil, fmt.Sprintf("failed to commit durable maintenance release: %v", err))
 		return
 	}
 

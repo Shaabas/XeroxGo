@@ -165,28 +165,55 @@ func TestPackageC2_CloudMaintenanceLifecycle_TimeoutAndReconnectRecovery(t *test
 	hUncorr := healthyKioskFrame(time.Now().UTC(), 60, 3)
 	hUncorr.MaintenanceState = contracts.MaintenanceNone
 	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hUncorr})
-	time.Sleep(40 * time.Millisecond)
-	if mStill, _ := st.GetKioskMaintenance(ctx, kioskID); mStill.State != contracts.MaintenanceEndUncertain {
-		t.Fatalf("uncorrelated NONE telemetry must not release END_UNCERTAIN, got %+v", mStill)
-	}
+	waitCondition(t, "uncorrelated NONE stays END_UNCERTAIN", func() bool {
+		m, _ := st.GetKioskMaintenance(ctx, kioskID)
+		return m != nil && m.State == contracts.MaintenanceEndUncertain
+	})
 	if _, _, _, dec := hub.EvaluateKioskAvailability(kioskID); dec.Available {
 		t.Fatalf("kiosk must remain unavailable while END_UNCERTAIN, got %+v", dec)
 	}
 
-	// Correlated NONE telemetry with LastCompletedMaintenanceSession + post-start InvSeq resolves END_UNCERTAIN -> NONE.
-	hClean := healthyKioskFrame(time.Now().UTC(), 60, 3)
-	hClean.MaintenanceState = contracts.MaintenanceNone
-	hClean.LastCompletedMaintenanceSession = mActive.SessionID
-	hClean.LastCompletedMaintenanceInvSeq = 3
-	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hClean})
-	time.Sleep(40 * time.Millisecond)
+	// Correlated RELEASE_PENDING transitions END_UNCERTAIN -> RELEASE_PENDING (NOT directly NONE),
+	// triggers maintenance_release, and finalizes to NONE only after Pi confirms maintenance_release_ack.
+	relDone := make(chan struct{})
+	go func() {
+		defer close(relDone)
+		for {
+			_, data, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil && m.Type == "maintenance_release" {
+				hDone := healthyKioskFrame(time.Now().UTC(), 60, 3)
+				hDone.MaintenanceState = contracts.MaintenanceNone
+				hDone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+				hDone.LastCompletedMaintenanceInvSeq = 3
+				_ = wsjson.Write(ctx, conn, wireMessage{
+					Type: "maintenance_release_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceNone,
+					OK: true, InventorySeq: 3, Health: &hDone,
+				})
+				return
+			}
+		}
+	}()
 
-	mFinal, _ := st.GetKioskMaintenance(ctx, kioskID)
-	if mFinal.State != contracts.MaintenanceNone {
-		t.Fatalf("expected reconciled NONE after correlated Pi completion evidence, got %+v", mFinal)
-	}
+	hRelPending := healthyKioskFrame(time.Now().UTC(), 60, 3)
+	hRelPending.MaintenanceActive = true
+	hRelPending.MaintenanceSessionID = mActive.SessionID
+	hRelPending.MaintenanceState = contracts.MaintenanceReleasePending
+	hRelPending.LastCompletedMaintenanceSession = mActive.SessionID
+	hRelPending.LastCompletedMaintenanceInvSeq = 3
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hRelPending})
+	<-relDone
+
+	waitCondition(t, "reconciled NONE after coordinated release ack", func() bool {
+		m, _ := st.GetKioskMaintenance(ctx, kioskID)
+		return m != nil && m.State == contracts.MaintenanceNone
+	})
 	if _, _, _, decision := hub.EvaluateKioskAvailability(kioskID); !decision.Available || decision.EffectiveStock != 60 {
-		t.Fatalf("expected kiosk available with 60 sheets after maintenance end, got %+v", decision)
+		t.Fatalf("expected kiosk available with 60 sheets after maintenance release, got %+v", decision)
 	}
 }
 
@@ -420,8 +447,8 @@ func TestPackageC2_InvalidAckHealthAndStaleOpCannotReleaseOrRestore(t *testing.T
 	}
 
 	// Verify stale opID cannot complete or overwrite maintenance.
-	if _, _, err := st.CompleteMaintenanceEnd(ctx, kioskID, mActive.SessionID, "stale-op-id", 3); err == nil {
-		t.Fatal("expected CompleteMaintenanceEnd rejected for stale opID")
+	if _, _, err := st.CompleteMaintenanceRelease(ctx, kioskID, mActive.SessionID, "stale-op-id", 3); err == nil {
+		t.Fatal("expected CompleteMaintenanceRelease rejected for stale opID")
 	}
 }
 
@@ -570,18 +597,34 @@ func TestPackageC2_CoordinatedRelease_LostReleaseAndEqualTimestampAckRejection(t
 		t.Fatalf("expected END_UNCERTAIN after equal-timestamp rejection, got %+v", m)
 	}
 
-	// 2nd EndMaintenance: ack succeeds (RELEASE_PENDING), Cloud commits NONE, but 1st maintenance_release times out.
+	// 2nd EndMaintenance: ack succeeds (RELEASE_PENDING), Cloud commits RELEASE_PENDING (NOT NONE),
+	// and 1st maintenance_release times out.
 	shortEndCtx, shortEndCancel := context.WithTimeout(ctx, 120*time.Millisecond)
 	defer shortEndCancel()
 	if _, err := hub.EndMaintenance(shortEndCtx, kioskID, mActive.SessionID); err == nil {
 		t.Fatal("expected timeout when maintenance_release_ack is lost")
 	}
-	// Even though cloud DB is NONE, customer availability MUST remain blocked while Pi health is RELEASE_PENDING!
+	if mRel, _ := st.GetKioskMaintenance(ctx, kioskID); mRel == nil || mRel.State != contracts.MaintenanceReleasePending {
+		t.Fatalf("expected durable cloud RELEASE_PENDING after lost maintenance_release, got %+v", mRel)
+	}
+	// Valid otherwise-dispatchable job and reservations MUST remain blocked during RELEASE_PENDING.
+	if err := st.CreateOrder(ctx, store.Order{
+		OrderID: "ord-blocked-relpending",
+		Command: contracts.PrintJobCommand{
+			JobID: "job-blocked-relpending", OrderID: "ord-blocked-relpending", KioskID: kioskID, DisplayCode: "8888",
+			DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("a", 64),
+			TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		},
+		Status: contracts.JobStatusPendingPayment, TotalPages: 1, TotalSheets: 1, PricePaise: 200,
+		PINExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	}); err == nil {
+		t.Fatal("expected CreateOrder blocked during RELEASE_PENDING")
+	}
 	if _, _, _, dec := hub.EvaluateKioskAvailability(kioskID); dec.Available || dec.Code != "MAINTENANCE_ACTIVE" {
-		t.Fatalf("expected MAINTENANCE_ACTIVE while Pi is RELEASE_PENDING, got %+v", dec)
+		t.Fatalf("expected MAINTENANCE_ACTIVE while RELEASE_PENDING, got %+v", dec)
 	}
 
-	// Reconnect/health frame with RELEASE_PENDING triggers async maintenance_release -> Pi commits NONE -> kiosk available!
+	// Reconnect/health frame with RELEASE_PENDING triggers async maintenance_release -> Pi commits NONE -> Cloud commits NONE!
 	hPoll := healthyKioskFrame(fixedTS.Add(2500*time.Millisecond), 70, 3)
 	hPoll.MaintenanceActive = true
 	hPoll.MaintenanceSessionID = mActive.SessionID
@@ -601,6 +644,41 @@ func TestPackageC2_CoordinatedRelease_LostReleaseAndEqualTimestampAckRejection(t
 	}
 	if !lastDec.Available || lastDec.EffectiveStock != 70 {
 		t.Fatalf("timed out waiting for kiosk available after coordinated release: lastDec=%+v", lastDec)
+	}
+	if mDone, _ := st.GetKioskMaintenance(ctx, kioskID); mDone == nil || mDone.State != contracts.MaintenanceNone {
+		t.Fatalf("expected cloud NONE after coordinated release, got %+v", mDone)
+	}
+
+	// Subsequent normal printing (create order -> session -> capture -> dispatch) succeeds after release.
+	nowAfter := time.Now().UTC()
+	if err := st.CreateOrder(ctx, store.Order{
+		OrderID: "ord-after-rel",
+		Command: contracts.PrintJobCommand{
+			JobID: "job-after-rel", OrderID: "ord-after-rel", KioskID: kioskID, DisplayCode: "9999",
+			DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("b", 64),
+			TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		},
+		Status: contracts.JobStatusPendingPayment, TotalPages: 1, TotalSheets: 1, PricePaise: 200,
+		PINExpiresAt: nowAfter.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("expected normal CreateOrder to succeed after release: %v", err)
+	}
+	sessAfter, err := st.CreateOrGetKioskSession(ctx, kioskID, "ord-after-rel", 5*time.Minute, nowAfter)
+	if err != nil {
+		t.Fatalf("CreateOrGetKioskSession after release: %v", err)
+	}
+	if _, err := st.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+		PaymentID: "pay-after-rel", OrderID: "ord-after-rel", KioskID: kioskID,
+		SessionID: sessAfter.SessionID, AmountPaise: 200, Status: "CAPTURED", Provider: "demo",
+	}, nowAfter); err != nil {
+		t.Fatalf("CapturePaymentAndCheckDispatch after release: %v", err)
+	}
+	if err := hub.SendJob(ctx, contracts.PrintJobCommand{
+		JobID: "job-after-rel", OrderID: "ord-after-rel", KioskID: kioskID, DisplayCode: "9999",
+		DownloadURL: "http://127.0.0.1:1/a.pdf", SHA256Checksum: strings.Repeat("b", 64),
+		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+	}); err != nil {
+		t.Fatalf("expected SendJob to succeed after coordinated release: %v", err)
 	}
 }
 
@@ -673,4 +751,168 @@ func TestPackageC2_HubDispatchVsMaintenanceConcurrency_NoLockInversion(t *testin
 	}()
 	close(gate)
 	wg.Wait()
+}
+
+
+func TestPackageC2_CloudNoneCannotAuthorizeReleaseOnPiReleasePending(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "c2_no_unauth_rel.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-c2-unauth-rel"
+	if _, err := st.CreateKiosk(ctx, kioskID, "Unauth Release Kiosk", "Lobby", true); err != nil {
+		t.Fatalf("CreateKiosk: %v", err)
+	}
+
+	hub := NewHub(st)
+	hub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Cloud DB is NONE. Pi sends RELEASE_PENDING health. Cloud MUST NOT transmit maintenance_release.
+	hRel := healthyKioskFrame(time.Now().UTC(), 50, 3)
+	hRel.MaintenanceActive = true
+	hRel.MaintenanceSessionID = "rogue-sess"
+	hRel.MaintenanceState = contracts.MaintenanceReleasePending
+	hRel.LastCompletedMaintenanceSession = "rogue-sess"
+	hRel.LastCompletedMaintenanceInvSeq = 3
+	_ = wsjson.Write(ctx, conn, wireMessage{Type: "health", Health: &hRel})
+
+	waitCondition(t, "health received and kiosk blocked", func() bool {
+		_, _, has, dec := hub.EvaluateKioskAvailability(kioskID)
+		return has && !dec.Available && dec.Code == "MAINTENANCE_ACTIVE"
+	})
+
+	readCtx, readCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer readCancel()
+	for {
+		var unexpected wireMessage
+		if err := wsjson.Read(readCtx, conn, &unexpected); err != nil {
+			break
+		}
+		if unexpected.Type == "maintenance_release" {
+			t.Fatalf("expected NO maintenance_release when cloud DB is NONE, got %+v", unexpected)
+		}
+	}
+
+	// Also verify isSessionReadyForDispatch explicitly rejects MaintenanceActive telemetry even if maintStates is empty.
+	hub.mu.RLock()
+	sess := hub.sessions[kioskID]
+	hub.mu.RUnlock()
+	if ready, _ := hub.isSessionReadyForDispatch(sess, time.Now().UTC()); ready {
+		t.Fatal("expected isSessionReadyForDispatch to reject MaintenanceActive/RELEASE_PENDING telemetry")
+	}
+}
+
+func TestPackageC2_FreshHubAndWSReplacementRecoverAuthorizedReleasePending(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dbPath := filepath.Join(t.TempDir(), "c2_fresh_release.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	kioskID := "kiosk-c2-fresh-rel"
+	if _, err := st.CreateKiosk(ctx, kioskID, "Fresh Release Kiosk", "Floor 1", true); err != nil {
+		t.Fatalf("CreateKiosk: %v", err)
+	}
+
+	// Durably persist authorized RELEASE_PENDING in DB (simulating cloud crash/restart before maintenance_release).
+	if _, err := st.BeginMaintenanceStart(ctx, kioskID, "maint-rec-1", "op-start-1", "att1", 2); err != nil {
+		t.Fatalf("BeginMaintenanceStart: %v", err)
+	}
+	if _, err := st.ConfirmMaintenanceActive(ctx, kioskID, "maint-rec-1", "op-start-1", 2); err != nil {
+		t.Fatalf("ConfirmMaintenanceActive: %v", err)
+	}
+	if _, err := st.BeginMaintenanceEnd(ctx, kioskID, "maint-rec-1", "op-end-1"); err != nil {
+		t.Fatalf("BeginMaintenanceEnd: %v", err)
+	}
+	if _, err := st.AuthorizeMaintenanceRelease(ctx, kioskID, "maint-rec-1", "op-end-1", 4); err != nil {
+		t.Fatalf("AuthorizeMaintenanceRelease: %v", err)
+	}
+
+	// Verify stale release evidence (wrong session, wrong op, or stale seq) cannot release newer session.
+	if _, _, err := st.CompleteMaintenanceRelease(ctx, kioskID, "wrong-sess", "op-end-1", 4); err == nil {
+		t.Fatal("expected CompleteMaintenanceRelease rejected for wrong session")
+	}
+	if _, _, err := st.CompleteMaintenanceRelease(ctx, kioskID, "maint-rec-1", "wrong-op", 4); err == nil {
+		t.Fatal("expected CompleteMaintenanceRelease rejected for wrong op")
+	}
+	if _, _, err := st.CompleteMaintenanceRelease(ctx, kioskID, "maint-rec-1", "op-end-1", 3); err == nil {
+		t.Fatal("expected CompleteMaintenanceRelease rejected for stale inv seq 3 < 4")
+	}
+
+	// Fresh Hub using the same DB.
+	freshHub := NewHub(st)
+	freshHub.SetKioskSecret([]byte("test-secret"))
+	srv := httptest.NewServer(freshHub)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?kiosk_id=" + kioskID + "&token=test-secret"
+	// Connect conn1, then replace it with conn2 (actual WebSocket replacement).
+	conn1, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial(1): %v", err)
+	}
+	defer conn1.CloseNow()
+
+	conn2, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial(2): %v", err)
+	}
+	defer conn2.CloseNow()
+
+	relAcked := make(chan struct{})
+	go func() {
+		defer close(relAcked)
+		for {
+			_, data, rErr := conn2.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m wireMessage
+			if json.Unmarshal(data, &m) == nil && m.Type == "maintenance_release" {
+				hDone := healthyKioskFrame(time.Now().UTC(), 85, 4)
+				hDone.MaintenanceState = contracts.MaintenanceNone
+				hDone.LastCompletedMaintenanceSession = m.MaintenanceSessionID
+				hDone.LastCompletedMaintenanceInvSeq = 4
+				_ = wsjson.Write(ctx, conn2, wireMessage{
+					Type: "maintenance_release_ack", RequestID: m.RequestID,
+					MaintenanceSessionID: m.MaintenanceSessionID, MaintenanceState: contracts.MaintenanceNone,
+					OK: true, InventorySeq: 4, Health: &hDone,
+				})
+				return
+			}
+		}
+	}()
+
+	hRel := healthyKioskFrame(time.Now().UTC(), 85, 4)
+	hRel.MaintenanceActive = true
+	hRel.MaintenanceSessionID = "maint-rec-1"
+	hRel.MaintenanceState = contracts.MaintenanceReleasePending
+	hRel.LastCompletedMaintenanceSession = "maint-rec-1"
+	hRel.LastCompletedMaintenanceInvSeq = 4
+	_ = wsjson.Write(ctx, conn2, wireMessage{Type: "health", Health: &hRel})
+
+	<-relAcked
+	waitCondition(t, "fresh hub finalized RELEASE_PENDING -> NONE", func() bool {
+		m, _ := st.GetKioskMaintenance(ctx, kioskID)
+		_, _, _, dec := freshHub.EvaluateKioskAvailability(kioskID)
+		return m != nil && m.State == contracts.MaintenanceNone && dec.Available && dec.EffectiveStock == 85
+	})
 }

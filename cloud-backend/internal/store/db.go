@@ -391,7 +391,7 @@ CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk
 CREATE TABLE IF NOT EXISTS kiosk_maintenance (
     kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
     session_id TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
     op_id TEXT NOT NULL DEFAULT '',
     started_by TEXT NOT NULL DEFAULT '',
     start_inventory_seq BIGINT NOT NULL DEFAULT 0,
@@ -559,7 +559,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE TABLE IF NOT EXISTS kiosks (kiosk_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 			"CREATE TABLE IF NOT EXISTS attendant_kiosks (username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, created_at_ns BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (username, kiosk_id));",
 			"CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);",
-			"CREATE TABLE IF NOT EXISTS kiosk_maintenance (kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, session_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')), op_id TEXT NOT NULL DEFAULT '', started_by TEXT NOT NULL DEFAULT '', start_inventory_seq BIGINT NOT NULL DEFAULT 0, last_calibrated_seq BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', started_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
+			"CREATE TABLE IF NOT EXISTS kiosk_maintenance (kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, session_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')), op_id TEXT NOT NULL DEFAULT '', started_by TEXT NOT NULL DEFAULT '', start_inventory_seq BIGINT NOT NULL DEFAULT 0, last_calibrated_seq BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', started_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 		}
 
 		// Preflight check: detect existing duplicate active sessions before migrating.
@@ -845,7 +845,7 @@ CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk
 CREATE TABLE IF NOT EXISTS kiosk_maintenance (
     kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
     session_id TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
     op_id TEXT NOT NULL DEFAULT '',
     started_by TEXT NOT NULL DEFAULT '',
     start_inventory_seq BIGINT NOT NULL DEFAULT 0,

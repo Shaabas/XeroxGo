@@ -354,7 +354,10 @@ func (h *Hub) EndMaintenance(ctx context.Context, kioskID, expectedSessionID str
 		unlockReserve()
 		return nil, err
 	}
-	if curMaint.State != contracts.MaintenanceActive && curMaint.State != contracts.MaintenanceEndUncertain && curMaint.State != contracts.MaintenanceEnding {
+	if curMaint.State != contracts.MaintenanceActive &&
+		curMaint.State != contracts.MaintenanceEndUncertain &&
+		curMaint.State != contracts.MaintenanceEnding &&
+		curMaint.State != contracts.MaintenanceReleasePending {
 		unlockReserve()
 		return nil, fmt.Errorf("%w: kiosk is not in maintenance (%s)", store.ErrMaintenanceConflict, curMaint.State)
 	}
@@ -369,6 +372,16 @@ func (h *Hub) EndMaintenance(ctx context.Context, kioskID, expectedSessionID str
 	if !ok || sess == nil || !h.isActiveSession(kioskID, sess) {
 		unlockReserve()
 		return nil, errors.New("kiosk not connected")
+	}
+
+	// If already durably authorized in RELEASE_PENDING, transmit/await maintenance_release directly.
+	if curMaint.State == contracts.MaintenanceReleasePending {
+		if curMaint.LastCalibratedSeq <= curMaint.StartInventorySeq {
+			unlockReserve()
+			return nil, fmt.Errorf("%w: release authorization lacks post-start calibration", store.ErrMaintenanceConflict)
+		}
+		unlockReserve()
+		return h.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, expectedSessionID)
 	}
 
 	// Lock order: reserveMu -> DB tx -> [release DB tx] -> sess.sendMu -> sess.healthMu.
@@ -455,19 +468,22 @@ func (h *Hub) EndMaintenance(ctx context.Context, kioskID, expectedSessionID str
 			return nil, errors.New("kiosk session replaced before maintenance end confirmation")
 		}
 		if ack.ok && (ack.state == contracts.MaintenanceReleasePending || ack.state == contracts.MaintenanceNone) {
-			res, changed, err := h.db.CompleteMaintenanceEnd(context.Background(), kioskID, maint.SessionID, opID, ack.seq)
+			authMaint, err := h.db.AuthorizeMaintenanceRelease(context.Background(), kioskID, maint.SessionID, opID, ack.seq)
 			if err != nil {
 				return nil, err
 			}
-			if changed && res != nil && res.State == contracts.MaintenanceNone {
-				h.setKioskMaintenanceMem(kioskID, res.State)
-			}
-			if ack.state == contracts.MaintenanceReleasePending {
-				if relErr := h.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, maint.SessionID); relErr != nil {
-					return nil, relErr
+			h.setKioskMaintenanceMem(kioskID, authMaint.State)
+			if ack.state == contracts.MaintenanceNone {
+				res, changed, err := h.db.CompleteMaintenanceRelease(context.Background(), kioskID, maint.SessionID, opID, ack.seq)
+				if err != nil {
+					return nil, err
 				}
+				if changed && res != nil {
+					h.setKioskMaintenanceMem(kioskID, res.State)
+				}
+				return res, nil
 			}
-			return res, nil
+			return h.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, maint.SessionID)
 		}
 		if !ack.ok && ack.state == contracts.MaintenanceActive {
 			_ = h.db.RevertMaintenanceEndToActive(context.Background(), kioskID, maint.SessionID, opID, ack.errMsg)
@@ -486,7 +502,18 @@ func (h *Hub) EndMaintenance(ctx context.Context, kioskID, expectedSessionID str
 	}
 }
 
-func (h *Hub) sendAndAwaitMaintenanceRelease(ctx context.Context, kioskID string, sess *kioskSession, sessionID string) error {
+func (h *Hub) sendAndAwaitMaintenanceRelease(ctx context.Context, kioskID string, sess *kioskSession, sessionID string) (*store.KioskMaintenance, error) {
+	if h == nil || h.db == nil {
+		return nil, errors.New("hub or store unavailable")
+	}
+	cur, err := h.db.GetKioskMaintenance(ctx, kioskID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify durable release authorization: %w", err)
+	}
+	if cur.State != contracts.MaintenanceReleasePending || cur.SessionID != sessionID || cur.LastCalibratedSeq <= cur.StartInventorySeq {
+		return nil, fmt.Errorf("%w: no matching durable RELEASE_PENDING authorization for session %q", store.ErrMaintenanceConflict, sessionID)
+	}
+
 	relOpID := fmt.Sprintf("maint-rel-%d-%d", time.Now().UnixNano(), h.maintSeq.Add(1))
 	relCh := make(chan pendingMaintenanceAck, 1)
 
@@ -495,7 +522,7 @@ func (h *Hub) sendAndAwaitMaintenanceRelease(ctx context.Context, kioskID string
 	if !h.isActiveSession(kioskID, sess) || sess.pendingMaint != nil {
 		sess.healthMu.Unlock()
 		sess.sendMu.Unlock()
-		return errors.New("kiosk session unavailable for maintenance release confirmation")
+		return nil, errors.New("kiosk session unavailable for maintenance release confirmation")
 	}
 	sess.pendingMaint = &pendingMaintenanceOp{
 		opType:    "release",
@@ -520,25 +547,32 @@ func (h *Hub) sendAndAwaitMaintenanceRelease(ctx context.Context, kioskID string
 	}
 	if writeErr != nil {
 		clearRel()
-		return fmt.Errorf("failed to transmit maintenance_release: %w", writeErr)
+		return nil, fmt.Errorf("failed to transmit maintenance_release: %w", writeErr)
 	}
 	select {
 	case relAck := <-relCh:
 		if !relAck.ok || relAck.state != contracts.MaintenanceNone {
-			return errors.New(firstNonEmpty(relAck.errMsg, "kiosk failed to confirm maintenance release"))
+			return nil, errors.New(firstNonEmpty(relAck.errMsg, "kiosk failed to confirm maintenance release"))
 		}
-		return nil
+		res, changed, err := h.db.CompleteMaintenanceRelease(context.Background(), kioskID, sessionID, "", relAck.seq)
+		if err != nil {
+			return nil, err
+		}
+		if changed && res != nil {
+			h.setKioskMaintenanceMem(kioskID, res.State)
+		}
+		return res, nil
 	case <-sess.closed:
 		clearRel()
-		return errors.New("kiosk disconnected before confirming maintenance release")
+		return nil, errors.New("kiosk disconnected before confirming maintenance release")
 	case <-ctx.Done():
 		clearRel()
-		return fmt.Errorf("timed out waiting for maintenance_release confirmation: %w", ctx.Err())
+		return nil, fmt.Errorf("timed out waiting for maintenance_release confirmation: %w", ctx.Err())
 	}
 }
 
 func (h *Hub) sendMaintenanceReleaseAsync(kioskID string, sess *kioskSession, sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = h.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, sessionID)
+	_, _ = h.sendAndAwaitMaintenanceRelease(ctx, kioskID, sess, sessionID)
 }

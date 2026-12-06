@@ -166,7 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk
 CREATE TABLE IF NOT EXISTS kiosk_maintenance (
     kiosk_id TEXT PRIMARY KEY REFERENCES kiosks(kiosk_id) ON DELETE CASCADE,
     session_id TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
+    state TEXT NOT NULL DEFAULT 'NONE' CHECK (state IN ('NONE', 'STARTING', 'ACTIVE', 'ENDING', 'RELEASE_PENDING', 'START_UNCERTAIN', 'END_UNCERTAIN')),
     op_id TEXT NOT NULL DEFAULT '',
     started_by TEXT NOT NULL DEFAULT '',
     start_inventory_seq BIGINT NOT NULL DEFAULT 0,
