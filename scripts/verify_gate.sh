@@ -269,6 +269,10 @@ run_frontend_gate() {
         echo "ERROR: node --check tests/staff_auth_browser_test.js failed."
         gate6_passed=false
     fi
+    if ! node --check tests/availability_browser_test.js; then
+        echo "ERROR: node --check tests/availability_browser_test.js failed."
+        gate6_passed=false
+    fi
     if ! node --check frontend/js/vercel_test.js; then
         echo "ERROR: node --check frontend/js/vercel_test.js failed."
         gate6_passed=false
@@ -298,6 +302,12 @@ run_frontend_gate() {
     echo "Running staff auth Playwright browser integration suite..."
     if ! node --test tests/staff_auth_browser_test.js; then
         echo "ERROR: Staff auth browser integration suite failed."
+        gate6_passed=false
+    fi
+
+    echo "Running availability Playwright browser integration suite..."
+    if ! node --test tests/availability_browser_test.js; then
+        echo "ERROR: Availability browser integration suite failed."
         gate6_passed=false
     fi
 

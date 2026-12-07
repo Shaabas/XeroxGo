@@ -340,3 +340,123 @@ test('Frontend Availability — CHECKING barrier, transitions, fail-closed error
   resolveSlow({ ok: true, json: async () => ({ available: true }) });
   assert.equal(await p1, 'AVAILABLE');
 });
+
+test('Frontend Availability — Structured contract, body-stall AbortSignal timeout, backoff, and visibility lifecycle', async () => {
+  const { createAvailabilityController } = global.window.__portal;
+
+  // 1. Structured readiness vs verification failure classification + body-stall abort
+  let scenario = 'ready';
+  const snapshots = [];
+  const ctrl = createAvailabilityController({
+    kioskId: 'kiosk-emu',
+    timeoutMs: 35,
+    onStateChange: (_state, snap) => snapshots.push(snap),
+    fetchImpl: async (url, init) => {
+      assert.equal(url, '/api/k/kiosk-emu/availability');
+      if (scenario === 'ready') {
+        return { ok: true, status: 200, json: async () => ({ available: true, code: 'READY' }) };
+      }
+      if (scenario === 'paper_unknown') {
+        return { ok: true, status: 200, json: async () => ({ available: false, code: 'PAPER_UNKNOWN' }) };
+      }
+      if (scenario === 'service_unavailable') {
+        return { ok: false, status: 503, json: async () => ({ available: false, code: 'SERVICE_UNAVAILABLE' }) };
+      }
+      if (scenario === 'body_stall') {
+        return {
+          ok: true,
+          status: 200,
+          json: () => new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => reject(new Error('Body aborted')));
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ available: true, code: 'READY' }) };
+    }
+  });
+
+  await ctrl.checkOnce();
+  assert.deepEqual(ctrl.getSnapshot(), {
+    connectivity: 'REACHABLE',
+    readiness: 'READY',
+    code: 'READY',
+    inFlight: false,
+    isReady: true
+  });
+
+  scenario = 'paper_unknown';
+  await ctrl.checkOnce();
+  assert.deepEqual(ctrl.getSnapshot(), {
+    connectivity: 'REACHABLE',
+    readiness: 'NOT_READY',
+    code: 'PAPER_UNKNOWN',
+    inFlight: false,
+    isReady: false
+  });
+
+  scenario = 'service_unavailable';
+  await ctrl.checkOnce();
+  assert.deepEqual(ctrl.getSnapshot(), {
+    connectivity: 'UNREACHABLE',
+    readiness: 'UNKNOWN',
+    code: 'SERVICE_UNAVAILABLE',
+    inFlight: false,
+    isReady: false
+  });
+
+  scenario = 'body_stall';
+  await ctrl.checkOnce();
+  assert.deepEqual(ctrl.getSnapshot(), {
+    connectivity: 'UNREACHABLE',
+    readiness: 'UNKNOWN',
+    code: 'TIMEOUT',
+    inFlight: false,
+    isReady: false
+  });
+  ctrl.destroy();
+
+  // 2. Visibility suspension + immediate refresh on restore + destroy cleanup
+  const listeners = {};
+  const fakeDoc = {
+    hidden: false,
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    removeEventListener: (ev, fn) => {
+      if (listeners[ev] === fn) delete listeners[ev];
+    }
+  };
+  let calls = 0;
+  const pollCtrl = createAvailabilityController({
+    kioskId: 'kiosk-demo',
+    readyIntervalMs: 50,
+    backoffIntervalsMs: [20, 40],
+    documentImpl: fakeDoc,
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: true, status: 200, json: async () => ({ available: true, code: 'READY' }) };
+    }
+  });
+
+  pollCtrl.start();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls, 1, 'start() should trigger initial checkOnce when visible');
+
+  // Hide document -> polling suspends
+  fakeDoc.hidden = true;
+  listeners.visibilitychange();
+  const callsWhenHidden = calls;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(calls, callsWhenHidden, 'polling must suspend while document is hidden');
+
+  // Restore visibility -> immediate refresh
+  fakeDoc.hidden = false;
+  listeners.visibilitychange();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(calls > callsWhenHidden, 'visibility restore must trigger immediate refresh');
+
+  // Destroy -> removes listener and stops polling
+  pollCtrl.destroy();
+  assert.equal(listeners.visibilitychange, undefined, 'destroy() must remove visibilitychange listener');
+  const callsAfterDestroy = calls;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(calls, callsAfterDestroy, 'destroy() must stop scheduled polling');
+});

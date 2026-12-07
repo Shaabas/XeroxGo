@@ -929,23 +929,39 @@ func (h *Hub) EvaluateKioskReadiness(kioskID string) (connected bool, health con
 // EvaluateKioskAvailability returns the canonical connection-bound snapshot and customer-service
 // availability decision using one snapshot and one evaluation timestamp.
 func (h *Hub) EvaluateKioskAvailability(kioskID string) (connected bool, health contracts.PrinterHealth, hasHealth bool, decision contracts.AvailabilityDecision) {
+	connected, health, hasHealth, decision, verErr := h.EvaluateKioskAvailabilityContext(context.Background(), kioskID)
+	if verErr != nil {
+		return connected, health, hasHealth, contracts.AvailabilityDecision{
+			Code:   "PRINTER_ERROR",
+			Reason: "failed to verify durable maintenance state",
+		}
+	}
+	return connected, health, hasHealth, decision
+}
+
+// EvaluateKioskAvailabilityContext evaluates kiosk availability with a cancellation-aware context
+// and distinguishes infrastructure verification failures (returned as verificationErr) from
+// confirmed kiosk/hardware unavailability decisions.
+func (h *Hub) EvaluateKioskAvailabilityContext(ctx context.Context, kioskID string) (connected bool, health contracts.PrinterHealth, hasHealth bool, decision contracts.AvailabilityDecision, verificationErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := time.Now().UTC()
 	var reason string
 	var pendingInvalidation bool
 	connected, health, hasHealth, _, reason, pendingInvalidation = h.evaluateKioskReadinessAt(kioskID, now)
 	if h.db != nil {
-		if m, err := h.db.GetKioskMaintenance(context.Background(), kioskID); err != nil {
-			return connected, health, hasHealth, contracts.AvailabilityDecision{
-				Code:   "PRINTER_ERROR",
-				Reason: "failed to verify durable maintenance state",
-			}
-		} else if m != nil {
+		m, err := h.db.GetKioskMaintenance(ctx, kioskID)
+		if err != nil {
+			return connected, health, hasHealth, contracts.AvailabilityDecision{}, fmt.Errorf("verify durable maintenance state: %w", err)
+		}
+		if m != nil {
 			h.setKioskMaintenanceMem(kioskID, m.State)
 			if m.State != contracts.MaintenanceNone {
 				return connected, health, hasHealth, contracts.AvailabilityDecision{
 					Code:   "MAINTENANCE_ACTIVE",
 					Reason: "kiosk is in preventative maintenance mode",
-				}
+				}, nil
 			}
 		}
 	}
@@ -953,21 +969,21 @@ func (h *Hub) EvaluateKioskAvailability(kioskID string) (connected bool, health 
 		return false, contracts.PrinterHealth{}, false, contracts.AvailabilityDecision{
 			Code:   "PRINTER_OFFLINE",
 			Reason: firstNonEmpty(reason, "kiosk printer is offline or disconnected"),
-		}
+		}, nil
 	}
 	if !hasHealth {
 		return true, contracts.PrinterHealth{}, false, contracts.AvailabilityDecision{
 			Code:   "TELEMETRY_MISSING",
 			Reason: firstNonEmpty(reason, "printer health telemetry is not yet available"),
-		}
+		}, nil
 	}
 	if pendingInvalidation {
 		return true, health, true, contracts.AvailabilityDecision{
 			Code:   "PRINTER_ERROR",
 			Reason: "pending unpaid checkout invalidation",
-		}
+		}, nil
 	}
-	return true, health, true, contracts.EvaluateHealthAvailability(health, now, DefaultTelemetryFreshnessWindow)
+	return true, health, true, contracts.EvaluateHealthAvailability(health, now, DefaultTelemetryFreshnessWindow), nil
 }
 
 func (h *Hub) evaluateKioskReadinessAt(kioskID string, now time.Time) (connected bool, health contracts.PrinterHealth, hasHealth bool, ready bool, reason string, pendingInvalidation bool) {

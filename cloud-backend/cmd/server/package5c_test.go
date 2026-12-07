@@ -25,23 +25,24 @@ func TestPackage5C_AvailabilityEndpointAndDirectAdmission(t *testing.T) {
 	kioskID := "kiosk-5c-avail"
 	ctx := context.Background()
 
-	getAvail := func() (int, bool, string) {
+	getAvail := func() (int, bool, string, string) {
 		resp, err := http.Get(fmt.Sprintf("%s/api/k/%s/availability", ts.URL, kioskID))
 		if err != nil {
 			t.Fatalf("GET availability failed: %v", err)
 		}
 		defer resp.Body.Close()
 		var body struct {
-			Available bool `json:"available"`
+			Available bool   `json:"available"`
+			Code      string `json:"code"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&body)
-		return resp.StatusCode, body.Available, resp.Header.Get("Cache-Control")
+		return resp.StatusCode, body.Available, body.Code, resp.Header.Get("Cache-Control")
 	}
 
-	// 1. No connection -> 503 available=false, Cache-Control: no-store
-	code, avail, cc := getAvail()
-	if code != http.StatusServiceUnavailable || avail || cc != "no-store" {
-		t.Fatalf("expected 503 available=false no-store when disconnected, got %d %v %q", code, avail, cc)
+	// 1. No connection -> 200 available=false code=PRINTER_OFFLINE, Cache-Control: no-store
+	code, avail, availCode, cc := getAvail()
+	if code != http.StatusOK || avail || availCode != "PRINTER_OFFLINE" || cc != "no-store" {
+		t.Fatalf("expected 200 available=false code=PRINTER_OFFLINE no-store when disconnected, got %d %v %q %q", code, avail, availCode, cc)
 	}
 
 	// Direct conversion & preview requests cannot bypass unavailability
@@ -82,9 +83,9 @@ func TestPackage5C_AvailabilityEndpointAndDirectAdmission(t *testing.T) {
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hHealthy})
 	time.Sleep(40 * time.Millisecond)
 
-	code, avail, cc = getAvail()
-	if code != http.StatusOK || !avail || cc != "no-store" {
-		t.Fatalf("expected 200 available=true no-store when healthy, got %d %v %q", code, avail, cc)
+	code, avail, availCode, cc = getAvail()
+	if code != http.StatusOK || !avail || availCode != "READY" || cc != "no-store" {
+		t.Fatalf("expected 200 available=true code=READY no-store when healthy, got %d %v %q %q", code, avail, availCode, cc)
 	}
 
 	// 3. Healthy busy printer (State: PRINTING) remains available for mobile preparation
@@ -94,15 +95,15 @@ func TestPackage5C_AvailabilityEndpointAndDirectAdmission(t *testing.T) {
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hPrinting})
 	time.Sleep(40 * time.Millisecond)
 
-	code, avail, _ = getAvail()
-	if code != http.StatusOK || !avail {
-		t.Fatalf("expected healthy busy PRINTING kiosk to remain available, got %d %v", code, avail)
+	code, avail, availCode, _ = getAvail()
+	if code != http.StatusOK || !avail || availCode != "READY" {
+		t.Fatalf("expected healthy busy PRINTING kiosk to remain available, got %d %v %q", code, avail, availCode)
 	}
 	if c := postConv(); c != http.StatusAccepted {
 		t.Fatalf("expected 202 on /api/conversions while PRINTING, got %d", c)
 	}
 
-	// 4. Hardware fault -> 503 available=false
+	// 4. Hardware fault -> 200 available=false with canonical fault code
 	now = now.Add(50 * time.Millisecond)
 	hFault := makeHealthyHealth(45, 150, now)
 	hFault.Online = false
@@ -112,40 +113,40 @@ func TestPackage5C_AvailabilityEndpointAndDirectAdmission(t *testing.T) {
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hFault})
 	time.Sleep(40 * time.Millisecond)
 
-	if code, avail, _ = getAvail(); code != http.StatusServiceUnavailable || avail {
-		t.Fatalf("expected 503 available=false on hardware fault, got %d %v", code, avail)
+	if code, avail, availCode, _ = getAvail(); code != http.StatusOK || avail || availCode == "" || availCode == "READY" {
+		t.Fatalf("expected 200 available=false with fault code on hardware fault, got %d %v %q", code, avail, availCode)
 	}
 
-	// 5. Uncalibrated inventory -> 503 available=false
+	// 5. Uncalibrated inventory -> 200 available=false code=PAPER_UNKNOWN
 	now = now.Add(50 * time.Millisecond)
 	hUncalib := makeHealthyHealth(45, 150, now)
 	hUncalib.InventoryCalibrated = false
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hUncalib})
 	time.Sleep(40 * time.Millisecond)
 
-	if code, avail, _ = getAvail(); code != http.StatusServiceUnavailable || avail {
-		t.Fatalf("expected 503 available=false when uncalibrated, got %d %v", code, avail)
+	if code, avail, availCode, _ = getAvail(); code != http.StatusOK || avail || availCode != "PAPER_UNKNOWN" {
+		t.Fatalf("expected 200 available=false code=PAPER_UNKNOWN when uncalibrated, got %d %v %q", code, avail, availCode)
 	}
 
-	// 6. Stale evidence (>6s) -> 503 available=false
+	// 6. Stale evidence (>6s) -> 200 available=false with canonical stale code
 	staleTS := time.Now().UTC().Add(-10 * time.Second)
 	hStale := makeHealthyHealth(45, 150, staleTS)
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hStale})
 	time.Sleep(40 * time.Millisecond)
 
-	if code, avail, _ = getAvail(); code != http.StatusServiceUnavailable || avail {
-		t.Fatalf("expected 503 available=false on stale evidence, got %d %v", code, avail)
+	if code, avail, availCode, _ = getAvail(); code != http.StatusOK || avail || availCode == "" || availCode == "READY" {
+		t.Fatalf("expected 200 available=false with stale code on stale evidence, got %d %v %q", code, avail, availCode)
 	}
 
-	// 7. Recovery -> 200 available=true
+	// 7. Recovery -> 200 available=true code=READY
 	now = time.Now().UTC()
 	hRecovered := makeHealthyHealth(45, 150, now)
 	hRecovered.InventorySeq = 1
 	_ = wsjson.Write(ctx, conn, map[string]interface{}{"type": "health", "health": hRecovered})
 	time.Sleep(40 * time.Millisecond)
 
-	if code, avail, _ = getAvail(); code != http.StatusOK || !avail {
-		t.Fatalf("expected 200 available=true after recovery, got %d %v", code, avail)
+	if code, avail, availCode, _ = getAvail(); code != http.StatusOK || !avail || availCode != "READY" {
+		t.Fatalf("expected 200 available=true code=READY after recovery, got %d %v %q", code, avail, availCode)
 	}
 	_ = app
 }
