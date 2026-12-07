@@ -676,19 +676,29 @@ func TestD23b_PINControllerAndAdRender_NoDeadlockAndPINRetainsOwnership(t *testi
 	}
 
 	runCtx, runCancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer runCancel()
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- client.Run(runCtx)
 	}()
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
 
-	// Wait for initial healthy startup readiness so PIN controller is enabled.
+	// Wait for initial healthy startup readiness and PIN controller availability propagation.
+	readyForPIN := false
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if ready, _, _ := client.isServiceReadyForIdle(runCtx); ready {
+		ready, _, _ := client.isServiceReadyForIdle(runCtx)
+		pinCtrl := client.PINController()
+		if ready && pinCtrl != nil && !pinCtrl.IsBlocked() {
+			readyForPIN = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if !readyForPIN {
+		t.Fatalf("timed out waiting for service readiness and PIN controller availability")
 	}
 
 	// Send keypad input to enter PIN transaction while concurrently driving ad refreshes.
@@ -754,9 +764,6 @@ func TestD23b_PINControllerAndAdRender_NoDeadlockAndPINRetainsOwnership(t *testi
 		}
 	}
 	client.renderHistoryMu.Unlock()
-
-	runCancel()
-	<-runDone
 }
 
 func TestD23b_AdPublicationDuringCarouselTransition_DropsOlderFrames(t *testing.T) {
