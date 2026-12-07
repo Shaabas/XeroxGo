@@ -18,6 +18,15 @@
   let kioskColorEnabled = false;
   let kioskDuplexEnabled = false;
   let pricingLoaded = false;
+  const MAX_DOCUMENT_BYTES = 50_000_000;
+
+  function validateDocumentByteSize(sizeBytes, fileName) {
+    if (typeof sizeBytes === 'number' && sizeBytes > MAX_DOCUMENT_BYTES) {
+      const label = fileName ? `"${fileName}"` : 'Document';
+      return `${label} exceeds the 50 MB size limit.`;
+    }
+    return null;
+  }
 
   function createAvailabilityController(options) {
     const opts = options || {};
@@ -111,7 +120,8 @@
         createAvailabilityController,
         isValidMobileAdImagePath,
         parseSafeAdLinkUrl,
-        createBannerController
+        createBannerController,
+        MAX_DOCUMENT_BYTES
       };
     }
     return;
@@ -859,6 +869,9 @@
   }
 
   async function convertDocumentOnServer(selectedFile, signal, onStatusUpdate) {
+    if (selectedFile && typeof selectedFile.size === 'number' && selectedFile.size > MAX_DOCUMENT_BYTES) {
+      throw new Error('File exceeds 50 MB size limit');
+    }
     const formData = new FormData();
     formData.append('file', selectedFile);
 
@@ -893,7 +906,7 @@
       } catch (_) { }
 
       if (resp.status === 413) {
-        throw new Error('File exceeds server size limit (25 MiB)');
+        throw new Error('File exceeds server size limit (50 MB)');
       } else if (resp.status === 400) {
         throw new Error(errDetail || 'Unsupported file format or invalid document');
       } else if (resp.status >= 500) {
@@ -1038,6 +1051,13 @@
         return;
       }
 
+      if (!pdfBytes || pdfBytes.byteLength === 0) {
+        throw new Error('Document is empty');
+      }
+      if (pdfBytes.byteLength > MAX_DOCUMENT_BYTES) {
+        throw new Error('Prepared document exceeds the 50 MB size limit.');
+      }
+
       item.statusText = 'Reading pages...';
       updateCardDOM(item.id);
 
@@ -1053,7 +1073,6 @@
         return;
       }
 
-      const defaultSides = totalPages > 1 ? 'Double-sided' : 'Single-sided';
       item.pdfBytes = pdfBytes;
       item.pdfDoc = pdfDoc;
       item.totalPages = totalPages;
@@ -1067,7 +1086,7 @@
         customPageRange: '',
         copies: 1,
         mode: 'B&W',
-        sides: defaultSides,
+        sides: 'Single-sided',
         orientation: 'Auto',
         pagesPerSheet: '1'
       };
@@ -1076,7 +1095,7 @@
       item.statusText = '';
       item.previewPending = false;
       item.authoritativePricePaise = null;
-      item.totalSheets = Math.ceil(totalPages / (defaultSides === 'Double-sided' ? 2 : 1));
+      item.totalSheets = totalPages;
       item.pricePaise = calculateDocPrice(totalPages, item.settings);
       renderCart();
     } catch (err) {
@@ -1105,6 +1124,12 @@
 
       if (!isPdf && !isOffice && !isImage) {
         showCartError(`Unsupported file format: ${file.name}`);
+        continue;
+      }
+
+      const sizeErr = validateDocumentByteSize(file.size, file.name);
+      if (sizeErr) {
+        showCartError(sizeErr);
         continue;
       }
 
@@ -1450,7 +1475,7 @@
         customPageRange: '',
         copies: 1,
         mode: 'B&W',
-        sides: doc.totalPages > 1 ? 'Double-sided' : 'Single-sided',
+        sides: 'Single-sided',
         orientation: 'Auto',
         pagesPerSheet: '1'
       };
@@ -2090,6 +2115,7 @@
     try {
       const formData = new FormData();
       const metadata = [];
+      let totalOrderPayloadBytes = 0;
 
       for (let i = 0; i < readyItems.length; i++) {
         const item = readyItems[i];
@@ -2098,6 +2124,18 @@
           const pdfBlob = new Blob([item.pdfBytes], { type: 'application/pdf' });
           const safeName = item.name.replace(/\.[^.]+$/, '') + '.pdf';
           filePayload = new File([pdfBlob], safeName, { type: 'application/pdf' });
+        }
+        const payloadSize = (filePayload && typeof filePayload.size === 'number')
+          ? filePayload.size
+          : (item.pdfBytes ? item.pdfBytes.byteLength : 0);
+        if (payloadSize > MAX_DOCUMENT_BYTES) {
+          showCartError(`"${item.name}" exceeds the 50 MB size limit.`);
+          return;
+        }
+        totalOrderPayloadBytes += payloadSize;
+        if (totalOrderPayloadBytes > MAX_DOCUMENT_BYTES) {
+          showCartError('Combined order documents exceed the 50 MB limit.');
+          return;
         }
         formData.append('files', filePayload);
 
@@ -2728,7 +2766,10 @@
         formatRupees,
         switchView,
         openSettings,
-        createAvailabilityController
+        createAvailabilityController,
+        handleFiles,
+        processDocItem,
+        MAX_DOCUMENT_BYTES
       };
     }
     setupBanner();

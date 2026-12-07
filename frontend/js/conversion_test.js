@@ -324,7 +324,7 @@ test('Conversion Errors — Server 413 Payload Too Large on initial upload', asy
         ok: false,
         status: 413,
         statusText: 'Payload Too Large',
-        text: async () => 'file exceeds 25 MiB limit',
+        text: async () => 'file exceeds 50 MB limit',
       };
     }
     throw new Error('Unexpected call');
@@ -334,7 +334,7 @@ test('Conversion Errors — Server 413 Payload Too Large on initial upload', asy
     async () => {
       await convertDocumentOnServer(file, null, () => {});
     },
-    /File exceeds server size limit \(25 MiB\)/
+    /File exceeds server size limit \(50 MB\)/
   );
 });
 

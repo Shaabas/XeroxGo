@@ -29,11 +29,12 @@ func (s *appServer) handleCreateConversion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	const maxUploadSize = 25 * 1024 * 1024 // 25 MiB
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
-		http.Error(w, "file exceeds 25 MiB limit or malformed", http.StatusRequestEntityTooLarge)
+	if err := parseDocumentMultipartRequest(w, r); err != nil {
+		http.Error(w, "file exceeds 50 MB limit or request malformed", http.StatusRequestEntityTooLarge)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	kioskID := strings.TrimSpace(r.URL.Query().Get("kiosk_id"))
@@ -67,6 +68,11 @@ func (s *appServer) handleCreateConversion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer file.Close()
+
+	if header != nil && header.Size > maxDocumentSizeBytes {
+		http.Error(w, "document exceeds 50 MB limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	filename := header.Filename
 	if !pdf.IsSupportedFormat(filename) {
@@ -122,14 +128,14 @@ func (s *appServer) handleCreateConversion(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "failed to create staging file", http.StatusInternalServerError)
 		return
 	}
-	written, err := io.Copy(outFile, io.LimitReader(file, objectstore.MaxObjectSizeBytes+1))
+	written, err := io.Copy(outFile, io.LimitReader(file, maxDocumentSizeBytes+1))
 	_ = outFile.Close()
 	if err != nil {
 		http.Error(w, "failed to save uploaded file", http.StatusInternalServerError)
 		return
 	}
-	if written <= 0 || written > objectstore.MaxObjectSizeBytes {
-		http.Error(w, "uploaded file exceeds size limits", http.StatusRequestEntityTooLarge)
+	if written <= 0 || written > maxDocumentSizeBytes {
+		http.Error(w, "document exceeds 50 MB limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 
