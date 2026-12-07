@@ -113,6 +113,66 @@ function createMinimalValidPDFBuffer() {
   return Buffer.from(pdf, 'utf8');
 }
 
+function makeHealthPayload({ calibrated = true, fault = false, inventorySeq = 1 } = {}) {
+  const nowIso = new Date().toISOString();
+  return {
+    online: !fault,
+    state: fault ? 'ERROR' : 'IDLE',
+    evaluated_health: fault ? 'FAULT' : 'HEALTHY',
+    native_ipp_admission: 'ACCEPTING',
+    local_cups_admission: 'ACCEPTING',
+    paper_tray_status: 'OK',
+    estimated_sheets: 50,
+    configured_tray_capacity: 150,
+    inventory_calibrated: calibrated,
+    inventory_seq: inventorySeq,
+    execution_safe: !fault,
+    paper_jam: fault,
+    toner_level_known: true,
+    toner_level_percent: 90,
+    drum_life_known: true,
+    drum_life_percent: 95,
+    evidence_freshness: {
+      cups: { available: true, fresh: true, observed_at: nowIso },
+      native_ipp: { available: true, fresh: true, observed_at: nowIso },
+      snmp: { available: true, fresh: true, observed_at: nowIso },
+    },
+    updated_at: nowIso,
+  };
+}
+
+function connectKioskWebSocket(backendPort, kioskId) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${backendPort}/ws?kiosk_id=${encodeURIComponent(kioskId)}&token=dev_kiosk_secret_32_bytes_long_1234`
+    );
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch (_) {}
+      reject(new Error(`Timed out connecting kiosk WebSocket for ${kioskId}`));
+    }, 5000);
+    ws.addEventListener('open', () => {
+      clearTimeout(timer);
+      resolve(ws);
+    });
+    ws.addEventListener('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`Kiosk WebSocket error for ${kioskId}: ${err.message || 'unknown'}`));
+    });
+  });
+}
+
+async function waitForBackendAvailability(backendPort, kioskId, predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    const resp = await fetch(`http://127.0.0.1:${backendPort}/api/k/${encodeURIComponent(kioskId)}/availability`);
+    last = { status: resp.status, body: await resp.json() };
+    if (predicate(last)) return last;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out waiting for backend availability for ${kioskId}, last=${JSON.stringify(last)}`);
+}
+
 function startStaticAndAPIProxy(backendPort) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
@@ -178,7 +238,41 @@ async function waitForHealthz(port, timeoutMs = 15000) {
   throw new Error('Timed out waiting for cloud-backend /healthz');
 }
 
-test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Isolated SQLite)', { timeout: 90000 }, async (t) => {
+test('Availability Browser Harness — buildIsolatedBackendEnv strips external DB, storage, and XeroxGo env vars', () => {
+  const prev = {
+    DATABASE_URL: process.env.DATABASE_URL,
+    XEROXGO_TEST_POSTGRES_URL: process.env.XEROXGO_TEST_POSTGRES_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    XEROXGO_PROXY_SECRET: process.env.XEROXGO_PROXY_SECRET,
+    XEROXGO_KIOSK_SECRET: process.env.XEROXGO_KIOSK_SECRET,
+  };
+  process.env.DATABASE_URL = 'postgres://prod-leak';
+  process.env.XEROXGO_TEST_POSTGRES_URL = 'postgres://test-leak';
+  process.env.SUPABASE_URL = 'https://prod.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'secret-role-key';
+  process.env.XEROXGO_PROXY_SECRET = 'prod-proxy-secret';
+  process.env.XEROXGO_KIOSK_SECRET = 'prod-kiosk-secret';
+
+  try {
+    const isolated = buildIsolatedBackendEnv({ tmpDir: '/tmp/x', dbPath: '/tmp/x/db', jobsDir: '/tmp/x/jobs' });
+    assert.equal(isolated.DATABASE_URL, undefined);
+    assert.equal(isolated.XEROXGO_TEST_POSTGRES_URL, undefined);
+    assert.equal(isolated.SUPABASE_URL, undefined);
+    assert.equal(isolated.SUPABASE_SERVICE_ROLE_KEY, undefined);
+    assert.equal(isolated.XEROXGO_PROXY_SECRET, undefined);
+    assert.equal(isolated.XEROXGO_KIOSK_SECRET, undefined);
+    assert.equal(isolated.XEROXGO_CLOUD_DB, '/tmp/x/db');
+    assert.equal(isolated.XEROXGO_JOBS_DIR, '/tmp/x/jobs');
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS Telemetry + Isolated SQLite)', { timeout: 90000 }, async (t) => {
   const execPath = findBrowserExecutable();
   assert.ok(execPath, 'Chromium/Chrome executable must be available for browser integration tests');
 
@@ -189,6 +283,24 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
   const samplePdfPath = path.join(tmpDir, 'sample.pdf');
   fs.mkdirSync(jobsDir, { recursive: true });
   fs.writeFileSync(samplePdfPath, createMinimalValidPDFBuffer());
+
+  let backendProc = null;
+  let proxy = null;
+  let browser = null;
+  let emuWs = null;
+  const pageErrors = [];
+
+  t.after(async () => {
+    if (emuWs) {
+      try { emuWs.close(); } catch (_) {}
+    }
+    if (browser) await browser.close().catch(() => {});
+    if (proxy && proxy.server) {
+      await new Promise((res) => proxy.server.close(() => res()));
+    }
+    await stopChildProcess(backendProc);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 
   execFileSync('go', ['build', '-o', serverBinPath, './cloud-backend/cmd/server'], {
     cwd: REPO_ROOT,
@@ -201,7 +313,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
     PORT: String(backendPort),
   };
 
-  const backendProc = spawn(serverBinPath, [], {
+  backendProc = spawn(serverBinPath, [], {
     cwd: REPO_ROOT,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -211,18 +323,10 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
   backendProc.stdout.on('data', (d) => { backendLogs += d.toString(); });
   backendProc.stderr.on('data', (d) => { backendLogs += d.toString(); });
 
-  const proxy = await startStaticAndAPIProxy(backendPort);
-  let browser = null;
-
-  t.after(async () => {
-    if (browser) await browser.close().catch(() => {});
-    await new Promise((res) => proxy.server.close(() => res()));
-    await stopChildProcess(backendProc);
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
+  proxy = await startStaticAndAPIProxy(backendPort);
 
   try {
-    await waitForHealthz(backendPort, 30000);
+    await waitForHealthz(backendPort, 15000);
   } catch (err) {
     throw new Error(`${err.message}\nBackend logs:\n${backendLogs}`);
   }
@@ -231,8 +335,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
   const directAvailResp = await fetch(`http://127.0.0.1:${backendPort}/api/k/kiosk-demo/availability`);
   assert.equal(directAvailResp.status, 200);
   assert.equal(directAvailResp.headers.get('cache-control'), 'no-store');
-  const directAvailBody = await directAvailResp.json();
-  assert.deepEqual(directAvailBody, { available: true, code: 'READY' });
+  assert.deepEqual(await directAvailResp.json(), { available: true, code: 'READY' });
 
   browser = await chromium.launch({
     executablePath: execPath,
@@ -241,18 +344,22 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
   });
   const baseUrl = `http://127.0.0.1:${proxy.port}`;
 
+  const createTrackedPage = async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    page.on('pageerror', (err) => {
+      pageErrors.push(String(err && err.stack ? err.stack : err));
+    });
+    return { context, page };
+  };
+
   // 1. Canonical kiosk selection: /, /k/kiosk-demo, /k/kiosk-emu
   for (const [route, expectedKiosk] of [
     ['/', 'kiosk-demo'],
     ['/k/kiosk-demo', 'kiosk-demo'],
     ['/k/kiosk-emu', 'kiosk-emu'],
   ]) {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    page.on('pageerror', (err) => console.error('[pageerror]', err));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') console.error('[console.error]', msg.text());
-    });
+    const { context, page } = await createTrackedPage();
     const seenUrls = [];
     page.on('request', (req) => {
       if (req.url().includes('/availability')) {
@@ -268,57 +375,33 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
     await context.close();
   }
 
-  // 2. Empty session + unavailable -> barrier shown with retry; recovery hides barrier
+  // 2. Genuine backend-driven readiness transition over WebSocket (kiosk-emu):
+  //    PAPER_UNKNOWN -> automatic barrier recovery when healthy telemetry arrives -> PRINTER_ERROR fault mid-draft
   {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    let mode = 'paper_unknown';
-    await page.route('**/api/k/kiosk-demo/availability', async (route) => {
-      if (mode === 'paper_unknown') {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          headers: { 'Cache-Control': 'no-store' },
-          body: JSON.stringify({ available: false, code: 'PAPER_UNKNOWN' }),
-        });
-      } else {
-        await route.continue();
-      }
-    });
+    emuWs = await connectKioskWebSocket(backendPort, 'kiosk-emu');
+    emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: false, inventorySeq: 1 }) }));
+    await waitForBackendAvailability(backendPort, 'kiosk-emu', (r) => r.status === 200 && r.body.available === false && r.body.code === 'PAPER_UNKNOWN');
 
-    await page.goto(`${baseUrl}/k/kiosk-demo`, { waitUntil: 'domcontentloaded' });
+    const { context, page } = await createTrackedPage();
+    await page.goto(`${baseUrl}/k/kiosk-emu`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#availability-retry-btn:not(.hidden)', { timeout: 10000 });
-    const barrierHidden = await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden'));
-    assert.equal(barrierHidden, false, 'Empty session with PAPER_UNKNOWN must show barrier');
+    assert.equal(
+      await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden')),
+      false,
+      'Empty session with genuine backend PAPER_UNKNOWN must show barrier'
+    );
 
-    mode = 'ready';
-    await page.click('#availability-retry-btn');
-    await page.waitForSelector('#availability-barrier.hidden', { state: 'attached', timeout: 10000 });
-    await context.close();
-  }
-
-  // 3. Active draft workflow: never blocked by global barrier; Place Order disabled; removing final doc restores barrier; recovery enables Place Order & submits real order
-  {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    let mode = 'ready';
-    await page.route('**/api/k/kiosk-demo/availability', async (route) => {
-      if (mode === 'service_unavailable') {
-        await route.fulfill({
-          status: 503,
-          contentType: 'application/json',
-          headers: { 'Cache-Control': 'no-store' },
-          body: JSON.stringify({ available: false, code: 'SERVICE_UNAVAILABLE' }),
-        });
-      } else {
-        await route.continue();
-      }
-    });
-
-    await page.goto(`${baseUrl}/k/kiosk-demo`, { waitUntil: 'domcontentloaded' });
+    // Transition real backend to READY over WebSocket and verify automatic recovery via 5s poll
+    const nextReadyResp = page.waitForResponse(
+      (res) => res.url().endsWith('/api/k/kiosk-emu/availability') && res.status() === 200,
+      { timeout: 10000 }
+    );
+    emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: true, inventorySeq: 2 }) }));
+    await waitForBackendAvailability(backendPort, 'kiosk-emu', (r) => r.status === 200 && r.body.available === true && r.body.code === 'READY');
+    await nextReadyResp;
     await page.waitForSelector('#availability-barrier.hidden', { state: 'attached', timeout: 10000 });
 
-    // Upload a real PDF while ready
+    // Upload a document while genuinely READY
     await page.setInputFiles('#file-input', samplePdfPath);
     await page.waitForSelector('.doc-card', { timeout: 10000 });
     await page.waitForFunction(() => {
@@ -326,50 +409,174 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + Iso
       return btn && !btn.disabled;
     }, { timeout: 10000 });
 
-    // Kiosk becomes unavailable (503 SERVICE_UNAVAILABLE) mid-draft
-    mode = 'service_unavailable';
-    await page.evaluate(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
+    // Trigger genuine hardware fault over WebSocket -> real backend returns 200 PRINTER_ERROR
+    emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: true, fault: true, inventorySeq: 3 }) }));
+    await waitForBackendAvailability(backendPort, 'kiosk-emu', (r) => r.status === 200 && r.body.available === false && r.body.code === 'PRINTER_ERROR');
     await page.waitForSelector('#availability-status-banner:not(.hidden)', { timeout: 10000 });
+    assert.equal(await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden')), true);
+    assert.equal(await page.locator('#btn-review-order').isDisabled(), true);
 
-    const barrierHiddenWithDraft = await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden'));
-    assert.equal(barrierHiddenWithDraft, true, 'Active draft must NEVER show full-screen blocking barrier');
+    await context.close();
+    emuWs.close();
+    emuWs = null;
+  }
 
-    const placeOrderDisabled = await page.locator('#btn-review-order').isDisabled();
-    assert.equal(placeOrderDisabled, true, 'Place Order must be disabled when availability is unverified/unavailable');
+  // 3. Active settings network failure, preview during unavailability, document/settings preservation,
+  //    submission disabled when UNKNOWN, single-flight upload during availability loss, authoritative rejection,
+  //    and real order submission + independent order polling during hardware fault
+  {
+    const { context, page } = await createTrackedPage();
+    let availMode = 'ready';
+    let uploadMode = 'real';
+    let uploadRequests = 0;
 
-    const docCount = await page.locator('.doc-card').count();
-    assert.equal(docCount, 1, 'Customer draft document must be preserved');
-
-    // Recover to ready -> banner hides, Place Order re-enables, and real order submission succeeds
-    mode = 'ready';
-    await page.evaluate(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
+    await page.route('**/api/k/kiosk-demo/availability', async (route) => {
+      if (availMode === 'network_error') {
+        await route.abort('failed');
+      } else if (availMode === 'paper_unknown') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ available: false, code: 'PAPER_UNKNOWN' }),
+        });
+      } else if (availMode === 'service_unavailable') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ available: false, code: 'SERVICE_UNAVAILABLE' }),
+        });
+      } else if (availMode === 'hang') {
+        await new Promise((r) => setTimeout(r, 1500));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ available: true, code: 'READY' }),
+        });
+      } else {
+        await route.continue();
+      }
     });
-    await page.waitForSelector('#availability-status-banner.hidden', { state: 'attached', timeout: 10000 });
+
+    await page.route('**/api/k/kiosk-demo/upload', async (route) => {
+      uploadRequests += 1;
+      if (uploadMode === 'reject_409') {
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Kiosk paper supply is uncalibrated', code: 'PAPER_UNKNOWN' }),
+        });
+      } else if (uploadMode === 'slow_then_real') {
+        availMode = 'service_unavailable';
+        await new Promise((r) => setTimeout(r, 300));
+        await route.continue();
+      } else {
+        await route.continue();
+      }
+    });
+
+    await page.goto(`${baseUrl}/k/kiosk-demo`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#availability-barrier.hidden', { state: 'attached', timeout: 10000 });
+
+    // Upload PDF while READY
+    await page.setInputFiles('#file-input', samplePdfPath);
+    await page.waitForSelector('.doc-card', { timeout: 10000 });
     await page.waitForFunction(() => {
       const btn = document.getElementById('btn-review-order');
       return btn && !btn.disabled;
     }, { timeout: 10000 });
 
-    await page.click('#btn-review-order');
-    await page.waitForSelector('#view-checkout.active-view', { timeout: 15000 });
+    // Open Settings/Preview and trigger network failure during active settings
+    await page.click('.doc-card .btn-doc-edit');
+    await page.waitForSelector('#view-settings.active-view', { timeout: 5000 });
+    availMode = 'network_error';
+    await page.click('#btn-copies-plus');
+    const copiesText = await page.locator('#copies-count-display').textContent();
+    assert.equal(copiesText.trim(), '2', 'Settings interaction must work without disruption');
 
-    // Even if availability drops during checkout/PIN view, checkout remains visible and functional
-    mode = 'service_unavailable';
+    // Preview canvas & sheet indicator inside unified settings/preview view work during printer unavailability
+    availMode = 'paper_unknown';
+    await page.waitForSelector('#preview-canvas', { state: 'visible', timeout: 5000 });
+    const sheetIndicator = await page.locator('#preview-sheet-indicator').textContent();
+    assert.ok(sheetIndicator && sheetIndicator.toLowerCase().includes('sheet'), `Preview sheet indicator must remain active during unavailability, got: ${sheetIndicator}`);
+    assert.equal(await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden')), true);
+
+    await page.click('#btn-save-doc-settings');
+    await page.waitForSelector('#view-cart.active-view', { timeout: 5000 });
+    assert.equal(await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden')), true);
+
+    // Verify document and 2-copy setting preserved
+    assert.equal(await page.locator('.doc-card').count(), 1);
+    assert.ok((await page.locator('.doc-card').textContent()).includes('2 copies'));
+
+    // Submission disabled while readiness is UNKNOWN (visibility restore invalidates cached readiness)
+    availMode = 'hang';
     await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    await new Promise((r) => setTimeout(r, 200));
-    const checkoutActive = await page.locator('#view-checkout').evaluate((el) => el.classList.contains('active-view'));
-    const barrierHiddenDuringCheckout = await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden'));
-    assert.equal(checkoutActive, true, 'Checkout view must remain active when activeOrderId exists');
-    assert.equal(barrierHiddenDuringCheckout, true, 'Barrier must remain hidden when activeOrderId exists');
+    assert.equal(await page.locator('#btn-review-order').isDisabled(), true, 'Place Order must be disabled while readiness is UNKNOWN');
 
-    // Clicking "Start New Order" clears activeOrderId and cart -> empty session + unavailable immediately shows barrier
+    // Wait for hang -> READY recovery
+    availMode = 'ready';
+    await page.waitForFunction(() => {
+      const btn = document.getElementById('btn-review-order');
+      return btn && !btn.disabled;
+    }, { timeout: 10000 });
+
+    // Authoritative backend rejection retains document in page
+    uploadMode = 'reject_409';
+    const rejRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/k/kiosk-demo/upload'));
+    await page.click('#btn-review-order');
+    await rejRespPromise;
+    await page.waitForSelector('#cart-alert:not(.hidden)', { timeout: 5000 });
+    assert.equal(await page.locator('.doc-card').count(), 1, 'Authoritative backend rejection must retain document');
+
+    // Real order submission with concurrent availability drop: single-flight (exactly 1 upload) + real PIN creation
+    uploadRequests = 0;
+    uploadMode = 'slow_then_real';
+    const uploadRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/k/kiosk-demo/upload'));
+    await page.click('#btn-review-order');
+    // Attempt rapid duplicate click while in-flight
+    await page.evaluate(() => {
+      const btn = document.getElementById('btn-review-order');
+      if (btn) btn.click();
+    });
+
+    const uploadResp = await uploadRespPromise;
+    const uploadStatus = uploadResp.status();
+    const uploadBodyText = await uploadResp.text();
+    const cartAlertText = await page.locator('#cart-alert').textContent();
+
+    assert.equal(uploadRequests, 1, 'Exactly one upload request must be sent despite rapid duplicate click and concurrent availability drop');
+    assert.equal(
+      uploadStatus,
+      200,
+      `Real order upload failed: status=${uploadStatus}, body=${uploadBodyText.slice(0, 300)}, cartAlert=${cartAlertText}, backendLogs=${backendLogs.slice(-1200)}`
+    );
+
+    await page.waitForSelector('#view-checkout.active-view', { timeout: 10000 });
+    const pinDigits = await page.locator('.pin-digit-box').allTextContents();
+    assert.match(pinDigits.join(''), /^\d{4}$/, 'Checkout must display valid 4-digit PIN');
+
+    // Existing order remains visible and order status polling remains independent during availability drop
+    const orderPollPromise = page.waitForResponse(
+      (res) => /\/api\/orders\/[^/]+\/status$/.test(new URL(res.url()).pathname) && res.status() === 200,
+      { timeout: 10000 }
+    );
+    await orderPollPromise;
+    assert.equal(await page.locator('#view-checkout').evaluate((el) => el.classList.contains('active-view')), true);
+    assert.equal(await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden')), true);
+
+    // Start New Order clears activeOrderId & cart -> empty session + unavailable shows barrier immediately
     await page.click('#btn-start-new-order');
     await page.waitForSelector('#availability-barrier:not(.hidden)', { timeout: 10000 });
     await context.close();
   }
+
+  assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${JSON.stringify(pageErrors)}`);
 });

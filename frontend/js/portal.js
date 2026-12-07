@@ -19,6 +19,20 @@
   let kioskDuplexEnabled = false;
   let pricingLoaded = false;
 
+  const CANONICAL_UNAVAILABILITY_CODES = new Set([
+    'MAINTENANCE_ACTIVE',
+    'PRINTER_OFFLINE',
+    'TELEMETRY_MISSING',
+    'TELEMETRY_UNVERIFIED',
+    'TELEMETRY_STALE',
+    'EXECUTION_UNSAFE',
+    'PRINTER_ERROR',
+    'MALFORMED_TELEMETRY',
+    'PAPER_UNKNOWN',
+    'INSUFFICIENT_PAPER',
+    'PRINTER_NOT_ACCEPTING'
+  ]);
+
   function createAvailabilityController(options) {
     const opts = options || {};
     const targetKioskId = String(opts.kioskId || 'kiosk-demo').trim() || 'kiosk-demo';
@@ -36,10 +50,11 @@
     let code = 'CHECKING';
     let inFlight = false;
     let seq = 0;
-    let backoffIdx = 0;
+    let consecutiveNonReady = 0;
     let pollTimer = null;
     let started = false;
     let destroyed = false;
+    let wasHidden = Boolean(doc && doc.hidden);
     let activeAbortController = null;
 
     function getState() {
@@ -79,14 +94,13 @@
       if (connectivity === 'REACHABLE' && readiness === 'READY') {
         return readyIntervalMs;
       }
-      const idx = Math.min(backoffIdx, backoffIntervalsMs.length - 1);
-      backoffIdx = Math.min(backoffIdx + 1, backoffIntervalsMs.length - 1);
+      const idx = Math.max(0, Math.min(consecutiveNonReady - 1, backoffIntervalsMs.length - 1));
       return backoffIntervalsMs[idx];
     }
 
     function scheduleNext() {
       clearPollTimer();
-      if (!started || destroyed) {
+      if (!started || destroyed || inFlight) {
         return;
       }
       if (doc && doc.hidden) {
@@ -104,6 +118,10 @@
       }, delay);
     }
 
+    function recordNonReady() {
+      consecutiveNonReady = Math.min(consecutiveNonReady + 1, backoffIntervalsMs.length);
+    }
+
     async function checkOnce() {
       if (destroyed || inFlight) {
         return getState();
@@ -112,6 +130,7 @@
         connectivity = 'UNREACHABLE';
         readiness = 'UNKNOWN';
         code = 'UNREACHABLE';
+        recordNonReady();
         notifyChange();
         return getState();
       }
@@ -137,10 +156,11 @@
         if (destroyed || mySeq !== seq) {
           return getState();
         }
-        if (!resp || !resp.ok) {
+        if (!resp || resp.status !== 200) {
           connectivity = 'UNREACHABLE';
           readiness = 'UNKNOWN';
           code = 'SERVICE_UNAVAILABLE';
+          recordNonReady();
           shouldNotify = true;
           return getState();
         }
@@ -148,21 +168,30 @@
         if (destroyed || mySeq !== seq) {
           return getState();
         }
-        if (!data || typeof data.available !== 'boolean') {
+        if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.available !== 'boolean' || typeof data.code !== 'string') {
           connectivity = 'REACHABLE';
           readiness = 'UNKNOWN';
           code = 'INVALID_RESPONSE';
+          recordNonReady();
           shouldNotify = true;
           return getState();
         }
-        connectivity = 'REACHABLE';
-        if (data.available === true) {
+        const respCode = data.code.trim();
+        if (data.available === true && respCode === 'READY') {
+          connectivity = 'REACHABLE';
           readiness = 'READY';
-          code = (typeof data.code === 'string' && data.code.trim()) ? data.code.trim() : 'READY';
-          backoffIdx = 0;
-        } else {
+          code = 'READY';
+          consecutiveNonReady = 0;
+        } else if (data.available === false && CANONICAL_UNAVAILABILITY_CODES.has(respCode)) {
+          connectivity = 'REACHABLE';
           readiness = 'NOT_READY';
-          code = (typeof data.code === 'string' && data.code.trim()) ? data.code.trim() : 'UNAVAILABLE';
+          code = respCode;
+          recordNonReady();
+        } else {
+          connectivity = 'REACHABLE';
+          readiness = 'UNKNOWN';
+          code = 'INVALID_RESPONSE';
+          recordNonReady();
         }
         shouldNotify = true;
       } catch (_) {
@@ -170,6 +199,7 @@
           connectivity = 'UNREACHABLE';
           readiness = 'UNKNOWN';
           code = timedOut ? 'TIMEOUT' : 'UNREACHABLE';
+          recordNonReady();
           shouldNotify = true;
         }
       } finally {
@@ -177,7 +207,9 @@
         if (activeAbortController === controller) {
           activeAbortController = null;
         }
-        inFlight = false;
+        if (mySeq === seq) {
+          inFlight = false;
+        }
         if (shouldNotify && !destroyed && mySeq === seq) {
           notifyChange();
         }
@@ -190,12 +222,28 @@
         return;
       }
       if (doc.hidden) {
+        wasHidden = true;
         clearPollTimer();
-      } else {
-        checkOnce().then(() => {
-          scheduleNext();
-        });
+        return;
       }
+      if (!wasHidden) {
+        return;
+      }
+      wasHidden = false;
+      clearPollTimer();
+      seq += 1;
+      inFlight = false;
+      if (activeAbortController) {
+        try { activeAbortController.abort(); } catch (_) {}
+        activeAbortController = null;
+      }
+      connectivity = 'CHECKING';
+      readiness = 'UNKNOWN';
+      code = 'CHECKING';
+      notifyChange();
+      checkOnce().then(() => {
+        scheduleNext();
+      });
     }
 
     function start() {
@@ -204,6 +252,7 @@
       }
       if (!started) {
         started = true;
+        wasHidden = Boolean(doc && doc.hidden);
         if (doc && typeof doc.addEventListener === 'function') {
           doc.addEventListener('visibilitychange', handleVisibilityChange);
         }
@@ -220,6 +269,9 @@
         return Promise.resolve(getState());
       }
       clearPollTimer();
+      if (inFlight) {
+        return Promise.resolve(getState());
+      }
       return checkOnce().then((state) => {
         scheduleNext();
         return state;
@@ -230,6 +282,7 @@
       started = false;
       destroyed = true;
       seq += 1;
+      inFlight = false;
       clearPollTimer();
       if (activeAbortController) {
         try { activeAbortController.abort(); } catch (_) {}
@@ -487,6 +540,27 @@
 
   function isKioskReadyForOrder() {
     return !availabilityCtrl || availabilityCtrl.getSnapshot().isReady;
+  }
+
+  function updateOrderButtonEligibility() {
+    if (!btnReviewOrder) return;
+    if (isSubmittingOrder) {
+      btnReviewOrder.disabled = true;
+      return;
+    }
+    let readyCount = 0;
+    let totalCartPaise = 0;
+    let isProcessing = false;
+    for (const item of cartItems) {
+      if (item.status === 'processing') {
+        isProcessing = true;
+      } else if (item.status === 'ready') {
+        readyCount += 1;
+        totalCartPaise += (typeof item.pricePaise === 'number' ? item.pricePaise : 0);
+      }
+    }
+    const canProceed = pricingLoaded && !isProcessing && !isSubmittingOrder && readyCount > 0 && totalCartPaise > 0 && isKioskReadyForOrder();
+    btnReviewOrder.disabled = !canProceed;
   }
   let activeDisplayCode = '';
   let activeRecoveryToken = '';
@@ -929,12 +1003,13 @@
     }
 
     if (btnReviewOrder) {
-      btnReviewOrder.innerHTML = `
-        <span>Place Order</span>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-      `;
-      const canProceed = pricingLoaded && !isProcessing && !isSubmittingOrder && readyCount > 0 && totalCartPaise > 0 && isKioskReadyForOrder();
-      btnReviewOrder.disabled = !canProceed;
+      if (!isSubmittingOrder) {
+        btnReviewOrder.innerHTML = `
+          <span>Place Order</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        `;
+      }
+      updateOrderButtonEligibility();
     }
   }
 
@@ -2247,8 +2322,8 @@
       return;
     }
     if (!isKioskReadyForOrder()) {
-      showCartError('Kiosk is not ready to accept orders right now. Your draft is saved — please try again once the kiosk is ready.');
-      renderCart();
+      showCartError('Kiosk is not ready to accept orders right now. Your documents remain in this page — please try again once the kiosk is ready.');
+      updateOrderButtonEligibility();
       return;
     }
     if (btnReviewOrder && btnReviewOrder.disabled) return;
@@ -2939,27 +3014,27 @@
       MAINTENANCE_ACTIVE: {
         title: 'Kiosk is in maintenance mode.',
         desc: 'Service will resume automatically once maintenance is complete.',
-        banner: 'Kiosk is in maintenance mode. Your draft is safe, and you can place your order once it is ready.'
+        banner: 'Kiosk is in maintenance mode. Your documents remain in this page, and you can place your order once it is ready.'
       },
       PAPER_UNKNOWN: {
         title: 'Kiosk paper tray needs attention.',
         desc: 'Service will resume automatically once the kiosk is ready.',
-        banner: 'Kiosk paper supply needs attention. Your draft is safe, and you can place your order once it is ready.'
+        banner: 'Kiosk paper supply needs attention. Your documents remain in this page, and you can place your order once it is ready.'
       },
       INSUFFICIENT_PAPER: {
         title: 'Kiosk is out of paper.',
         desc: 'Service will resume automatically once the tray is refilled.',
-        banner: 'Kiosk is out of paper. Your draft is safe, and you can place your order once the tray is refilled.'
+        banner: 'Kiosk is out of paper. Your documents remain in this page, and you can place your order once the tray is refilled.'
       },
       PRINTER_OFFLINE: {
         title: 'Kiosk is currently offline.',
         desc: 'Service will resume automatically once the kiosk reconnects.',
-        banner: 'Kiosk is currently offline. Your draft is safe, and you can place your order once it reconnects.'
+        banner: 'Kiosk is currently offline. Your documents remain in this page, and you can place your order once it reconnects.'
       },
       DEFAULT: {
         title: 'Temporarily unavailable. Please try again shortly.',
         desc: 'Service will resume automatically once the kiosk is ready.',
-        banner: 'Kiosk availability could not be verified right now. Your draft is safe, and you can place your order once it is ready.'
+        banner: 'Kiosk availability could not be verified right now. Your documents remain in this page, and you can place your order once it is ready.'
       }
     };
 
@@ -3022,7 +3097,8 @@
       availabilityCtrl = createAvailabilityController({
         kioskId: kioskID,
         onStateChange: () => {
-          renderCart();
+          updateOrderButtonEligibility();
+          applyAvailabilityPresentation();
         }
       });
       if (availabilityRetryBtn) {

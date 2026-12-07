@@ -234,6 +234,11 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install Document & Imposition Dependencies (qpdf, ghostscript, poppler-utils, cups-filters)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf ghostscript poppler-utils cups-filters
+
       - name: Install Frontend Dependencies
         run: npm --prefix frontend ci
 
@@ -320,6 +325,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Install Document & Imposition Dependencies (qpdf, ghostscript, poppler-utils, cups-filters)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf ghostscript poppler-utils cups-filters
 
       - name: Install Frontend Dependencies
         run: npm --prefix frontend ci

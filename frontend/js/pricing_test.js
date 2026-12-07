@@ -289,12 +289,12 @@ test('Frontend Availability — CHECKING barrier, transitions, fail-closed error
         throw new Error('ECONNREFUSED');
       }
       if (mode === 'malformed') {
-        return { ok: true, json: async () => ({ ok: true }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
       }
       if (mode === 'unavailable') {
-        return { ok: false, status: 503, json: async () => ({ available: false }) };
+        return { ok: false, status: 503, json: async () => ({ available: false, code: 'SERVICE_UNAVAILABLE' }) };
       }
-      return { ok: true, json: async () => ({ available: true }) };
+      return { ok: true, status: 200, json: async () => ({ available: true, code: 'READY' }) };
     }
   });
 
@@ -337,7 +337,7 @@ test('Frontend Availability — CHECKING barrier, transitions, fail-closed error
   assert.equal(slowCtrl.isInFlight(), true);
   const p2 = await slowCtrl.checkOnce();
   assert.equal(p2, 'CHECKING', 'overlapping poll must not bypass CHECKING state');
-  resolveSlow({ ok: true, json: async () => ({ available: true }) });
+  resolveSlow({ ok: true, status: 200, json: async () => ({ available: true, code: 'READY' }) });
   assert.equal(await p1, 'AVAILABLE');
 });
 
@@ -459,4 +459,136 @@ test('Frontend Availability — Structured contract, body-stall AbortSignal time
   const callsAfterDestroy = calls;
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(calls, callsAfterDestroy, 'destroy() must stop scheduled polling');
+});
+
+test('Frontend Availability — Rejects missing codes, contradictory fields, unknown codes, and unexpected statuses', async () => {
+  const { createAvailabilityController } = global.window.__portal;
+  const invalidPayloads = [
+    { status: 200, body: { available: true } },
+    { status: 200, body: { available: false } },
+    { status: 200, body: { available: true, code: 'PAPER_UNKNOWN' } },
+    { status: 200, body: { available: false, code: 'READY' } },
+    { status: 200, body: { available: false, code: 'SERVICE_UNAVAILABLE' } },
+    { status: 200, body: { available: false, code: 'UNKNOWN_INVENTED_CODE' } },
+    { status: 200, body: ['not', 'an', 'object'] },
+    { status: 200, body: null },
+    { status: 201, body: { available: true, code: 'READY' } },
+    { status: 404, body: { available: false, code: 'PRINTER_OFFLINE' } },
+  ];
+
+  for (const tc of invalidPayloads) {
+    const ctrl = createAvailabilityController({
+      kioskId: 'kiosk-strict',
+      fetchImpl: async () => ({ status: tc.status, ok: tc.status === 200, json: async () => tc.body })
+    });
+    const state = await ctrl.checkOnce();
+    const snap = ctrl.getSnapshot();
+    assert.equal(state, 'UNAVAILABLE', `Payload ${JSON.stringify(tc)} must fail closed`);
+    assert.equal(snap.readiness, 'UNKNOWN', `Payload ${JSON.stringify(tc)} must fail closed to UNKNOWN`);
+    assert.equal(snap.isReady, false);
+    ctrl.destroy();
+  }
+});
+
+test('Frontend Availability — Deterministic 5/10/20/30s backoff, recovery reset, and visibility invalidation', async (t) => {
+  const { createAvailabilityController } = global.window.__portal;
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  let nextTimerId = 1;
+  const flushMicrotasks = () => new Promise((r) => origSetTimeout(r, 0));
+
+  global.setTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    scheduled.push({ id, fn, delay, cleared: false });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    const entry = scheduled.find((s) => s.id === id);
+    if (entry) entry.cleared = true;
+  };
+
+  let ctrl = null;
+  t.after(() => {
+    if (ctrl) ctrl.destroy();
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+  });
+
+  const listeners = {};
+  const fakeDoc = {
+    hidden: false,
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    removeEventListener: (ev, fn) => { if (listeners[ev] === fn) delete listeners[ev]; }
+  };
+
+  let mode = 'paper_unknown';
+  let resolveStale = null;
+  ctrl = createAvailabilityController({
+    kioskId: 'kiosk-backoff',
+    timeoutMs: 8000,
+    readyIntervalMs: 5000,
+    backoffIntervalsMs: [5000, 10000, 20000, 30000],
+    documentImpl: fakeDoc,
+    fetchImpl: async (_url, init) => {
+      if (mode === 'hang_then_ready') {
+        return new Promise((res, rej) => {
+          resolveStale = res;
+          init.signal.addEventListener('abort', () => rej(new Error('Aborted')));
+        });
+      }
+      if (mode === 'paper_unknown') {
+        return { status: 200, ok: true, json: async () => ({ available: false, code: 'PAPER_UNKNOWN' }) };
+      }
+      return { status: 200, ok: true, json: async () => ({ available: true, code: 'READY' }) };
+    }
+  });
+
+  const activeDelays = () => scheduled.filter((s) => !s.cleared && s.delay >= 5000 && s.delay !== 8000).map((s) => s.delay);
+
+  ctrl.start();
+  await flushMicrotasks();
+  assert.deepEqual(activeDelays(), [5000]);
+
+  // Trigger 2nd, 3rd, 4th, 5th failures -> 10000, 20000, 30000, 30000
+  for (const expectedDelay of [10000, 20000, 30000, 30000]) {
+    const next = scheduled.filter((s) => !s.cleared && s.delay >= 5000 && s.delay !== 8000).pop();
+    next.cleared = true;
+    next.fn();
+    await flushMicrotasks();
+    assert.deepEqual(activeDelays(), [expectedDelay]);
+  }
+
+  // Recovery resets backoff to 5000ms
+  mode = 'ready';
+  const lastTimer = scheduled.filter((s) => !s.cleared && s.delay >= 5000 && s.delay !== 8000).pop();
+  lastTimer.cleared = true;
+  lastTimer.fn();
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().isReady, true);
+  assert.deepEqual(activeDelays(), [5000]);
+
+  // Visibility suspension + restoration invalidates cached readiness immediately & ignores earlier-lifecycle response
+  mode = 'hang_then_ready';
+  const readyTimer = scheduled.filter((s) => !s.cleared && s.delay >= 5000 && s.delay !== 8000).pop();
+  readyTimer.cleared = true;
+  readyTimer.fn(); // starts in-flight request in earlier lifecycle
+  assert.equal(ctrl.isInFlight(), true);
+
+  fakeDoc.hidden = true;
+  listeners.visibilitychange();
+  mode = 'paper_unknown';
+  fakeDoc.hidden = false;
+  listeners.visibilitychange();
+  // Immediately invalidated before refresh completes
+  assert.equal(ctrl.getSnapshot().readiness, 'UNKNOWN');
+  assert.equal(ctrl.getSnapshot().isReady, false);
+
+  // Even if earlier-lifecycle promise somehow resolved, it cannot restore READY
+  if (resolveStale) {
+    resolveStale({ status: 200, ok: true, json: async () => ({ available: true, code: 'READY' }) });
+  }
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().readiness, 'NOT_READY');
+  assert.equal(ctrl.getSnapshot().code, 'PAPER_UNKNOWN');
 });
