@@ -88,7 +88,7 @@ flowchart TD
   2. The frontend never communicates directly with the edge kiosk Raspberry Pi or local printer.
 - **Failure & Lifecycle Behavior:**
   - Network disconnect during upload displays a retry banner; partial uploads are aborted via `AbortController`.
-  - Server validation errors (unsupported format, file > 25 MiB) surface explicit toast alerts without clearing cart state.
+  - Server validation errors (unsupported format, file > 50 MB) surface explicit toast alerts without clearing cart state.
 
 ---
 
