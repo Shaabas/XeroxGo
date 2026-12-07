@@ -222,11 +222,15 @@ const (
 	// maxDocumentMultipartRequestBytes is the bounded HTTP multipart request budget (50 MiB),
 	// leaving headroom for multipart boundaries and form fields around a 50,000,000-byte document.
 	maxDocumentMultipartRequestBytes int64 = 50 * 1024 * 1024
+
+	// maxDocumentMultipartMemoryBytes is the ParseMultipartForm in-memory threshold (1 MiB);
+	// larger multipart parts spill to temporary disk storage instead of pinning 50 MiB in RAM.
+	maxDocumentMultipartMemoryBytes int64 = 1 * 1024 * 1024
 )
 
 func parseDocumentMultipartRequest(w http.ResponseWriter, r *http.Request) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxDocumentMultipartRequestBytes)
-	return r.ParseMultipartForm(maxDocumentMultipartRequestBytes)
+	return r.ParseMultipartForm(maxDocumentMultipartMemoryBytes)
 }
 
 // preparedInputDocument represents a verified input document saved to disk and
