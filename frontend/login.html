@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XeroxGO - Staff Sign In</title>
+  <meta name="description" content="XeroxGO Staff Authentication Portal." />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png" />
+  <link rel="stylesheet" href="/css/staff_auth.css?v=1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <div id="app-loader" class="app-loader-container">
+    <div style="display:flex; flex-direction:column; align-items:center; gap:1rem;">
+      <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" style="height:36px; width:auto; opacity:0.9;" />
+      <div class="spinner"></div>
+    </div>
+  </div>
+
+  <main id="auth-page" class="auth-page-container hidden">
+    <div class="auth-card">
+      <div class="auth-header">
+        <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" class="auth-logo" />
+        <h1 class="auth-title">Staff Sign In</h1>
+        <p class="auth-subtitle">Sign in with your administrator or attendant credentials.</p>
+      </div>
+
+      <form id="login-form" class="auth-form" autocomplete="on">
+        <div id="login-info" class="auth-info-box hidden" role="status"></div>
+        <div id="login-error" class="auth-error-box hidden" role="alert"></div>
+
+        <div class="form-group">
+          <label class="form-label" for="login-username">Username</label>
+          <input id="login-username" class="form-input" type="text" placeholder="Username" required autocomplete="username" autofocus />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="login-password">Password</label>
+          <input id="login-password" class="form-input" type="password" placeholder="••••••••" required autocomplete="current-password" />
+        </div>
+
+        <button id="login-submit-btn" class="auth-submit-btn" type="submit">
+          Sign In
+        </button>
+      </form>
+    </div>
+  </main>
+
+  <script src="/js/staff_api.js?v=1"></script>
+  <script src="/js/staff_session.js?v=1"></script>
+  <script src="/js/login.js?v=1"></script>
+</body>
+</html>

@@ -77,6 +77,11 @@ test('Vercel Config — routes preserve all rewrites, proxy secret transforms, a
   });
 
   const expectedNoCacheSrcs = [
+    '/login(.*)',
+    '/js/login.js(.*)',
+    '/js/staff_api.js(.*)',
+    '/js/staff_session.js(.*)',
+    '/css/staff_auth.css(.*)',
     '/admin(.*)',
     '/js/admin.js(.*)',
     '/css/admin.css(.*)',
@@ -97,7 +102,7 @@ test('Vercel Config — routes preserve all rewrites, proxy secret transforms, a
     });
   }
 
-  const apiRewrite = routesList[12];
+  const apiRewrite = routesList[17];
   assert.match('/api/orders/123', new RegExp(apiRewrite.src));
   assert.match('/api/staff/login', new RegExp(apiRewrite.src));
   assert.equal(apiRewrite.dest, 'https://xeroxgo-cloud.onrender.com/api/$1');
@@ -111,7 +116,7 @@ test('Vercel Config — routes preserve all rewrites, proxy secret transforms, a
     },
   ]);
 
-  const payRewrite = routesList[13];
+  const payRewrite = routesList[18];
   assert.match('/pay/checkout', new RegExp(payRewrite.src));
   assert.equal(payRewrite.dest, 'https://xeroxgo-cloud.onrender.com/pay/$1');
   assert.deepEqual(payRewrite.transforms, [
@@ -124,10 +129,11 @@ test('Vercel Config — routes preserve all rewrites, proxy secret transforms, a
     },
   ]);
 
-  assert.deepEqual(routesList.slice(14), [
+  assert.deepEqual(routesList.slice(19), [
     { src: '^/healthz$', dest: 'https://xeroxgo-cloud.onrender.com/healthz' },
     { src: '^/(?:package(?:-lock)?\\.json|vercel\\.ts)$', status: 404 },
     { handle: 'filesystem' },
+    { src: '^/login(?:/.*)?$', dest: '/login.html' },
     { src: '^/admin(?:/.*)?$', dest: '/admin.html' },
     { src: '^/attendant(?:/.*)?$', dest: '/attendant.html' },
     { src: '^/k/[^/]+/?$', dest: '/index.html' },

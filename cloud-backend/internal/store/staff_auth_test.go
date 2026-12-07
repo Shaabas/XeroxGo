@@ -81,7 +81,7 @@ func TestStaffAuth_CutoverFromLegacyAdminTables(t *testing.T) {
 	}
 
 	// 4. Old sessions must be revoked / not valid
-	if _, valid := s.ValidateStaffSession(ctx, "old-session-token"); valid {
+	if _, err := s.ValidateStaffSession(ctx, "old-session-token"); err == nil {
 		t.Fatalf("expected legacy session token to be invalid after cutover")
 	}
 
@@ -150,14 +150,14 @@ func TestStaffAuth_FinalAdminProtectionAndSessionRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoginStaff admin1: %v", err)
 	}
-	if _, ok := s.ValidateStaffSession(ctx, tok1); !ok {
-		t.Fatalf("expected tok1 to be valid")
+	if _, err := s.ValidateStaffSession(ctx, tok1); err != nil {
+		t.Fatalf("expected tok1 to be valid: %v", err)
 	}
 
 	if err := s.SetStaffEnabled(ctx, "admin1", false); err != nil {
 		t.Fatalf("expected disabling admin1 to succeed when admin2 exists, got %v", err)
 	}
-	if _, ok := s.ValidateStaffSession(ctx, tok1); ok {
+	if _, err := s.ValidateStaffSession(ctx, tok1); err == nil {
 		t.Fatalf("expected tok1 to be revoked when admin1 disabled")
 	}
 	if _, _, _, err := s.LoginStaff(ctx, "admin1", "AdminOnePass123!"); err == nil {
@@ -181,7 +181,7 @@ func TestStaffAuth_FinalAdminProtectionAndSessionRevocation(t *testing.T) {
 	if err := s.AdminResetStaffPassword(ctx, "att1", "NewAttendantPass123!"); err != nil {
 		t.Fatalf("AdminResetStaffPassword: %v", err)
 	}
-	if _, ok := s.ValidateStaffSession(ctx, attTok); ok {
+	if _, err := s.ValidateStaffSession(ctx, attTok); err == nil {
 		t.Fatalf("expected att1 session to be revoked after admin password reset")
 	}
 }
@@ -360,15 +360,27 @@ func TestStaffAuth_RoleChangeRevokesSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoginStaff: %v", err)
 	}
-	if _, ok := s.ValidateStaffSession(ctx, tok); !ok {
-		t.Fatalf("expected session valid before role change")
+	if _, err := s.ValidateStaffSession(ctx, tok); err != nil {
+		t.Fatalf("expected session valid before role change: %v", err)
 	}
 
 	if err := s.UpdateStaffRole(ctx, "user1", StaffRoleAdmin); err != nil {
 		t.Fatalf("UpdateStaffRole: %v", err)
 	}
-	if _, ok := s.ValidateStaffSession(ctx, tok); ok {
+	if _, err := s.ValidateStaffSession(ctx, tok); err == nil {
 		t.Fatalf("expected session to be revoked after role change")
+	}
+
+	// RevokeStaffSession edge cases
+	if err := s.RevokeStaffSession(ctx, "   "); err != nil {
+		t.Fatalf("expected empty token revocation to be idempotent nil, got %v", err)
+	}
+	if err := s.RevokeStaffSession(ctx, "nonexistent-token"); err != nil {
+		t.Fatalf("expected nonexistent token revocation on healthy DB to be idempotent nil, got %v", err)
+	}
+	var nilStore *Store
+	if err := nilStore.RevokeStaffSession(ctx, "valid-token"); err == nil {
+		t.Fatalf("expected nil store revocation with nonempty token to fail")
 	}
 }
 

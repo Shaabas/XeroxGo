@@ -416,6 +416,43 @@ func TestStaffAuthHTTP_LogoutRevocationFailure(t *testing.T) {
 	if strings.Contains(rec.Body.String(), `"ok":true`) {
 		t.Fatalf("logout must not report ok:true when revocation failed")
 	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == staffSessionCookieName && c.MaxAge < 0 {
+			t.Fatalf("logout must retain session cookie for retry when durable revocation fails")
+		}
+	}
+}
+
+func TestStaffAuthHTTP_LogoutRetryAfterRecoverableFailureRevokesToken(t *testing.T) {
+	_, mux := setupStaffAuthTestServer(t, true, "")
+	cookie := loginAndGetCookie(t, mux, "admin", "AdminStrongPass123!")
+
+	// 1. Recoverable failure (canceled request context) -> 500, session cookie NOT cleared, session still valid
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	failReq := httptest.NewRequest(http.MethodPost, "/api/staff/logout", nil).WithContext(canceledCtx)
+	failReq.Header.Set("Origin", "http://example.com")
+	failReq.AddCookie(cookie)
+	failRec := httptest.NewRecorder()
+	mux.ServeHTTP(failRec, failReq)
+	if failRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on canceled logout, got %d: %s", failRec.Code, failRec.Body.String())
+	}
+	for _, c := range failRec.Result().Cookies() {
+		if c.Name == staffSessionCookieName && c.MaxAge < 0 {
+			t.Fatalf("must not clear cookie on recoverable logout failure")
+		}
+	}
+
+	// 2. Retry with healthy context -> 200 and original token is durably revoked
+	retryRec := doJSONReq(mux, http.MethodPost, "/api/staff/logout", nil, cookie, nil)
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on logout retry, got %d: %s", retryRec.Code, retryRec.Body.String())
+	}
+	afterMe := doJSONReq(mux, http.MethodGet, "/api/staff/me", nil, cookie, nil)
+	if afterMe.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after durable logout retry, got %d", afterMe.Code)
+	}
 }
 
 func TestStaffAuthHTTP_MissingAndInvalidOriginEvidence(t *testing.T) {

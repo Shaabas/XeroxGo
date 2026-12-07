@@ -20,25 +20,12 @@
     </div>
   </div>
 
-  <main id="auth-view" class="auth-wrap hidden">
-    <div class="card auth-card">
-      <div class="auth-head">
-        <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" class="brand-logo" />
-        <h1>Attendant Portal</h1>
-        <p class="muted">Sign in with your staff credentials to service assigned kiosks.</p>
-      </div>
-      <form id="login-form" class="stack" autocomplete="on">
-        <div id="login-error" class="alert alert-error hidden" role="alert"></div>
-        <label class="field">
-          <span>Username</span>
-          <input id="login-username" type="text" required autocomplete="username" placeholder="Enter username" />
-        </label>
-        <label class="field">
-          <span>Password</span>
-          <input id="login-password" type="password" required autocomplete="current-password" placeholder="Enter password" />
-        </label>
-        <button id="login-submit" type="submit" class="btn btn-primary">Sign In</button>
-      </form>
+  <main id="service-unavailable-view" class="loader-wrap hidden" role="alert">
+    <div class="card" style="max-width:380px; width:100%; text-align:center;">
+      <img src="/assets/xeroxgo-full-logo-transparent.png" alt="XeroxGO" class="brand-logo" />
+      <h1 style="margin:0.75rem 0 0.25rem; font-size:1.2rem;">Service Temporarily Unavailable</h1>
+      <p id="service-unavailable-msg" class="muted">Unable to verify your staff session. Please try again.</p>
+      <button id="service-retry-btn" type="button" class="btn btn-primary" style="margin-top:0.75rem;">Retry</button>
     </div>
   </main>
 
@@ -163,6 +150,8 @@
     </div>
   </div>
 
+  <script src="/js/staff_api.js?v=1"></script>
+  <script src="/js/staff_session.js?v=1"></script>
   <script src="/js/attendant.js?v=1"></script>
 </body>
 </html>

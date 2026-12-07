@@ -33,6 +33,7 @@ const (
 var (
 	ErrStaffNotFound      = errors.New("staff user not found")
 	ErrStaffExists        = errors.New("staff user already exists")
+	ErrInvalidSession     = errors.New("invalid or expired staff session")
 	ErrLastEnabledAdmin   = errors.New("cannot disable or demote the final enabled administrator")
 	ErrInvalidPassword    = errors.New("invalid password")
 	ErrInvalidCredentials = errors.New("invalid username or password")
@@ -409,11 +410,14 @@ func (s *Store) LoginStaff(ctx context.Context, username, password string) (*Sta
 	return &u, rawToken, expiresAt, nil
 }
 
-// ValidateStaffSession verifies a raw session token against staff_sessions and current staff_users state.
-// Disabled accounts and expired sessions always fail validation.
-func (s *Store) ValidateStaffSession(ctx context.Context, rawToken string) (*StaffUser, bool) {
-	if s == nil || s.db == nil || strings.TrimSpace(rawToken) == "" {
-		return nil, false
+// ValidateStaffSession verifies a raw session token against staff_sessions and current staff_users state,
+// distinguishing invalid/expired/disabled sessions (ErrInvalidSession) from database failures.
+func (s *Store) ValidateStaffSession(ctx context.Context, rawToken string) (*StaffUser, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("validate session: store is closed or nil")
+	}
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, ErrInvalidSession
 	}
 
 	tokenH := hashToken(rawToken)
@@ -431,16 +435,23 @@ func (s *Store) ValidateStaffSession(ctx context.Context, rawToken string) (*Sta
 		&u.Username, &u.Role, &enabledInt, &u.CreatedAtNs, &u.UpdatedAtNs,
 	)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvalidSession
+		}
+		return nil, fmt.Errorf("validate session: %w", err)
 	}
 	u.Enabled = enabledInt == 1
-	return &u, true
+	return &u, nil
 }
 
 // RevokeStaffSession deletes a session token upon logout.
+// Empty tokens are idempotent no-ops; nonempty tokens require a healthy database.
 func (s *Store) RevokeStaffSession(ctx context.Context, rawToken string) error {
-	if s == nil || s.db == nil || strings.TrimSpace(rawToken) == "" {
+	if strings.TrimSpace(rawToken) == "" {
 		return nil
+	}
+	if s == nil || s.db == nil {
+		return fmt.Errorf("revoke session: store is closed or nil")
 	}
 	tokenH := hashToken(rawToken)
 	q := s.rebind("DELETE FROM staff_sessions WHERE token_hash = ?")

@@ -222,19 +222,24 @@ func isStateChangingMethod(method string) bool {
 	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 }
 
-func (app *appServer) authenticateStaffRequest(r *http.Request) (*store.StaffUser, bool) {
+func (app *appServer) authenticateStaffRequest(r *http.Request) (*store.StaffUser, error) {
 	cookie, err := r.Cookie(staffSessionCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return nil, false
+		return nil, store.ErrInvalidSession
 	}
 	return app.db.ValidateStaffSession(r.Context(), cookie.Value)
 }
 
 func (app *appServer) requireStaff(w http.ResponseWriter, r *http.Request) (*store.StaffUser, bool) {
 	setNoCacheHeaders(w)
-	user, ok := app.authenticateStaffRequest(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	user, err := app.authenticateStaffRequest(r)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidSession) {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return nil, false
+		}
+		log.Printf("[ERROR] ValidateStaffSession failed: %v", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "authentication service unavailable")
 		return nil, false
 	}
 	if isStateChangingMethod(r.Method) && !app.requireSameOrigin(w, r) {
@@ -356,7 +361,6 @@ func (app *appServer) handleStaffLogout(w http.ResponseWriter, r *http.Request) 
 	if cookie, err := r.Cookie(staffSessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
 		if err := app.db.RevokeStaffSession(r.Context(), cookie.Value); err != nil {
 			log.Printf("[ERROR] RevokeStaffSession failed: %v", err)
-			app.clearStaffSessionCookie(w, r)
 			writeJSONError(w, http.StatusInternalServerError, "failed to revoke session")
 			return
 		}
