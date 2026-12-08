@@ -80,16 +80,31 @@ DefaultAuthType None
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	cupsdLogPath := filepath.Join(tmp, "logs/cupsd.log")
+	cupsdLogFile, err := os.Create(cupsdLogPath)
+	if err != nil {
+		t.Fatalf("create cupsd.log failed: %v", err)
+	}
 	cupsdCmd := exec.CommandContext(ctx, cupsdPath, "-s", filesConfPath, "-c", cupsdConfPath, "-f")
+	cupsdCmd.Stdout = cupsdLogFile
+	cupsdCmd.Stderr = cupsdLogFile
 	if err := cupsdCmd.Start(); err != nil {
+		_ = cupsdLogFile.Close()
 		t.Fatalf("failed to start isolated cupsd: %v", err)
 	}
+	_ = cupsdLogFile.Close()
 	t.Cleanup(func() {
 		if cupsdCmd.Process != nil {
 			_ = cupsdCmd.Process.Kill()
 			_ = cupsdCmd.Wait()
 		}
 	})
+
+	readCupsdDiagnostics := func() string {
+		cupsdOutBytes, _ := os.ReadFile(cupsdLogPath)
+		errLogBytes, _ := os.ReadFile(filepath.Join(tmp, "logs/error_log"))
+		return fmt.Sprintf("cupsd output:\n%s\ncupsd error_log:\n%s", string(cupsdOutBytes), string(errLogBytes))
+	}
 
 	runner := func(rCtx context.Context, name string, args ...string) ([]byte, error) {
 		var finalArgs []string
@@ -109,6 +124,7 @@ DefaultAuthType None
 			finalArgs = args
 		}
 		cmd := exec.CommandContext(rCtx, name, finalArgs...)
+		cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 		out, cErr := cmd.CombinedOutput()
 		if cErr != nil {
 			t.Logf("cmd %s %v failed: %v\noutput:\n%s", name, finalArgs, cErr, string(out))
@@ -117,15 +133,21 @@ DefaultAuthType None
 	}
 
 	ready := false
+	var lastReadyOut []byte
+	var lastReadyErr error
 	for i := 0; i < 40; i++ {
-		if _, err := runner(ctx, "lpstat", "-r"); err == nil {
+		out, err := runner(ctx, "lpstat", "-r")
+		lastReadyOut = out
+		lastReadyErr = err
+		if err == nil && strings.TrimSpace(string(out)) == "scheduler is running" {
 			ready = true
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	if !ready {
-		t.Fatalf("isolated cupsd did not become ready on %s", serverAddr)
+		t.Fatalf("isolated cupsd did not become ready on %s (last lpstat err=%v out=%q)\n%s",
+			serverAddr, lastReadyErr, strings.TrimSpace(string(lastReadyOut)), readCupsdDiagnostics())
 	}
 
 	const queue = "DisposableTestQueue"
@@ -162,7 +184,7 @@ DefaultAuthType None
 		t.Fatalf("write minimal PPD failed: %v", err)
 	}
 	if out, err := runner(ctx, "lpadmin", "-p", queue, "-E", "-v", "file:///dev/null", "-P", ppdPath); err != nil {
-		t.Fatalf("failed to create disposable queue: %v (%s)", err, string(out))
+		t.Fatalf("failed to create disposable queue: %v (%s)\n%s", err, string(out), readCupsdDiagnostics())
 	}
 
 	// 1. Seed retained media-jam-error + legitimate warnings, then run ExecuteCUPSJamRepair
