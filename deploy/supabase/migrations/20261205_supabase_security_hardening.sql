@@ -53,7 +53,8 @@ DECLARE
         -- R1.2 independent upload draft tables
         'customer_drafts',
         'draft_documents',
-        'draft_upload_attempts'
+        'draft_upload_attempts',
+        'draft_submissions'
     ];
 BEGIN
     -- 1. Preflight assertions (fail closed)

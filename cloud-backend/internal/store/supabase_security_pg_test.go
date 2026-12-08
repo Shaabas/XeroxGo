@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS sheet_tariff_versions (
 		"kiosks", "attendant_kiosks", "kiosk_maintenance", "conversions", "document_artifacts", "kiosk_sessions",
 		"payments", "dispatch_intents", "payment_attempts", "recovery_records",
 		"sheet_tariff_state", "sheet_tariff_versions",
-		"customer_drafts", "draft_documents", "draft_upload_attempts",
+		"customer_drafts", "draft_documents", "draft_upload_attempts", "draft_submissions",
 	}
 
 	// 1. Create representative anon and authenticated roles + realistic Supabase permissive defaults
@@ -395,7 +395,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 		t.Fatalf("expected all freshly initialized tables to have RLS enabled, found %d without RLS", freshUnhardened)
 	}
 	for _, role := range []string{"anon", "authenticated", "public"} {
-		for _, tbl := range []string{"orders", "staff_users", "staff_sessions", "kiosks", "attendant_kiosks", "kiosk_maintenance", "document_artifacts", "customer_drafts", "draft_documents", "draft_upload_attempts"} {
+		for _, tbl := range []string{"orders", "staff_users", "staff_sessions", "kiosks", "attendant_kiosks", "kiosk_maintenance", "document_artifacts", "customer_drafts", "draft_documents", "draft_upload_attempts", "draft_submissions"} {
 			for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
 				var hasPriv bool
 				if err := freshStore.db.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, $3)", role, "public."+tbl, priv).Scan(&hasPriv); err != nil {

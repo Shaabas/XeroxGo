@@ -157,6 +157,10 @@ func (s *appServer) handleDraftRoot(w http.ResponseWriter, r *http.Request) {
 func (s *appServer) handleDraftRoutes(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/drafts/")
 	switch {
+	case rest == "submissions":
+		s.handleDraftSubmission(w, r, "")
+	case strings.HasPrefix(rest, "submissions/") && isValidRouteSegment(strings.TrimPrefix(rest, "submissions/")):
+		s.handleDraftSubmission(w, r, strings.TrimPrefix(rest, "submissions/"))
 	case rest == "current":
 		s.handleDraftCurrent(w, r)
 	case rest == "documents":
