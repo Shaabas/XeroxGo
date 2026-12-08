@@ -556,16 +556,13 @@ stop_emulator_units() {
 }
 
 enforce_boot_defaults() {
-    local emu_enabled phys_enabled unit unit_enabled
-    emu_enabled=$(systemctl is-enabled "$XEROXGO_EMULATOR_SERVICE_NAME" 2>/dev/null || true)
-    if [[ "$emu_enabled" != "enabled" ]]; then
-        systemctl enable "$XEROXGO_EMULATOR_SERVICE_NAME" >/dev/null || die "Failed to enable ${XEROXGO_EMULATOR_SERVICE_NAME} as boot default."
-    fi
+    local phys_enabled
     phys_enabled=$(systemctl is-enabled "$XEROXGO_PHYSICAL_SERVICE_NAME" 2>/dev/null || true)
-    if [[ "$phys_enabled" == "enabled" ]]; then
-        systemctl disable "$XEROXGO_PHYSICAL_SERVICE_NAME" >/dev/null || die "Failed to disable ${XEROXGO_PHYSICAL_SERVICE_NAME} from boot."
+    if [[ "$phys_enabled" != "enabled" ]]; then
+        systemctl enable "$XEROXGO_PHYSICAL_SERVICE_NAME" >/dev/null || die "Failed to enable ${XEROXGO_PHYSICAL_SERVICE_NAME} as boot default."
     fi
-    for unit in "$XEROXGO_EMU_IPP_SERVICE_NAME" "$XEROXGO_EMU_SNMP_SERVICE_NAME"; do
+    local unit unit_enabled
+    for unit in "$XEROXGO_EMULATOR_SERVICE_NAME" "$XEROXGO_EMU_IPP_SERVICE_NAME" "$XEROXGO_EMU_SNMP_SERVICE_NAME"; do
         unit_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
         if [[ "$unit_enabled" == "enabled" ]]; then
             systemctl disable "$unit" >/dev/null || die "Failed to disable ${unit} from boot."
