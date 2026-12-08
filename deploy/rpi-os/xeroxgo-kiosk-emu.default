@@ -27,5 +27,5 @@ XEROXGO_PRINTER_MODEL="HP LaserJet Tank 1020w"
 # URL rendered on the idle QR code (targets kiosk-emu directly)
 XEROXGO_IDLE_QR_CONTENT=https://xeroxgo.vercel.app/k/kiosk-emu
 
-# Browser viewer bind address (loopback-only for trusted local / SSH-tunneled access)
-XEROXGO_VIEWER_ADDR=127.0.0.1:8081
+# Browser viewer bind address (trusted LAN access for development-only emulator mode)
+XEROXGO_VIEWER_ADDR=0.0.0.0:8081

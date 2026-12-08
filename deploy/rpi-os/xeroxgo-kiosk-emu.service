@@ -31,7 +31,7 @@ StandardOutput=journal
 StandardError=journal
 
 Environment=XEROXGO_SNMP_PORT=1161
-Environment=XEROXGO_VIEWER_ADDR=127.0.0.1:8081
+Environment=XEROXGO_VIEWER_ADDR=0.0.0.0:8081
 EnvironmentFile=-/etc/default/xeroxgo-kiosk-emu
 
 ExecStartPre=+/bin/sh -c 'install -d -o root -g root -m 0755 /run/xeroxgo-cups-repair && ln -sfn /etc/default/xeroxgo-kiosk-emu /run/xeroxgo-cups-repair/active-kiosk.env'

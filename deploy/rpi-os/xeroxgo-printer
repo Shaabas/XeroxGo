@@ -4,7 +4,7 @@
 # Switches between:
 #   - physical: xeroxgo-kiosk.service (kiosk-demo, /var/kiosk/state.db, physical HP printer)
 #   - emulator: xeroxgo-kiosk-emu.service + xeroxgo-emu-ipp.service + xeroxgo-emu-snmp.service
-#               (kiosk-emu, /home/xg1/xeroxgo-emu-live/state.db, HP 1020w emulator, viewer on 127.0.0.1:8081)
+#               (kiosk-emu, /home/xg1/xeroxgo-emu-live/state.db, HP 1020w emulator, viewer on 0.0.0.0:8081)
 #
 # Switches systemd services and active CUPS repair config symlink without rewriting
 # printer endpoints, kiosk identities, or resetting SQLite inventory.
@@ -38,7 +38,7 @@ XEROXGO_LOCK_FILE="${XEROXGO_LOCK_FILE:-/var/lock/xeroxgo-printer.lock}"
 XEROXGO_INTERLOCK_FILE="${XEROXGO_INTERLOCK_FILE:-/etc/xeroxgo-printer.switching}"
 XEROXGO_PROC_ROOT="${XEROXGO_PROC_ROOT:-/proc}"
 
-XEROXGO_EMULATOR_VIEWER_ADDR="${XEROXGO_EMULATOR_VIEWER_ADDR:-127.0.0.1:8081}"
+XEROXGO_EMULATOR_VIEWER_ADDR="${XEROXGO_EMULATOR_VIEWER_ADDR:-0.0.0.0:8081}"
 XEROXGO_EMULATOR_PROFILE="${XEROXGO_EMULATOR_PROFILE:-hp-1020w}"
 XEROXGO_EMULATOR_EXECUTION_MODE="${XEROXGO_EMULATOR_EXECUTION_MODE:-synthetic}"
 
@@ -349,8 +349,8 @@ verify_env_file_for_mode() {
     if [[ "$mode" == "emulator" ]]; then
         got_viewer=$(read_env_value "XEROXGO_VIEWER_ADDR" "$env_file")
         [[ -n "$got_viewer" ]] || got_viewer="$XEROXGO_EMULATOR_VIEWER_ADDR"
-        if [[ ! "$got_viewer" =~ ^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
-            die "${env_file} XEROXGO_VIEWER_ADDR='${got_viewer}' must bind loopback only (127.0.0.1/localhost/[::1])."
+        if [[ ! "$got_viewer" =~ ^(0\.0\.0\.0|127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
+            die "${env_file} XEROXGO_VIEWER_ADDR='${got_viewer}' must bind 0.0.0.0:<port> or loopback (127.0.0.1/localhost/[::1])."
         fi
     fi
 
