@@ -529,9 +529,10 @@ stop_emulator_units() {
     local mode="${1:-strict}"
     local unit
     for unit in "$XEROXGO_EMU_IPP_SERVICE_NAME" "$XEROXGO_EMU_SNMP_SERVICE_NAME"; do
-        if systemctl cat "$unit" >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
+        if systemctl cat "$unit" >/dev/null 2>&1; then
             if [[ "$mode" == "strict" ]]; then
                 systemctl stop "$unit" || die "Failed to stop ${unit}."
+                confirm_service_stopped "$unit"
             else
                 systemctl stop "$unit" >/dev/null 2>&1 || true
             fi
@@ -554,13 +555,25 @@ enforce_boot_defaults() {
     done
 }
 
+get_unit_state() {
+    local unit="$1"
+    local out
+    out=$(systemctl is-active "$unit" 2>/dev/null || true)
+    out=$(printf '%s' "$out" | tr -d '[:space:]')
+    if [[ -n "$out" ]]; then
+        echo "$out"
+    else
+        echo "inactive"
+    fi
+}
+
 cmd_status() {
     require_tools
     local phys_state emu_state ipp_state snmp_state active_link interlock_state
-    phys_state=$(systemctl is-active "$XEROXGO_PHYSICAL_SERVICE_NAME" 2>/dev/null || echo "inactive")
-    emu_state=$(systemctl is-active "$XEROXGO_EMULATOR_SERVICE_NAME" 2>/dev/null || echo "inactive")
-    ipp_state=$(systemctl is-active "$XEROXGO_EMU_IPP_SERVICE_NAME" 2>/dev/null || echo "inactive")
-    snmp_state=$(systemctl is-active "$XEROXGO_EMU_SNMP_SERVICE_NAME" 2>/dev/null || echo "inactive")
+    phys_state=$(get_unit_state "$XEROXGO_PHYSICAL_SERVICE_NAME")
+    emu_state=$(get_unit_state "$XEROXGO_EMULATOR_SERVICE_NAME")
+    ipp_state=$(get_unit_state "$XEROXGO_EMU_IPP_SERVICE_NAME")
+    snmp_state=$(get_unit_state "$XEROXGO_EMU_SNMP_SERVICE_NAME")
 
     local phys_id emu_id
     phys_id=$(read_env_value "XEROXGO_KIOSK_ID" "$XEROXGO_PHYSICAL_ENV_FILE")

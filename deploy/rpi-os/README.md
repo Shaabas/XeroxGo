@@ -59,18 +59,30 @@ lpstat -o HPTankTest && lpstat -o XeroxGoHP1020wEmu
 - **Stop condition:** Every SQLite count must still be `0` and both `lpstat -o` outputs must be empty.
 
 ### Stage 4: Stop Manually Launched Emulators Using `emu.env` & Verify Termination
-Source `/home/xg1/xeroxgo-emu/emu.env` for both stop and status verification:
+Source `/home/xg1/xeroxgo-emu/emu.env` for both stop and status verification. Both status scripts intentionally return exit code `1` when stopped; verify both the `STOPPED` output and exit code `1`, and confirm TCP port `18631` and UDP port `1161` are released before transferring ownership:
 ```bash
 (
   set -euo pipefail
   set -a; source /home/xg1/xeroxgo-emu/emu.env; set +a
   /home/xg1/xeroxgo-emu/stop.sh
   /home/xg1/xeroxgo-emu/stop_snmp.sh
-  /home/xg1/xeroxgo-emu/status.sh | grep -q "Status: STOPPED"
-  /home/xg1/xeroxgo-emu/status_snmp.sh | grep -q "SNMP Status: STOPPED"
+
+  set +e
+  ipp_status=$(/home/xg1/xeroxgo-emu/status.sh 2>&1)
+  ipp_rc=$?
+  snmp_status=$(/home/xg1/xeroxgo-emu/status_snmp.sh 2>&1)
+  snmp_rc=$?
+  set -e
+
+  [[ "$ipp_rc" -eq 1 && "$ipp_status" == "Status: STOPPED" ]]
+  [[ "$snmp_rc" -eq 1 && "$snmp_status" == "SNMP Status: STOPPED" ]]
+
+  tcp=$(ss -H -ltn 'sport = :18631')
+  udp=$(ss -H -lun 'sport = :1161')
+  [[ -z "$tcp" && -z "$udp" ]]
 )
 ```
-- **Stop condition:** Require zero exit status for all commands and `STOPPED` for both IPP and SNMP emulators.
+- **Stop condition:** Require `stop.sh` and `stop_snmp.sh` to exit `0`, both status scripts to output `STOPPED` with exit code `1`, and TCP `18631` / UDP `1161` to be unbound.
 
 ### Stage 5: Install Units and `xeroxgo-printer`
 ```bash
