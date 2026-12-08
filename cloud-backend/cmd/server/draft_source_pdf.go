@@ -41,7 +41,13 @@ func (s *appServer) prepareDraftSourcePDF(ctx context.Context, doc *store.DraftD
 		return
 	}
 	source := store.DraftSourcePDF{Key: doc.ObjectKey, Size: doc.ExpectedSizeBytes, SHA: doc.ExpectedSHA256}
-	if !strings.EqualFold(filepath.Ext(doc.OriginalFilename), ".pdf") {
+	if strings.EqualFold(filepath.Ext(doc.OriginalFilename), ".pdf") {
+		pdfPath := filepath.Join(work, "source.pdf")
+		if err = os.Rename(path, pdfPath); err != nil {
+			return
+		}
+		path = pdfPath
+	} else {
 		input := filepath.Join(work, "source"+strings.ToLower(filepath.Ext(doc.OriginalFilename)))
 		if err = os.Rename(path, input); err != nil {
 			return
