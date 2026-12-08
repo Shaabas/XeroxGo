@@ -40,8 +40,9 @@ type serverConfig struct {
 	colorEnabled   bool
 	policy         *contracts.ProductCapabilityPolicy
 	kioskSecret    []byte
-	proxySecret    string
-	publicURL      string
+	proxySecret               string
+	publicURL                 string
+	independentUploadsEnabled bool
 }
 
 type appServer struct {
@@ -57,7 +58,6 @@ type appServer struct {
 	reconcileAssetsQueue  []reconcileCursor
 	retentionCycleBudget  time.Duration
 	convWake              chan struct{}
-	draftWake             chan struct{}
 	pinLimiter            *PINRateLimiter
 	loginLimiter          *loginRateLimiter
 	loginLimiterOnce      sync.Once
@@ -1155,7 +1155,8 @@ func main() {
 		devMode:     devMode,
 		kioskSecret: kioskSecretBytes,
 		proxySecret: proxySecret,
-		publicURL:   publicURL,
+		publicURL:                 publicURL,
+		independentUploadsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("XEROXGO_INDEPENDENT_UPLOADS_ENABLED")), "true") || strings.TrimSpace(os.Getenv("XEROXGO_INDEPENDENT_UPLOADS_ENABLED")) == "1",
 	}
 
 	pinLimiter := NewPINRateLimiter(storeDB, 5, 2*time.Minute, 2*time.Minute)
@@ -1166,7 +1167,6 @@ func main() {
 		objStore:     objStore,
 		assetsStore:  assetsStore,
 		convWake:     make(chan struct{}, 1),
-		draftWake:    make(chan struct{}, 1),
 		pinLimiter:   pinLimiter,
 		loginLimiter: newLoginRateLimiter(),
 	}
@@ -1185,7 +1185,6 @@ func main() {
 	defer stop()
 
 	go app.startConversionWorker(sigCtx)
-	go app.startDraftVerificationWorker(sigCtx)
 	go app.startRetentionCleanupWorker(sigCtx)
 
 	serverErrCh := make(chan error, 1)
@@ -1216,8 +1215,10 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/documents/preview", app.handleDocumentPreview)
 	mux.HandleFunc("/api/conversions", app.handleCreateConversion)
 	mux.HandleFunc("/api/conversions/", app.handleConversionRoutes)
-	mux.HandleFunc("/api/drafts", app.handleDraftRoot)
-	mux.HandleFunc("/api/drafts/", app.handleDraftRoutes)
+	if app.cfg != nil && app.cfg.independentUploadsEnabled {
+		mux.HandleFunc("/api/drafts", app.handleDraftRoot)
+		mux.HandleFunc("/api/drafts/", app.handleDraftRoutes)
+	}
 	mux.HandleFunc("/api/k/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/k/"), "/")
 		if len(parts) < 2 || !isValidRouteSegment(parts[0]) {

@@ -349,7 +349,8 @@ func (s *appServer) handleDownloadConvertedPDF(w http.ResponseWriter, r *http.Re
 	s.serveVerifiedArtifact(w, r, job.ResultObjectKey, art.SizeBytes, art.SHA256Checksum, fmt.Sprintf(`inline; filename=%q`, cleanName))
 }
 
-// startConversionWorker starts the background worker goroutine for sequential conversion processing.
+// startConversionWorker starts the background document-processing worker goroutine
+// that fairly alternates between conversion jobs and independent upload verifications.
 func (s *appServer) startConversionWorker(ctx context.Context) {
 	pollTicker := time.NewTicker(1 * time.Second)
 	defer pollTicker.Stop()
@@ -359,36 +360,51 @@ func (s *appServer) startConversionWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-s.convWake:
-			s.processQueuedConversions(ctx)
+			s.processQueuedDocumentWork(ctx)
 		case <-pollTicker.C:
-			s.processQueuedConversions(ctx)
+			s.processQueuedDocumentWork(ctx)
 		}
 	}
 }
 
-// processQueuedConversions drains the queue sequentially (concurrency=1) using fenced leases.
-func (s *appServer) processQueuedConversions(ctx context.Context) {
-	for {
-		if ctx.Err() != nil {
+// processQueuedDocumentWork alternates fairly between conversion attempts and draft source
+// verifications so neither workload starves the other.
+func (s *appServer) processQueuedDocumentWork(ctx context.Context) {
+	for ctx.Err() == nil {
+		didConversion := s.processOneConversion(ctx)
+		didVerification := s.processOneDraftVerification(ctx)
+		if !didConversion && !didVerification {
 			return
 		}
-		attHex, err := randomHex(16)
-		if err != nil {
-			return
-		}
-		attemptID := "att_" + attHex
-
-		job, err := s.db.ClaimNextConversionAttempt(ctx, attemptID, conversionLeaseDuration, time.Now().UTC())
-		if err != nil {
-			log.Printf("[CONVERSION] error claiming next conversion: %v", err)
-			return
-		}
-		if job == nil {
-			return
-		}
-
-		s.executeConversionJob(ctx, job)
 	}
+}
+
+func (s *appServer) processQueuedConversions(ctx context.Context) {
+	for s.processOneConversion(ctx) {
+	}
+}
+
+func (s *appServer) processOneConversion(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	attHex, err := randomHex(16)
+	if err != nil {
+		return false
+	}
+	attemptID := "att_" + attHex
+
+	job, err := s.db.ClaimNextConversionAttempt(ctx, attemptID, conversionLeaseDuration, time.Now().UTC())
+	if err != nil {
+		log.Printf("[CONVERSION] error claiming next conversion: %v", err)
+		return false
+	}
+	if job == nil {
+		return false
+	}
+
+	s.executeConversionJob(ctx, job)
+	return true
 }
 
 // executeConversionJob bounds the complete attempt lifetime below its lease deadline,

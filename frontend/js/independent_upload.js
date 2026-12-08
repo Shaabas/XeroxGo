@@ -66,6 +66,8 @@
     };
   }
 
+  const defaultUploadQueue = createUploadQueue({ maxConcurrent: MAX_CONCURRENT_UPLOADS });
+
   function createTusUploadConfig({ file, admission, onProgress, onSuccess, onError }) {
     if (!admission || !admission.upload || !admission.upload.endpoint || !admission.upload.token) {
       throw new Error('Missing signed upload grant');
@@ -101,6 +103,7 @@
 
   async function uploadDocumentIndependently({
     file,
+    existingAdmission = null,
     fetchImpl,
     tusLib,
     subtleCrypto,
@@ -122,21 +125,24 @@
       throw new Error('tus-js-client is required');
     }
 
-    const expectedSha256 = await computeFileSHA256Hex(file, subtleCrypto);
-    const admitRes = await doFetch('/api/drafts/documents', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        filename: file.name || 'document',
-        content_type: file.type || 'application/octet-stream',
-        expected_size_bytes: file.size,
-        expected_sha256: expectedSha256,
-      }),
-    });
-    const admission = await admitRes.json();
-    if (!admitRes.ok) {
-      throw new Error(admission.error || `Document admission failed (${admitRes.status})`);
+    let admission = existingAdmission;
+    if (!admission) {
+      const expectedSha256 = await computeFileSHA256Hex(file, subtleCrypto);
+      const admitRes = await doFetch('/api/drafts/documents', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: file.name || 'document',
+          content_type: file.type || 'application/octet-stream',
+          expected_size_bytes: file.size,
+          expected_sha256: expectedSha256,
+        }),
+      });
+      admission = await admitRes.json();
+      if (!admitRes.ok) {
+        throw new Error(admission.error || `Document admission failed (${admitRes.status})`);
+      }
     }
 
     const runUpload = () => new Promise((resolve, reject) => {
@@ -148,14 +154,23 @@
         onError: (err) => reject(err instanceof Error ? err : new Error(String(err))),
       });
       const upload = new tus.Upload(file, cfg);
-      upload.start();
+      const startUpload = () => upload.start();
+      if (typeof upload.findPreviousUploads === 'function') {
+        Promise.resolve(upload.findPreviousUploads()).then((prev) => {
+          if (Array.isArray(prev) && prev.length > 0 && typeof upload.resumeFromPreviousUpload === 'function') {
+            upload.resumeFromPreviousUpload(prev[0]);
+          }
+          startUpload();
+        }, () => {
+          startUpload();
+        });
+      } else {
+        startUpload();
+      }
     });
 
-    if (queue) {
-      await queue.enqueue(runUpload);
-    } else {
-      await runUpload();
-    }
+    const activeQueue = queue || defaultUploadQueue;
+    await activeQueue.enqueue(runUpload);
 
     const compRes = await doFetch(`/api/drafts/documents/${encodeURIComponent(admission.document_id)}/complete`, {
       method: 'POST',
@@ -188,6 +203,7 @@
     MAX_SOURCE_SIZE_BYTES,
     TUS_CHUNK_SIZE_BYTES,
     MAX_CONCURRENT_UPLOADS,
+    defaultUploadQueue,
     buildUploadFingerprint,
     computeFileSHA256Hex,
     createUploadQueue,

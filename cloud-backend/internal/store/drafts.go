@@ -10,7 +10,8 @@ import (
 )
 
 const (
-	DraftLifetime = 2 * time.Hour
+	DraftLifetime                  = 2 * time.Hour
+	DraftConservativeCleanupHorizon = 24 * time.Hour
 
 	DraftStateActive  = "ACTIVE"
 	DraftStateExpired = "EXPIRED"
@@ -67,7 +68,7 @@ type DraftDocument struct {
 	UpdatedAt             time.Time
 }
 
-// DraftUploadAttempt tracks every issued upload attempt key and its provider authorization expiry
+// DraftUploadAttempt tracks every issued upload attempt key and its safe cleanup horizon
 // so outstanding or late-arriving objects are never orphaned from cleanup.
 type DraftUploadAttempt struct {
 	AttemptID             string
@@ -80,6 +81,18 @@ type DraftUploadAttempt struct {
 	ObjectDeletedAt       time.Time
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
+}
+
+// acquireDraftLockTx enforces consistent lock ordering (advisory lock on draftID before
+// customer_drafts -> draft_documents -> draft_upload_attempts) in PostgreSQL.
+func (s *Store) acquireDraftLockTx(ctx context.Context, tx *sql.Tx, draftID string) error {
+	if s.dialect != "postgres" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22617, hashtext($1));", draftID); err != nil {
+		return fmt.Errorf("acquire draft lock %q: %w", draftID, err)
+	}
+	return nil
 }
 
 func (s *Store) CreateCustomerDraft(ctx context.Context, id, ownerTokenHash string, now, expiresAt time.Time) (*CustomerDraft, error) {
@@ -156,7 +169,7 @@ WHERE owner_token_hash = ?;
 	return &d, nil
 }
 
-// RevokeCustomerDraft revokes a draft and all non-deleted documents/attempts within it.
+// RevokeCustomerDraft revokes a draft and all non-deleted documents/attempts within it under draft lock.
 func (s *Store) RevokeCustomerDraft(ctx context.Context, draftID string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
@@ -171,13 +184,29 @@ func (s *Store) RevokeCustomerDraft(ctx context.Context, draftID string, now tim
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, s.rebind(`
-UPDATE customer_drafts
-SET state = ?, updated_at_ns = ?
-WHERE id = ? AND state = ?;
-`), DraftStateRevoked, nowNS, draftID, DraftStateActive); err != nil {
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
 		return err
 	}
+
+	res, err := tx.ExecContext(ctx, s.rebind(`
+UPDATE customer_drafts
+SET state = ?, updated_at_ns = ?
+WHERE id = ? AND state IN (?, ?);
+`), DraftStateRevoked, nowNS, draftID, DraftStateActive, DraftStateExpired)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		var existingState string
+		if qErr := tx.QueryRowContext(ctx, s.rebind(`SELECT state FROM customer_drafts WHERE id = ?;`), draftID).Scan(&existingState); errors.Is(qErr, sql.ErrNoRows) {
+			return ErrDraftNotFound
+		} else if qErr != nil {
+			return qErr
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET state = ?, worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
@@ -196,7 +225,7 @@ WHERE draft_id = ? AND state NOT IN (?, ?);
 }
 
 // CreateDraftDocumentAndAttempt durably records a new document and attempt authorization
-// before any signed upload token is issued.
+// with a conservative cleanup horizon before any signed upload token is issued.
 func (s *Store) CreateDraftDocumentAndAttempt(ctx context.Context, doc DraftDocument, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
@@ -218,6 +247,10 @@ func (s *Store) CreateDraftDocumentAndAttempt(ctx context.Context, doc DraftDocu
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := s.acquireDraftLockTx(ctx, tx, doc.DraftID); err != nil {
+		return err
+	}
 
 	var draftState string
 	var draftExpNS int64
@@ -257,6 +290,49 @@ INSERT INTO draft_upload_attempts (
 ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?);
 `), doc.CurrentAttemptID, doc.ID, doc.DraftID, doc.ObjectKey, DraftAttemptStateSigned, authExpNS, nowNS, nowNS); err != nil {
 		return fmt.Errorf("insert draft upload attempt %q: %w", doc.CurrentAttemptID, err)
+	}
+
+	return tx.Commit()
+}
+
+// ExtendDraftAttemptCleanupHorizon monotonically extends (never shortens) the safe cleanup
+// horizon for a persisted document and attempt after inspecting the issued provider token expiry.
+func (s *Store) ExtendDraftAttemptCleanupHorizon(ctx context.Context, draftID, docID, attemptID string, minHorizon, now time.Time) error {
+	if s == nil || s.db == nil {
+		return errors.New("store not initialized")
+	}
+	if now.IsZero() {
+		now = s.AuthoritativeNow()
+	}
+	minNS := minHorizon.UTC().UnixNano()
+	nowNS := now.UTC().UnixNano()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, s.rebind(`
+UPDATE draft_documents
+SET provider_auth_expires_at_ns = CASE WHEN provider_auth_expires_at_ns < ? THEN ? ELSE provider_auth_expires_at_ns END,
+    updated_at_ns = ?
+WHERE id = ? AND draft_id = ? AND current_attempt_id = ?;
+`), minNS, minNS, nowNS, docID, draftID, attemptID); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, s.rebind(`
+UPDATE draft_upload_attempts
+SET provider_auth_expires_at_ns = CASE WHEN provider_auth_expires_at_ns < ? THEN ? ELSE provider_auth_expires_at_ns END,
+    updated_at_ns = ?
+WHERE attempt_id = ? AND draft_id = ?;
+`), minNS, minNS, nowNS, attemptID, draftID); err != nil {
+		return err
 	}
 
 	return tx.Commit()
@@ -329,7 +405,7 @@ ORDER BY created_at_ns ASC;
 	return out, rows.Err()
 }
 
-// RevokeDraftDocument immediately prevents publication of a document and marks its attempt revoked.
+// RevokeDraftDocument immediately prevents publication of a document and marks its attempts revoked.
 func (s *Store) RevokeDraftDocument(ctx context.Context, draftID, docID string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
@@ -343,6 +419,10 @@ func (s *Store) RevokeDraftDocument(ctx context.Context, draftID, docID string, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return err
+	}
 
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
@@ -386,6 +466,10 @@ func (s *Store) EnqueueDraftDocumentVerification(ctx context.Context, draftID, d
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return nil, err
+	}
+
 	var draftState string
 	var draftExpNS int64
 	if err := tx.QueryRowContext(ctx, s.rebind(`
@@ -423,26 +507,44 @@ WHERE id = ? AND draft_id = ?;
 		}
 		return doc, nil
 	case DraftDocStateUploading:
-		if _, err := tx.ExecContext(ctx, s.rebind(`
+		res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET state = ?, worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
 WHERE id = ? AND draft_id = ? AND current_attempt_id = ? AND state = ?;
-`), DraftDocStateVerifying, nowNS, docID, draftID, attemptID, DraftDocStateUploading); err != nil {
+`), DraftDocStateVerifying, nowNS, docID, draftID, attemptID, DraftDocStateUploading)
+		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, s.rebind(`
+		if n, rErr := res.RowsAffected(); rErr != nil {
+			return nil, rErr
+		} else if n == 0 {
+			return nil, ErrDraftDocumentConflict
+		}
+
+		attRes, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE attempt_id = ? AND state = ?;
-`), DraftDocStateVerifying, nowNS, attemptID, DraftAttemptStateSigned); err != nil {
+WHERE attempt_id = ? AND draft_id = ? AND state = ?;
+`), DraftDocStateVerifying, nowNS, attemptID, draftID, DraftAttemptStateSigned)
+		if err != nil {
 			return nil, err
 		}
-		doc.State = DraftDocStateVerifying
-		doc.UpdatedAt = now.UTC()
+		if n, rErr := attRes.RowsAffected(); rErr != nil {
+			return nil, rErr
+		} else if n == 0 {
+			return nil, ErrDraftDocumentConflict
+		}
+
+		updatedDoc, err := scanDraftDocument(tx.QueryRowContext(ctx, s.rebind(draftDocSelectCols+`
+WHERE id = ? AND draft_id = ?;
+`), docID, draftID))
+		if err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
-		return doc, nil
+		return updatedDoc, nil
 	default:
 		return nil, ErrDraftDocumentConflict
 	}
@@ -466,8 +568,8 @@ func (s *Store) ClaimNextDraftVerification(ctx context.Context, workerLeaseID st
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	query := s.rebind(`
-SELECT d.id
+	query := `
+SELECT d.id, d.draft_id
 FROM draft_documents d
 JOIN customer_drafts c ON c.id = d.draft_id
 WHERE d.state = ?
@@ -475,21 +577,30 @@ WHERE d.state = ?
   AND c.state = ?
   AND c.expires_at_ns > ?
 ORDER BY d.updated_at_ns ASC
-LIMIT 1;
-`)
-	var docID string
-	if err := tx.QueryRowContext(ctx, query, DraftDocStateVerifying, nowNS, DraftStateActive, nowNS).Scan(&docID); err != nil {
+LIMIT 1`
+	if s.dialect == "postgres" {
+		query += " FOR UPDATE OF d SKIP LOCKED;"
+	} else {
+		query += ";"
+	}
+
+	var docID, draftID string
+	if err := tx.QueryRowContext(ctx, s.rebind(query), DraftDocStateVerifying, nowNS, DraftStateActive, nowNS).Scan(&docID, &draftID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
 
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return nil, err
+	}
+
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET worker_lease_id = ?, lease_expires_at_ns = ?, updated_at_ns = ?
-WHERE id = ? AND state = ? AND (lease_expires_at_ns = 0 OR lease_expires_at_ns <= ?);
-`), workerLeaseID, leaseExpNS, nowNS, docID, DraftDocStateVerifying, nowNS)
+WHERE id = ? AND draft_id = ? AND state = ? AND (lease_expires_at_ns = 0 OR lease_expires_at_ns <= ?);
+`), workerLeaseID, leaseExpNS, nowNS, docID, draftID, DraftDocStateVerifying, nowNS)
 	if err != nil {
 		return nil, err
 	}
@@ -509,8 +620,8 @@ WHERE id = ? AND state = ? AND (lease_expires_at_ns = 0 OR lease_expires_at_ns <
 }
 
 // PublishVerifiedDraftSource atomically publishes VERIFIED_SOURCE only if the worker lease,
-// attempt ID, document state, and parent draft lifetime are all still valid.
-func (s *Store) PublishVerifiedDraftSource(ctx context.Context, docID, attemptID, workerLeaseID string, actualSize int64, actualSHA256 string, now time.Time) error {
+// attempt ID, document state, and parent draft lifetime are all still valid under draft lock.
+func (s *Store) PublishVerifiedDraftSource(ctx context.Context, draftID, docID, attemptID, workerLeaseID string, actualSize int64, actualSHA256 string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
@@ -525,11 +636,16 @@ func (s *Store) PublishVerifiedDraftSource(ctx context.Context, docID, attemptID
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return err
+	}
+
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET state = ?, actual_size_bytes = ?, actual_sha256 = ?,
     worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
 WHERE id = ?
+  AND draft_id = ?
   AND current_attempt_id = ?
   AND state = ?
   AND worker_lease_id = ?
@@ -541,7 +657,7 @@ WHERE id = ?
         AND c.expires_at_ns > ?
   );
 `), DraftDocStateVerifiedSource, actualSize, strings.ToLower(actualSHA256), nowNS,
-		docID, attemptID, DraftDocStateVerifying, workerLeaseID, nowNS,
+		docID, draftID, attemptID, DraftDocStateVerifying, workerLeaseID, nowNS,
 		DraftStateActive, nowNS)
 	if err != nil {
 		return err
@@ -553,18 +669,26 @@ WHERE id = ?
 	if n == 0 {
 		return ErrDraftVerificationFenced
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+
+	attRes, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE attempt_id = ? AND state = ?;
-`), DraftDocStateVerifiedSource, nowNS, attemptID, DraftDocStateVerifying); err != nil {
+WHERE attempt_id = ? AND draft_id = ? AND state = ?;
+`), DraftDocStateVerifiedSource, nowNS, attemptID, draftID, DraftDocStateVerifying)
+	if err != nil {
 		return err
 	}
+	if attN, rErr := attRes.RowsAffected(); rErr != nil {
+		return rErr
+	} else if attN == 0 {
+		return ErrDraftVerificationFenced
+	}
+
 	return tx.Commit()
 }
 
-// FailDraftVerification marks a fenced VERIFYING document as FAILED.
-func (s *Store) FailDraftVerification(ctx context.Context, docID, attemptID, workerLeaseID, reason string, now time.Time) error {
+// FailDraftVerification marks a fenced VERIFYING document as FAILED under draft lock.
+func (s *Store) FailDraftVerification(ctx context.Context, draftID, docID, attemptID, workerLeaseID, reason string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
@@ -579,16 +703,21 @@ func (s *Store) FailDraftVerification(ctx context.Context, docID, attemptID, wor
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return err
+	}
+
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET state = ?, failure_reason = ?, worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
 WHERE id = ?
+  AND draft_id = ?
   AND current_attempt_id = ?
   AND state = ?
   AND worker_lease_id = ?
   AND lease_expires_at_ns > ?;
 `), DraftDocStateFailed, reason, nowNS,
-		docID, attemptID, DraftDocStateVerifying, workerLeaseID, nowNS)
+		docID, draftID, attemptID, DraftDocStateVerifying, workerLeaseID, nowNS)
 	if err != nil {
 		return err
 	}
@@ -599,13 +728,21 @@ WHERE id = ?
 	if n == 0 {
 		return ErrDraftVerificationFenced
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+
+	attRes, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE attempt_id = ? AND state = ?;
-`), DraftDocStateFailed, nowNS, attemptID, DraftDocStateVerifying); err != nil {
+WHERE attempt_id = ? AND draft_id = ? AND state = ?;
+`), DraftDocStateFailed, nowNS, attemptID, draftID, DraftDocStateVerifying)
+	if err != nil {
 		return err
 	}
+	if attN, rErr := attRes.RowsAffected(); rErr != nil {
+		return rErr
+	} else if attN == 0 {
+		return ErrDraftVerificationFenced
+	}
+
 	return tx.Commit()
 }
 
@@ -665,9 +802,8 @@ WHERE state NOT IN (?, ?, ?)
 	return n, nil
 }
 
-// ListDraftAttemptsDueForCleanup returns draft upload attempts whose provider authorization has expired
-// and whose draft/document is in a terminal cleanup-eligible state (EXPIRED, REVOKED, FAILED).
-// Attempts with unexpired provider authorizations are preserved.
+// ListDraftAttemptsDueForCleanup returns draft upload attempts whose safe cleanup horizon
+// has elapsed and whose draft/document is in a terminal cleanup-eligible state (EXPIRED, REVOKED, FAILED).
 func (s *Store) ListDraftAttemptsDueForCleanup(ctx context.Context, now time.Time, limit int) ([]DraftUploadAttempt, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
@@ -764,6 +900,14 @@ UPDATE draft_upload_attempts
 SET next_retry_at_ns = ?, updated_at_ns = ?
 WHERE attempt_id = ?;
 `), nextRetryAt.UTC().UnixNano(), now.UTC().UnixNano(), attemptID)
+	return err
+}
+
+// ForceDraftAttemptHorizonForTest adjusts provider_auth_expires_at_ns in tests to simulate elapsed cleanup horizons.
+func (s *Store) ForceDraftAttemptHorizonForTest(ctx context.Context, attemptID string, horizon time.Time) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`
+UPDATE draft_upload_attempts SET provider_auth_expires_at_ns = ? WHERE attempt_id = ?;
+`), horizon.UTC().UnixNano(), attemptID)
 	return err
 }
 

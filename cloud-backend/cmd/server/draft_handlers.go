@@ -22,8 +22,6 @@ import (
 const (
 	draftOwnerCookieName           = "xeroxgo_draft_token"
 	draftVerificationLeaseDuration = 2 * time.Minute
-	draftProviderAuthTTL           = 2 * time.Hour
-	draftWorkerPollInterval        = 2 * time.Second
 )
 
 func generateDraftOwnerToken() (rawToken string, tokenHash string, err error) {
@@ -111,11 +109,11 @@ func (s *appServer) authenticateDraft(w http.ResponseWriter, r *http.Request) (*
 }
 
 func (s *appServer) wakeDraftWorker() {
-	if s == nil || s.draftWake == nil {
+	if s == nil || s.convWake == nil {
 		return
 	}
 	select {
-	case s.draftWake <- struct{}{}:
+	case s.convWake <- struct{}{}:
 	default:
 	}
 }
@@ -289,9 +287,9 @@ func (s *appServer) handleDraftDocumentsCollection(w http.ResponseWriter, r *htt
 	}
 
 	now := s.nowUTC()
-	providerAuthExp := now.Add(draftProviderAuthTTL)
+	cleanupHorizon := now.Add(store.DraftConservativeCleanupHorizon)
 
-	// Persist authorization record BEFORE issuing the signed upload token.
+	// Persist authorization record with conservative cleanup horizon BEFORE issuing signed token.
 	if err := s.db.CreateDraftDocumentAndAttempt(r.Context(), store.DraftDocument{
 		ID:                    docID,
 		DraftID:               draft.ID,
@@ -301,7 +299,7 @@ func (s *appServer) handleDraftDocumentsCollection(w http.ResponseWriter, r *htt
 		ExpectedSHA256:        shaHex,
 		CurrentAttemptID:      attID,
 		ObjectKey:             objectKey,
-		ProviderAuthExpiresAt: providerAuthExp,
+		ProviderAuthExpiresAt: cleanupHorizon,
 	}, now); err != nil {
 		switch {
 		case errors.Is(err, store.ErrDraftExpired):
@@ -324,15 +322,27 @@ func (s *appServer) handleDraftDocumentsCollection(w http.ResponseWriter, r *htt
 		return
 	}
 
+	if grant.TokenExpiresAt.IsZero() {
+		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, s.nowUTC())
+		writeJSONError(w, http.StatusBadGateway, "signed upload token missing expiry")
+		return
+	}
+	tokenHorizon := grant.TokenExpiresAt.Add(15 * time.Minute)
+	if tokenHorizon.After(cleanupHorizon) {
+		cleanupHorizon = tokenHorizon
+		_ = s.db.ExtendDraftAttemptCleanupHorizon(r.Context(), draft.ID, docID, attID, cleanupHorizon, s.nowUTC())
+	}
+
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"draft_id":                 draft.ID,
-		"document_id":              docID,
-		"attempt_id":               attID,
-		"object_key":               objectKey,
-		"state":                    store.DraftDocStateUploading,
-		"provider_auth_expires_at": providerAuthExp.Format(time.RFC3339),
+		"draft_id":           draft.ID,
+		"document_id":        docID,
+		"attempt_id":         attID,
+		"object_key":         objectKey,
+		"state":              store.DraftDocStateUploading,
+		"token_expires_at":   grant.TokenExpiresAt.Format(time.RFC3339),
+		"cleanup_horizon_at": cleanupHorizon.Format(time.RFC3339),
 		"upload": map[string]string{
 			"bucket":   grant.Bucket,
 			"endpoint": grant.Endpoint,
@@ -446,38 +456,29 @@ func formatDraftDocumentJSON(d *store.DraftDocument) map[string]any {
 	}
 }
 
-// startDraftVerificationWorker runs the durable lease-fenced verification loop for independent uploads.
-func (s *appServer) startDraftVerificationWorker(ctx context.Context) {
-	ticker := time.NewTicker(draftWorkerPollInterval)
-	defer ticker.Stop()
-
-	for {
-		s.processNextDraftVerification(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.draftWake:
-		case <-ticker.C:
-		}
+func (s *appServer) processOneDraftVerification(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
 	}
+	leaseHex, err := randomHex(8)
+	if err != nil {
+		return false
+	}
+	leaseID := "dvl_" + leaseHex
+	doc, err := s.db.ClaimNextDraftVerification(ctx, leaseID, draftVerificationLeaseDuration, s.nowUTC())
+	if err != nil {
+		log.Printf("[DRAFT_VERIFY] claim error: %v", err)
+		return false
+	}
+	if doc == nil {
+		return false
+	}
+	s.verifyDraftDocument(ctx, doc, leaseID)
+	return true
 }
 
 func (s *appServer) processNextDraftVerification(ctx context.Context) {
-	for ctx.Err() == nil {
-		leaseHex, err := randomHex(8)
-		if err != nil {
-			return
-		}
-		leaseID := "dvl_" + leaseHex
-		doc, err := s.db.ClaimNextDraftVerification(ctx, leaseID, draftVerificationLeaseDuration, s.nowUTC())
-		if err != nil {
-			log.Printf("[DRAFT_VERIFY] claim error: %v", err)
-			return
-		}
-		if doc == nil {
-			return
-		}
-		s.verifyDraftDocument(ctx, doc, leaseID)
+	for s.processOneDraftVerification(ctx) {
 	}
 }
 
@@ -502,11 +503,11 @@ func (s *appServer) verifyDraftDocument(ctx context.Context, doc *store.DraftDoc
 	rc, _, err := objStore.Get(verifyCtx, doc.ObjectKey)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
-			_ = s.db.FailDraftVerification(verifyCtx, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source object not found", s.nowUTC())
+			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source object not found", s.nowUTC())
 			return
 		}
 		if errors.Is(err, objectstore.ErrTooLarge) {
-			_ = s.db.FailDraftVerification(verifyCtx, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", s.nowUTC())
+			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", s.nowUTC())
 			return
 		}
 		// Transient storage error: leave lease to expire for recovery.
@@ -522,21 +523,21 @@ func (s *appServer) verifyDraftDocument(ctx context.Context, doc *store.DraftDoc
 		return
 	}
 	if actualSize > objectstore.MaxObjectSizeBytes {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", s.nowUTC())
+		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", s.nowUTC())
 		return
 	}
 	if actualSize != doc.ExpectedSizeBytes {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.ID, doc.CurrentAttemptID, leaseID,
+		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID,
 			fmt.Sprintf("size mismatch: got %d bytes, expected %d", actualSize, doc.ExpectedSizeBytes), s.nowUTC())
 		return
 	}
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(actualSHA, doc.ExpectedSHA256) {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.ID, doc.CurrentAttemptID, leaseID, "sha256 checksum mismatch", s.nowUTC())
+		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "sha256 checksum mismatch", s.nowUTC())
 		return
 	}
 
-	if err := s.db.PublishVerifiedDraftSource(verifyCtx, doc.ID, doc.CurrentAttemptID, leaseID, actualSize, actualSHA, s.nowUTC()); err != nil {
+	if err := s.db.PublishVerifiedDraftSource(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, actualSize, actualSHA, s.nowUTC()); err != nil {
 		if !errors.Is(err, store.ErrDraftVerificationFenced) {
 			log.Printf("[DRAFT_VERIFY] transient publish error for %s: %v", doc.ID, err)
 		}

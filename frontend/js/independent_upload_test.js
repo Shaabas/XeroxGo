@@ -115,3 +115,69 @@ test('Independent upload — rejects > 50,000,000 bytes and completes valid mult
   assert.equal(out.state, 'VERIFIED_SOURCE');
   assert.equal(pollCount, 1);
 });
+
+test('Resumption and default shared queue — resumes existing attempt without re-signing and caps concurrency at 2', async () => {
+  let signCalls = 0;
+  let resumedFrom = null;
+  let active = 0;
+  let maxActive = 0;
+
+  const fetchMock = async (url) => {
+    if (url === '/api/drafts/documents') {
+      signCalls += 1;
+      throw new Error('must not re-sign when existingAdmission is provided');
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ document_id: 'doc_resume', state: 'VERIFIED_SOURCE' }),
+    };
+  };
+
+  class ResumingFakeTus {
+    constructor(_file, opts) {
+      this.opts = opts;
+      this.fp = null;
+    }
+    async findPreviousUploads() {
+      this.fp = await this.opts.fingerprint();
+      return [{ uploadUrl: 'https://proj.storage.supabase.co/storage/v1/upload/resumable/sign/res_1', urlStorageKey: this.fp }];
+    }
+    resumeFromPreviousUpload(prev) {
+      resumedFrom = prev;
+    }
+    start() {
+      active += 1;
+      if (active > maxActive) maxActive = active;
+      setTimeout(() => {
+        active -= 1;
+        this.opts.onSuccess();
+      }, 20);
+    }
+  }
+
+  const existingAdmission = {
+    draft_id: 'dft_r',
+    document_id: 'doc_resume',
+    attempt_id: 'att_r1',
+    object_key: 'drafts/dft_r/doc_resume/att_r1/source',
+    upload: {
+      bucket: 'xeroxgo-documents',
+      endpoint: 'https://proj.storage.supabase.co/storage/v1/upload/resumable/sign',
+      token: 'tok_r1',
+    },
+  };
+
+  const results = await Promise.all([1, 2, 3].map(() => uploadDocumentIndependently({
+    file: { name: 'r.pdf', size: 2048, type: 'application/pdf' },
+    existingAdmission,
+    fetchImpl: fetchMock,
+    tusLib: { Upload: ResumingFakeTus },
+    pollIntervalMs: 5,
+  })));
+
+  assert.equal(signCalls, 0);
+  assert.ok(resumedFrom && resumedFrom.urlStorageKey.includes('att_r1'));
+  assert.equal(maxActive, 2);
+  assert.ok(results.every((r) => r.state === 'VERIFIED_SOURCE'));
+});

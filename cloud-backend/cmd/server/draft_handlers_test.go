@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
@@ -28,15 +29,26 @@ func newTestDraftApp(t *testing.T, devMode bool) (*appServer, *objectstore.FakeS
 	fake := objectstore.NewFakeStore()
 	app := &appServer{
 		cfg: &serverConfig{
-			devMode: devMode,
-			jobsDir: t.TempDir(),
+			devMode:                   devMode,
+			jobsDir:                   t.TempDir(),
+			independentUploadsEnabled: true,
 		},
 		db:        s,
 		objStore:  fake,
 		convWake:  make(chan struct{}, 10),
-		draftWake: make(chan struct{}, 10),
 	}
 	return app, fake, s
+}
+
+func TestDraftAPI_DisabledByDefaultReturns404(t *testing.T) {
+	app, _, _ := newTestDraftApp(t, false)
+	app.cfg.independentUploadsEnabled = false
+	h := app.routes()
+
+	rec := doDraftReq(t, h, http.MethodPost, "/api/drafts", nil, nil, "https://xeroxgo.example")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when XEROXGO_INDEPENDENT_UPLOADS_ENABLED is false, got %d", rec.Code)
+	}
 }
 
 func doDraftReq(t *testing.T, handler http.Handler, method, path string, body any, cookies []*http.Cookie, origin string) *httptest.ResponseRecorder {
@@ -242,17 +254,60 @@ func TestDraftAPI_VerificationConcurrencyMismatchesAndCleanup(t *testing.T) {
 		t.Fatalf("expected FAILED on checksum mismatch, got %+v", badGetBody)
 	}
 
-	// 3. Late-arriving object reconciliation after provider auth expiry.
-	// Simulate an expired attempt whose object arrived late in Storage.
-	lateKey := "drafts/dft_late/doc_late/att_late/source"
-	_ = fake.Put(ctx, lateKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf")
-	app.runDocumentCleanupPhase(ctx, ctx, fake)
-	if _, err := fake.Head(ctx, lateKey); err == nil {
-		t.Fatal("expected orphan late-arriving draft object to be deleted by reconciliation")
+	// 3. Persisted authorization lifecycle: revocation, absent-object cleanup, restart, late arrival, and repeated reconciliation.
+	recLate := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
+		"filename":            "late-arrival.pdf",
+		"content_type":        "application/pdf",
+		"expected_size_bytes": len(payload),
+		"expected_sha256":     sha,
+	}, cookies, "https://xeroxgo.example")
+	if recLate.Code != http.StatusCreated {
+		t.Fatalf("admit late-arrival: %d", recLate.Code)
 	}
-	// Verified active draft document (not expired) must NOT be deleted.
+	var lateBody map[string]any
+	_ = json.Unmarshal(recLate.Body.Bytes(), &lateBody)
+	lateDocID := lateBody["document_id"].(string)
+	lateKey := lateBody["object_key"].(string)
+
+	// Revoke while object is still absent from storage.
+	recRev := doDraftReq(t, h, http.MethodDelete, "/api/drafts/documents/"+lateDocID, nil, cookies, "https://xeroxgo.example")
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("revoke late doc: %d", recRev.Code)
+	}
+
+	// Before cleanup horizon elapses, attempt record must be preserved even though object is absent.
+	app.runDocumentCleanupPhase(ctx, ctx, fake)
+	attBefore, err := s.GetDraftAttemptByObjectKey(ctx, lateKey)
+	if err != nil || attBefore == nil || attBefore.State != store.DraftDocStateRevoked || !attBefore.ObjectDeletedAt.IsZero() {
+		t.Fatalf("expected REVOKED attempt preserved before cleanup horizon, got att=%+v err=%v", attBefore, err)
+	}
+
+	// Simulate cleanup horizon elapsed while object is still absent, then process restart + late arrival.
+	pastHorizon := time.Now().UTC().Add(-1 * time.Minute)
+	if err := s.ForceDraftAttemptHorizonForTest(ctx, attBefore.AttemptID, pastHorizon); err != nil {
+		t.Fatalf("ForceDraftAttemptHorizonForTest: %v", err)
+	}
+	app.runDocumentCleanupPhase(ctx, ctx, fake)
+
+	// Simulate process restart with a fresh appServer sharing the same DB and object store.
+	restartedApp := &appServer{
+		cfg:       app.cfg,
+		db:        s,
+		objStore:  fake,
+		convWake:  make(chan struct{}, 10),
+	}
+	// Late-arriving object lands in storage after expiry/restart.
+	if err := fake.Put(ctx, lateKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {
+		t.Fatalf("late fake.Put: %v", err)
+	}
+	restartedApp.runDocumentCleanupPhase(ctx, ctx, fake)
+	if _, err := fake.Head(ctx, lateKey); err == nil {
+		t.Fatal("expected late-arriving object for expired/revoked attempt to be deleted after restart reconciliation")
+	}
+
+	// Active verified source in unexpired draft must remain protected across repeated cleanup cycles.
+	restartedApp.runDocumentCleanupPhase(ctx, ctx, fake)
 	if _, err := fake.Head(ctx, objKey); err != nil {
 		t.Fatalf("active verified draft source should be preserved, got %v", err)
 	}
-	_ = s
 }

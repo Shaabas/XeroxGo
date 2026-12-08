@@ -2,10 +2,20 @@ package objectstore
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
+
+func makeTestJWT(expUnix int64) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS512"}`))
+	pl, _ := json.Marshal(map[string]any{"exp": expUnix, "scope": "upload"})
+	payload := base64.RawURLEncoding.EncodeToString(pl)
+	return hdr + "." + payload + ".sig"
+}
 
 func TestDraftSourceObjectKey_And_ValidateKey(t *testing.T) {
 	key, err := DraftSourceObjectKey("dft_123", "doc_456", "att_789")
@@ -32,17 +42,26 @@ func TestDraftSourceObjectKey_And_ValidateKey(t *testing.T) {
 }
 
 func TestSupabaseStore_CreateSignedUploadToken(t *testing.T) {
+	futureExp := time.Now().UTC().Add(2 * time.Hour).Unix()
+	validTok := makeTestJWT(futureExp)
+	expiredTok := makeTestJWT(time.Now().UTC().Add(-1 * time.Minute).Unix())
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("apikey") != "sb_secret_test" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if r.Method == http.MethodPost && r.URL.Path == "/storage/v1/object/upload/sign/xeroxgo-documents/drafts/d1/doc1/att1/source" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"url":"/storage/v1/object/upload/sign/xeroxgo-documents/drafts/d1/doc1/att1/source?token=tok_signed_1","token":"tok_signed_1"}`))
-			return
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/storage/v1/object/upload/sign/xeroxgo-documents/drafts/d1/doc1/att1/source":
+			_, _ = w.Write([]byte(`{"url":"/storage/v1/object/upload/sign/xeroxgo-documents/drafts/d1/doc1/att1/source?token=` + validTok + `","token":"` + validTok + `"}`))
+		case "/storage/v1/object/upload/sign/xeroxgo-documents/drafts/d1/doc1/att_exp/source":
+			_, _ = w.Write([]byte(`{"token":"` + expiredTok + `"}`))
+		case "/storage/v1/object/upload/sign/xeroxgo-documents/drafts/d1/doc1/att_bad/source":
+			_, _ = w.Write([]byte(`{"token":"not-a-jwt"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
 
@@ -59,8 +78,14 @@ func TestSupabaseStore_CreateSignedUploadToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSignedUploadToken: %v", err)
 	}
-	if grant.Token != "tok_signed_1" || grant.Bucket != DefaultDocumentsBucket {
+	if grant.Token != validTok || grant.Bucket != DefaultDocumentsBucket || grant.TokenExpiresAt.Unix() != futureExp {
 		t.Fatalf("unexpected grant: %+v", grant)
+	}
+	if _, err := st.CreateSignedUploadToken(context.Background(), "drafts/d1/doc1/att_exp/source"); err == nil {
+		t.Fatal("expected error for already-expired token")
+	}
+	if _, err := st.CreateSignedUploadToken(context.Background(), "drafts/d1/doc1/att_bad/source"); err == nil {
+		t.Fatal("expected error for malformed non-JWT token")
 	}
 	if _, err := st.CreateSignedUploadToken(context.Background(), "drafts/invalid"); err == nil {
 		t.Fatal("expected error for invalid key")

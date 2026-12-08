@@ -84,13 +84,13 @@ func TestDraft_VerificationLeaseFencingRevocationAndRestartRecovery(t *testing.T
 	}
 
 	// Stale worker cannot publish.
-	if err := s.PublishVerifiedDraftSource(ctx, "doc_1", "att_1", "lease_stale", 1024, sha, now.Add(10*time.Second)); !errors.Is(err, ErrDraftVerificationFenced) {
+	if err := s.PublishVerifiedDraftSource(ctx, "dft_2", "doc_1", "att_1", "lease_stale", 1024, sha, now.Add(10*time.Second)); !errors.Is(err, ErrDraftVerificationFenced) {
 		t.Fatalf("expected ErrDraftVerificationFenced for stale worker, got %v", err)
 	}
 
 	// Expired lease cannot publish, and worker 2 recovers after restart/lease expiry.
 	afterLease := now.Add(3 * time.Minute)
-	if err := s.PublishVerifiedDraftSource(ctx, "doc_1", "att_1", "lease_1", 1024, sha, afterLease); !errors.Is(err, ErrDraftVerificationFenced) {
+	if err := s.PublishVerifiedDraftSource(ctx, "dft_2", "doc_1", "att_1", "lease_1", 1024, sha, afterLease); !errors.Is(err, ErrDraftVerificationFenced) {
 		t.Fatalf("expected ErrDraftVerificationFenced for expired lease, got %v", err)
 	}
 	recovered, err := s.ClaimNextDraftVerification(ctx, "lease_2", 2*time.Minute, afterLease)
@@ -102,7 +102,7 @@ func TestDraft_VerificationLeaseFencingRevocationAndRestartRecovery(t *testing.T
 	if err := s.RevokeDraftDocument(ctx, "dft_2", "doc_1", afterLease.Add(5*time.Second)); err != nil {
 		t.Fatalf("RevokeDraftDocument: %v", err)
 	}
-	if err := s.PublishVerifiedDraftSource(ctx, "doc_1", "att_1", "lease_2", 1024, sha, afterLease.Add(10*time.Second)); !errors.Is(err, ErrDraftVerificationFenced) {
+	if err := s.PublishVerifiedDraftSource(ctx, "dft_2", "doc_1", "att_1", "lease_2", 1024, sha, afterLease.Add(10*time.Second)); !errors.Is(err, ErrDraftVerificationFenced) {
 		t.Fatalf("expected ErrDraftVerificationFenced after revocation, got %v", err)
 	}
 }

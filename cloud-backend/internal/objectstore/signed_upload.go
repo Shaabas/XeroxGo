@@ -2,6 +2,7 @@ package objectstore
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,14 +10,16 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
-// SignedUploadGrant holds the browser-safe upload target and short-lived upload token
-// returned by Supabase Storage's signed upload endpoint.
+// SignedUploadGrant holds the browser-safe upload target, short-lived upload token,
+// and validated provider token expiry returned by Supabase Storage's signed upload endpoint.
 type SignedUploadGrant struct {
-	Bucket   string
-	Endpoint string
-	Token    string
+	Bucket         string
+	Endpoint       string
+	Token          string
+	TokenExpiresAt time.Time
 }
 
 // SignedUploadSigner is implemented by storage adapters that issue object-scoped
@@ -107,9 +110,39 @@ func (s *SupabaseStore) CreateSignedUploadToken(ctx context.Context, key string)
 	if token == "" {
 		return SignedUploadGrant{}, errors.New("signed upload response missing token")
 	}
+	tokenExp, err := parseSignedUploadTokenExpiry(token, time.Now().UTC())
+	if err != nil {
+		return SignedUploadGrant{}, fmt.Errorf("invalid signed upload token expiry: %w", err)
+	}
 	return SignedUploadGrant{
-		Bucket:   s.bucket,
-		Endpoint: endpoint,
-		Token:    token,
+		Bucket:         s.bucket,
+		Endpoint:       endpoint,
+		Token:          token,
+		TokenExpiresAt: tokenExp,
 	}, nil
+}
+
+func parseSignedUploadTokenExpiry(token string, now time.Time) (time.Time, error) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return time.Time{}, errors.New("token is not a compact JWS")
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("decode token payload: %w", err)
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return time.Time{}, fmt.Errorf("parse token claims: %w", err)
+	}
+	if claims.Exp <= 0 {
+		return time.Time{}, errors.New("token missing positive exp claim")
+	}
+	exp := time.Unix(claims.Exp, 0).UTC()
+	if !exp.After(now.UTC()) {
+		return time.Time{}, errors.New("issued signed upload token is already expired")
+	}
+	return exp, nil
 }
