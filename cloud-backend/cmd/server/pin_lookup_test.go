@@ -133,7 +133,7 @@ func TestPIN_AtomicUniquenessAndCollisionRetry(t *testing.T) {
 		PINExpiresAt: time.Now().UTC().Add(15 * time.Minute),
 	}
 
-	if err := app.createOrderWithArtifactsAndPINRetry(ctx, &newOrd, 25, -1, "op_coll_2", map[string]string{"job_coll_2": objKey}); err != nil {
+	if err := app.createOrderWithArtifactsAndPINRetry(ctx, &newOrd, 25, -1, "op_coll_2", map[string]string{"job_coll_2": objKey}, nil); err != nil {
 		t.Fatalf("createOrderWithArtifactsAndPINRetry failed: %v", err)
 	}
 	if newOrd.Command.DisplayCode == "1234" {

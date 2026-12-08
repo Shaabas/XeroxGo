@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	ArtifactKindOrderJobPDF        = "ORDER_JOB_PDF"
-	ArtifactKindConversionSource   = "CONVERSION_SOURCE"
-	ArtifactKindConversionResult   = "CONVERSION_RESULT"
-	ArtifactKindAdImage            = "AD_IMAGE"
+	ArtifactKindOrderJobPDF      = "ORDER_JOB_PDF"
+	ArtifactKindConversionSource = "CONVERSION_SOURCE"
+	ArtifactKindConversionResult = "CONVERSION_RESULT"
+	ArtifactKindAdImage          = "AD_IMAGE"
 
 	ArtifactStateStaging       = "STAGING"
 	ArtifactStateAvailable     = "AVAILABLE"
@@ -247,6 +247,10 @@ WHERE object_key = ?;
 // and creates the order, order_documents, and pin_reservations in a single transaction.
 // If any staged artifact has been fenced/expired or lost ownership, the transaction fails closed.
 func (s *Store) CreateOrderWithArtifacts(ctx context.Context, order Order, availableStock int, operationID string, objectKeysByJobID map[string]string) error {
+	return s.createOrderWithArtifacts(ctx, order, availableStock, operationID, objectKeysByJobID, nil, nil)
+}
+
+func (s *Store) createOrderWithArtifacts(ctx context.Context, order Order, availableStock int, operationID string, objectKeysByJobID map[string]string, beforeReserve func(context.Context, *sql.Tx, *Order) error, finalize func(context.Context, *sql.Tx, Order) error) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
@@ -260,7 +264,7 @@ func (s *Store) CreateOrderWithArtifacts(ctx context.Context, order Order, avail
 		return errors.New("operationID is required")
 	}
 
-	return s.createOrderWithHook(ctx, order, availableStock, func(ctx context.Context, tx *sql.Tx, ord Order) error {
+	return s.createOrderWithHook(ctx, order, availableStock, beforeReserve, func(ctx context.Context, tx *sql.Tx, ord Order) error {
 		if len(ord.Documents) == 0 {
 			return errors.New("order must have at least one document")
 		}
@@ -290,6 +294,9 @@ WHERE object_key = ?
 			if rows != 1 {
 				return fmt.Errorf("%w: staged artifact %q for job %q is missing, expired, or fenced", ErrArtifactConflict, key, doc.JobID)
 			}
+		}
+		if finalize != nil {
+			return finalize(ctx, tx, ord)
 		}
 		return nil
 	})

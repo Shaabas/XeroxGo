@@ -508,6 +508,7 @@ CREATE TABLE IF NOT EXISTS draft_documents (
 CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
 
+` + draftSubmissionSchema + `
 CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     attempt_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
@@ -718,7 +719,7 @@ SELECT COUNT(1) FROM (
 			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
 			"attendant_kiosks", "kiosk_maintenance", "conversions", "document_artifacts", "pin_reservations", "pin_rate_limits",
 			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
-			"customer_drafts", "draft_documents", "draft_upload_attempts",
+			"customer_drafts", "draft_documents", "draft_upload_attempts", "draft_submissions",
 		}
 		var newlyCreated []string
 		for _, tbl := range canonicalTables {
@@ -1045,6 +1046,7 @@ CREATE TABLE IF NOT EXISTS draft_documents (
 CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
 
+` + draftSubmissionSchema + `
 CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     attempt_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
@@ -1276,6 +1278,7 @@ CREATE TABLE IF NOT EXISTS draft_documents (
 CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
 
+` + draftSubmissionSchema + `
 CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     attempt_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
@@ -1573,10 +1576,10 @@ func (s *Store) CreateOrderWithPaperCheck(ctx context.Context, order Order, avai
 }
 
 func (s *Store) createOrder(ctx context.Context, order Order, availableStock int) error {
-	return s.createOrderWithHook(ctx, order, availableStock, nil)
+	return s.createOrderWithHook(ctx, order, availableStock, nil, nil)
 }
 
-func (s *Store) createOrderWithHook(ctx context.Context, order Order, availableStock int, preCommitHook func(ctx context.Context, tx *sql.Tx, ord Order) error) error {
+func (s *Store) createOrderWithHook(ctx context.Context, order Order, availableStock int, beforeReserve func(context.Context, *sql.Tx, *Order) error, preCommitHook func(ctx context.Context, tx *sql.Tx, ord Order) error) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("create order: store is closed or nil")
 	}
@@ -1735,6 +1738,28 @@ func (s *Store) createOrderWithHook(ctx context.Context, order Order, availableS
 		order.TotalSheets = order.Command.TotalSheets
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("create order: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Serialize competing mobile reservations, kiosk session claims, and maintenance per kiosk.
+	// The maintenance check, stock check, and order/PIN insert share this transaction.
+	if s.dialect == "postgres" && order.Command.KioskID != "" {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", order.Command.KioskID); err != nil {
+			return fmt.Errorf("create order: acquire kiosk paper lock: %w", err)
+		}
+	}
+	if err := s.requireNoActiveMaintenanceTx(ctx, tx, order.Command.KioskID); err != nil {
+		return err
+	}
+	if beforeReserve != nil {
+		if err := beforeReserve(ctx, tx, &order); err != nil {
+			return err
+		}
+	}
+
 	// Timestamp handling
 	createdAt := order.CreatedAt
 	if createdAt.IsZero() {
@@ -1761,22 +1786,6 @@ func (s *Store) createOrderWithHook(ctx context.Context, order Order, availableS
 	updatedNS := updatedAt.UnixNano()
 	pinExpiresNS := pinExpiresAt.UnixNano()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("create order: begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Serialize competing mobile reservations, kiosk session claims, and maintenance per kiosk.
-	// The maintenance check, stock check, and order/PIN insert share this transaction.
-	if s.dialect == "postgres" && order.Command.KioskID != "" {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(22615, hashtext($1));", order.Command.KioskID); err != nil {
-			return fmt.Errorf("create order: acquire kiosk paper lock: %w", err)
-		}
-	}
-	if err := s.requireNoActiveMaintenanceTx(ctx, tx, order.Command.KioskID); err != nil {
-		return err
-	}
 	if availableStock >= 0 {
 		committed, err := s.getCommittedPaperSheetsTx(ctx, tx, order.Command.KioskID, "", createdNS)
 		if err != nil {

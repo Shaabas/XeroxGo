@@ -373,7 +373,8 @@ func (s *appServer) processQueuedDocumentWork(ctx context.Context) {
 	for ctx.Err() == nil {
 		didConversion := s.processOneConversion(ctx)
 		didVerification := s.processOneDraftVerification(ctx)
-		if !didConversion && !didVerification {
+		didSubmission := s.processOneDraftSubmission(ctx)
+		if !didConversion && !didVerification && !didSubmission {
 			return
 		}
 	}
