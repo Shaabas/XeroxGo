@@ -180,6 +180,7 @@ check_all_sqlite_safe() {
 }
 
 check_cups_idle() {
+    local target_mode="$1"
     local sched_out
     if ! sched_out=$(lpstat -r 2>&1); then
         die "CUPS scheduler check failed: ${sched_out}"
@@ -188,11 +189,21 @@ check_cups_idle() {
         die "CUPS scheduler is not running: ${sched_out}"
     fi
 
-    local q p_out p_rc active phys_q emu_q
+    local phys_q emu_q
     phys_q=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_PHYSICAL_ENV_FILE")
     emu_q=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_EMULATOR_ENV_FILE")
+
+    local -a queues=()
+    if [[ "$target_mode" == "emulator" ]]; then
+        # Do not block returning to emulator mode solely on jobs in its own target queue.
+        queues=("$phys_q")
+    else
+        queues=("$phys_q" "$emu_q")
+    fi
+
+    local q p_out p_rc active
     local -A checked=()
-    for q in "$phys_q" "$emu_q"; do
+    for q in "${queues[@]}"; do
         [[ -n "$q" ]] || continue
         [[ -z "${checked[$q]:-}" ]] || continue
         checked["$q"]=1
@@ -620,7 +631,12 @@ switch_mode() {
     fi
     verify_loaded_service_unit "$target_svc" "$target_mode"
     check_all_sqlite_safe "$target_mode"
-    check_cups_idle
+    check_cups_idle "$target_mode"
+
+    # Validate physical printer reachability BEFORE stopping a working emulator session
+    if [[ "$target_mode" == "physical" ]]; then
+        verify_physical_target "$target_queue" "$target_ipp" "$target_shost" "$target_sport"
+    fi
 
     # Repeated selection no-op if interlock clear, active symlink matches, target running with matching args, opposite stopped
     local cur_active=""
@@ -656,7 +672,7 @@ switch_mode() {
 
     # Post-shutdown recheck to close any admission race
     check_all_sqlite_safe "$target_mode"
-    check_cups_idle
+    check_cups_idle "$target_mode"
 
     # Engage durable switching interlock
     set_interlock "$target_mode"

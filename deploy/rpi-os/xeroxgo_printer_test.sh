@@ -267,6 +267,7 @@ EOF
 cat > "${BIN_DIR}/lpstat" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+source "${MOCK_CFG}"
 case "${1:-}" in
     -r) echo "scheduler is running" ;;
     -p) echo "printer ${2:-} is idle." ;;
@@ -277,12 +278,22 @@ case "${1:-}" in
             echo "device for HPTankTest: ipp://10.42.0.210:631/ipp/print"
         fi
         ;;
-    -o) exit 0 ;;
+    -o)
+        if [[ "${2:-}" == "XeroxGoHP1020wEmu" && "${MOCK_EMU_CUPS_JOB:-0}" == "1" ]]; then
+            echo "XeroxGoHP1020wEmu-42 xg1 1024 Tue Dec 8 18:00:00 2026"
+        fi
+        exit 0
+        ;;
 esac
 EOF
 
 cat > "${BIN_DIR}/ipptool" <<'EOF'
 #!/usr/bin/env bash
+source "${MOCK_CFG}"
+if [[ "${FAIL_PHYS_IPP:-0}" == "1" ]]; then
+    echo "ipptool: Unable to connect to host" >&2
+    exit 1
+fi
 echo "status-code = successful-ok"
 EOF
 
@@ -431,6 +442,32 @@ if "$PRINTER_CTL" physical >/dev/null 2>&1; then
     fail "unresolved emulator job must block switching to physical mode"
 else
     pass "unresolved emulator job blocks switching to physical mode"
+fi
+
+# 11. Unreachable physical printer does NOT stop a working emulator session
+reset_fixture
+"$PRINTER_CTL" emulator >/dev/null
+echo "FAIL_PHYS_IPP=1" >> "$MOCK_CFG"
+if "$PRINTER_CTL" physical >/dev/null 2>&1; then
+    fail "should fail when physical printer is unreachable"
+elif [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.active")" == "active" ]] && [[ ! -e "$INTERLOCK_FILE" ]]; then
+    pass "unreachable physical printer leaves working emulator session active"
+else
+    fail "unreachable physical printer disrupted working emulator session"
+fi
+
+# 12. Returning to emulator mode is not blocked solely by a job in its own target CUPS queue
+reset_fixture
+echo "MOCK_EMU_CUPS_JOB=1" >> "$MOCK_CFG"
+if "$PRINTER_CTL" emulator >/dev/null; then
+    pass "returning to emulator mode allowed when only its own CUPS queue has a job"
+else
+    fail "returning to emulator mode should not be blocked by its own target CUPS queue"
+fi
+if "$PRINTER_CTL" physical >/dev/null 2>&1; then
+    fail "switching to physical mode must still be blocked when emulator CUPS queue has a job"
+else
+    pass "switching to physical mode blocked when emulator CUPS queue has a job"
 fi
 
 echo "Summary: PASS=${PASS}, FAIL=${FAIL}"
