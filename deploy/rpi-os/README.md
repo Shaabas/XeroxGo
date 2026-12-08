@@ -7,16 +7,15 @@ This directory contains the systemd units, environment templates, and safe mode-
 | Mode | Kiosk Identity | Systemd Units | Environment File | SQLite DB & Jobs | Printer / Display / Input |
 | --- | --- | --- | --- | --- | --- |
 | **Physical (boot default)** | `kiosk-demo` | `xeroxgo-kiosk.service` | `/etc/default/xeroxgo-kiosk` | `/var/kiosk/state.db`, `/var/kiosk/jobs` | Authoritative env config, `/dev/fb0`, `/dev/tty1` |
-| **Emulator (temporary)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `127.0.0.1:8081`, `/dev/tty1` |
+| **Emulator (temporary)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `0.0.0.0:8081`, `/dev/tty1` |
 
 - **Mutual exclusion:** `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` (plus `xeroxgo-emu-ipp.service` and `xeroxgo-emu-snmp.service`) declare `Conflicts=`, and `xeroxgo-printer` stops the opposite service before starting the target mode.
 - **Boot default & runtime repair authorization:** Only `xeroxgo-kiosk.service` is enabled on boot. Repair authorization uses a root-controlled runtime symlink at `/run/xeroxgo-cups-repair/active-kiosk.env` (never persisted under `/etc/default/`). Both `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` establish this runtime link via `ExecStartPre=+` before accepting work, and `xeroxgo-cups-repair.service` fails closed if it is absent.
-- **Trusted read-only browser viewer & PIN input:** `xeroxgo-kiosk-emu.service` binds the **read-only** browser viewer (`--preview-png=/home/xg1/xeroxgo-emu-live/screen.png`, `--viewer-addr=127.0.0.1:8081`) to loopback only. Access it over an SSH tunnel:
-  ```bash
-  ssh -N -L 8081:127.0.0.1:8081 xg1@10.108.99.225
-  # Then open http://127.0.0.1:8081 in a local browser (read-only)
+- **Trusted LAN read-only browser viewer & PIN input:** `xeroxgo-kiosk-emu.service` automatically binds the embedded **read-only** browser viewer (`--preview-png=/home/xg1/xeroxgo-emu-live/screen.png`, `--viewer-addr=0.0.0.0:8081`) when emulator mode is active, accessible directly from the trusted development network at:
+  ```text
+  http://10.108.99.225:8081
   ```
-  There is **no browser keypad**; `/dev/tty1` (`--enable-keypad=true --keypad-device=/dev/tty1`) requires a local keyboard or USB keypad attached to the Pi.
+  The viewer is **unauthenticated and development-only** — it must only be used on a trusted development network and **must not be exposed to the public internet**. Physical mode (`kiosk-demo`) never exposes the viewer. There is **no browser keypad**; `/dev/tty1` (`--enable-keypad=true --keypad-device=/dev/tty1`) requires a local keyboard or USB keypad attached to the Pi.
 
 ## Files
 
@@ -104,7 +103,7 @@ sudo install -o root -g root -m 0755 deploy/rpi-os/xeroxgo-printer /usr/local/sb
 sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT)=' /etc/default/xeroxgo-kiosk
 sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT|XEROXGO_VIEWER_ADDR)=' /etc/default/xeroxgo-kiosk-emu
 ```
-- **Stop condition:** Confirm `kiosk-demo` and `kiosk-emu` have their exact distinct `XEROXGO_KIOSK_ID`, distinct `XEROXGO_CUPS_PRINTER`, expected IPP/SNMP endpoints, and loopback-only `XEROXGO_VIEWER_ADDR=127.0.0.1:8081`.
+- **Stop condition:** Confirm `kiosk-demo` and `kiosk-emu` have their exact distinct `XEROXGO_KIOSK_ID`, distinct `XEROXGO_CUPS_PRINTER`, expected IPP/SNMP endpoints, and approved `XEROXGO_VIEWER_ADDR=0.0.0.0:8081` (or loopback).
 
 ### Stage 7: Invalidate Stale Emulator-Derived Physical Calibration & Enable Boot Defaults
 Because `/var/kiosk/state.db` inventory was previously calibrated against the emulator, invalidate only `is_calibrated` (matching the `InvalidatePaperCalibration` invariant; preserving `estimated_sheets` and `jobs`) and verify `is_calibrated = 0` **before** enabling services:

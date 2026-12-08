@@ -95,7 +95,7 @@ XEROXGO_CUPS_PRINTER=XeroxGoHP1020wEmu
 XEROXGO_NATIVE_IPP_URI=ipp://localhost:18631/ipp/print
 XEROXGO_SNMP_TARGET=127.0.0.1
 XEROXGO_SNMP_PORT=1161
-XEROXGO_VIEWER_ADDR=127.0.0.1:8081
+XEROXGO_VIEWER_ADDR=0.0.0.0:8081
 XEROXGO_KIOSK_SECRET=emulator_secret_do_not_clobber
 EOF
     chmod 600 "$EMU_ENV"
@@ -214,7 +214,7 @@ case "$cmd" in
             NeedDaemonReload) echo "no" ;;
             ExecStart)
                 if [[ "$unit" == "xeroxgo-kiosk-emu.service" ]]; then
-                    echo "--kiosk-id=kiosk-emu --cups-printer=XeroxGoHP1020wEmu --native-ipp-uri=ipp://localhost:18631/ipp/print --snmp-target=127.0.0.1 --snmp-port=1161 --state-db=${EMU_DB} --viewer-addr=127.0.0.1:8081"
+                    echo "--kiosk-id=kiosk-emu --cups-printer=XeroxGoHP1020wEmu --native-ipp-uri=ipp://localhost:18631/ipp/print --snmp-target=127.0.0.1 --snmp-port=1161 --state-db=${EMU_DB} --viewer-addr=0.0.0.0:8081"
                 else
                     echo "--kiosk-id=kiosk-demo --cups-printer=HPTankTest --native-ipp-uri=ipp://10.42.0.210:631/ipp/print --snmp-target=10.42.0.210 --snmp-port=161 --state-db=${PHYS_DB}"
                 fi
@@ -247,7 +247,7 @@ case "$cmd" in
             fi
             echo "active" > "${UNIT_STATE_DIR}/${unit}.active"
             if [[ "$unit" == "xeroxgo-kiosk-emu.service" ]]; then
-                write_proc_cmdline "kiosk-emu" "XeroxGoHP1020wEmu" "ipp://localhost:18631/ipp/print" "127.0.0.1" "1161" "$EMU_DB" "127.0.0.1:8081"
+                write_proc_cmdline "kiosk-emu" "XeroxGoHP1020wEmu" "ipp://localhost:18631/ipp/print" "127.0.0.1" "1161" "$EMU_DB" "0.0.0.0:8081"
                 if [[ "${START_OPPOSITE_ON_EMU:-0}" == "1" ]]; then
                     echo "active" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.active"
                 fi
@@ -401,13 +401,13 @@ else
     fail "mutual exclusion failure handling mismatch"
 fi
 
-# 5. Viewer bind restriction rejects non-loopback address
+# 5. Viewer bind restriction allows 0.0.0.0:8081 & loopback, rejects unapproved external IP
 reset_fixture
-sed -i 's/127.0.0.1:8081/0.0.0.0:8081/' "$EMU_ENV"
+sed -i 's/0\.0\.0\.0:8081/192.0.2.10:8081/' "$EMU_ENV"
 if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
-    fail "should reject non-loopback viewer address"
+    fail "should reject unapproved non-loopback/non-wildcard viewer address"
 else
-    pass "non-loopback browser viewer address rejected"
+    pass "unapproved browser viewer address rejected"
 fi
 
 # 6. Status command is read-only
