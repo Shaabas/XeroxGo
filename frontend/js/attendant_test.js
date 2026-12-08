@@ -93,3 +93,84 @@ test("Attendant refresh fences a pre-mutation poll and fails closed on post-muta
   assert.equal(computeActionState(kiosk, false, verified).canRefill, true);
   assert.equal(computeActionState({ ...kiosk, telemetry_fresh: false }, false, true).canRefill, false);
 });
+
+test("Attendant resumes one poll after hide/show during maintenance even when verification fails", async () => {
+  const { readFileSync } = require("node:fs");
+  const { runInNewContext } = require("node:vm");
+  const elements = new Map();
+  function element() {
+    return {
+      classList: { add() {}, remove() {} },
+      listeners: {},
+      appendChild() {},
+      addEventListener(event, fn) { this.listeners[event] = fn; },
+    };
+  }
+  const document = {
+    ...element(),
+    visibilityState: "visible",
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+    createElement: element,
+  };
+  const timers = new Map();
+  let sequence = 0;
+  const requests = [];
+  const kiosk = {
+    kiosk_id: "kiosk-1", connected: true, telemetry_fresh: true, status_category: "MAINTENANCE",
+    maintenance: { state: "ACTIVE", session_id: "session-1" }, effective_capacity: 150,
+    eligibility: { can_refill: true },
+  };
+  const reply = (body, status = 200) => ({
+    ok: status === 200, status, text: async () => JSON.stringify(body),
+  });
+  let finishMutation;
+  const mutationResponse = new Promise(resolve => { finishMutation = resolve; });
+  let reads = 0;
+  runInNewContext(readFileSync(require.resolve("./attendant.js"), "utf8"), {
+    document,
+    window: { XeroxGoStaffSession: {
+      AUTH_STATE: { AUTHENTICATED: "authenticated" },
+      resolveWorkspaceAccess: async () => ({ state: "authenticated", user: { username: "test", role: "ATTENDANT" } }),
+    } },
+    AbortController,
+    fetch: async (url, options) => {
+      requests.push([url, options.method || "GET"]);
+      if (options.method === "POST") return mutationResponse;
+      return ++reads === 2 ? reply({ error: "offline" }, 503) : reply({ kiosks: [kiosk] });
+    },
+    setTimeout(fn, delay) { timers.set(++sequence, { fn, delay }); return sequence; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const polls = () => [...timers].filter(([, timer]) => timer.delay === 3000);
+  assert.equal(polls().length, 1);
+  assert.equal(elements.get("refill-btn").disabled, false);
+
+  elements.get("refill-sheets").value = "100";
+  const mutation = elements.get("refill-form").listeners.submit({ preventDefault() {} });
+  document.visibilityState = "hidden";
+  document.listeners.visibilitychange();
+  document.visibilityState = "visible";
+  document.listeners.visibilitychange();
+  assert.equal(polls().length, 0);
+  assert.equal(reads, 1, "showing the tab must not start another read during a mutation");
+
+  finishMutation(reply({}));
+  await mutation;
+  assert.deepEqual(requests, [
+    ["/api/attendant/kiosks", "GET"],
+    ["/api/attendant/kiosks/kiosk-1/refill", "POST"],
+    ["/api/attendant/kiosks", "GET"],
+  ]);
+  assert.equal(elements.get("refill-btn").disabled, true, "failed fresh verification keeps controls disabled");
+  assert.equal(polls().length, 1, "mutation completion must restore scheduled polling");
+
+  const [pollId, poll] = polls()[0];
+  timers.delete(pollId);
+  await poll.fn();
+  assert.equal(elements.get("refill-btn").disabled, false, "a later verified poll restores controls");
+  assert.equal(polls().length, 1, "polling remains single-flight");
+});

@@ -375,7 +375,7 @@
 
   function schedulePoll() {
     stopPolling();
-    if (!state.user || document.visibilityState !== "visible") return;
+    if (!state.user || state.inFlightMutation || document.visibilityState !== "visible") return;
     state.pollTimer = setTimeout(async () => {
       await loadKiosks();
       schedulePoll();
@@ -441,6 +441,7 @@
     } finally {
       state.inFlightMutation = false;
       renderSelectedKiosk();
+      schedulePoll();
     }
   }
 
