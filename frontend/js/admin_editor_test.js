@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createAdEditorState, executeAdArtworkUpload } = require('./admin.js');
+const { createAdEditorState, executeAdArtworkUpload, createOrdersRequestFence } = require('./admin.js');
 
 test('Admin Ad Editor — preserves sort_order when editing an existing advertisement', () => {
   const editor = createAdEditorState();
@@ -133,4 +133,26 @@ test('Admin Ad Editor — concurrent uploads where first fails keeps saving bloc
   await secondPromise;
   assert.equal(successes.length, 1);
   assert.equal(editor.canSave(), true);
+});
+
+test('Admin order search debounce, filters and pagination suppress older responses and errors', async () => {
+  const fence = createOrdersRequestFence();
+  const rendered = [];
+  const errors = [];
+  const requests = [];
+  const read = () => new Promise((resolve, reject) => requests.push({ resolve, reject }));
+  const load = () => fence.load(read, value => rendered.push(value), error => errors.push(error.message));
+  const originalQuery = load();
+  fence.invalidate(); // Search text changed before its debounce fires.
+  requests[0].resolve('previous search');
+  await originalQuery;
+  assert.deepEqual(rendered, []);
+  const filtered = load();
+  const pageTwo = load();
+  requests[2].resolve('filtered page two');
+  await pageTwo;
+  requests[1].reject(new Error('old filter failed'));
+  await filtered;
+  assert.deepEqual(rendered, ['filtered page two']);
+  assert.deepEqual(errors, []);
 });

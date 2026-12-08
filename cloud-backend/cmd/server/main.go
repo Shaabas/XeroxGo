@@ -934,62 +934,30 @@ func (s *appServer) handleOrderStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	order, err := s.db.GetOrder(r.Context(), orderID)
-	if err != nil || order == nil {
-		http.Error(w, "order not found", http.StatusNotFound)
+	setNoCacheHeaders(w)
+	if s.db == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "order status unavailable")
 		return
 	}
-
-	pagesPrinted := 0
-	sheetsPrinted := 0
-	currentStatus := string(order.Status)
-	errorReason := ""
-
-	progress, err := s.db.GetJobProgress(r.Context(), order.Command.JobID)
-	if err == nil && progress != nil {
-		pagesPrinted = progress.PagesPrinted
-		sheetsPrinted = progress.SheetsPrinted
-		errorReason = progress.ErrorReason
-		switch progress.Status {
-		case contracts.JobStatusSpooling,
-			contracts.JobStatusPrinting,
-			contracts.JobStatusCompleted,
-			contracts.JobStatusPausedError,
-			contracts.JobStatusFailedRefundable:
-			currentStatus = string(progress.Status)
+	snapshot, err := s.db.GetOrderTrackingSnapshot(r.Context(), orderID)
+	if err != nil {
+		log.Printf("[ORDER_STATUS] %v", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "order status unavailable")
+		return
+	}
+	if snapshot == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if snapshot.PINExpiresAt != nil {
+		remaining := snapshot.PINExpiresAt.Sub(s.nowUTC())
+		snapshot.PINExpired = remaining <= 0
+		if remaining > 0 {
+			snapshot.SecondsRemaining = int64(math.Ceil(remaining.Seconds()))
 		}
 	}
-
-	secondsRemaining := int64(0)
-	now := time.Now().UTC()
-	if !order.PINExpiresAt.IsZero() {
-		if !now.Before(order.PINExpiresAt) {
-			secondsRemaining = 0
-			if currentStatus == string(contracts.JobStatusPendingPayment) {
-				currentStatus = "EXPIRED"
-			}
-		} else {
-			rem := order.PINExpiresAt.Sub(now)
-			secondsRemaining = int64(math.Ceil(rem.Seconds()))
-		}
-	}
-
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"order_id":          order.OrderID,
-		"display_code":      order.Command.DisplayCode,
-		"status":            currentStatus,
-		"total_pages":       order.Command.TotalPages,
-		"total_sheets":      order.Command.TotalSheets,
-		"copies":            order.Command.Copies,
-		"duplex":            string(order.Command.Duplex),
-		"pages_printed":     pagesPrinted,
-		"sheets_printed":    sheetsPrinted,
-		"error_reason":      errorReason,
-		"price_paise":       order.PricePaise,
-		"pin_expires_at":    order.PINExpiresAt.Format(time.RFC3339),
-		"seconds_remaining": secondsRemaining,
-	})
+	_ = json.NewEncoder(w).Encode(snapshot)
 }
 
 // initPricing ensures database has pricing configured before serving traffic.
