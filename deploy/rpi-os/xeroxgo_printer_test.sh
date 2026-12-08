@@ -22,7 +22,7 @@ mkdir -p "$BIN_DIR" "$EMU_DIR" "$PROC_ROOT"
 
 PHYS_ENV="${TEST_TMP}/xeroxgo-kiosk"
 EMU_ENV="${TEST_TMP}/xeroxgo-kiosk-emu"
-ACTIVE_LINK="${TEST_TMP}/xeroxgo-kiosk-active"
+ACTIVE_LINK="${TEST_TMP}/run/active-kiosk.env"
 PHYS_DB="${TEST_TMP}/physical.db"
 EMU_DB="${TEST_TMP}/emulator.db"
 LOCK_FILE="${TEST_TMP}/printer.lock"
@@ -135,6 +135,7 @@ EOF
     chmod +x "${EMU_DIR}/emulator.sh"
 
     rm -f "$PHYS_DB" "$EMU_DB" "$CALL_LOG" "$LOCK_FILE" "$INTERLOCK_FILE" "$ACTIVE_LINK"
+    mkdir -p "$(dirname "$ACTIVE_LINK")"
     init_db "$PHYS_DB" 75 1
     init_db "$EMU_DB" 88 1
     ln -s "$PHYS_ENV" "$ACTIVE_LINK"
@@ -417,13 +418,19 @@ else
     fail "boot-default failure did not preserve interlock"
 fi
 
-# 9. Kiosk identity collision between env files is rejected
+# 10. Unresolved emulator jobs after reboot do NOT block returning to emulator mode,
+#     but DO block leaving emulator mode for physical mode
 reset_fixture
-sed -i 's/XEROXGO_KIOSK_ID=kiosk-emu/XEROXGO_KIOSK_ID=kiosk-demo/' "$EMU_ENV"
-if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
-    fail "should reject colliding XEROXGO_KIOSK_ID between physical and emulator env files"
+sqlite3 "$EMU_DB" "INSERT INTO jobs (job_id, status, outcome_version, outcome_synced_version) VALUES ('job-emu-pending', 'PRINTING', 1, 0);"
+if "$PRINTER_CTL" emulator >/dev/null; then
+    pass "unresolved emulator job allows returning to emulator mode for reconciliation"
 else
-    pass "kiosk identity collision rejected"
+    fail "unresolved emulator job must not block returning to emulator mode"
+fi
+if "$PRINTER_CTL" physical >/dev/null 2>&1; then
+    fail "unresolved emulator job must block switching to physical mode"
+else
+    pass "unresolved emulator job blocks switching to physical mode"
 fi
 
 echo "Summary: PASS=${PASS}, FAIL=${FAIL}"

@@ -8,8 +8,8 @@ ConditionPathExists=!/etc/xeroxgo-printer.switching
 Type=simple
 User=root
 Group=root
-EnvironmentFile=/etc/default/xeroxgo-kiosk-active
-ExecStart=/usr/local/sbin/xeroxgo-cups-repair-helper --config=/etc/default/xeroxgo-kiosk-active
+EnvironmentFile=/run/xeroxgo-cups-repair/active-kiosk.env
+ExecStart=/usr/local/sbin/xeroxgo-cups-repair-helper --config=/run/xeroxgo-cups-repair/active-kiosk.env
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

@@ -34,6 +34,8 @@ Environment=XEROXGO_SNMP_PORT=1161
 Environment=XEROXGO_VIEWER_ADDR=127.0.0.1:8081
 EnvironmentFile=-/etc/default/xeroxgo-kiosk-emu
 
+ExecStartPre=+/bin/sh -c 'install -d -o root -g root -m 0755 /run/xeroxgo-cups-repair && ln -sfn /etc/default/xeroxgo-kiosk-emu /run/xeroxgo-cups-repair/active-kiosk.env'
+
 ExecStart=/home/xg1/xeroxgo-kiosk \
   --cloud-url=${XEROXGO_CLOUD_WS_URL} \
   --kiosk-id=${XEROXGO_KIOSK_ID} \

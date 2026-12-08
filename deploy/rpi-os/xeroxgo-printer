@@ -19,7 +19,7 @@ export PATH="${PATH}:/usr/sbin:/sbin"
 
 XEROXGO_PHYSICAL_ENV_FILE="${XEROXGO_PHYSICAL_ENV_FILE:-/etc/default/xeroxgo-kiosk}"
 XEROXGO_EMULATOR_ENV_FILE="${XEROXGO_EMULATOR_ENV_FILE:-/etc/default/xeroxgo-kiosk-emu}"
-XEROXGO_ACTIVE_ENV_LINK="${XEROXGO_ACTIVE_ENV_LINK:-/etc/default/xeroxgo-kiosk-active}"
+XEROXGO_ACTIVE_ENV_LINK="${XEROXGO_ACTIVE_ENV_LINK:-/run/xeroxgo-cups-repair/active-kiosk.env}"
 
 XEROXGO_PHYSICAL_SERVICE_NAME="${XEROXGO_PHYSICAL_SERVICE_NAME:-xeroxgo-kiosk.service}"
 XEROXGO_EMULATOR_SERVICE_NAME="${XEROXGO_EMULATOR_SERVICE_NAME:-xeroxgo-kiosk-emu.service}"
@@ -172,8 +172,10 @@ check_all_sqlite_safe() {
         check_sqlite_safe_file "$XEROXGO_PHYSICAL_STATE_DB" 1
         check_sqlite_safe_file "$XEROXGO_EMULATOR_STATE_DB" 0
     else
-        check_sqlite_safe_file "$XEROXGO_EMULATOR_STATE_DB" 1
+        # Returning to emulator mode must remain possible even if emulator DB has
+        # unresolved jobs after a reboot that need kiosk-emu reconciliation.
         check_sqlite_safe_file "$XEROXGO_PHYSICAL_STATE_DB" 0
+        [[ -r "$XEROXGO_EMULATOR_STATE_DB" ]] || die "Emulator SQLite state database not readable: ${XEROXGO_EMULATOR_STATE_DB}"
     fi
 }
 
@@ -671,7 +673,8 @@ switch_mode() {
         verify_physical_target "$target_queue" "$target_ipp" "$target_shost" "$target_sport"
     fi
 
-    # Atomically point active repair config symlink to the target mode's env file
+    # Atomically point active runtime repair config symlink to the target mode's env file
+    mkdir -p "$(dirname "$XEROXGO_ACTIVE_ENV_LINK")"
     atomic_set_symlink "$XEROXGO_ACTIVE_ENV_LINK" "$target_env"
     local verify_active=""
     [[ -L "$XEROXGO_ACTIVE_ENV_LINK" ]] && verify_active=$(readlink "$XEROXGO_ACTIVE_ENV_LINK" 2>/dev/null || true)
