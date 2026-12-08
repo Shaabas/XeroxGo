@@ -200,6 +200,7 @@ func TestViewerServer_TrustedCIDRAndSpoofedForwardedHeaders(t *testing.T) {
 
 	reqRemote := httptest.NewRequest(http.MethodGet, "/status", nil)
 	reqRemote.RemoteAddr = "10.108.99.50:51234"
+	reqRemote.Host = "10.108.99.225:8081"
 	reqRemote.Header.Set("X-Forwarded-For", "127.0.0.1")
 	recRemote := httptest.NewRecorder()
 	sLoop.httpServer.Handler.ServeHTTP(recRemote, reqRemote)
@@ -209,13 +210,14 @@ func TestViewerServer_TrustedCIDRAndSpoofedForwardedHeaders(t *testing.T) {
 
 	reqLocal := httptest.NewRequest(http.MethodGet, "/status", nil)
 	reqLocal.RemoteAddr = "127.0.0.1:51234"
+	reqLocal.Host = "127.0.0.1:8081"
 	recLocal := httptest.NewRecorder()
 	sLoop.httpServer.Handler.ServeHTTP(recLocal, reqLocal)
 	if recLocal.Code != http.StatusOK {
 		t.Fatalf("expected 200 for loopback, got %d", recLocal.Code)
 	}
 
-	// 3. Explicit TrustedCIDR permits subnet + loopback, rejects outside subnet
+	// 3. Explicit TrustedCIDR permits subnet + loopback, rejects outside subnet and DNS-rebinding Host
 	sLAN, err := NewServer(Config{
 		Addr:        "127.0.0.1:0",
 		PreviewPNG:  pngPath,
@@ -228,19 +230,25 @@ func TestViewerServer_TrustedCIDRAndSpoofedForwardedHeaders(t *testing.T) {
 
 	for _, tc := range []struct {
 		remote string
+		host   string
+		path   string
 		want   int
 	}{
-		{"127.0.0.1:40000", http.StatusOK},
-		{"[::1]:40000", http.StatusOK},
-		{"10.108.99.42:40000", http.StatusOK},
-		{"10.108.100.42:40000", http.StatusForbidden},
+		{"127.0.0.1:40000", "127.0.0.1:8081", "/status", http.StatusOK},
+		{"[::1]:40000", "localhost:8081", "/status", http.StatusOK},
+		{"10.108.99.42:40000", "10.108.99.225:8081", "/status", http.StatusOK},
+		{"10.108.99.42:40000", "rebind.evil.example:8081", "/", http.StatusForbidden},
+		{"10.108.99.42:40000", "rebind.evil.example:8081", "/status", http.StatusForbidden},
+		{"10.108.99.42:40000", "rebind.evil.example:8081", "/screen.png", http.StatusForbidden},
+		{"10.108.100.42:40000", "10.108.99.225:8081", "/status", http.StatusForbidden},
 	} {
-		req := httptest.NewRequest(http.MethodGet, "/status", nil)
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.RemoteAddr = tc.remote
+		req.Host = tc.host
 		rec := httptest.NewRecorder()
 		sLAN.httpServer.Handler.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
-			t.Errorf("remote %s: got %d, want %d", tc.remote, rec.Code, tc.want)
+			t.Errorf("remote %s host %s path %s: got %d, want %d", tc.remote, tc.host, tc.path, rec.Code, tc.want)
 		}
 	}
 }
@@ -263,6 +271,7 @@ func TestViewerServer_BrowserInputValidationOrderingAndQueueFull(t *testing.T) {
 	reqDis.RemoteAddr = "127.0.0.1:50000"
 	reqDis.Host = "127.0.0.1:8081"
 	reqDis.Header.Set("Origin", "http://127.0.0.1:8081")
+	reqDis.Header.Set("Content-Type", "application/json")
 	recDis := httptest.NewRecorder()
 	sDisabled.httpServer.Handler.ServeHTTP(recDis, reqDis)
 	if recDis.Code != http.StatusForbidden {
@@ -283,7 +292,7 @@ func TestViewerServer_BrowserInputValidationOrderingAndQueueFull(t *testing.T) {
 	}
 	defer sEnabled.Close()
 
-	postInput := func(remote, host, origin, secSite, body string) *httptest.ResponseRecorder {
+	postInput := func(remote, host, origin, secSite, contentType, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/input", strings.NewReader(body))
 		req.RemoteAddr = remote
 		req.Host = host
@@ -293,35 +302,51 @@ func TestViewerServer_BrowserInputValidationOrderingAndQueueFull(t *testing.T) {
 		if secSite != "" {
 			req.Header.Set("Sec-Fetch-Site", secSite)
 		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
 		rec := httptest.NewRecorder()
 		sEnabled.httpServer.Handler.ServeHTTP(rec, req)
 		return rec
 	}
 
-	// Same-origin / DNS-rebinding / CORS rejections
-	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "", "", `{"key":"1"}`); r.Code != http.StatusForbidden {
+	// Same-origin / DNS-rebinding / Content-Type / body-limit / CORS rejections
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "", "", "application/json", `{"key":"1"}`); r.Code != http.StatusForbidden {
 		t.Errorf("missing Origin: got %d, want 403", r.Code)
 	}
-	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://evil.example", "", `{"key":"1"}`); r.Code != http.StatusForbidden {
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "https://10.108.99.225:8081", "", "application/json", `{"key":"1"}`); r.Code != http.StatusForbidden {
+		t.Errorf("https Origin: got %d, want 403", r.Code)
+	}
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://evil.example", "", "application/json", `{"key":"1"}`); r.Code != http.StatusForbidden {
 		t.Errorf("cross-origin: got %d, want 403", r.Code)
 	}
-	if r := postInput("10.108.99.10:5000", "rebind.evil.example:8081", "http://rebind.evil.example:8081", "", `{"key":"1"}`); r.Code != http.StatusForbidden {
+	if r := postInput("10.108.99.10:5000", "rebind.evil.example:8081", "http://rebind.evil.example:8081", "", "application/json", `{"key":"1"}`); r.Code != http.StatusForbidden {
 		t.Errorf("DNS rebinding host: got %d, want 403", r.Code)
 	}
-	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "cross-site", `{"key":"1"}`); r.Code != http.StatusForbidden {
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "cross-site", "application/json", `{"key":"1"}`); r.Code != http.StatusForbidden {
 		t.Errorf("Sec-Fetch-Site cross-site: got %d, want 403", r.Code)
 	}
-	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", `{"key":"a"}`); r.Code != http.StatusBadRequest {
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", "text/plain", `{"key":"1"}`); r.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("non-JSON Content-Type: got %d, want 415", r.Code)
+	}
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", "", `{"key":"1"}`); r.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("missing Content-Type: got %d, want 415", r.Code)
+	}
+	oversized := `{"key":"` + strings.Repeat("1", 300) + `"}`
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", "application/json", oversized); r.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized body: got %d, want 413", r.Code)
+	}
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", "application/json", `{"key":"a"}`); r.Code != http.StatusBadRequest {
 		t.Errorf("unsupported key: got %d, want 400", r.Code)
 	}
-	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", `{"key":"1","extra":1}`); r.Code != http.StatusBadRequest {
+	if r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", "application/json", `{"key":"1","extra":1}`); r.Code != http.StatusBadRequest {
 		t.Errorf("unknown field JSON: got %d, want 400", r.Code)
 	}
 
 	// Valid sequence preserves FIFO ordering and sets no CORS headers
 	seq := []string{"4", "2", "Backspace", "9", "Enter", "c", "Escape"}
 	for _, k := range seq {
-		r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", `{"key":"`+k+`"}`)
+		r := postInput("10.108.99.10:5000", "10.108.99.225:8081", "http://10.108.99.225:8081", "same-origin", "application/json; charset=utf-8", `{"key":"`+k+`"}`)
 		if r.Code != http.StatusAccepted {
 			t.Fatalf("key %q: got %d (%s), want 202", k, r.Code, r.Body.String())
 		}
@@ -367,6 +392,7 @@ func TestViewerServer_BrowserInputValidationOrderingAndQueueFull(t *testing.T) {
 		req.RemoteAddr = "127.0.0.1:50000"
 		req.Host = "127.0.0.1:8081"
 		req.Header.Set("Origin", "http://127.0.0.1:8081")
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		sSmall.httpServer.Handler.ServeHTTP(rec, req)
 		return rec.Code
@@ -376,5 +402,12 @@ func TestViewerServer_BrowserInputValidationOrderingAndQueueFull(t *testing.T) {
 	}
 	if code2 := sendSmall("2"); code2 != http.StatusServiceUnavailable {
 		t.Fatalf("second event into full queue: got %d, want 503", code2)
+	}
+
+	// 4. Viewer HTML checks res.ok, halts on failure, and alerts the user
+	for _, needle := range []string{"!res.ok", "inputHalted", "alert("} {
+		if !strings.Contains(viewerHTML, needle) {
+			t.Errorf("viewerHTML missing expected failure-handling snippet %q", needle)
+		}
 	}
 }

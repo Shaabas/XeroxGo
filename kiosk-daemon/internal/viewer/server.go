@@ -3,9 +3,11 @@ package viewer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -192,6 +194,10 @@ func (s *Server) withTrustedAccess(next http.Handler) http.Handler {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		if !isAllowedViewerHost(r.Host) {
+			http.Error(w, "invalid host", http.StatusForbidden)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -255,17 +261,28 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	originURL, err := url.Parse(origin)
-	if err != nil || (originURL.Scheme != "http" && originURL.Scheme != "https") || !strings.EqualFold(originURL.Host, r.Host) {
+	if err != nil || originURL.Scheme != "http" || !strings.EqualFold(originURL.Host, r.Host) {
 		http.Error(w, "origin mismatch", http.StatusForbidden)
 		return
 	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		http.Error(w, "content-type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 256)
 	var req struct {
 		Key string `json:"key"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 256))
+	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}
@@ -386,6 +403,7 @@ const viewerHTML = `<!DOCTYPE html>
   <script>
     let isFetching = false;
     let browserInputEnabled = false;
+    let inputHalted = false;
     let inputChain = Promise.resolve();
     const playedCompletedJobs = new Set();
     const img = document.getElementById('screen');
@@ -401,18 +419,28 @@ const viewerHTML = `<!DOCTYPE html>
 
     // Forward supported keyboard events sequentially in emulator mode
     window.addEventListener('keydown', function(e) {
-      if (!browserInputEnabled || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!browserInputEnabled || inputHalted || e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key;
       if (!(/^[0-9]$/.test(key) || key === 'Enter' || key === 'Backspace' || key === 'c' || key === 'C' || key === 'Escape')) {
         return;
       }
       e.preventDefault();
       inputChain = inputChain.then(function() {
+        if (inputHalted) return;
         return fetch('/input', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ key: key })
-        }).catch(function() {});
+        }).then(function(res) {
+          if (!res.ok) {
+            throw new Error('HTTP ' + res.status);
+          }
+        }).catch(function(err) {
+          if (!inputHalted) {
+            inputHalted = true;
+            alert('Keyboard input failed (' + (err && err.message ? err.message : 'network error') + '). Reload the page before entering PIN.');
+          }
+        });
       });
     });
 
