@@ -343,9 +343,17 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
   let storage = null;
   let browser = null;
   let emuWs = null;
+  let readyHeartbeatTimer = null;
+  const stopReadyHeartbeat = () => {
+    if (readyHeartbeatTimer) {
+      clearInterval(readyHeartbeatTimer);
+      readyHeartbeatTimer = null;
+    }
+  };
   const pageErrors = [];
 
   t.after(async () => {
+    stopReadyHeartbeat();
     if (emuWs) {
       try { emuWs.close(); } catch (_) {}
     }
@@ -452,23 +460,35 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
       'Empty session with genuine backend PAPER_UNKNOWN must show barrier'
     );
 
-    // Transition real backend to READY over WebSocket and verify automatic recovery via 5s poll
+    // Transition real backend to READY over WebSocket and verify automatic recovery via 5s poll.
+    // Keep sending fresh healthy heartbeats every 2s so the 6s telemetry freshness window does not
+    // expire during file upload/rendering on slower CI runners, then stop before injecting PRINTER_ERROR.
     const nextReadyResp = page.waitForResponse(
       (res) => res.url().endsWith('/api/k/kiosk-emu/availability') && res.status() === 200,
       { timeout: 10000 }
     );
-    emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: true, inventorySeq: 2 }) }));
-    await waitForBackendAvailability(backendPort, 'kiosk-emu', (r) => r.status === 200 && r.body.available === true && r.body.code === 'READY');
-    await nextReadyResp;
-    await page.waitForSelector('#availability-barrier.hidden', { state: 'attached', timeout: 10000 });
+    const sendReadyHealth = () => {
+      if (emuWs && emuWs.readyState === WebSocket.OPEN) {
+        emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: true, inventorySeq: 2 }) }));
+      }
+    };
+    sendReadyHealth();
+    readyHeartbeatTimer = setInterval(sendReadyHealth, 2000);
+    try {
+      await waitForBackendAvailability(backendPort, 'kiosk-emu', (r) => r.status === 200 && r.body.available === true && r.body.code === 'READY');
+      await nextReadyResp;
+      await page.waitForSelector('#availability-barrier.hidden', { state: 'attached', timeout: 10000 });
 
-    // Upload a document while genuinely READY
-    await page.setInputFiles('#file-input', samplePdfPath);
-    await page.waitForSelector('.doc-card', { timeout: 10000 });
-    await page.waitForFunction(() => {
-      const btn = document.getElementById('btn-review-order');
-      return btn && !btn.disabled;
-    }, { timeout: 10000 });
+      // Upload a document while genuinely READY
+      await page.setInputFiles('#file-input', samplePdfPath);
+      await page.waitForSelector('.doc-card', { timeout: 10000 });
+      await page.waitForFunction(() => {
+        const btn = document.getElementById('btn-review-order');
+        return btn && !btn.disabled;
+      }, undefined, { timeout: 10000 });
+    } finally {
+      stopReadyHeartbeat();
+    }
 
     // Trigger genuine hardware fault over WebSocket -> real backend returns 200 PRINTER_ERROR
     emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: true, fault: true, inventorySeq: 3 }) }));
@@ -547,7 +567,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     await page.waitForFunction(() => {
       const btn = document.getElementById('btn-review-order');
       return btn && !btn.disabled;
-    }, { timeout: 10000 });
+    }, undefined, { timeout: 10000 });
 
     // Open Settings/Preview and trigger network failure during active settings
     await page.click('.doc-card .btn-doc-edit');
@@ -587,7 +607,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     await page.waitForFunction(() => {
       const btn = document.getElementById('btn-review-order');
       return btn && !btn.disabled;
-    }, { timeout: 10000 });
+    }, undefined, { timeout: 10000 });
 
     // Authoritative backend rejection retains document in page
     uploadMode = 'reject_409';
