@@ -29,3 +29,7 @@ XEROXGO_IDLE_QR_CONTENT=https://xeroxgo.vercel.app/k/kiosk-emu
 
 # Browser viewer bind address (trusted LAN access for development-only emulator mode)
 XEROXGO_VIEWER_ADDR=0.0.0.0:8081
+
+# Optional trusted CIDR subnet permitted to access the browser viewer in addition to loopback.
+# Empty = loopback only. Example for Pi WLAN subnet: 10.108.99.0/24
+XEROXGO_VIEWER_TRUSTED_CIDR=

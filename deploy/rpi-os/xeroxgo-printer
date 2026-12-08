@@ -352,6 +352,14 @@ verify_env_file_for_mode() {
         if [[ ! "$got_viewer" =~ ^(0\.0\.0\.0|127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
             die "${env_file} XEROXGO_VIEWER_ADDR='${got_viewer}' must bind 0.0.0.0:<port> or loopback (127.0.0.1/localhost/[::1])."
         fi
+        local got_cidr
+        got_cidr=$(read_env_value "XEROXGO_VIEWER_TRUSTED_CIDR" "$env_file")
+        if [[ -n "$got_cidr" ]]; then
+            python3 - "$got_cidr" <<'PY' >/dev/null 2>&1 || die "${env_file} invalid XEROXGO_VIEWER_TRUSTED_CIDR='${got_cidr}'."
+import ipaddress, sys
+ipaddress.ip_network(sys.argv[1], strict=False)
+PY
+        fi
     fi
 
     local other_env
@@ -387,8 +395,12 @@ verify_loaded_service_unit() {
             die "Loaded ExecStart for '${svc}' is missing required argument '${req}'."
         fi
     done
-    if [[ "$mode" == "emulator" ]] && ! echo "$loaded_exec" | grep -Fq -- "--viewer-addr="; then
-        die "Loaded ExecStart for '${svc}' is missing required argument '--viewer-addr='."
+    if [[ "$mode" == "emulator" ]]; then
+        for req in "--viewer-addr=" "--viewer-trusted-cidr=" "--enable-browser-input="; do
+            if ! echo "$loaded_exec" | grep -Fq -- "$req"; then
+                die "Loaded ExecStart for '${svc}' is missing required argument '${req}'."
+            fi
+        done
     fi
 
     local unit_path_out unit_path
@@ -436,6 +448,7 @@ verify_running_daemon_args() {
     local target_snmp_port="$6"
     local target_db="$7"
     local target_viewer="${8:-}"
+    local target_cidr="${9:-}"
 
     systemctl is-active --quiet "$svc" || { echo "ERROR: ${svc} is not active." >&2; return 1; }
     local main_pid
@@ -450,9 +463,9 @@ verify_running_daemon_args() {
         return 1
     fi
 
-    if ! python3 - "$cmdline_file" "$target_id" "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port" "$target_db" "$target_viewer" <<'PY'
+    if ! python3 - "$cmdline_file" "$target_id" "$target_queue" "$target_ipp" "$target_snmp_host" "$target_snmp_port" "$target_db" "$target_viewer" "$target_cidr" <<'PY'
 import sys
-cmdline_path, tid, tq, tipp, tsh, tsp, tdb, tview = sys.argv[1:9]
+cmdline_path, tid, tq, tipp, tsh, tsp, tdb, tview, tcidr = sys.argv[1:10]
 with open(cmdline_path, "rb") as fh:
     args = [a.decode("utf-8", errors="replace") for a in fh.read().split(b"\x00") if a]
 expected = [
@@ -465,6 +478,8 @@ expected = [
 ]
 if tview:
     expected.append(f"--viewer-addr={tview}")
+    expected.append("--enable-browser-input=true")
+    expected.append(f"--viewer-trusted-cidr={tcidr}")
 missing = [e for e in expected if e not in args]
 if missing:
     raise SystemExit(f"Daemon args mismatch; missing {missing} in {args}")
@@ -541,13 +556,16 @@ stop_emulator_units() {
 }
 
 enforce_boot_defaults() {
-    local phys_enabled
-    phys_enabled=$(systemctl is-enabled "$XEROXGO_PHYSICAL_SERVICE_NAME" 2>/dev/null || true)
-    if [[ "$phys_enabled" != "enabled" ]]; then
-        systemctl enable "$XEROXGO_PHYSICAL_SERVICE_NAME" >/dev/null || die "Failed to enable ${XEROXGO_PHYSICAL_SERVICE_NAME} as boot default."
+    local emu_enabled phys_enabled unit unit_enabled
+    emu_enabled=$(systemctl is-enabled "$XEROXGO_EMULATOR_SERVICE_NAME" 2>/dev/null || true)
+    if [[ "$emu_enabled" != "enabled" ]]; then
+        systemctl enable "$XEROXGO_EMULATOR_SERVICE_NAME" >/dev/null || die "Failed to enable ${XEROXGO_EMULATOR_SERVICE_NAME} as boot default."
     fi
-    local unit unit_enabled
-    for unit in "$XEROXGO_EMULATOR_SERVICE_NAME" "$XEROXGO_EMU_IPP_SERVICE_NAME" "$XEROXGO_EMU_SNMP_SERVICE_NAME"; do
+    phys_enabled=$(systemctl is-enabled "$XEROXGO_PHYSICAL_SERVICE_NAME" 2>/dev/null || true)
+    if [[ "$phys_enabled" == "enabled" ]]; then
+        systemctl disable "$XEROXGO_PHYSICAL_SERVICE_NAME" >/dev/null || die "Failed to disable ${XEROXGO_PHYSICAL_SERVICE_NAME} from boot."
+    fi
+    for unit in "$XEROXGO_EMU_IPP_SERVICE_NAME" "$XEROXGO_EMU_SNMP_SERVICE_NAME"; do
         unit_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
         if [[ "$unit_enabled" == "enabled" ]]; then
             systemctl disable "$unit" >/dev/null || die "Failed to disable ${unit} from boot."
@@ -616,7 +634,7 @@ switch_mode() {
         die "Another xeroxgo-printer switch operation is already in progress."
     fi
 
-    local target_svc opposite_svc target_env target_id target_queue target_ipp target_shost target_sport target_db target_viewer=""
+    local target_svc opposite_svc target_env target_id target_queue target_ipp target_shost target_sport target_db target_viewer="" target_cidr=""
     if [[ "$target_mode" == "physical" ]]; then
         target_svc="$XEROXGO_PHYSICAL_SERVICE_NAME"
         opposite_svc="$XEROXGO_EMULATOR_SERVICE_NAME"
@@ -641,6 +659,7 @@ switch_mode() {
     if [[ "$target_mode" == "emulator" ]]; then
         target_viewer=$(read_env_value "XEROXGO_VIEWER_ADDR" "$target_env")
         [[ -n "$target_viewer" ]] || target_viewer="$XEROXGO_EMULATOR_VIEWER_ADDR"
+        target_cidr=$(read_env_value "XEROXGO_VIEWER_TRUSTED_CIDR" "$target_env")
     fi
     verify_loaded_service_unit "$target_svc" "$target_mode"
     check_all_sqlite_safe "$target_mode"
@@ -657,7 +676,7 @@ switch_mode() {
     if [[ ! -e "$XEROXGO_INTERLOCK_FILE" ]] && \
        [[ "$cur_active" == "$target_env" ]] && \
        ! systemctl is-active --quiet "$opposite_svc" && \
-       verify_running_daemon_args "$target_svc" "$target_id" "$target_queue" "$target_ipp" "$target_shost" "$target_sport" "$target_db" "$target_viewer" >/dev/null 2>&1; then
+       verify_running_daemon_args "$target_svc" "$target_id" "$target_queue" "$target_ipp" "$target_shost" "$target_sport" "$target_db" "$target_viewer" "$target_cidr" >/dev/null 2>&1; then
         echo "Already active in ${target_mode} mode (${target_svc}, kiosk=${target_id}, queue=${target_queue}); no restart needed."
         return 0
     fi
@@ -744,7 +763,7 @@ switch_mode() {
         die "Mutual exclusion violation: ${opposite_svc} became active; ${target_svc} stopped and interlock restored."
     fi
 
-    if ! verify_running_daemon_args "$target_svc" "$target_id" "$target_queue" "$target_ipp" "$target_shost" "$target_sport" "$target_db" "$target_viewer"; then
+    if ! verify_running_daemon_args "$target_svc" "$target_id" "$target_queue" "$target_ipp" "$target_shost" "$target_sport" "$target_db" "$target_viewer" "$target_cidr"; then
         set_interlock "$target_mode"
         systemctl stop "$target_svc" >/dev/null 2>&1 || true
         confirm_service_stopped "$target_svc"

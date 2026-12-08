@@ -1,7 +1,7 @@
 # XeroxGo Emulator Kiosk Daemon systemd Unit (kiosk-emu)
 #
-# Dedicated emulator kiosk identity isolated from kiosk-demo.
-# Temporary mode: do not enable on boot; start/stop via `sudo xeroxgo-printer emulator|physical`.
+# Dedicated headless emulator kiosk identity isolated from kiosk-demo.
+# Enabled at boot (emulator-first); switch modes via `sudo xeroxgo-printer physical|emulator`.
 
 [Unit]
 Description=XeroxGo Emulator Kiosk Daemon (kiosk-emu)
@@ -9,7 +9,7 @@ Documentation=https://github.com/Shaabas/XeroxGo
 Requires=xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
 After=network-online.target time-sync.target cups.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
 Wants=network-online.target time-sync.target
-Conflicts=getty@tty1.service xeroxgo-kiosk.service
+Conflicts=xeroxgo-kiosk.service
 ConditionPathExists=!/etc/xeroxgo-printer.switching
 
 [Service]
@@ -19,19 +19,14 @@ RestartSec=3
 
 User=xg1
 Group=xg1
-SupplementaryGroups=lp input tty
+SupplementaryGroups=lp
 
-# Reuse existing TTY keypad PIN input mechanism when kiosk-demo is stopped
-TTYPath=/dev/tty1
-TTYReset=no
-TTYVHangup=no
-TTYVTDisallocate=no
-StandardInput=tty
 StandardOutput=journal
 StandardError=journal
 
 Environment=XEROXGO_SNMP_PORT=1161
 Environment=XEROXGO_VIEWER_ADDR=0.0.0.0:8081
+Environment=XEROXGO_VIEWER_TRUSTED_CIDR=
 EnvironmentFile=-/etc/default/xeroxgo-kiosk-emu
 
 ExecStartPre=+/bin/sh -c 'install -d -o root -g root -m 0755 /run/xeroxgo-cups-repair && ln -sfn /etc/default/xeroxgo-kiosk-emu /run/xeroxgo-cups-repair/active-kiosk.env'
@@ -48,13 +43,16 @@ ExecStart=/home/xg1/xeroxgo-kiosk \
   --download-dir=/home/xg1/xeroxgo-emu-live/jobs \
   --preview-png=/home/xg1/xeroxgo-emu-live/screen.png \
   --viewer-addr=${XEROXGO_VIEWER_ADDR} \
+  --viewer-trusted-cidr=${XEROXGO_VIEWER_TRUSTED_CIDR} \
   --idle-qr-content=${XEROXGO_IDLE_QR_CONTENT} \
-  --enable-keypad=true \
-  --keypad-device=/dev/tty1
+  --enable-keypad=false \
+  --enable-browser-input=true
 
 # Security hardening and device access
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=false
-ReadWritePaths=/home/xg1/xeroxgo-emu-live -/dev/tty1 -/run/xeroxgo-cups-repair
-DeviceAllow=/dev/tty1 rw
+ReadWritePaths=/home/xg1/xeroxgo-emu-live -/run/xeroxgo-cups-repair
+
+[Install]
+WantedBy=multi-user.target
