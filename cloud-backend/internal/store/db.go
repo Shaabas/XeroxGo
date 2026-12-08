@@ -475,6 +475,53 @@ CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(ow
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
 
+CREATE TABLE IF NOT EXISTS customer_drafts (
+    id TEXT PRIMARY KEY,
+    owner_token_hash TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'EXPIRED', 'REVOKED')),
+    expires_at_ns BIGINT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_customer_drafts_expires ON customer_drafts(state, expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS draft_documents (
+    id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
+    original_filename TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    expected_size_bytes BIGINT NOT NULL CHECK (expected_size_bytes > 0 AND expected_size_bytes <= 50000000),
+    expected_sha256 TEXT NOT NULL,
+    current_attempt_id TEXT NOT NULL,
+    object_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('UPLOADING', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    provider_auth_expires_at_ns BIGINT NOT NULL,
+    actual_size_bytes BIGINT NOT NULL DEFAULT 0,
+    actual_sha256 TEXT NOT NULL DEFAULT '',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    worker_lease_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
+CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS draft_upload_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
+    draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
+    object_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    provider_auth_expires_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0,
+    object_deleted_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_cleanup ON draft_upload_attempts(object_deleted_at_ns, provider_auth_expires_at_ns, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_doc ON draft_upload_attempts(document_id);
+
 CREATE TABLE IF NOT EXISTS pin_reservations (
     kiosk_id TEXT NOT NULL,
     pin TEXT NOT NULL,
@@ -623,6 +670,14 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE TABLE IF NOT EXISTS staff_sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, expires_at_ns BIGINT NOT NULL, created_at_ns BIGINT NOT NULL);",
 			"CREATE INDEX IF NOT EXISTS idx_staff_sessions_username ON staff_sessions (username);",
 			"CREATE INDEX IF NOT EXISTS idx_staff_sessions_expires ON staff_sessions (expires_at_ns);",
+			"CREATE TABLE IF NOT EXISTS customer_drafts (id TEXT PRIMARY KEY, owner_token_hash TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'EXPIRED', 'REVOKED')), expires_at_ns BIGINT NOT NULL, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
+			"CREATE INDEX IF NOT EXISTS idx_customer_drafts_expires ON customer_drafts(state, expires_at_ns);",
+			"CREATE TABLE IF NOT EXISTS draft_documents (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE, original_filename TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', expected_size_bytes BIGINT NOT NULL CHECK (expected_size_bytes > 0 AND expected_size_bytes <= 50000000), expected_sha256 TEXT NOT NULL, current_attempt_id TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('UPLOADING', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')), provider_auth_expires_at_ns BIGINT NOT NULL, actual_size_bytes BIGINT NOT NULL DEFAULT 0, actual_sha256 TEXT NOT NULL DEFAULT '', failure_reason TEXT NOT NULL DEFAULT '', worker_lease_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
+			"CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);",
+			"CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);",
+			"CREATE TABLE IF NOT EXISTS draft_upload_attempts (attempt_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE, draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE, object_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')), provider_auth_expires_at_ns BIGINT NOT NULL, next_retry_at_ns BIGINT NOT NULL DEFAULT 0, object_deleted_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
+			"CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_cleanup ON draft_upload_attempts(object_deleted_at_ns, provider_auth_expires_at_ns, next_retry_at_ns);",
+			"CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_doc ON draft_upload_attempts(document_id);",
 			"CREATE TABLE IF NOT EXISTS kiosks (kiosk_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
 			"CREATE TABLE IF NOT EXISTS attendant_kiosks (username TEXT NOT NULL REFERENCES staff_users(username) ON DELETE CASCADE, kiosk_id TEXT NOT NULL REFERENCES kiosks(kiosk_id) ON DELETE CASCADE, created_at_ns BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (username, kiosk_id));",
 			"CREATE INDEX IF NOT EXISTS idx_attendant_kiosks_kiosk ON attendant_kiosks (kiosk_id);",
@@ -661,6 +716,7 @@ SELECT COUNT(1) FROM (
 			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
 			"attendant_kiosks", "kiosk_maintenance", "conversions", "document_artifacts", "pin_reservations", "pin_rate_limits",
 			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
+			"customer_drafts", "draft_documents", "draft_upload_attempts",
 		}
 		var newlyCreated []string
 		for _, tbl := range canonicalTables {
@@ -953,6 +1009,53 @@ CREATE TABLE IF NOT EXISTS document_artifacts (
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS customer_drafts (
+    id TEXT PRIMARY KEY,
+    owner_token_hash TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'EXPIRED', 'REVOKED')),
+    expires_at_ns BIGINT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_customer_drafts_expires ON customer_drafts(state, expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS draft_documents (
+    id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
+    original_filename TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    expected_size_bytes BIGINT NOT NULL CHECK (expected_size_bytes > 0 AND expected_size_bytes <= 50000000),
+    expected_sha256 TEXT NOT NULL,
+    current_attempt_id TEXT NOT NULL,
+    object_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('UPLOADING', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    provider_auth_expires_at_ns BIGINT NOT NULL,
+    actual_size_bytes BIGINT NOT NULL DEFAULT 0,
+    actual_sha256 TEXT NOT NULL DEFAULT '',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    worker_lease_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
+CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS draft_upload_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
+    draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
+    object_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    provider_auth_expires_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0,
+    object_deleted_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_cleanup ON draft_upload_attempts(object_deleted_at_ns, provider_auth_expires_at_ns, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_doc ON draft_upload_attempts(document_id);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -1135,6 +1238,53 @@ CREATE TABLE IF NOT EXISTS document_artifacts (
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_owner ON document_artifacts(owner_id, kind);
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_state_retry ON document_artifacts(state, next_retry_at_ns);
 CREATE INDEX IF NOT EXISTS idx_document_artifacts_staging_lease ON document_artifacts(state, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS customer_drafts (
+    id TEXT PRIMARY KEY,
+    owner_token_hash TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'EXPIRED', 'REVOKED')),
+    expires_at_ns BIGINT NOT NULL,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_customer_drafts_expires ON customer_drafts(state, expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS draft_documents (
+    id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
+    original_filename TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    expected_size_bytes BIGINT NOT NULL CHECK (expected_size_bytes > 0 AND expected_size_bytes <= 50000000),
+    expected_sha256 TEXT NOT NULL,
+    current_attempt_id TEXT NOT NULL,
+    object_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('UPLOADING', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    provider_auth_expires_at_ns BIGINT NOT NULL,
+    actual_size_bytes BIGINT NOT NULL DEFAULT 0,
+    actual_sha256 TEXT NOT NULL DEFAULT '',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    worker_lease_id TEXT NOT NULL DEFAULT '',
+    lease_expires_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
+CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
+
+CREATE TABLE IF NOT EXISTS draft_upload_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
+    draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
+    object_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    provider_auth_expires_at_ns BIGINT NOT NULL,
+    next_retry_at_ns BIGINT NOT NULL DEFAULT 0,
+    object_deleted_at_ns BIGINT NOT NULL DEFAULT 0,
+    created_at_ns BIGINT NOT NULL,
+    updated_at_ns BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_cleanup ON draft_upload_attempts(object_deleted_at_ns, provider_auth_expires_at_ns, next_retry_at_ns);
+CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_doc ON draft_upload_attempts(document_id);
 
 CREATE TABLE IF NOT EXISTS pin_reservations (
     kiosk_id TEXT NOT NULL,

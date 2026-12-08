@@ -57,6 +57,7 @@ type appServer struct {
 	reconcileAssetsQueue  []reconcileCursor
 	retentionCycleBudget  time.Duration
 	convWake              chan struct{}
+	draftWake             chan struct{}
 	pinLimiter            *PINRateLimiter
 	loginLimiter          *loginRateLimiter
 	loginLimiterOnce      sync.Once
@@ -1165,6 +1166,7 @@ func main() {
 		objStore:     objStore,
 		assetsStore:  assetsStore,
 		convWake:     make(chan struct{}, 1),
+		draftWake:    make(chan struct{}, 1),
 		pinLimiter:   pinLimiter,
 		loginLimiter: newLoginRateLimiter(),
 	}
@@ -1183,6 +1185,7 @@ func main() {
 	defer stop()
 
 	go app.startConversionWorker(sigCtx)
+	go app.startDraftVerificationWorker(sigCtx)
 	go app.startRetentionCleanupWorker(sigCtx)
 
 	serverErrCh := make(chan error, 1)
@@ -1213,6 +1216,8 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/documents/preview", app.handleDocumentPreview)
 	mux.HandleFunc("/api/conversions", app.handleCreateConversion)
 	mux.HandleFunc("/api/conversions/", app.handleConversionRoutes)
+	mux.HandleFunc("/api/drafts", app.handleDraftRoot)
+	mux.HandleFunc("/api/drafts/", app.handleDraftRoutes)
 	mux.HandleFunc("/api/k/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/k/"), "/")
 		if len(parts) < 2 || !isValidRouteSegment(parts[0]) {

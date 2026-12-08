@@ -219,12 +219,16 @@ func (s *SupabaseStore) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("storage delete failed: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return fmt.Errorf("storage delete rejected unexpected redirect status %d", resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	// Supabase Storage returns HTTP 400 with {"statusCode":"404","error":"not_found"} when deleting a missing key.
+	if resp.StatusCode == http.StatusBadRequest && (strings.Contains(string(body), `"statusCode":"404"`) || strings.Contains(string(body), `"not_found"`)) {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

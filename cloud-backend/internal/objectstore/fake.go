@@ -220,6 +220,21 @@ func (f *FakeStore) List(ctx context.Context, prefix string, limit, offset int) 
 	return out[offset:end], nil
 }
 
+// CreateSignedUploadToken implements SignedUploadSigner for unit tests.
+func (f *FakeStore) CreateSignedUploadToken(ctx context.Context, key string) (SignedUploadGrant, error) {
+	if err := ctx.Err(); err != nil {
+		return SignedUploadGrant{}, err
+	}
+	if err := ValidateKey(key); err != nil {
+		return SignedUploadGrant{}, err
+	}
+	return SignedUploadGrant{
+		Bucket:   DefaultDocumentsBucket,
+		Endpoint: "https://fake.storage.supabase.co/storage/v1/upload/resumable/sign",
+		Token:    "fake_signed_token_for_" + key,
+	}, nil
+}
+
 // Keys returns all stored object keys sorted lexicographically (test helper).
 func (f *FakeStore) Keys() []string {
 	f.mu.Lock()

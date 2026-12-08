@@ -199,17 +199,23 @@ func ValidateKey(key string) error {
 			return ErrInvalidKey
 		}
 		return nil
+	case "drafts":
+		// drafts/{draft_id}/{document_id}/{attempt_id}/source
+		if len(parts) != 5 || parts[4] != "source" {
+			return ErrInvalidKey
+		}
+		return nil
 	default:
 		return ErrInvalidKey
 	}
 }
 
-// IsDocumentKey reports whether key is a valid customer document or conversion key.
+// IsDocumentKey reports whether key is a valid customer document, conversion, or draft source key.
 func IsDocumentKey(key string) bool {
 	if err := ValidateKey(key); err != nil {
 		return false
 	}
-	return strings.HasPrefix(key, "orders/") || strings.HasPrefix(key, "conversions/")
+	return strings.HasPrefix(key, "orders/") || strings.HasPrefix(key, "conversions/") || strings.HasPrefix(key, "drafts/")
 }
 
 // IsAssetKey reports whether key is a valid advertisement asset key.
@@ -284,6 +290,15 @@ func ConversionSourceObjectKey(conversionID string) (string, error) {
 // ConversionResultObjectKey returns the canonical immutable object key for a conversion attempt output PDF.
 func ConversionResultObjectKey(conversionID, attemptID string) (string, error) {
 	key := fmt.Sprintf("conversions/%s/%s.pdf", strings.TrimSpace(conversionID), strings.TrimSpace(attemptID))
+	if err := ValidateKey(key); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+// DraftSourceObjectKey returns the canonical immutable attempt-specific object key for an independent draft upload.
+func DraftSourceObjectKey(draftID, documentID, attemptID string) (string, error) {
+	key := fmt.Sprintf("drafts/%s/%s/%s/source", strings.TrimSpace(draftID), strings.TrimSpace(documentID), strings.TrimSpace(attemptID))
 	if err := ValidateKey(key); err != nil {
 		return "", err
 	}

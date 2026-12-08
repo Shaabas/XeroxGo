@@ -368,12 +368,32 @@ func (s *appServer) runDocumentCleanupPhase(parentCtx, cycleCtx context.Context,
 		return
 	}
 
-	// 5. Bounded nested-folder + paginated storage reconciliation for documents bucket.
+	// 5. Expire stale customer drafts and delete expired/revoked/failed draft attempts whose provider auth expired.
+	if _, err := s.db.ExpireStaleCustomerDrafts(cycleCtx, s.nowUTC()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[RETENTION] expire customer drafts error: %v", err)
+	}
+	if cycleCtx.Err() != nil {
+		return
+	}
+	dueDrafts, err := s.db.ListDraftAttemptsDueForCleanup(cycleCtx, s.nowUTC(), 100)
+	if err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[RETENTION] list due draft attempt deletions error: %v", err)
+		}
+	} else {
+		s.deletePendingDraftAttempts(parentCtx, cycleCtx, objStore, dueDrafts)
+	}
+	if cycleCtx.Err() != nil {
+		return
+	}
+
+	// 6. Bounded nested-folder + paginated storage reconciliation for documents bucket.
 	s.reconcileMu.Lock()
 	if len(s.reconcileQueue) == 0 {
 		s.reconcileQueue = []reconcileCursor{
 			{prefix: "orders", offset: 0},
 			{prefix: "conversions", offset: 0},
+			{prefix: "drafts", offset: 0},
 		}
 	}
 	s.reconcileBucketQueue(cycleCtx, objStore, &s.reconcileQueue, maxReconcilePagesPerTick, objectstore.IsDocumentKey, s.nowUTC())
@@ -431,6 +451,33 @@ func (s *appServer) runAssetCleanupPhase(parentCtx, cycleCtx context.Context, as
 	}
 	s.reconcileBucketQueue(cycleCtx, assetsStore, &s.reconcileAssetsQueue, maxReconcilePagesPerTick, objectstore.IsAssetKey, s.nowUTC())
 	s.reconcileMu.Unlock()
+}
+
+func (s *appServer) deletePendingDraftAttempts(parentCtx, cycleCtx context.Context, targetStore objectstore.Store, due []store.DraftUploadAttempt) {
+	for _, att := range due {
+		if cycleCtx.Err() != nil {
+			return
+		}
+		if !strings.HasPrefix(att.ObjectKey, "drafts/") {
+			continue
+		}
+		delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
+		delErr := targetStore.Delete(delCtx, att.ObjectKey)
+		cancel()
+		if delErr != nil {
+			failAt := s.nowUTC()
+			log.Printf("[RETENTION] delete draft object %s failed (will retry): %v", att.ObjectKey, delErr)
+			retryCtx, retryCancel := context.WithTimeout(parentCtx, 5*time.Second)
+			_ = s.db.ScheduleDraftAttemptCleanupRetry(retryCtx, att.AttemptID, failAt.Add(deletionRetryBackoff), failAt)
+			retryCancel()
+			continue
+		}
+		markCtx, markCancel := context.WithTimeout(parentCtx, 5*time.Second)
+		if err := s.db.MarkDraftAttemptDeleted(markCtx, att.AttemptID, s.nowUTC()); err != nil {
+			log.Printf("[RETENTION] mark draft attempt deleted %s failed: %v", att.AttemptID, err)
+		}
+		markCancel()
+	}
 }
 
 func (s *appServer) deletePendingArtifactsInBucket(parentCtx, cycleCtx context.Context, targetStore objectstore.Store, due []store.DocumentArtifact, keyAllowed func(string) bool) {
@@ -499,6 +546,30 @@ func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore object
 				continue
 			}
 			if !keyAllowed(entry.Key) {
+				continue
+			}
+			if strings.HasPrefix(entry.Key, "drafts/") {
+				att, attErr := s.db.GetDraftAttemptByObjectKey(ctx, entry.Key)
+				if attErr != nil {
+					continue
+				}
+				if att == nil {
+					delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
+					_ = targetStore.Delete(delCtx, entry.Key)
+					delCancel()
+					continue
+				}
+				if !now.Before(att.ProviderAuthExpiresAt) &&
+					(att.State == store.DraftDocStateDeleted ||
+						att.State == store.DraftDocStateRevoked ||
+						att.State == store.DraftDocStateFailed ||
+						att.State == store.DraftDocStateExpired) {
+					delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
+					if dErr := targetStore.Delete(delCtx, entry.Key); dErr == nil {
+						_ = s.db.MarkDraftAttemptDeleted(ctx, att.AttemptID, now)
+					}
+					delCancel()
+				}
 				continue
 			}
 			art, err := s.db.GetArtifact(ctx, entry.Key)
