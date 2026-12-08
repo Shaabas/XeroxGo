@@ -29,32 +29,50 @@ This directory contains the systemd units, environment templates, and safe mode-
 
 ## Staged Installation Sequence on Raspberry Pi
 
-Execute each stage in order. **STOP immediately** if any check, job verification, or process termination fails.
+Execute each stage in order. **STOP immediately** if any command fails or any check does not match its expected state.
 
-### Stage 1: Stop Both Kiosk Services & Repair Units
-```bash
-sudo systemctl stop xeroxgo-kiosk.service xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket xeroxgo-cups-repair.service
-systemctl is-active xeroxgo-kiosk.service xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket xeroxgo-cups-repair.service || true
-```
-- **Stop condition:** Do not proceed if any of the above units remains `active`.
-
-### Stage 2: Verify Zero Outstanding Jobs & Empty CUPS Queues
+### Stage 1: Pre-Stop Check of Both SQLite Databases & CUPS Queues
+Check both SQLite databases and both CUPS queues **before** stopping the working kiosk:
 ```bash
 sqlite3 -readonly /var/kiosk/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
 sqlite3 -readonly /home/xg1/xeroxgo-emu-live/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
-lpstat -o HPTankTest; lpstat -o XeroxGoHP1020wEmu
+lpstat -o HPTankTest && lpstat -o XeroxGoHP1020wEmu
 ```
-- **Stop condition:** Every SQLite count must be `0`, and both `lpstat -o` outputs must be empty.
+- **Stop condition:** Every SQLite count must be `0`, all commands must exit `0`, and both `lpstat -o` outputs must be empty.
 
-### Stage 3: Stop Manually Launched Emulators Using `emu.env` & Verify Termination
+### Stage 2: Stop Both Kiosk Services & Repair Units and Confirm Termination
 ```bash
-(set -a; source /home/xg1/xeroxgo-emu/emu.env; set +a; /home/xg1/xeroxgo-emu/stop.sh && /home/xg1/xeroxgo-emu/stop_snmp.sh)
-/home/xg1/xeroxgo-emu/status.sh | grep -q "Status: STOPPED"
-/home/xg1/xeroxgo-emu/status_snmp.sh | grep -q "SNMP Status: STOPPED"
+sudo systemctl stop xeroxgo-kiosk.service xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket xeroxgo-cups-repair.service
+for u in xeroxgo-kiosk.service xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket xeroxgo-cups-repair.service; do
+  ! systemctl is-active --quiet "$u"
+done
 ```
-- **Stop condition:** Both `status.sh` and `status_snmp.sh` must report `STOPPED` (non-zero exit must halt installation).
+- **Stop condition:** Require successful `systemctl stop` execution and confirm every unit is inactive before proceeding.
 
-### Stage 4: Install Units and `xeroxgo-printer`
+### Stage 3: Post-Stop Recheck of Both SQLite Databases & CUPS Queues
+Repeat the Stage 1 checks after stopping both kiosk services and repair units to close any admission race:
+```bash
+sqlite3 -readonly /var/kiosk/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
+sqlite3 -readonly /home/xg1/xeroxgo-emu-live/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
+lpstat -o HPTankTest && lpstat -o XeroxGoHP1020wEmu
+```
+- **Stop condition:** Every SQLite count must still be `0` and both `lpstat -o` outputs must be empty.
+
+### Stage 4: Stop Manually Launched Emulators Using `emu.env` & Verify Termination
+Source `/home/xg1/xeroxgo-emu/emu.env` for both stop and status verification:
+```bash
+(
+  set -euo pipefail
+  set -a; source /home/xg1/xeroxgo-emu/emu.env; set +a
+  /home/xg1/xeroxgo-emu/stop.sh
+  /home/xg1/xeroxgo-emu/stop_snmp.sh
+  /home/xg1/xeroxgo-emu/status.sh | grep -q "Status: STOPPED"
+  /home/xg1/xeroxgo-emu/status_snmp.sh | grep -q "SNMP Status: STOPPED"
+)
+```
+- **Stop condition:** Require zero exit status for all commands and `STOPPED` for both IPP and SNMP emulators.
+
+### Stage 5: Install Units and `xeroxgo-printer`
 ```bash
 sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-kiosk.service /etc/systemd/system/xeroxgo-kiosk.service
 sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-kiosk-emu.service /etc/systemd/system/xeroxgo-kiosk-emu.service
@@ -65,20 +83,27 @@ sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.service /
 sudo install -o root -g root -m 0755 deploy/rpi-os/xeroxgo-printer /usr/local/sbin/xeroxgo-printer
 ```
 
-### Stage 5: Preserve Credentials & Databases; Verify Separate Env Files (`0600`)
+### Stage 6: Preserve & Verify Separate Env Files, Identities, and Endpoints (`0600`)
 - Preserve `/etc/default/xeroxgo-kiosk`, `/var/kiosk/state.db`, and `/home/xg1/xeroxgo-emu-live/state.db`.
 - Restore physical printer settings in `/etc/default/xeroxgo-kiosk` if previously pointed at the emulator.
 - Create `/etc/default/xeroxgo-kiosk-emu` (`0600`, `root:root`) from `deploy/rpi-os/xeroxgo-kiosk-emu.default` with `kiosk-emu` credentials.
-- **Stop condition:** Verify `XEROXGO_KIOSK_ID` and `XEROXGO_CUPS_PRINTER` are distinct between both env files and `XEROXGO_VIEWER_ADDR` is loopback-only (`127.0.0.1:8081`).
-
-### Stage 6: Invalidate Stale Emulator-Derived Physical Calibration & Enable Boot Defaults
-Because `/var/kiosk/state.db` inventory was previously calibrated against the emulator, clear only `is_calibrated` (without fabricating `estimated_sheets` or resetting `jobs`) so `kiosk-demo` stays unavailable (`PAPER_UNKNOWN`, including across reboot) until an operator performs physical tray calibration:
+- Explicitly verify the exact physical and emulator identities and printer endpoints before enabling boot defaults:
 ```bash
-sudo sqlite3 /var/kiosk/state.db "UPDATE printer_state SET is_calibrated = 0 WHERE id = 1;"
+sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT)=' /etc/default/xeroxgo-kiosk
+sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT|XEROXGO_VIEWER_ADDR)=' /etc/default/xeroxgo-kiosk-emu
+```
+- **Stop condition:** Confirm `kiosk-demo` and `kiosk-emu` have their exact distinct `XEROXGO_KIOSK_ID`, distinct `XEROXGO_CUPS_PRINTER`, expected IPP/SNMP endpoints, and loopback-only `XEROXGO_VIEWER_ADDR=127.0.0.1:8081`.
+
+### Stage 7: Invalidate Stale Emulator-Derived Physical Calibration & Enable Boot Defaults
+Because `/var/kiosk/state.db` inventory was previously calibrated against the emulator, invalidate only `is_calibrated` (matching the `InvalidatePaperCalibration` invariant; preserving `estimated_sheets` and `jobs`) and verify `is_calibrated = 0` **before** enabling services:
+```bash
+sudo sqlite3 /var/kiosk/state.db "UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;"
+test "$(sqlite3 -readonly /var/kiosk/state.db 'SELECT is_calibrated FROM printer_state WHERE id = 1;')" = "0"
 sudo systemctl daemon-reload
 sudo systemctl enable xeroxgo-kiosk.service xeroxgo-cups-repair.socket
 sudo systemctl disable xeroxgo-kiosk-emu.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
 ```
+- **Stop condition:** Do not enable services if `is_calibrated` in `/var/kiosk/state.db` is not `0`.
 - **Physical return gate:** Before returning `kiosk-demo` to customer service, count physical tray sheets and perform proper physical recalibration (`--refill=<sheets>` or attendant portal calibration).
 
 ## Switching Commands
