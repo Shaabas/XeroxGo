@@ -74,10 +74,12 @@ Source `/home/xg1/xeroxgo-emu/emu.env` for both stop and status verification. Bo
   snmp_rc=$?
   set -e
 
-  test "$ipp_rc" -eq 1 && printf '%s\n' "$ipp_status" | grep -q "Status: STOPPED"
-  test "$snmp_rc" -eq 1 && printf '%s\n' "$snmp_status" | grep -q "SNMP Status: STOPPED"
-  ! ss -tln | grep -q ':18631\b'
-  ! ss -uln | grep -q ':1161\b'
+  [[ "$ipp_rc" -eq 1 && "$ipp_status" == "Status: STOPPED" ]]
+  [[ "$snmp_rc" -eq 1 && "$snmp_status" == "SNMP Status: STOPPED" ]]
+
+  tcp=$(ss -H -ltn 'sport = :18631')
+  udp=$(ss -H -lun 'sport = :1161')
+  [[ -z "$tcp" && -z "$udp" ]]
 )
 ```
 - **Stop condition:** Require `stop.sh` and `stop_snmp.sh` to exit `0`, both status scripts to output `STOPPED` with exit code `1`, and TCP `18631` / UDP `1161` to be unbound.
