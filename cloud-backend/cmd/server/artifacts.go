@@ -317,6 +317,10 @@ func (s *appServer) runDocumentCleanupPhase(parentCtx, cycleCtx context.Context,
 		return
 	}
 
+	if err := s.db.AuthorizeDraftSourcePDFCleanup(cycleCtx, now); err != nil && cycleCtx.Err() == nil {
+		log.Printf("[RETENTION] expired draft source PDF cleanup: %v", err)
+	}
+
 	// 2. Re-evaluate candidate orders under order advisory lock (22616) using canonical retention predicate.
 	candidates, err := s.db.ListCandidateOrdersForArtifactCleanup(cycleCtx, now, 100)
 	if err != nil {

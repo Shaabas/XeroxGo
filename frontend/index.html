@@ -21,7 +21,6 @@
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
 
   <link rel="stylesheet" href="/css/portal.css?v=2.0.0" />
-  <script src="/vendor/pdf-lib.min.js"></script>
   <script type="module">
     import * as pdfjsLib from '/vendor/pdf.min.mjs';
     window.pdfjsLib = pdfjsLib;
@@ -33,7 +32,9 @@
     }
     window.dispatchEvent(new CustomEvent('pdfjs-ready', { detail: pdfjsLib }));
   </script>
-  <script src="/js/portal.js?v=2.0.0" defer></script>
+  <script src="/vendor/tus-4.3.1.min.js" defer></script>
+  <script src="/js/independent_upload.js" defer></script>
+  <script src="/js/portal.js?v=2.1.0" defer></script>
   <script>
     (function() {
       var match = window.location.pathname.match(/\/k\/([^/]+)/);
@@ -146,7 +147,7 @@
         </div>
         <h3 class="upload-heading">Click to upload files</h3>
         <p class="upload-subheading">Supported formats: PDF, DOCX, PPTX, XLSX, PNG, JPEG</p>
-        <p class="upload-subheading">Max size: 50 MB</p>
+        <p class="upload-subheading">Max size: 50 MB per document</p>
         
         <!-- Cart Alert -->
         <div id="cart-alert" class="alert alert-error hidden"></div>
@@ -187,7 +188,7 @@
         </button>
         <div class="view-nav-title-box">
           <h2 class="view-nav-title" id="settings-filename">Document.pdf</h2>
-          <p class="view-nav-subtitle">Preview & settings</p>
+          <p class="view-nav-subtitle">Layout estimate & settings</p>
         </div>
         <div class="view-nav-actions">
           <button type="button" id="btn-settings-menu" class="btn-nav-menu" aria-label="Document options">

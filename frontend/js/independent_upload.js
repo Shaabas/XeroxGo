@@ -150,7 +150,11 @@
   async function uploadDocumentIndependently({
     file,
     existingAdmission = null,
+    expectedDraftId = null,
     onAdmission = null,
+    onUploaded = null,
+    alreadyUploaded = false,
+    signal,
     fetchImpl,
     tusLib,
     subtleCrypto,
@@ -166,32 +170,81 @@
       throw new Error(`File exceeds maximum size of ${MAX_SOURCE_SIZE_BYTES} bytes`);
     }
 
-    const doFetch = fetchImpl || fetch;
-    const tus = tusLib || (typeof window !== 'undefined' && window.tus);
-    if (!tus || typeof tus.Upload !== 'function') {
-      throw new Error('tus-js-client is required');
+    const rawFetch = fetchImpl || fetch;
+    const doFetch = (url, options) => rawFetch(url, { ...options, signal });
+    signal?.throwIfAborted();
+    let admission = existingAdmission;
+    let docState;
+    const expiredDraft = () => Object.assign(new Error('Your document session expired. Remove the expired documents and add them again.'), { status: 410 });
+    const documentURL = () => `/api/drafts/documents/${encodeURIComponent(admission.document_id)}`;
+    async function readDocument() {
+      const response = await doFetch(documentURL(), { method: 'GET', credentials: 'same-origin' });
+      const state = await response.json();
+      if (!response.ok) throw Object.assign(new Error(state.error || `Status check failed (${response.status})`), { status: response.status });
+      if (state.draft_id !== admission.draft_id || state.document_id !== admission.document_id || state.attempt_id !== admission.attempt_id) {
+        throw expiredDraft();
+      }
+      return state;
+    }
+    async function pollVerification(state) {
+      for (let i = 0; state.state === 'VERIFYING' && i < maxPollAttempts; i++) {
+        await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+        signal?.throwIfAborted();
+        state = await readDocument();
+      }
+      return state;
     }
 
-    let admission = existingAdmission;
     if (admission) {
+      if (expectedDraftId && admission.draft_id !== expectedDraftId) throw expiredDraft();
       await validateFileAgainstAdmission(file, admission, subtleCrypto);
-    } else {
+      docState = await readDocument();
+      if (docState.state === 'VERIFYING') docState = await pollVerification(docState);
+      if (docState.state === 'VERIFIED_SOURCE' || docState.state === 'VERIFYING') return docState;
+      const expiredGrant = docState.state === 'UPLOADING' && !alreadyUploaded
+        && Date.parse(docState.token_expires_at || admission.token_expires_at) <= Date.now();
+      if (['FAILED', 'REVOKED', 'EXPIRED', 'DELETED'].includes(docState.state) || expiredGrant) {
+        // Fence any attempt that can still be completed before acquiring a new grant.
+        if (docState.state === 'FAILED' || expiredGrant) {
+          const revoked = await doFetch(documentURL(), { method: 'DELETE', credentials: 'same-origin' });
+          if (!revoked.ok) throw Object.assign(new Error('Could not revoke the previous upload. Retry the document.'), { status: revoked.status });
+        }
+        admission = null;
+        alreadyUploaded = false;
+      } else if (docState.state !== 'UPLOADING') {
+        throw new Error('Document upload status is unavailable. Retry the document.');
+      }
+    }
+    if (!admission) {
       admission = await admitDocument({ file, fetchImpl: doFetch, subtleCrypto });
+      onAdmission?.(admission);
+      if (expectedDraftId && admission.draft_id !== expectedDraftId) throw expiredDraft();
     }
-    if (typeof onAdmission === 'function') {
-      onAdmission(admission);
-    }
+
+    const tus = tusLib || (typeof window !== 'undefined' && window.tus);
+    if (!alreadyUploaded && (!tus || typeof tus.Upload !== 'function')) throw new Error('tus-js-client is required');
 
     const runUpload = () => new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const finish = (err) => {
+        signal?.removeEventListener('abort', abort);
+        if (err) reject(err);
+        else resolve();
+      };
       const cfg = createTusUploadConfig({
         file,
         admission,
         onProgress,
-        onSuccess: () => resolve(),
-        onError: (err) => reject(err instanceof Error ? err : new Error(String(err))),
+        onSuccess: () => finish(),
+        onError: (err) => finish(err instanceof Error ? err : new Error(String(err))),
       });
       const upload = new tus.Upload(file, cfg);
-      const startUpload = () => upload.start();
+      const abort = () => {
+        Promise.resolve().then(() => upload.abort()).catch(() => {});
+        finish(signal.reason || new DOMException('Upload cancelled', 'AbortError'));
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      const startUpload = () => { if (!signal?.aborted) upload.start(); };
       if (typeof upload.findPreviousUploads === 'function') {
         Promise.resolve(upload.findPreviousUploads()).then((prev) => {
           if (Array.isArray(prev) && prev.length > 0 && typeof upload.resumeFromPreviousUpload === 'function') {
@@ -207,33 +260,23 @@
     });
 
     const activeQueue = queue || defaultUploadQueue;
-    await activeQueue.enqueue(runUpload);
+    if (!alreadyUploaded) {
+      await activeQueue.enqueue(runUpload);
+      onUploaded?.();
+    }
+    signal?.throwIfAborted();
 
-    const compRes = await doFetch(`/api/drafts/documents/${encodeURIComponent(admission.document_id)}/complete`, {
+    const compRes = await doFetch(documentURL() + '/complete', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ attempt_id: admission.attempt_id }),
     });
-    let docState = await compRes.json();
+    docState = await compRes.json();
     if (!compRes.ok) {
-      throw new Error(docState.error || `Completion failed (${compRes.status})`);
+      throw Object.assign(new Error(docState.error || `Completion failed (${compRes.status})`), { status: compRes.status });
     }
-
-    let attempts = 0;
-    while (docState.state === 'VERIFYING' && attempts < maxPollAttempts) {
-      attempts += 1;
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
-      const pollRes = await doFetch(`/api/drafts/documents/${encodeURIComponent(admission.document_id)}`, {
-        method: 'GET',
-        credentials: 'same-origin',
-      });
-      docState = await pollRes.json();
-      if (!pollRes.ok) {
-        throw new Error(docState.error || `Status check failed (${pollRes.status})`);
-      }
-    }
-    return docState;
+    return pollVerification(docState);
   }
 
   return {

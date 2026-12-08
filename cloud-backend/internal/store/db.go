@@ -508,7 +508,7 @@ CREATE TABLE IF NOT EXISTS draft_documents (
 CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
 
-` + draftSubmissionSchema + `
+` + draftSubmissionSchema + draftSourcePDFSchema + `
 CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     attempt_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
@@ -719,7 +719,7 @@ SELECT COUNT(1) FROM (
 			"job_progress", "ads", "staff_users", "staff_sessions", "kiosks",
 			"attendant_kiosks", "kiosk_maintenance", "conversions", "document_artifacts", "pin_reservations", "pin_rate_limits",
 			"kiosk_sessions", "payments", "dispatch_intents", "payment_attempts",
-			"customer_drafts", "draft_documents", "draft_upload_attempts", "draft_submissions",
+			"customer_drafts", "draft_documents", "draft_upload_attempts", "draft_submissions", "draft_source_pdfs",
 		}
 		var newlyCreated []string
 		for _, tbl := range canonicalTables {
@@ -1046,7 +1046,7 @@ CREATE TABLE IF NOT EXISTS draft_documents (
 CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
 
-` + draftSubmissionSchema + `
+` + draftSubmissionSchema + draftSourcePDFSchema + `
 CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     attempt_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
@@ -1278,7 +1278,7 @@ CREATE TABLE IF NOT EXISTS draft_documents (
 CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);
 CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);
 
-` + draftSubmissionSchema + `
+` + draftSubmissionSchema + draftSourcePDFSchema + `
 CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     attempt_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,

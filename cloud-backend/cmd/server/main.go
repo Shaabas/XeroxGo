@@ -424,6 +424,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 		failure := func() *orderProcessingError {
 			docWorkDir := tmpWorkDir
 			originalFilename := source.filename
+			preparedFilename := source.filename
 			var f io.ReadCloser
 			var err error
 			if submission != nil {
@@ -452,6 +453,21 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 					return &orderProcessingError{status: http.StatusBadGateway, message: "failed to download verified source"}
 				}
 				originalFilename = doc.OriginalFilename
+				preparedFilename = "source.pdf"
+				sourcePDF, sourceErr := s.db.GetDraftSourcePDF(ctx, submission.DraftID, doc.ID)
+				if sourceErr != nil {
+					return &orderProcessingError{status: http.StatusConflict, code: "SOURCE_UNAVAILABLE", message: "verified source PDF is unavailable"}
+				}
+				if sourcePDF.Key != doc.ObjectKey {
+					_ = os.Remove(path)
+					path, _, downloadErr = downloadObjectToTempFile(ctx, objStore, docWorkDir, sourcePDF.Key, sourcePDF.Size, sourcePDF.SHA)
+					if errors.Is(downloadErr, objectstore.ErrNotFound) || errors.Is(downloadErr, objectstore.ErrTooLarge) || errors.Is(downloadErr, errArtifactIntegrity) {
+						return &orderProcessingError{status: http.StatusConflict, code: "SOURCE_INTEGRITY", message: "prepared source PDF failed integrity check"}
+					}
+					if downloadErr != nil {
+						return &orderProcessingError{status: http.StatusBadGateway, message: "failed to download prepared source PDF"}
+					}
+				}
 				f, err = os.Open(path)
 			} else {
 				f, err = source.open()
@@ -480,7 +496,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 			if submission != nil {
 				inputDir = docWorkDir
 			}
-			prep, err := prepareInputPDF(ctx, f, originalFilename, inputDir, "upload_in_*", docNum)
+			prep, err := prepareInputPDF(ctx, f, preparedFilename, inputDir, "upload_in_*", docNum)
 			_ = f.Close()
 			if err != nil {
 				if errors.Is(err, objectstore.ErrTooLarge) {

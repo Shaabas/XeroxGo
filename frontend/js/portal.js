@@ -324,7 +324,6 @@
   if (!container) {
     if (typeof module !== 'undefined' && module.exports) {
       module.exports = {
-        convertDocumentOnServer,
         calculateDocPrice,
         fetchPricing,
         setPricingConfig,
@@ -538,6 +537,7 @@
   let currentPreviewSheet = 1;
   let currentPreviewSide = 'front';
   let activeRenderTask = null;
+  let previewGeneration = 0;
 
   let activeOrderId = null;
   let isSubmittingOrder = false;
@@ -545,11 +545,15 @@
   let applyAvailabilityPresentationFn = null;
 
   function hasCustomerWork() {
-    return cartItems.length > 0 || isSubmittingOrder || Boolean(activeOrderId);
+    return cartItems.length > 0 || isSubmittingOrder || Boolean(activeOrderId || pendingSubmission);
   }
 
   function isKioskReadyForOrder() {
     return !availabilityCtrl || availabilityCtrl.getSnapshot().isReady;
+  }
+
+  function cartReadyForSubmission() {
+    return !draftExpired && cartItems.length > 0 && cartItems.every(item => item.status === 'ready');
   }
 
   function updateOrderButtonEligibility() {
@@ -558,18 +562,8 @@
       btnReviewOrder.disabled = true;
       return;
     }
-    let readyCount = 0;
-    let totalCartPaise = 0;
-    let isProcessing = false;
-    for (const item of cartItems) {
-      if (item.status === 'processing') {
-        isProcessing = true;
-      } else if (item.status === 'ready') {
-        readyCount += 1;
-        totalCartPaise += (typeof item.pricePaise === 'number' ? item.pricePaise : 0);
-      }
-    }
-    const canProceed = pricingLoaded && !isProcessing && !isSubmittingOrder && readyCount > 0 && totalCartPaise > 0 && isKioskReadyForOrder();
+    const totalCartPaise = cartItems.reduce((total, item) => total + (item.pricePaise || 0), 0);
+    const canProceed = Boolean(pendingSubmission) || (pricingLoaded && cartReadyForSubmission() && totalCartPaise > 0 && isKioskReadyForOrder());
     btnReviewOrder.disabled = !canProceed;
   }
   let activeDisplayCode = '';
@@ -752,6 +746,10 @@
 
   // --- View Navigation ---
   function switchView(viewName, docId) {
+    if (viewName === 'settings' && pendingSubmission) return;
+    previewGeneration++;
+    activeRenderTask?.cancel?.();
+    activeRenderTask = null;
     [viewCart, viewSettings, viewPreview, viewCheckout].forEach(v => {
       if (v) {
         v.classList.remove('active-view');
@@ -798,7 +796,14 @@
     if (cartItems.length === 0) {
       cartDocList.innerHTML = '';
       if (cartEmptyPlaceholder) cartEmptyPlaceholder.classList.remove('hidden');
-      if (cartBottomBar) cartBottomBar.classList.add('hidden');
+      if (cartBottomBar) cartBottomBar.classList.toggle('hidden', !pendingSubmission);
+      if (pendingSubmission) {
+        if (cartEmptyPlaceholder) cartEmptyPlaceholder.classList.add('hidden');
+        if (cartDocsCount) cartDocsCount.textContent = `${pendingSubmission.count} documents`;
+        if (cartTotalAmount) cartTotalAmount.textContent = '--';
+        if (btnReviewOrder) btnReviewOrder.textContent = isSubmittingOrder ? 'Checking order…' : 'Check order status';
+      }
+      updateOrderButtonEligibility();
       return;
     }
 
@@ -907,8 +912,7 @@
         readyCount++;
         let priceDisplayHtml = '--';
         if (pricingLoaded) {
-          const hasAuthPrice = (typeof item.authoritativePricePaise === 'number' && !isNaN(item.authoritativePricePaise));
-          const itemPrice = hasAuthPrice ? item.authoritativePricePaise : calculateDocPrice(item.totalPages, item.settings);
+          const itemPrice = calculateDocPrice(item.totalPages, item.settings);
           item.pricePaise = itemPrice;
           totalCartPaise += itemPrice;
           priceDisplayHtml = formatRupees(itemPrice);
@@ -1015,7 +1019,7 @@
     if (btnReviewOrder) {
       if (!isSubmittingOrder) {
         btnReviewOrder.innerHTML = `
-          <span>Place Order</span>
+          <span>${pendingSubmission ? 'Check order status' : 'Place Order'}</span>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
         `;
       }
@@ -1036,21 +1040,32 @@
   }
 
   function removeDoc(docId) {
+    if (pendingSubmission || isSubmittingOrder) return;
     const item = cartItems.find(it => it.id === docId);
     if (item && item.abortController) {
       try {
         item.abortController.abort();
       } catch (_) { }
     }
+    if (item) {
+      deleteDraftDocument(item.admission).catch(error => {
+        if (![401, 410].includes(error.status)) showCartError(error.message);
+      });
+      item.pdfDoc?.destroy?.();
+    }
     cartItems = cartItems.filter(item => item.id !== docId);
+    if (cartItems.length === 0) {
+      draftPromise = null;
+      draftExpired = false;
+    }
     renderCart();
   }
 
   function retryDoc(docId) {
     const item = cartItems.find(it => it.id === docId);
-    if (!item) return;
+    if (!item || item.status !== 'error' || pendingSubmission || isSubmittingOrder || draftExpired) return;
     item.status = 'processing';
-    item.statusText = item.isOffice ? 'Preparing conversion...' : item.isImage ? 'Processing image...' : 'Reading PDF...';
+    item.statusText = 'Waiting to upload…';
     item.errorMessage = '';
     item.abortController = new AbortController();
     renderCart();
@@ -1061,272 +1076,143 @@
   const officeExtensions = ['.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.odt', '.ods', '.odp', '.rtf', '.txt'];
   const imageExtensions = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
 
-  async function convertImageToPdf(selectedFile) {
-    if (!window.PDFLib) {
-      throw new Error('PDF processing library not loaded.');
+  let draftPromise = null;
+  let draftExpired = false;
+  const expiredDraftMessage = 'Your document session expired. Remove the expired documents and add them again.';
+
+  function expireCartDraft() {
+    draftExpired = cartItems.length > 0;
+    if (!draftExpired) draftPromise = null;
+    for (const item of cartItems) {
+      item.abortController?.abort();
+      item.status = 'error';
+      item.errorMessage = expiredDraftMessage;
     }
-    const pdfDoc = await window.PDFLib.PDFDocument.create();
-    const page = pdfDoc.addPage([595.28, 841.89]); // A4 (72 DPI)
+    showCartError(expiredDraftMessage);
+  }
+  let documentQueue = null;
+  const submissionStorageKey = 'xeroxgo-pending-submission-v1';
+  let pendingSubmission = null;
 
-    const nameLower = selectedFile.name.toLowerCase();
-    const isJpg = nameLower.endsWith('.jpg') || nameLower.endsWith('.jpeg') || selectedFile.type === 'image/jpeg';
-    const isPng = nameLower.endsWith('.png') || selectedFile.type === 'image/png';
-
-    let embeddedImage;
-    if (isJpg) {
-      const bytes = await selectedFile.arrayBuffer();
-      embeddedImage = await pdfDoc.embedJpg(bytes);
-    } else if (isPng) {
-      const bytes = await selectedFile.arrayBuffer();
-      embeddedImage = await pdfDoc.embedPng(bytes);
-    } else {
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(selectedFile);
-      });
-      const img = new Image();
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = dataUrl;
-      });
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-      const pngDataUrl = canvas.toDataURL('image/png');
-      const pngBytes = Uint8Array.from(atob(pngDataUrl.split(',')[1]), c => c.charCodeAt(0));
-      embeddedImage = await pdfDoc.embedPng(pngBytes);
-    }
-
-    const margin = 36;
-    const maxWidth = 595.28 - (margin * 2);
-    const maxHeight = 841.89 - (margin * 2);
-    const { width, height } = embeddedImage.scaleToFit(maxWidth, maxHeight);
-
-    page.drawImage(embeddedImage, {
-      x: (595.28 - width) / 2,
-      y: (841.89 - height) / 2,
-      width,
-      height,
-    });
-
-    return await pdfDoc.save();
+  async function draftRequest(url, options = {}) {
+    const response = await fetch(url, { credentials: 'same-origin', ...options });
+    if (response.ok) return response;
+    const body = await response.json().catch(() => ({}));
+    const message = response.status === 404 || response.status === 503
+      ? 'Document service is temporarily unavailable. Try again later.'
+      : response.status === 410 || response.status === 401
+        ? expiredDraftMessage
+        : body.error || 'The document request could not be completed.';
+    throw Object.assign(new Error(message), { status: response.status });
   }
 
-  async function convertDocumentOnServer(selectedFile, signal, onStatusUpdate) {
-    if (selectedFile && typeof selectedFile.size === 'number' && selectedFile.size > MAX_DOCUMENT_BYTES) {
-      throw new Error('File exceeds 50 MB size limit');
+  function ensureDraft() {
+    if (!draftPromise) {
+      // One cookie-setting request per cart, shared by concurrent uploads.
+      draftPromise = draftRequest('/api/drafts', { method: 'POST' })
+        .then(response => response.json())
+        .catch(error => { draftPromise = null; throw error; });
     }
-    const formData = new FormData();
-    formData.append('file', selectedFile);
+    return draftPromise;
+  }
 
-    let lastStatusMsg = '';
-    const reportStatus = (msg) => {
-      if (onStatusUpdate && msg !== lastStatusMsg) {
-        lastStatusMsg = msg;
-        onStatusUpdate(msg);
-      }
-    };
+  function deleteDraftDocument(admission) {
+    if (admission) return draftRequest('/api/drafts/documents/' + encodeURIComponent(admission.document_id), { method: 'DELETE' });
+    return Promise.resolve();
+  }
 
-    // 1. Initial Job Submission (POST /api/conversions)
-    reportStatus('Uploading for conversion...');
-    if (typeof kioskID === 'string' && kioskID && formData && typeof formData.has === 'function' && !formData.has('kiosk_id')) {
-      formData.append('kiosk_id', kioskID);
-    }
-
-    let resp;
+  function savePendingSubmission(value) {
+    pendingSubmission = value;
     try {
-      resp = await fetch('/api/conversions', { method: 'POST', body: formData, signal });
-    } catch (err) {
-      if (signal && signal.aborted) throw new Error('Cancelled');
-      // Do not retry POST or fall back to sync endpoint. Ambiguous network failures
-      // must not trigger duplicate conversion jobs.
-      throw new Error('Network error while uploading document for conversion: ' + (err.message || 'connection failed'));
+      if (value) sessionStorage.setItem(submissionStorageKey, JSON.stringify(value));
+      else sessionStorage.removeItem(submissionStorageKey);
+    } catch (_) { }
+  }
+
+  async function resolveSubmission(pending) {
+    const response = await draftRequest('/api/drafts/submissions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+      body: pending.payload,
+    });
+    let data = await response.json();
+    for (let attempt = 0; data.state === 'PROCESSING' && attempt < 120; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (pending !== pendingSubmission) return null;
+      const status = await draftRequest('/api/drafts/submissions/' + encodeURIComponent(data.submission_id));
+      data = await status.json();
     }
-
-    if (!resp.ok) {
-      let errDetail = '';
-      try {
-        errDetail = await resp.text();
-      } catch (_) { }
-
-      if (resp.status === 413) {
-        throw new Error('File exceeds server size limit (50 MB)');
-      } else if (resp.status === 400) {
-        throw new Error(errDetail || 'Unsupported file format or invalid document');
-      } else if (resp.status >= 500) {
-        throw new Error('Conversion service error on server: ' + (errDetail || 'internal error'));
-      }
-      throw new Error(errDetail || `Conversion submission failed (HTTP ${resp.status})`);
-    }
-
-    let createData;
-    try {
-      createData = await resp.json();
-    } catch (err) {
-      throw new Error('Invalid JSON response received from conversion server');
-    }
-
-    const jobId = createData.job_id;
-    const token = createData.token;
-    if (!jobId || !token) {
-      throw new Error('Conversion server response missing job_id or token');
-    }
-
-    const pollUrl = createData.poll_url || `/api/conversions/${encodeURIComponent(jobId)}?token=${encodeURIComponent(token)}`;
-    let status = createData.status || 'queued';
-    let downloadUrl = null;
-
-    reportStatus('Waiting in conversion queue...');
-
-    // 2. Status Polling Loop (GET pollUrl)
-    const startTime = Date.now();
-    const maxPollTimeMs = 90000; // 90 seconds
-    const pollIntervalMs = 1200;
-    let consecutiveNetworkErrors = 0;
-    const maxConsecutiveNetworkErrors = 3;
-
-    while (status === 'queued' || status === 'processing') {
-      if (signal && signal.aborted) throw new Error('Cancelled');
-      if (Date.now() - startTime > maxPollTimeMs) {
-        throw new Error('Document conversion timed out after 90 seconds');
-      }
-
-      reportStatus(status === 'processing' ? 'Converting pages on server...' : 'Waiting in conversion queue...');
-
-      await new Promise(r => setTimeout(r, pollIntervalMs));
-      if (signal && signal.aborted) throw new Error('Cancelled');
-
-      let pollResp;
-      try {
-        pollResp = await fetch(pollUrl, { signal });
-        consecutiveNetworkErrors = 0; // reset on successful network exchange
-      } catch (pollErr) {
-        if (signal && signal.aborted) throw new Error('Cancelled');
-        consecutiveNetworkErrors++;
-        // Transient network glitch during polling: do NOT create duplicate job, retry status check
-        if (consecutiveNetworkErrors <= maxConsecutiveNetworkErrors) {
-          reportStatus('Connection interrupted, retrying status check...');
-          continue;
-        }
-        throw new Error('Network error while checking conversion progress: ' + (pollErr.message || 'connection failed'));
-      }
-
-      if (pollResp.status === 404) {
-        throw new Error('Conversion job expired or not found on server');
-      }
-      if (pollResp.status === 401 || pollResp.status === 403) {
-        throw new Error('Unauthorized to query conversion job status');
-      }
-      if (!pollResp.ok) {
-        let pollErrDetail = '';
-        try { pollErrDetail = await pollResp.text(); } catch (_) { }
-        throw new Error(`Failed to query conversion progress (HTTP ${pollResp.status}): ${pollErrDetail || pollResp.statusText}`);
-      }
-
-      let pollData;
-      try {
-        pollData = await pollResp.json();
-      } catch (jsonErr) {
-        throw new Error('Malformed JSON received while polling conversion progress');
-      }
-
-      status = pollData.status;
-      if (status === 'completed') {
-        downloadUrl = pollData.download_url;
-        break;
-      } else if (status === 'failed') {
-        throw new Error(pollData.error_message || 'Conversion engine failed to convert document');
-      } else if (status === 'expired') {
-        throw new Error('Conversion job expired before completion');
-      }
-    }
-
-    // 3. Artifact Download (GET downloadUrl)
-    if (!downloadUrl) {
-      downloadUrl = `/api/conversions/${encodeURIComponent(jobId)}/pdf?token=${encodeURIComponent(token)}`;
-    }
-
-    reportStatus('Downloading converted PDF...');
-
-    let pdfResp;
-    try {
-      pdfResp = await fetch(downloadUrl, { signal });
-    } catch (dlErr) {
-      if (signal && signal.aborted) throw new Error('Cancelled');
-      throw new Error('Network error while downloading converted PDF: ' + (dlErr.message || 'connection failed'));
-    }
-
-    if (!pdfResp.ok) {
-      if (pdfResp.status === 404) {
-        throw new Error('Converted PDF artifact not found or expired');
-      }
-      throw new Error(`Failed to download converted PDF (HTTP ${pdfResp.status})`);
-    }
-
-    return await pdfResp.arrayBuffer();
+    return pending === pendingSubmission ? data : null;
   }
 
   async function processDocItem(item) {
     const file = item.file;
-    const nameLower = file.name.toLowerCase();
-    const isOffice = officeExtensions.some(ext => nameLower.endsWith(ext));
-    const isImage = imageExtensions.some(ext => nameLower.endsWith(ext)) || file.type.startsWith('image/');
-    const isPdf = nameLower.endsWith('.pdf') || file.type === 'application/pdf';
+    const controller = item.abortController;
+    const signal = controller.signal;
+    const current = () => !signal.aborted && item.abortController === controller && cartItems.includes(item);
 
     try {
-      let pdfBytes = null;
-      if (isPdf) {
-        item.statusText = 'Reading PDF...';
-        updateCardDOM(item.id);
-        pdfBytes = await file.arrayBuffer();
-      } else if (isImage) {
-        item.statusText = 'Optimizing image...';
-        updateCardDOM(item.id);
-        pdfBytes = await convertImageToPdf(file);
-      } else if (isOffice) {
-        pdfBytes = await convertDocumentOnServer(file, item.abortController?.signal, (statusMsg) => {
-          item.statusText = statusMsg;
-          updateCardDOM(item.id);
+      const uploader = window.XeroxGoIndependentUpload;
+      if (!uploader) throw new Error('Document uploads are temporarily unavailable.');
+      documentQueue ||= uploader.createUploadQueue();
+      const result = await documentQueue.enqueue(async () => {
+        signal.throwIfAborted();
+        const draft = await ensureDraft();
+        signal.throwIfAborted();
+        const state = await uploader.uploadDocumentIndependently({
+          file,
+          signal,
+          existingAdmission: item.admission,
+          expectedDraftId: draft.draft_id,
+          alreadyUploaded: item.uploaded,
+          onUploaded: () => { item.uploaded = true; },
+          onAdmission: admission => {
+            if (item.admission?.document_id !== admission.document_id) item.uploaded = false;
+            if (!current() || admission.draft_id !== draft.draft_id) {
+              deleteDraftDocument(admission).catch(() => {});
+              return;
+            }
+            item.admission = admission;
+          },
+          onProgress: (sent, total) => {
+            if (!current()) return;
+            item.statusText = sent >= total ? 'Verifying and preparing PDF…' : `Uploading ${Math.floor(100 * sent / total)}%`;
+            updateCardDOM(item.id);
+          },
+          fetchImpl: draftRequest,
         });
-      }
+        signal.throwIfAborted();
+        if (state.state !== 'VERIFIED_SOURCE') {
 
-      // Check if user removed the item while it was processing
-      if (!cartItems.some(it => it.id === item.id)) {
+          throw new Error(state.failure_reason || 'Document preparation is pending. Retry to check again.');
+        }
+        const details = await draftRequest('/api/drafts/documents/' + encodeURIComponent(state.document_id), { signal }).then(r => r.json());
+        const pdfPath = '/api/drafts/documents/' + encodeURIComponent(state.document_id) + '/source.pdf';
+        const pdfBytes = await draftRequest(pdfPath, { signal }).then(r => r.arrayBuffer());
+        signal.throwIfAborted();
+        if (!window.pdfjsLib) throw new Error('PDF viewing engine not initialized');
+        const loading = window.pdfjsLib.getDocument({ data: pdfBytes });
+        const cancel = () => { loading.destroy?.().catch?.(() => {}); };
+        signal.addEventListener('abort', cancel, { once: true });
+        try {
+          const pdfDoc = await loading.promise;
+          if (pdfDoc.numPages !== details.page_count) {
+            await pdfDoc.destroy?.();
+            throw new Error('Source PDF page count changed. Retry the document.');
+          }
+          return { pdfDoc, documentId: state.document_id };
+        } finally {
+          signal.removeEventListener('abort', cancel);
+        }
+      });
+      if (!current()) {
+        await result.pdfDoc.destroy?.();
         return;
       }
-
-      if (!pdfBytes || pdfBytes.byteLength === 0) {
-        throw new Error('Document is empty');
-      }
-      if (pdfBytes.byteLength > MAX_DOCUMENT_BYTES) {
-        throw new Error('Prepared document exceeds the 50 MB size limit.');
-      }
-
-      item.statusText = 'Reading pages...';
-      updateCardDOM(item.id);
-
-      if (!window.pdfjsLib) {
-        throw new Error('PDF viewing engine not initialized');
-      }
-
-      const loadingTask = window.pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
-      const pdfDoc = await loadingTask.promise;
-      const totalPages = pdfDoc.numPages;
-
-      if (!cartItems.some(it => it.id === item.id)) {
-        return;
-      }
-
-      item.pdfBytes = pdfBytes;
-      item.pdfDoc = pdfDoc;
+      const totalPages = result.pdfDoc.numPages;
+      item.pdfDoc = result.pdfDoc;
+      item.documentId = result.documentId;
       item.totalPages = totalPages;
-      item.isImage = isImage;
-      item.isOffice = isOffice;
       item.settings = {
         pageSelection: 'All',
         rangeFrom: 1,
@@ -1343,12 +1229,14 @@
       item.status = 'ready';
       item.statusText = '';
       item.previewPending = false;
-      item.authoritativePricePaise = null;
       item.totalSheets = totalPages;
       item.pricePaise = calculateDocPrice(totalPages, item.settings);
       renderCart();
     } catch (err) {
-      if (item.abortController?.signal?.aborted) {
+      if (!current()) return;
+      if ([401, 410].includes(err.status)) {
+        expireCartDraft();
+        renderCart();
         return;
       }
       console.error('File processing error for', file.name, err);
@@ -1360,7 +1248,11 @@
   }
 
   async function handleFiles(files) {
-    if (!files || files.length === 0) return;
+    if (pendingSubmission || isSubmittingOrder || !files || files.length === 0) return;
+    if (draftExpired) {
+      showCartError(expiredDraftMessage);
+      return;
+    }
     if (cartAlert) cartAlert.classList.add('hidden');
 
     const newItems = [];
@@ -1389,10 +1281,9 @@
         name: file.name,
         size: file.size,
         status: 'processing',
-        statusText: isOffice ? 'Preparing conversion...' : isImage ? 'Optimizing image...' : 'Reading PDF...',
+        statusText: 'Waiting to upload…',
         errorMessage: '',
         abortController: new AbortController(),
-        pdfBytes: null,
         pdfDoc: null,
         totalPages: 0,
         isImage: isImage,
@@ -1412,7 +1303,6 @@
         selectedPages: [],
         pricePaise: 0,
         previewPending: false,
-        authoritativePricePaise: null,
         totalSheets: 0,
         billedSides: 0,
         paddedPages: 0
@@ -1442,6 +1332,7 @@
 
   // --- View 2: Document Settings & Preview Implementation ---
   function openSettings(docId) {
+    if (pendingSubmission || isSubmittingOrder) return;
     activeSettingsDocId = docId;
     activePreviewDocId = docId;
     const doc = cartItems.find(d => d.id === docId);
@@ -2027,7 +1918,6 @@
       const count = doc.selectedPages.length;
       doc.totalSheets = Math.max(1, isDuplex ? Math.ceil(count / (nup * 2)) : Math.ceil(count / nup));
       doc.pricePaise = calculateDocPrice(doc.totalPages, doc.settings);
-      doc.authoritativePricePaise = doc.pricePaise;
 
       switchView('cart');
     });
@@ -2040,6 +1930,9 @@
   }
 
   async function renderPreviewSheet() {
+    const generation = ++previewGeneration;
+    activeRenderTask?.cancel?.();
+    activeRenderTask = null;
     const doc = cartItems.find(d => d.id === (activeSettingsDocId || activePreviewDocId));
     if (!doc || !doc.pdfDoc) return;
 
@@ -2140,11 +2033,6 @@
     if (previewErrorBox) previewErrorBox.classList.add('hidden');
 
     try {
-      if (activeRenderTask) {
-        try { activeRenderTask.cancel(); } catch (_) { }
-        activeRenderTask = null;
-      }
-
       const canvas = previewCanvas;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
@@ -2171,6 +2059,7 @@
       }
 
       const page = await doc.pdfDoc.getPage(pageNumToRender);
+      if (generation !== previewGeneration) return;
 
       // Determine orientation rotation
       let renderRotation = page.rotate || 0;
@@ -2216,6 +2105,7 @@
 
       activeRenderTask = page.render(renderContext);
       await activeRenderTask.promise;
+      if (generation !== previewGeneration) return;
       activeRenderTask = null;
 
       // Apply grayscale filter if B&W
@@ -2233,12 +2123,12 @@
         canvas.title = 'Single-sided sheet';
       }
     } catch (renderErr) {
-      if (renderErr.name !== 'RenderingCancelledException') {
+      if (generation === previewGeneration && renderErr.name !== 'RenderingCancelledException') {
         console.error('Preview render error:', renderErr);
         if (previewErrorBox) previewErrorBox.classList.remove('hidden');
       }
     } finally {
-      if (previewLoadingSpinner) previewLoadingSpinner.classList.add('hidden');
+      if (generation === previewGeneration && previewLoadingSpinner) previewLoadingSpinner.classList.add('hidden');
     }
   }
 
@@ -2342,126 +2232,67 @@
   // --- View 4: Checkout & Order Submission Implementation ---
   async function submitOrder() {
     if (isSubmittingOrder) return;
-    if (!pricingLoaded) {
+    if (!pendingSubmission && !pricingLoaded) {
       showCartError('Pricing is currently unavailable. Please refresh or try again later.');
       return;
     }
-    if (!isKioskReadyForOrder()) {
+    if (!pendingSubmission && !isKioskReadyForOrder()) {
       showCartError('Kiosk is not ready to accept orders right now. Your documents remain in this page — please try again once the kiosk is ready.');
       updateOrderButtonEligibility();
       return;
     }
-    if (btnReviewOrder && btnReviewOrder.disabled) return;
-    const readyItems = cartItems.filter(it => it.status === 'ready');
-    const processingItems = cartItems.filter(it => it.status === 'processing');
-    if (processingItems.length > 0) {
-      showCartError('Please wait for files to finish loading.');
+    if (!pendingSubmission && !cartReadyForSubmission()) {
+      showCartError(draftExpired ? expiredDraftMessage : cartItems.length
+        ? 'Wait for every document to finish, or retry or remove any failed documents.'
+        : 'Please add at least one document to proceed.');
       return;
     }
-    if (readyItems.length === 0) {
-      showCartError('Please add at least one document to proceed.');
-      return;
-    }
+    if (!pendingSubmission && btnReviewOrder?.disabled) return;
 
     isSubmittingOrder = true;
     btnReviewOrder.disabled = true;
-    const originalText = btnReviewOrder.innerHTML;
     btnReviewOrder.innerHTML = `<span>Generating PIN...</span>`;
 
     try {
-      const formData = new FormData();
-      const metadata = [];
-      let totalOrderPayloadBytes = 0;
+      if (!pendingSubmission) {
+        const documents = cartItems.map(item => {
+          const isDoubleSided = item.settings.sides === 'Double-sided';
+          const duplexModeStr = isDoubleSided ? 'DUPLEX_LONG_EDGE' : 'SIMPLEX';
 
-      for (let i = 0; i < readyItems.length; i++) {
-        const item = readyItems[i];
-        let filePayload = item.file;
-        if (item.pdfBytes && (item.isImage || item.isOffice)) {
-          const pdfBlob = new Blob([item.pdfBytes], { type: 'application/pdf' });
-          const safeName = item.name.replace(/\.[^.]+$/, '') + '.pdf';
-          filePayload = new File([pdfBlob], safeName, { type: 'application/pdf' });
-        }
-        const payloadSize = (filePayload && typeof filePayload.size === 'number')
-          ? filePayload.size
-          : (item.pdfBytes ? item.pdfBytes.byteLength : 0);
-        if (payloadSize > MAX_DOCUMENT_BYTES) {
-          showCartError(`"${item.name}" exceeds the 50 MB size limit.`);
-          return;
-        }
-        totalOrderPayloadBytes += payloadSize;
-        if (totalOrderPayloadBytes > MAX_DOCUMENT_BYTES) {
-          showCartError('Combined order documents exceed the 50 MB limit.');
-          return;
-        }
-        formData.append('files', filePayload);
-
-        const isDoubleSided = item.settings.sides === 'Double-sided';
-        const duplexModeStr = isDoubleSided ? 'DUPLEX_LONG_EDGE' : 'SIMPLEX';
-
-        let pageRangeVal = '';
-        if (item.settings.pageSelection === 'Custom Range') {
-          const from = item.settings.rangeFrom || 1;
-          const to = item.settings.rangeTo || item.totalPages;
-          pageRangeVal = (from === to) ? String(from) : `${from}-${to}`;
-        } else if (item.settings.pageSelection === 'Selection') {
-          const sel = Array.isArray(item.settings.selectedPages) ? item.settings.selectedPages : [];
-          pageRangeVal = sel.slice().sort((a, b) => a - b).join(',');
-        } else if (item.settings.customPageRange) {
-          pageRangeVal = item.settings.customPageRange;
-        }
-
-        metadata.push({
-          copies: item.settings.copies || 1,
-          duplex: duplexModeStr,
-          color_mode: item.settings.mode === 'Color' ? 'COLOR' : 'BW',
-          page_range: pageRangeVal,
-          orientation: (item.settings.orientation || 'Auto').toUpperCase(),
-          pages_per_sheet: parseInt(item.settings.pagesPerSheet, 10) || 1
-        });
-      }
-
-      formData.append('metadata', JSON.stringify(metadata));
-
-      if (readyItems.length > 0) {
-        const first = readyItems[0];
-        const isDouble = first.settings.sides === 'Double-sided';
-        formData.append('copies', String(first.settings.copies || 1));
-        formData.append('duplex', isDouble ? 'DUPLEX_LONG_EDGE' : 'SIMPLEX');
-        formData.append('color_mode', first.settings.mode === 'Color' ? 'COLOR' : 'BW');
-        formData.append('orientation', (first.settings.orientation || 'Auto').toUpperCase());
-        formData.append('pages_per_sheet', String(parseInt(first.settings.pagesPerSheet, 10) || 1));
-        let firstPageRange = '';
-        if (first.settings.pageSelection === 'Custom Range') {
-          const from = first.settings.rangeFrom || 1;
-          const to = first.settings.rangeTo || first.totalPages;
-          firstPageRange = (from === to) ? String(from) : `${from}-${to}`;
-        } else if (first.settings.pageSelection === 'Selection') {
-          const sel = Array.isArray(first.settings.selectedPages) ? first.settings.selectedPages : [];
-          firstPageRange = sel.slice().sort((a, b) => a - b).join(',');
-        } else if (first.settings.customPageRange) {
-          firstPageRange = first.settings.customPageRange;
-        }
-        if (firstPageRange) {
-          formData.append('page_range', firstPageRange);
-        }
-      }
-
-      const uploadUrl = `/api/k/${encodeURIComponent(kioskID)}/upload`;
-      const resp = await fetch(uploadUrl, { method: 'POST', body: formData });
-
-      if (!resp.ok) {
-        const errText = await resp.text();
-        let errMsg = errText || 'Failed to submit order to kiosk';
-        try {
-          const parsedErr = JSON.parse(errText);
-          if (parsedErr && (parsedErr.error || parsedErr.message)) {
-            errMsg = parsedErr.error || parsedErr.message;
+          let pageRangeVal = '';
+          if (item.settings.pageSelection === 'Custom Range') {
+            const from = item.settings.rangeFrom || 1;
+            const to = item.settings.rangeTo || item.totalPages;
+            pageRangeVal = (from === to) ? String(from) : `${from}-${to}`;
+          } else if (item.settings.pageSelection === 'Selection') {
+            const sel = Array.isArray(item.settings.selectedPages) ? item.settings.selectedPages : [];
+            pageRangeVal = sel.slice().sort((a, b) => a - b).join(',');
+          } else if (item.settings.customPageRange) {
+            pageRangeVal = item.settings.customPageRange;
           }
-        } catch (_) { }
-        throw new Error(errMsg);
-      }
 
-      const data = await resp.json();
+          return { document_id: item.documentId, options: {
+            copies: item.settings.copies || 1,
+            duplex: duplexModeStr,
+            color_mode: item.settings.mode === 'Color' ? 'COLOR' : 'BW',
+            page_range: pageRangeVal,
+            orientation: (item.settings.orientation || 'Auto').toUpperCase(),
+            pages_per_sheet: parseInt(item.settings.pagesPerSheet, 10) || 1
+          } };
+        });
+        savePendingSubmission({ key: crypto.randomUUID(), payload: JSON.stringify({ kiosk_id: kioskID, documents }), count: documents.length, kioskID });
+      }
+      const pending = pendingSubmission;
+      const data = await resolveSubmission(pending);
+      if (!data) return;
+      if (data.state === 'FAILED') {
+        savePendingSubmission(null);
+        throw new Error(data.error || 'The order could not be accepted. Check your options and retry.');
+      }
+      if (data.state !== 'ACCEPTED') throw new Error('The order is still processing. Retry to check its status.');
+      if (!Number.isSafeInteger(data.total_price_paise) || !Number.isFinite(Date.parse(data.pin_expires_at))) {
+        throw new Error('The order receipt is incomplete. Retry to retrieve it.');
+      }
       activeOrderId = data.order_id;
       activeRecoveryToken = (data.recovery_token || data.claim_token || '').trim();
       if (activeOrderId && activeRecoveryToken) {
@@ -2484,10 +2315,10 @@
       }
 
       if (checkoutDocsCount) {
-        checkoutDocsCount.textContent = `${readyItems.length} file${readyItems.length > 1 ? 's' : ''}`;
+        checkoutDocsCount.textContent = `${pending.count} file${pending.count > 1 ? 's' : ''}`;
       }
       if (checkoutTotalAmount) {
-        const totalPaise = data.total_price_paise || readyItems.reduce((acc, it) => acc + it.pricePaise, 0);
+        const totalPaise = data.total_price_paise;
         checkoutTotalAmount.textContent = formatRupees(totalPaise);
       }
 
@@ -2496,6 +2327,8 @@
 
       switchView('checkout');
     } catch (orderErr) {
+      if ([400, 401, 409, 410].includes(orderErr.status)) savePendingSubmission(null);
+      if ([401, 410].includes(orderErr.status)) expireCartDraft();
       console.error('Order submission error:', orderErr);
       showCartError(`Could not create order: ${orderErr.message || orderErr}`);
     } finally {
@@ -2660,6 +2493,9 @@
     });
 
     btnStartNewOrder.addEventListener('click', () => {
+      savePendingSubmission(null);
+      draftPromise = null;
+      draftExpired = false;
       if (orderPollTimer) clearInterval(orderPollTimer);
       if (expiryCountdownTimer) clearInterval(expiryCountdownTimer);
       cartItems.forEach(it => {
@@ -2667,6 +2503,7 @@
           try { it.abortController.abort(); } catch (_) { }
         }
       });
+      cartItems.forEach(it => it.pdfDoc?.destroy?.());
       cartItems = [];
       activeOrderId = null;
       activeDisplayCode = '';
@@ -3015,7 +2852,6 @@
         },
         renderCart,
         submitOrder,
-        convertDocumentOnServer,
         renderPreviewSheet,
         calculateDocPrice,
         fetchPricing,
@@ -3026,6 +2862,8 @@
         createAvailabilityController,
         handleFiles,
         processDocItem,
+        retryDoc,
+        removeDoc,
         MAX_DOCUMENT_BYTES
       };
     }
@@ -3035,6 +2873,13 @@
     setupSettingsEventListeners();
     setupPreviewEventListeners();
     setupCheckoutEventListeners();
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(submissionStorageKey));
+      if (saved?.kioskID === kioskID && typeof saved.key === 'string' && typeof saved.payload === 'string') {
+        pendingSubmission = saved;
+        submitOrder();
+      }
+    } catch (_) { }
     renderCart();
     fetchPricing();
 

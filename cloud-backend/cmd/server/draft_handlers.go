@@ -172,6 +172,10 @@ func (s *appServer) handleDraftRoutes(w http.ResponseWriter, r *http.Request) {
 			s.handleDraftDocumentItem(w, r, parts[0])
 			return
 		}
+		if len(parts) == 2 && isValidRouteSegment(parts[0]) && parts[1] == "source.pdf" {
+			s.handleDraftSourcePDF(w, r, parts[0])
+			return
+		}
 		if len(parts) == 2 && isValidRouteSegment(parts[0]) && parts[1] == "complete" {
 			s.handleDraftDocumentComplete(w, r, parts[0])
 			return
@@ -392,7 +396,17 @@ func (s *appServer) handleDraftDocumentItem(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(formatDraftDocumentJSON(doc))
+		response := formatDraftDocumentJSON(doc)
+		if doc.State == store.DraftDocStateVerifiedSource {
+			source, sourceErr := s.db.GetDraftSourcePDF(r.Context(), draft.ID, doc.ID)
+			if sourceErr != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "document PDF metadata unavailable")
+				return
+			}
+			response["page_count"] = source.Pages
+			response["source_pdf_url"] = "/api/drafts/documents/" + doc.ID + "/source.pdf"
+		}
+		_ = json.NewEncoder(w).Encode(response)
 	case http.MethodDelete:
 		if err := s.db.RevokeDraftDocument(r.Context(), draft.ID, docID, time.Time{}); err != nil {
 			if errors.Is(err, store.ErrDraftDocumentNotFound) {
@@ -468,20 +482,20 @@ func formatDraftDocumentJSON(d *store.DraftDocument) map[string]any {
 		tokenExp = d.TokenExpiresAt.Format(time.RFC3339)
 	}
 	return map[string]any{
-		"document_id":        d.ID,
-		"draft_id":           d.DraftID,
-		"original_filename":  d.OriginalFilename,
-		"content_type":       d.ContentType,
+		"document_id":         d.ID,
+		"draft_id":            d.DraftID,
+		"original_filename":   d.OriginalFilename,
+		"content_type":        d.ContentType,
 		"expected_size_bytes": d.ExpectedSizeBytes,
-		"expected_sha256":    d.ExpectedSHA256,
-		"attempt_id":         d.CurrentAttemptID,
-		"object_key":         d.ObjectKey,
-		"state":              d.State,
-		"token_expires_at":   tokenExp,
-		"cleanup_horizon_at": d.CleanupHorizonAt.Format(time.RFC3339),
-		"actual_size_bytes":  d.ActualSizeBytes,
-		"actual_sha256":      d.ActualSHA256,
-		"failure_reason":     d.FailureReason,
+		"expected_sha256":     d.ExpectedSHA256,
+		"attempt_id":          d.CurrentAttemptID,
+		"object_key":          d.ObjectKey,
+		"state":               d.State,
+		"token_expires_at":    tokenExp,
+		"cleanup_horizon_at":  d.CleanupHorizonAt.Format(time.RFC3339),
+		"actual_size_bytes":   d.ActualSizeBytes,
+		"actual_sha256":       d.ActualSHA256,
+		"failure_reason":      d.FailureReason,
 	}
 }
 
@@ -529,46 +543,5 @@ func (s *appServer) verifyDraftDocument(ctx context.Context, doc *store.DraftDoc
 		defer cancel()
 	}
 
-	rc, _, err := objStore.Get(verifyCtx, doc.ObjectKey)
-	if err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source object not found", time.Time{})
-			return
-		}
-		if errors.Is(err, objectstore.ErrTooLarge) {
-			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", time.Time{})
-			return
-		}
-		// Transient storage error: leave lease to expire for recovery.
-		log.Printf("[DRAFT_VERIFY] transient get error for %s: %v", doc.ID, err)
-		return
-	}
-
-	h := sha256.New()
-	actualSize, copyErr := io.Copy(h, io.LimitReader(rc, objectstore.MaxObjectSizeBytes+1))
-	_ = rc.Close()
-	if copyErr != nil {
-		log.Printf("[DRAFT_VERIFY] transient stream error for %s: %v", doc.ID, copyErr)
-		return
-	}
-	if actualSize > objectstore.MaxObjectSizeBytes {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", time.Time{})
-		return
-	}
-	if actualSize != doc.ExpectedSizeBytes {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID,
-			fmt.Sprintf("size mismatch: got %d bytes, expected %d", actualSize, doc.ExpectedSizeBytes), time.Time{})
-		return
-	}
-	actualSHA := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(actualSHA, doc.ExpectedSHA256) {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "sha256 checksum mismatch", time.Time{})
-		return
-	}
-
-	if err := s.db.PublishVerifiedDraftSource(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, actualSize, actualSHA, time.Time{}); err != nil {
-		if !errors.Is(err, store.ErrDraftVerificationFenced) {
-			log.Printf("[DRAFT_VERIFY] transient publish error for %s: %v", doc.ID, err)
-		}
-	}
+	s.prepareDraftSourcePDF(verifyCtx, doc, leaseID, objStore)
 }

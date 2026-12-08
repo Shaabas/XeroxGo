@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -39,11 +40,10 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	docKeys := map[string]string{}
-	add := func(pages int) (string, []byte) {
+	add := func(filename string, data []byte, pages int) string {
 		t.Helper()
-		data := createTestPDFBytes(t, t.TempDir(), pages)
 		hash := sha256.Sum256(data)
-		r := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{"filename": "source.pdf", "expected_size_bytes": len(data), "expected_sha256": hex.EncodeToString(hash[:]), "content_type": "application/pdf"}, cookies, origin)
+		r := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{"filename": filename, "expected_size_bytes": len(data), "expected_sha256": hex.EncodeToString(hash[:]), "content_type": "application/pdf"}, cookies, origin)
 		var fields map[string]any
 		if r.Code != 201 || json.Unmarshal(r.Body.Bytes(), &fields) != nil {
 			t.Fatalf("admit: %d %s", r.Code, r.Body)
@@ -56,11 +56,55 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 			t.Fatalf("complete: %d %s", r.Code, r.Body)
 		}
 		app.processNextDraftVerification(ctx)
-		return id, data
+		metadata := doDraftReq(t, h, "GET", "/api/drafts/documents/"+id, nil, cookies, "")
+		var status struct {
+			PageCount int    `json:"page_count"`
+			URL       string `json:"source_pdf_url"`
+		}
+		if metadata.Code != 200 || json.Unmarshal(metadata.Body.Bytes(), &status) != nil || status.PageCount != pages {
+			t.Fatalf("source metadata: %d %s", metadata.Code, metadata.Body)
+		}
+		preview := doDraftReq(t, h, "GET", status.URL, nil, cookies, "")
+		if preview.Code != 200 || !bytes.HasPrefix(preview.Body.Bytes(), []byte("%PDF")) {
+			t.Fatalf("source preview: %d", preview.Code)
+		}
+		if anonymous := doDraftReq(t, h, "GET", status.URL, nil, nil, ""); anonymous.Code != 401 {
+			t.Fatalf("source access without owner: %d", anonymous.Code)
+		}
+		return id
 	}
-	one, _ := add(1)
-	two, data := add(2)
-	body := `{"kiosk_id":"test-kiosk","documents":[{"document_id":"` + one + `","options":{"copies":2}},{"document_id":"` + two + `"}]}`
+	one := add("first.pdf", buildValidSizedPDF(t, 49_999_999), 1)
+	data := createTestPDFBytes(t, t.TempDir(), 2)
+	two := add("second.pdf", data, 2)
+	image := add("photo.png", encodeTestPNG(60, 40), 1)
+	var docx bytes.Buffer
+	archive := zip.NewWriter(&docx)
+	for path, content := range map[string]string{
+		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
+		"_rels/.rels":         `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+		"word/document.xml":   `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Office source PDF test</w:t></w:r></w:p></w:body></w:document>`,
+	} {
+		entry, err := archive.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = entry.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	office := add("notes.docx", docx.Bytes(), 1)
+	preparedImage, err := db.GetDraftSourcePDF(ctx, draft.ID, image)
+	if err != nil || preparedImage.Key == docKeys[image] {
+		t.Fatalf("prepared image: %+v %v", preparedImage, err)
+	}
+	preparedOffice, err := db.GetDraftSourcePDF(ctx, draft.ID, office)
+	if err != nil || preparedOffice.Key == docKeys[office] {
+		t.Fatalf("prepared Office input: %+v %v", preparedOffice, err)
+	}
+	body := `{"kiosk_id":"test-kiosk","documents":[{"document_id":"` + one + `","options":{"copies":2}},{"document_id":"` + two + `"},{"document_id":"` + image + `"},{"document_id":"` + office + `"}]}`
 	submit := func(key, payload string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", origin+"/api/drafts/submissions", strings.NewReader(payload))
 		req.Header.Set("Origin", origin)
@@ -172,6 +216,8 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	defer db.Close()
 	app.db = db
 	app.hub = ws.NewHub(db)
+	preparedReads := map[string]int{}
+	fake.OnGet = func(_ context.Context, key string) error { preparedReads[key]++; return nil }
 	if !app.processOneDraftSubmission(ctx) {
 		t.Fatal("worker did not recover expired lease")
 	}
@@ -187,12 +233,18 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 		Price   int       `json:"total_price_paise"`
 		Token   string    `json:"recovery_token"`
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &accepted); err != nil || accepted.State != "ACCEPTED" || accepted.Price != 800 || accepted.Token == "" || accepted.PIN == "" || time.Until(accepted.Expires) < 9*time.Minute {
+	if err := json.Unmarshal(response.Body.Bytes(), &accepted); err != nil || accepted.State != "ACCEPTED" || accepted.Price != 1200 || accepted.Token == "" || accepted.PIN == "" || time.Until(accepted.Expires) < 9*time.Minute {
 		t.Fatalf("accepted: %s %v", response.Body, err)
 	}
 	ord, err := db.GetOrder(ctx, accepted.Order)
-	if err != nil || len(ord.Documents) != 2 || ord.Documents[0].Copies != 2 {
+	if err != nil || len(ord.Documents) != 4 || ord.Documents[0].Copies != 2 {
 		t.Fatalf("order %+v %v", ord, err)
+	}
+	if preparedReads[preparedImage.Key] != 1 || preparedReads[preparedOffice.Key] != 1 {
+		t.Fatalf("order did not reuse converted PDFs: %v", preparedReads)
+	}
+	if ord.Documents[2].OriginalFilename != "photo.png" || ord.Documents[3].OriginalFilename != "notes.docx" {
+		t.Fatalf("original filenames lost: %+v", ord.Documents)
 	}
 	if err = db.FailDraftSubmission(ctx, stale, "stale failure"); err != nil {
 		t.Fatal(err)
@@ -208,6 +260,15 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	}
 	if err = db.RevokeCustomerDraft(ctx, draft.ID, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	if preview := doDraftReq(t, h, "GET", "/api/drafts/documents/"+image+"/source.pdf", nil, cookies, ""); preview.Code != 401 {
+		t.Fatalf("revoked preview: %d", preview.Code)
+	}
+	if err = db.AuthorizeDraftSourcePDFCleanup(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if artifact, err := db.GetArtifact(ctx, preparedImage.Key); err != nil || artifact.State != store.ArtifactStateDeletePending {
+		t.Fatalf("revoked prepared artifact: %+v %v", artifact, err)
 	}
 	ord, err = db.GetOrder(ctx, accepted.Order)
 	if err != nil || ord.ClaimToken != accepted.Token || !ord.PINExpiresAt.Equal(accepted.Expires) {

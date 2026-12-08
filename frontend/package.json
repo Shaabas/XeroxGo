@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test js/conversion_test.js js/pricing_test.js js/document_defaults_limit_test.js js/estimator_test.js js/attendant_test.js js/admin_editor_test.js js/portal_banner_test.js js/staff_auth_test.js js/vercel_test.js",
+    "test": "node --test js/independent_upload_test.js js/pricing_test.js js/document_defaults_limit_test.js js/estimator_test.js js/attendant_test.js js/admin_editor_test.js js/portal_banner_test.js js/staff_auth_test.js js/vercel_test.js",
     "validate:vercel": "./node_modules/.bin/config validate"
   },
   "keywords": [],

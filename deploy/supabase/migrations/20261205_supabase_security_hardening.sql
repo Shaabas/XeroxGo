@@ -54,7 +54,8 @@ DECLARE
         'customer_drafts',
         'draft_documents',
         'draft_upload_attempts',
-        'draft_submissions'
+        'draft_submissions',
+        'draft_source_pdfs'
     ];
 BEGIN
     -- 1. Preflight assertions (fail closed)
