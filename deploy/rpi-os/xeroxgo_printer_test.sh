@@ -182,9 +182,17 @@ case "$cmd" in
         cat "${UNIT_STATE_DIR}/${unit}.enabled" 2>/dev/null || echo "disabled"
         ;;
     enable)
+        if [[ "${FAIL_ENABLE:-0}" == "1" ]]; then
+            echo "Failed to enable $*" >&2
+            exit 1
+        fi
         for unit in "$@"; do echo "enabled" > "${UNIT_STATE_DIR}/${unit}.enabled"; done
         ;;
     disable)
+        if [[ "${FAIL_DISABLE:-0}" == "1" ]]; then
+            echo "Failed to disable $*" >&2
+            exit 1
+        fi
         for unit in "$@"; do echo "disabled" > "${UNIT_STATE_DIR}/${unit}.enabled"; done
         ;;
     cat)
@@ -386,6 +394,36 @@ if echo "$status_out" | grep -q "Mode:               physical (kiosk-demo)"; the
     pass "status command reports active dual-mode state"
 else
     fail "status output unexpected: $status_out"
+fi
+
+# 7. Authoritative env file: custom physical IP (e.g. 169.254.83.201) succeeds without hardcoded endpoint
+reset_fixture
+sed -i 's/10\.42\.0\.210/169.254.83.201/g' "$PHYS_ENV"
+"$PRINTER_CTL" emulator >/dev/null
+if ! grep -q "169.254.83.201" "$PHYS_ENV"; then
+    fail "custom physical env mutated"
+fi
+pass "authoritative env file accepts non-default physical endpoints"
+
+# 8. Boot-default enforcement failure fails loudly with interlock active
+reset_fixture
+echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
+echo "FAIL_DISABLE=1" >> "$MOCK_CFG"
+if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
+    fail "should fail when disabling emulator boot unit fails"
+elif [[ -e "$INTERLOCK_FILE" ]]; then
+    pass "boot-default enforcement failure fails loudly and preserves interlock"
+else
+    fail "boot-default failure did not preserve interlock"
+fi
+
+# 9. Kiosk identity collision between env files is rejected
+reset_fixture
+sed -i 's/XEROXGO_KIOSK_ID=kiosk-emu/XEROXGO_KIOSK_ID=kiosk-demo/' "$EMU_ENV"
+if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
+    fail "should reject colliding XEROXGO_KIOSK_ID between physical and emulator env files"
+else
+    pass "kiosk identity collision rejected"
 fi
 
 echo "Summary: PASS=${PASS}, FAIL=${FAIL}"

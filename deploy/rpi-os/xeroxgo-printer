@@ -38,17 +38,6 @@ XEROXGO_LOCK_FILE="${XEROXGO_LOCK_FILE:-/var/lock/xeroxgo-printer.lock}"
 XEROXGO_INTERLOCK_FILE="${XEROXGO_INTERLOCK_FILE:-/etc/xeroxgo-printer.switching}"
 XEROXGO_PROC_ROOT="${XEROXGO_PROC_ROOT:-/proc}"
 
-XEROXGO_PHYSICAL_KIOSK_ID="${XEROXGO_PHYSICAL_KIOSK_ID:-kiosk-demo}"
-XEROXGO_PHYSICAL_CUPS_QUEUE="${XEROXGO_PHYSICAL_CUPS_QUEUE:-HPTankTest}"
-XEROXGO_PHYSICAL_NATIVE_IPP_URI="${XEROXGO_PHYSICAL_NATIVE_IPP_URI:-ipp://10.42.0.210:631/ipp/print}"
-XEROXGO_PHYSICAL_SNMP_TARGET="${XEROXGO_PHYSICAL_SNMP_TARGET:-10.42.0.210}"
-XEROXGO_PHYSICAL_SNMP_PORT="${XEROXGO_PHYSICAL_SNMP_PORT:-161}"
-
-XEROXGO_EMULATOR_KIOSK_ID="${XEROXGO_EMULATOR_KIOSK_ID:-kiosk-emu}"
-XEROXGO_EMULATOR_CUPS_QUEUE="${XEROXGO_EMULATOR_CUPS_QUEUE:-XeroxGoHP1020wEmu}"
-XEROXGO_EMULATOR_NATIVE_IPP_URI="${XEROXGO_EMULATOR_NATIVE_IPP_URI:-ipp://localhost:18631/ipp/print}"
-XEROXGO_EMULATOR_SNMP_TARGET="${XEROXGO_EMULATOR_SNMP_TARGET:-127.0.0.1}"
-XEROXGO_EMULATOR_SNMP_PORT="${XEROXGO_EMULATOR_SNMP_PORT:-1161}"
 XEROXGO_EMULATOR_VIEWER_ADDR="${XEROXGO_EMULATOR_VIEWER_ADDR:-127.0.0.1:8081}"
 XEROXGO_EMULATOR_PROFILE="${XEROXGO_EMULATOR_PROFILE:-hp-1020w}"
 XEROXGO_EMULATOR_EXECUTION_MODE="${XEROXGO_EMULATOR_EXECUTION_MODE:-synthetic}"
@@ -197,9 +186,11 @@ check_cups_idle() {
         die "CUPS scheduler is not running: ${sched_out}"
     fi
 
-    local q p_out p_rc active
+    local q p_out p_rc active phys_q emu_q
+    phys_q=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_PHYSICAL_ENV_FILE")
+    emu_q=$(read_env_value "XEROXGO_CUPS_PRINTER" "$XEROXGO_EMULATOR_ENV_FILE")
     local -A checked=()
-    for q in "$XEROXGO_PHYSICAL_CUPS_QUEUE" "$XEROXGO_EMULATOR_CUPS_QUEUE"; do
+    for q in "$phys_q" "$emu_q"; do
         [[ -n "$q" ]] || continue
         [[ -z "${checked[$q]:-}" ]] || continue
         checked["$q"]=1
@@ -238,7 +229,11 @@ verify_cups_queue_endpoint() {
 }
 
 verify_physical_target() {
-    verify_cups_queue_endpoint "$XEROXGO_PHYSICAL_CUPS_QUEUE" "$XEROXGO_PHYSICAL_NATIVE_IPP_URI"
+    local target_queue="$1"
+    local target_ipp="$2"
+    local target_shost="$3"
+    local target_sport="$4"
+    verify_cups_queue_endpoint "$target_queue" "$target_ipp"
 
     local ipp_test ipp_out
     ipp_test=$(mktemp /tmp/xeroxgo-ipp-probe.XXXXXX)
@@ -256,26 +251,30 @@ verify_physical_target() {
 }
 IPP_EOF
     set +e
-    ipp_out=$(ipptool -T 3 -tv "$XEROXGO_PHYSICAL_NATIVE_IPP_URI" "$ipp_test" 2>&1)
+    ipp_out=$(ipptool -T 3 -tv "$target_ipp" "$ipp_test" 2>&1)
     local ipp_rc=$?
     set -e
     rm -f "$ipp_test"
     if [[ $ipp_rc -ne 0 ]] || ! echo "$ipp_out" | grep -q "status-code = successful-ok"; then
-        die "Physical native IPP endpoint '${XEROXGO_PHYSICAL_NATIVE_IPP_URI}' unreachable or unhealthy: ${ipp_out}"
+        die "Physical native IPP endpoint '${target_ipp}' unreachable or unhealthy: ${ipp_out}"
     fi
 
     local snmp_out
     if ! snmp_out=$(snmpget -On -Oe -Ox -v2c -c public -r 1 -t 2 \
-        "${XEROXGO_PHYSICAL_SNMP_TARGET}:${XEROXGO_PHYSICAL_SNMP_PORT}" \
+        "${target_shost}:${target_sport}" \
         1.3.6.1.2.1.25.3.5.1.1.1 1.3.6.1.2.1.1.1.0 2>&1); then
-        die "Physical SNMP endpoint '${XEROXGO_PHYSICAL_SNMP_TARGET}:${XEROXGO_PHYSICAL_SNMP_PORT}' unreachable: ${snmp_out}"
+        die "Physical SNMP endpoint '${target_shost}:${target_sport}' unreachable: ${snmp_out}"
     fi
     if ! echo "$snmp_out" | grep -q "\.1\.3\.6\.1\.2\.1\.25\.3\.5\.1\.1\.1 = INTEGER:"; then
-        die "Physical SNMP endpoint '${XEROXGO_PHYSICAL_SNMP_TARGET}:${XEROXGO_PHYSICAL_SNMP_PORT}' returned invalid hrPrinterStatus: ${snmp_out}"
+        die "Physical SNMP endpoint '${target_shost}:${target_sport}' returned invalid hrPrinterStatus: ${snmp_out}"
     fi
 }
 
 verify_emulator_health() {
+    local target_queue="$1"
+    local target_ipp="$2"
+    local target_shost="$3"
+    local target_sport="$4"
     local emu_sh="${XEROXGO_EMU_DIR}/emulator.sh"
     [[ -x "$emu_sh" ]] || die "Emulator control script missing or not executable: ${emu_sh}"
     [[ -f "$XEROXGO_EMU_ENV_FILE" ]] || die "Emulator environment file missing: ${XEROXGO_EMU_ENV_FILE}"
@@ -287,7 +286,7 @@ verify_emulator_health() {
 
     [[ "$emu_profile" == "$XEROXGO_EMULATOR_PROFILE" ]] || die "Emulator profile mismatch: expected '${XEROXGO_EMULATOR_PROFILE}', got '${emu_profile}'."
     [[ "$emu_mode" == "$XEROXGO_EMULATOR_EXECUTION_MODE" ]] || die "Emulator execution mode mismatch: expected '${XEROXGO_EMULATOR_EXECUTION_MODE}', got '${emu_mode}'."
-    [[ "$emu_queue" == "$XEROXGO_EMULATOR_CUPS_QUEUE" ]] || die "Emulator queue mismatch in emu.env: expected '${XEROXGO_EMULATOR_CUPS_QUEUE}', got '${emu_queue}'."
+    [[ "$emu_queue" == "$target_queue" ]] || die "Emulator queue mismatch in emu.env: expected '${target_queue}', got '${emu_queue}'."
 
     local status_out
     if ! status_out=$(run_as_service_user bash -c "set -euo pipefail; source \"\$1\"; cd \"\$2\"; \"\$3\" fault status" -- "$XEROXGO_EMU_ENV_FILE" "$XEROXGO_EMU_DIR" "$emu_sh" 2>&1); then
@@ -302,8 +301,8 @@ verify_emulator_health() {
         "Status:[[:space:]]*\[AGREEMENT\] Both IPP and SNMP report HEALTHY / IDLE\."
         "IPP Profile:[[:space:]]*${XEROXGO_EMULATOR_PROFILE}$"
         "SNMP Profile:[[:space:]]*${XEROXGO_EMULATOR_PROFILE}$"
-        "Endpoint:[[:space:]]*${XEROXGO_EMULATOR_NATIVE_IPP_URI}$"
-        "Endpoint:[[:space:]]*${XEROXGO_EMULATOR_SNMP_TARGET}:${XEROXGO_EMULATOR_SNMP_PORT} \(UDP"
+        "Endpoint:[[:space:]]*${target_ipp}$"
+        "Endpoint:[[:space:]]*${target_shost}:${target_sport} \(UDP"
         "printer-state:[[:space:]]*idle$"
         "Status:[[:space:]]*IDLE \(3\)$"
         "Live UDP SNMP: ONLINE \(hrPrinterStatus=3,"
@@ -321,21 +320,6 @@ verify_env_file_for_mode() {
     local env_file="$2"
     [[ -f "$env_file" ]] || die "Environment file for ${mode} not found: ${env_file}"
 
-    local exp_id exp_queue exp_ipp exp_shost exp_sport
-    if [[ "$mode" == "physical" ]]; then
-        exp_id="$XEROXGO_PHYSICAL_KIOSK_ID"
-        exp_queue="$XEROXGO_PHYSICAL_CUPS_QUEUE"
-        exp_ipp="$XEROXGO_PHYSICAL_NATIVE_IPP_URI"
-        exp_shost="$XEROXGO_PHYSICAL_SNMP_TARGET"
-        exp_sport="$XEROXGO_PHYSICAL_SNMP_PORT"
-    else
-        exp_id="$XEROXGO_EMULATOR_KIOSK_ID"
-        exp_queue="$XEROXGO_EMULATOR_CUPS_QUEUE"
-        exp_ipp="$XEROXGO_EMULATOR_NATIVE_IPP_URI"
-        exp_shost="$XEROXGO_EMULATOR_SNMP_TARGET"
-        exp_sport="$XEROXGO_EMULATOR_SNMP_PORT"
-    fi
-
     local got_id got_queue got_ipp got_shost got_sport got_viewer
     got_id=$(read_env_value "XEROXGO_KIOSK_ID" "$env_file")
     got_queue=$(read_env_value "XEROXGO_CUPS_PRINTER" "$env_file")
@@ -343,17 +327,35 @@ verify_env_file_for_mode() {
     got_shost=$(read_env_value "XEROXGO_SNMP_TARGET" "$env_file")
     got_sport=$(read_env_value "XEROXGO_SNMP_PORT" "$env_file")
 
-    [[ "$got_id" == "$exp_id" ]] || die "${env_file} XEROXGO_KIOSK_ID='${got_id}' != '${exp_id}'"
-    [[ "$got_queue" == "$exp_queue" ]] || die "${env_file} XEROXGO_CUPS_PRINTER='${got_queue}' != '${exp_queue}'"
-    [[ "$got_ipp" == "$exp_ipp" ]] || die "${env_file} XEROXGO_NATIVE_IPP_URI='${got_ipp}' != '${exp_ipp}'"
-    [[ "$got_shost" == "$exp_shost" ]] || die "${env_file} XEROXGO_SNMP_TARGET='${got_shost}' != '${exp_shost}'"
-    [[ "$got_sport" == "$exp_sport" ]] || die "${env_file} XEROXGO_SNMP_PORT='${got_sport}' != '${exp_sport}'"
+    [[ -n "$got_id" ]] || die "${env_file} missing XEROXGO_KIOSK_ID"
+    [[ -n "$got_queue" ]] || die "${env_file} missing XEROXGO_CUPS_PRINTER"
+    [[ -n "$got_ipp" ]] || die "${env_file} missing XEROXGO_NATIVE_IPP_URI"
+    [[ -n "$got_shost" ]] || die "${env_file} missing XEROXGO_SNMP_TARGET"
+    [[ "$got_sport" =~ ^[0-9]+$ ]] || die "${env_file} invalid XEROXGO_SNMP_PORT='${got_sport}'"
 
     if [[ "$mode" == "emulator" ]]; then
         got_viewer=$(read_env_value "XEROXGO_VIEWER_ADDR" "$env_file")
         [[ -n "$got_viewer" ]] || got_viewer="$XEROXGO_EMULATOR_VIEWER_ADDR"
         if [[ ! "$got_viewer" =~ ^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
             die "${env_file} XEROXGO_VIEWER_ADDR='${got_viewer}' must bind loopback only (127.0.0.1/localhost/[::1])."
+        fi
+    fi
+
+    local other_env
+    if [[ "$mode" == "physical" ]]; then
+        other_env="$XEROXGO_EMULATOR_ENV_FILE"
+    else
+        other_env="$XEROXGO_PHYSICAL_ENV_FILE"
+    fi
+    if [[ -f "$other_env" ]]; then
+        local other_id other_queue
+        other_id=$(read_env_value "XEROXGO_KIOSK_ID" "$other_env")
+        other_queue=$(read_env_value "XEROXGO_CUPS_PRINTER" "$other_env")
+        if [[ -n "$other_id" && "$other_id" == "$got_id" ]]; then
+            die "Kiosk identity isolation violation: ${env_file} and ${other_env} share XEROXGO_KIOSK_ID='${got_id}'."
+        fi
+        if [[ -n "$other_queue" && "$other_queue" == "$got_queue" ]]; then
+            die "CUPS queue isolation violation: ${env_file} and ${other_env} share XEROXGO_CUPS_PRINTER='${got_queue}'."
         fi
     fi
 }
@@ -525,13 +527,16 @@ stop_emulator_units() {
 }
 
 enforce_boot_defaults() {
-    if [[ "$(systemctl is-enabled "$XEROXGO_PHYSICAL_SERVICE_NAME" 2>/dev/null || true)" != "enabled" ]]; then
-        systemctl enable "$XEROXGO_PHYSICAL_SERVICE_NAME" >/dev/null 2>&1 || true
+    local phys_enabled
+    phys_enabled=$(systemctl is-enabled "$XEROXGO_PHYSICAL_SERVICE_NAME" 2>/dev/null || true)
+    if [[ "$phys_enabled" != "enabled" ]]; then
+        systemctl enable "$XEROXGO_PHYSICAL_SERVICE_NAME" >/dev/null || die "Failed to enable ${XEROXGO_PHYSICAL_SERVICE_NAME} as boot default."
     fi
-    local unit
+    local unit unit_enabled
     for unit in "$XEROXGO_EMULATOR_SERVICE_NAME" "$XEROXGO_EMU_IPP_SERVICE_NAME" "$XEROXGO_EMU_SNMP_SERVICE_NAME"; do
-        if [[ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" == "enabled" ]]; then
-            systemctl disable "$unit" >/dev/null 2>&1 || true
+        unit_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+        if [[ "$unit_enabled" == "enabled" ]]; then
+            systemctl disable "$unit" >/dev/null || die "Failed to disable ${unit} from boot."
         fi
     done
 }
@@ -544,13 +549,16 @@ cmd_status() {
     ipp_state=$(systemctl is-active "$XEROXGO_EMU_IPP_SERVICE_NAME" 2>/dev/null || echo "inactive")
     snmp_state=$(systemctl is-active "$XEROXGO_EMU_SNMP_SERVICE_NAME" 2>/dev/null || echo "inactive")
 
+    local phys_id emu_id
+    phys_id=$(read_env_value "XEROXGO_KIOSK_ID" "$XEROXGO_PHYSICAL_ENV_FILE")
+    emu_id=$(read_env_value "XEROXGO_KIOSK_ID" "$XEROXGO_EMULATOR_ENV_FILE")
     local mode="stopped"
     if [[ "$phys_state" == "active" && "$emu_state" == "active" ]]; then
         mode="CONFLICT (both active)"
     elif [[ "$phys_state" == "active" ]]; then
-        mode="physical (${XEROXGO_PHYSICAL_KIOSK_ID})"
+        mode="physical (${phys_id:-kiosk-demo})"
     elif [[ "$emu_state" == "active" ]]; then
-        mode="emulator (${XEROXGO_EMULATOR_KIOSK_ID})"
+        mode="emulator (${emu_id:-kiosk-emu})"
     fi
 
     active_link="unset"
@@ -587,30 +595,27 @@ switch_mode() {
         target_svc="$XEROXGO_PHYSICAL_SERVICE_NAME"
         opposite_svc="$XEROXGO_EMULATOR_SERVICE_NAME"
         target_env="$XEROXGO_PHYSICAL_ENV_FILE"
-        target_id="$XEROXGO_PHYSICAL_KIOSK_ID"
-        target_queue="$XEROXGO_PHYSICAL_CUPS_QUEUE"
-        target_ipp="$XEROXGO_PHYSICAL_NATIVE_IPP_URI"
-        target_shost="$XEROXGO_PHYSICAL_SNMP_TARGET"
-        target_sport="$XEROXGO_PHYSICAL_SNMP_PORT"
         target_db="$XEROXGO_PHYSICAL_STATE_DB"
     else
         target_svc="$XEROXGO_EMULATOR_SERVICE_NAME"
         opposite_svc="$XEROXGO_PHYSICAL_SERVICE_NAME"
         target_env="$XEROXGO_EMULATOR_ENV_FILE"
-        target_id="$XEROXGO_EMULATOR_KIOSK_ID"
-        target_queue="$XEROXGO_EMULATOR_CUPS_QUEUE"
-        target_ipp="$XEROXGO_EMULATOR_NATIVE_IPP_URI"
-        target_shost="$XEROXGO_EMULATOR_SNMP_TARGET"
-        target_sport="$XEROXGO_EMULATOR_SNMP_PORT"
         target_db="$XEROXGO_EMULATOR_STATE_DB"
-        target_viewer=$(read_env_value "XEROXGO_VIEWER_ADDR" "$target_env")
-        [[ -n "$target_viewer" ]] || target_viewer="$XEROXGO_EMULATOR_VIEWER_ADDR"
     fi
 
     local recovery_cmd="sudo xeroxgo-printer ${target_mode}"
 
-    # Preflight checks before mutating any state
+    # Preflight checks before mutating any state (env file is authoritative)
     verify_env_file_for_mode "$target_mode" "$target_env"
+    target_id=$(read_env_value "XEROXGO_KIOSK_ID" "$target_env")
+    target_queue=$(read_env_value "XEROXGO_CUPS_PRINTER" "$target_env")
+    target_ipp=$(read_env_value "XEROXGO_NATIVE_IPP_URI" "$target_env")
+    target_shost=$(read_env_value "XEROXGO_SNMP_TARGET" "$target_env")
+    target_sport=$(read_env_value "XEROXGO_SNMP_PORT" "$target_env")
+    if [[ "$target_mode" == "emulator" ]]; then
+        target_viewer=$(read_env_value "XEROXGO_VIEWER_ADDR" "$target_env")
+        [[ -n "$target_viewer" ]] || target_viewer="$XEROXGO_EMULATOR_VIEWER_ADDR"
+    fi
     verify_loaded_service_unit "$target_svc" "$target_mode"
     check_all_sqlite_safe "$target_mode"
     check_cups_idle
@@ -661,9 +666,9 @@ switch_mode() {
             die "Failed to start emulator systemd units; services stopped with interlock active. Rerun '${recovery_cmd}' to recover."
         fi
         verify_cups_queue_endpoint "$target_queue" "$target_ipp"
-        verify_emulator_health
+        verify_emulator_health "$target_queue" "$target_ipp" "$target_shost" "$target_sport"
     else
-        verify_physical_target
+        verify_physical_target "$target_queue" "$target_ipp" "$target_shost" "$target_sport"
     fi
 
     # Atomically point active repair config symlink to the target mode's env file

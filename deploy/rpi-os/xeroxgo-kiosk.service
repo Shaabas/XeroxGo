@@ -29,8 +29,10 @@ StandardInput=tty
 StandardOutput=journal
 StandardError=journal
 
-# Seamless handover: dismiss Plymouth bootsplash so kiosk daemon can access fb0
+# Seamless handover: dismiss Plymouth bootsplash so kiosk daemon can access fb0,
+# and always reset active CUPS repair authorization to physical kiosk-demo on boot.
 ExecStartPre=-/usr/bin/plymouth --quit
+ExecStartPre=+/bin/ln -sfn /etc/default/xeroxgo-kiosk /etc/default/xeroxgo-kiosk-active
 
 Environment=XEROXGO_SNMP_PORT=161
 EnvironmentFile=-/etc/default/xeroxgo-kiosk
