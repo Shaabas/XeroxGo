@@ -45,7 +45,7 @@ sequenceDiagram
     Sync->>Sync: defer os.Remove() (Unlink /tmp files)
 
     Note over Client,Engine: Asynchronous Execution Path (Modern Authoritative)
-    Client->>Edge: POST /api/conversions (Multipart payload ≤ 25 MiB)
+    Client->>Edge: POST /api/conversions (Document ≤ 50 MB; multipart request ≤ 50 MiB)
     Edge->>Async: Forward request
     Async->>Async: Generate job_id (conv_*) & token (tok_*)
     Async->>Async: Stage file to /data/jobs/conversions/{id}_in.*

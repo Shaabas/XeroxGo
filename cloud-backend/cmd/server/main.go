@@ -235,11 +235,12 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	const maxUploadSize = 50 * 1024 * 1024 // 50 MiB
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
+	if err := parseDocumentMultipartRequest(w, r); err != nil {
 		http.Error(w, "request exceeds 50 MiB limit or malformed", http.StatusRequestEntityTooLarge)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	var fileHeaders []*multipart.FileHeader
@@ -253,6 +254,19 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if len(fileHeaders) == 0 {
 		http.Error(w, "missing file field", http.StatusBadRequest)
 		return
+	}
+
+	var totalDeclaredBytes int64
+	for _, fh := range fileHeaders {
+		if fh.Size > maxDocumentSizeBytes {
+			http.Error(w, fmt.Sprintf("document %q exceeds 50 MB limit", fh.Filename), http.StatusRequestEntityTooLarge)
+			return
+		}
+		totalDeclaredBytes += fh.Size
+		if totalDeclaredBytes > maxDocumentSizeBytes {
+			http.Error(w, "combined order documents exceed 50 MB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 	}
 
 	metadataRaw := strings.TrimSpace(r.FormValue("metadata"))
@@ -317,6 +331,8 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	var totalOrderPricePaise int64
 	var totalOrderPages int
 	var totalOrderSheets int
+	var totalActualUploadedBytes int64
+	var totalPreparedPayloadBytes int64
 	anyDuplex := false
 	anyColor := false
 
@@ -350,10 +366,20 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		prep, err := prepareInputPDF(r.Context(), f, originalFilename, s.cfg.jobsDir, "upload_in_*", docNum)
 		_ = f.Close()
 		if err != nil {
+			if errors.Is(err, objectstore.ErrTooLarge) {
+				http.Error(w, fmt.Sprintf("document %q exceeds 50 MB limit", originalFilename), http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		defer prep.cleanup()
+
+		totalActualUploadedBytes += prep.InputSizeBytes
+		if totalActualUploadedBytes > maxDocumentSizeBytes {
+			http.Error(w, "combined order documents exceed 50 MB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 
 		jobHex, err := randomHex(12)
 		if err != nil {
@@ -384,6 +410,11 @@ func (s *appServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		if !strings.EqualFold(actualSHA, res.NormResult.SHA256Checksum) {
 			http.Error(w, fmt.Sprintf("checksum mismatch for %q", originalFilename), http.StatusInternalServerError)
+			return
+		}
+		totalPreparedPayloadBytes += sizeBytes
+		if totalPreparedPayloadBytes > maxDocumentSizeBytes {
+			http.Error(w, "combined order documents exceed 50 MB limit", http.StatusRequestEntityTooLarge)
 			return
 		}
 		preparedJobs = append(preparedJobs, preparedUploadJob{
@@ -638,22 +669,26 @@ func (s *appServer) handleDocumentPreview(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	const maxUploadSize = 25 * 1024 * 1024 // 25 MiB
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
-		http.Error(w, "file exceeds 25 MiB limit or malformed", http.StatusRequestEntityTooLarge)
+	if err := parseDocumentMultipartRequest(w, r); err != nil {
+		http.Error(w, "file exceeds 50 MB limit or request malformed", http.StatusRequestEntityTooLarge)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	var file multipart.File
 	var filename string
+	var fileSize int64
 
 	if f, header, err := r.FormFile("file"); err == nil {
 		file = f
 		filename = header.Filename
+		fileSize = header.Size
 	} else if f, header, err := r.FormFile("document"); err == nil {
 		file = f
 		filename = header.Filename
+		fileSize = header.Size
 	} else if r.MultipartForm != nil {
 		if files, ok := r.MultipartForm.File["files"]; ok && len(files) > 0 {
 			f, err := files[0].Open()
@@ -663,6 +698,7 @@ func (s *appServer) handleDocumentPreview(w http.ResponseWriter, r *http.Request
 			}
 			file = f
 			filename = files[0].Filename
+			fileSize = files[0].Size
 		}
 	}
 
@@ -671,6 +707,11 @@ func (s *appServer) handleDocumentPreview(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer file.Close()
+
+	if fileSize > maxDocumentSizeBytes {
+		http.Error(w, "document exceeds 50 MB limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	kioskID := strings.TrimSpace(r.URL.Query().Get("kiosk_id"))
 	if kioskID == "" {
@@ -708,6 +749,10 @@ func (s *appServer) handleDocumentPreview(w http.ResponseWriter, r *http.Request
 
 	prep, err := prepareInputPDF(r.Context(), file, filename, s.cfg.jobsDir, "preview_in_*", 0)
 	if err != nil {
+		if errors.Is(err, objectstore.ErrTooLarge) {
+			http.Error(w, "document exceeds 50 MB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -728,6 +773,10 @@ func (s *appServer) handleDocumentPreview(w http.ResponseWriter, r *http.Request
 	res, err := s.executeNormalizationAndPricing(r.Context(), prep.PDFPath, tmpOutputName, opts, pricing)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("preview generation failed: %v", err), http.StatusBadRequest)
+		return
+	}
+	if info, statErr := os.Stat(tmpOutputName); statErr == nil && info.Size() > maxDocumentSizeBytes {
+		http.Error(w, "generated preview PDF exceeds 50 MB limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 	format := strings.ToLower(strings.TrimSpace(r.FormValue("format")))

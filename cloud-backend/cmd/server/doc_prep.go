@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/pdf"
 	"xeroxgo/cloud-backend/internal/pricing"
 	"xeroxgo/cloud-backend/internal/store"
@@ -213,11 +214,31 @@ func parseMetadataPrintOptions(meta docItemMeta, colorEnabled bool, duplexEnable
 	return opts, nil
 }
 
+const (
+	// maxDocumentSizeBytes is the canonical maximum document size (50,000,000 bytes = 50 MB),
+	// matching the object store limit.
+	maxDocumentSizeBytes int64 = objectstore.MaxObjectSizeBytes
+
+	// maxDocumentMultipartRequestBytes is the bounded HTTP multipart request budget (50 MiB),
+	// leaving headroom for multipart boundaries and form fields around a 50,000,000-byte document.
+	maxDocumentMultipartRequestBytes int64 = 50 * 1024 * 1024
+
+	// maxDocumentMultipartMemoryBytes is the ParseMultipartForm in-memory threshold (1 MiB);
+	// larger multipart parts spill to temporary disk storage instead of pinning 50 MiB in RAM.
+	maxDocumentMultipartMemoryBytes int64 = 1 * 1024 * 1024
+)
+
+func parseDocumentMultipartRequest(w http.ResponseWriter, r *http.Request) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxDocumentMultipartRequestBytes)
+	return r.ParseMultipartForm(maxDocumentMultipartMemoryBytes)
+}
+
 // preparedInputDocument represents a verified input document saved to disk and
 // optionally converted from office/image formats to PDF, with guaranteed cleanup.
 type preparedInputDocument struct {
-	PDFPath string
-	cleanup func()
+	PDFPath        string
+	InputSizeBytes int64
+	cleanup        func()
 }
 
 // prepareInputPDF validates the file extension, streams the uploaded reader to a temporary file,
@@ -249,16 +270,22 @@ func prepareInputPDF(
 	}
 	tmpInputName := tmpInput.Name()
 
-	if _, err := io.Copy(tmpInput, file); err != nil {
+	written, err := io.Copy(tmpInput, io.LimitReader(file, maxDocumentSizeBytes+1))
+	if err != nil {
 		_ = tmpInput.Close()
 		_ = os.Remove(tmpInputName)
 		return nil, errors.New("failed to save uploaded file")
 	}
 	_ = tmpInput.Close()
+	if written > maxDocumentSizeBytes {
+		_ = os.Remove(tmpInputName)
+		return nil, fmt.Errorf("%w: document exceeds 50 MB limit", objectstore.ErrTooLarge)
+	}
 
 	if ext == ".pdf" {
 		return &preparedInputDocument{
-			PDFPath: tmpInputName,
+			PDFPath:        tmpInputName,
+			InputSizeBytes: written,
 			cleanup: func() {
 				_ = os.Remove(tmpInputName)
 			},
@@ -283,9 +310,14 @@ func prepareInputPDF(
 		return nil, fmt.Errorf("document conversion failed: %v", err)
 	}
 	_ = os.Remove(tmpInputName)
+	if info, statErr := os.Stat(tmpConvertedName); statErr == nil && info.Size() > maxDocumentSizeBytes {
+		_ = os.Remove(tmpConvertedName)
+		return nil, fmt.Errorf("%w: converted PDF exceeds 50 MB limit", objectstore.ErrTooLarge)
+	}
 
 	return &preparedInputDocument{
-		PDFPath: tmpConvertedName,
+		PDFPath:        tmpConvertedName,
+		InputSizeBytes: written,
 		cleanup: func() {
 			_ = os.Remove(tmpConvertedName)
 		},
