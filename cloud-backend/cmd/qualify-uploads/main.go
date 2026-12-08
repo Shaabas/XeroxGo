@@ -222,10 +222,8 @@ func (q *qualificationServer) handleRevoke(w http.ResponseWriter, r *http.Reques
 
 func (q *qualificationServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		UploadID       string `json:"upload_id"`
-		DraftID        string `json:"draft_id"`
-		ExpectedSize   int64  `json:"expected_size"`
-		ExpectedSHA256 string `json:"expected_sha256"`
+		UploadID string `json:"upload_id"`
+		DraftID  string `json:"draft_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
@@ -260,13 +258,7 @@ func (q *qualificationServer) handleComplete(w http.ResponseWriter, r *http.Requ
 	entry.Completing = true
 	objectKey := entry.ObjectKey
 	expectedSize := entry.ExpectedSize
-	if req.ExpectedSize > 0 {
-		expectedSize = req.ExpectedSize
-	}
 	expectedSHA := entry.ExpectedSHA256
-	if strings.TrimSpace(req.ExpectedSHA256) != "" {
-		expectedSHA = strings.TrimSpace(req.ExpectedSHA256)
-	}
 	q.mu.Unlock()
 
 	defer func() {

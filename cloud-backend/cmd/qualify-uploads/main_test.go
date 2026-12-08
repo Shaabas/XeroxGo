@@ -129,43 +129,55 @@ func TestQualifyServer_AdmissionAndCompletionGuards(t *testing.T) {
 
 	// Cross-draft completion denied.
 	st, _ = postJSON(t, app.URL+"/qualify/complete", map[string]any{
-		"upload_id":       uploadID,
-		"draft_id":        "draft-b",
-		"expected_size":   len(payload),
-		"expected_sha256": wantSHA,
+		"upload_id": uploadID,
+		"draft_id":  "draft-b",
 	})
 	if st != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-draft completion, got %d", st)
 	}
 
-	// Size mismatch rejected.
+	// Actual uploaded size mismatch against recorded signing expectation rejected.
+	st, signSizeMismatch := postJSON(t, app.URL+"/qualify/sign", map[string]any{
+		"draft_id":   "draft-a",
+		"filename":   "size-mismatch.pdf",
+		"size_bytes": len(payload) + 10,
+		"sha256_hex": wantSHA,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200, got %d", st)
+	}
+	objects[signSizeMismatch["object_key"].(string)] = payload
 	st, _ = postJSON(t, app.URL+"/qualify/complete", map[string]any{
-		"upload_id":       uploadID,
-		"draft_id":        "draft-a",
-		"expected_size":   len(payload) + 1,
-		"expected_sha256": wantSHA,
+		"upload_id": signSizeMismatch["upload_id"].(string),
+		"draft_id":  "draft-a",
 	})
 	if st != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for size mismatch, got %d", st)
+		t.Fatalf("expected 422 for actual size mismatch, got %d", st)
 	}
 
-	// Checksum mismatch rejected.
+	// Actual uploaded checksum mismatch against recorded signing expectation rejected.
+	st, signHashMismatch := postJSON(t, app.URL+"/qualify/sign", map[string]any{
+		"draft_id":   "draft-a",
+		"filename":   "hash-mismatch.pdf",
+		"size_bytes": len(payload),
+		"sha256_hex": strings.Repeat("f", 64),
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200, got %d", st)
+	}
+	objects[signHashMismatch["object_key"].(string)] = payload
 	st, _ = postJSON(t, app.URL+"/qualify/complete", map[string]any{
-		"upload_id":       uploadID,
-		"draft_id":        "draft-a",
-		"expected_size":   len(payload),
-		"expected_sha256": strings.Repeat("f", 64),
+		"upload_id": signHashMismatch["upload_id"].(string),
+		"draft_id":  "draft-a",
 	})
 	if st != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for checksum mismatch, got %d", st)
+		t.Fatalf("expected 422 for actual checksum mismatch, got %d", st)
 	}
 
-	// Valid completion succeeds.
+	// Valid completion succeeds using authoritative recorded expectations.
 	st, comp := postJSON(t, app.URL+"/qualify/complete", map[string]any{
-		"upload_id":       uploadID,
-		"draft_id":        "draft-a",
-		"expected_size":   len(payload),
-		"expected_sha256": wantSHA,
+		"upload_id": uploadID,
+		"draft_id":  "draft-a",
 	})
 	if st != http.StatusOK || comp["status"] != "completed" {
 		t.Fatalf("expected 200 completed, got %d (%v)", st, comp)
@@ -173,10 +185,8 @@ func TestQualifyServer_AdmissionAndCompletionGuards(t *testing.T) {
 
 	// Duplicate completion rejected with 409 Conflict.
 	st, _ = postJSON(t, app.URL+"/qualify/complete", map[string]any{
-		"upload_id":       uploadID,
-		"draft_id":        "draft-a",
-		"expected_size":   len(payload),
-		"expected_sha256": wantSHA,
+		"upload_id": uploadID,
+		"draft_id":  "draft-a",
 	})
 	if st != http.StatusConflict {
 		t.Fatalf("expected 409 for duplicate completion, got %d", st)
@@ -204,10 +214,8 @@ func TestQualifyServer_AdmissionAndCompletionGuards(t *testing.T) {
 		t.Fatalf("expected 200 on revoke, got %d", st)
 	}
 	st, _ = postJSON(t, app.URL+"/qualify/complete", map[string]any{
-		"upload_id":       revID,
-		"draft_id":        "draft-a",
-		"expected_size":   len(payload),
-		"expected_sha256": wantSHA,
+		"upload_id": revID,
+		"draft_id":  "draft-a",
 	})
 	if st != http.StatusForbidden {
 		t.Fatalf("expected 403 for revoked completion, got %d", st)
