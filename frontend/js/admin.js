@@ -243,6 +243,22 @@
   }
 
   // --- API Request Helper ---
+  function createOrdersRequestFence() {
+    let revision = 0;
+    return {
+      invalidate() { revision++; },
+      async load(read, render, renderError) {
+        const request = ++revision;
+        try {
+          const data = await read();
+          if (request === revision) render(data);
+        } catch (error) {
+          if (request === revision) renderError(error);
+        }
+      }
+    };
+  }
+
   async function apiRequest(endpoint, options = {}) {
     const headers = {
       ...(options.headers || {})
@@ -852,15 +868,15 @@
     const orderModalCloseBtn = document.getElementById('order-modal-close-btn');
     const orderModalBody = document.getElementById('order-modal-body');
 
+    const ordersRequestFence = createOrdersRequestFence();
     let searchDebounceTimer = null;
     if (ordersSearchInput) {
       ordersSearchInput.addEventListener('input', () => {
         clearTimeout(searchDebounceTimer);
-        searchDebounceTimer = setTimeout(() => {
-          ordersFilter.search = ordersSearchInput.value.trim();
-          ordersFilter.page = 0;
-          loadOrders();
-        }, 300);
+        ordersRequestFence.invalidate();
+        ordersFilter.search = ordersSearchInput.value.trim();
+        ordersFilter.page = 0;
+        searchDebounceTimer = setTimeout(loadOrders, 300);
       });
     }
 
@@ -929,19 +945,15 @@
       if (!ordersTableBody) return;
       ordersTableBody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:2rem; color:var(--text-muted);"><div class="spinner" style="margin:0 auto 0.75rem;"></div>Loading orders...</td></tr>`;
 
-      try {
-        const offset = ordersFilter.page * ordersFilter.limit;
-        const query = new URLSearchParams({
-          limit: ordersFilter.limit.toString(),
-          offset: offset.toString(),
-          status: ordersFilter.status,
-          search: ordersFilter.search
-        });
-
+      clearTimeout(searchDebounceTimer);
+      const { page, limit, status, search } = ordersFilter;
+      const offset = page * limit;
+      const query = new URLSearchParams({ limit: String(limit), offset: String(offset), status, search });
+      await ordersRequestFence.load(async () => {
         const res = await apiRequest(`/api/admin/orders?${query.toString()}`);
         if (!res.ok) throw new Error('Failed to load orders');
-        const data = await parseResponseJSON(res);
-
+        return parseResponseJSON(res);
+      }, (data) => {
         const orders = data.orders || [];
         ordersFilter.total = data.total || 0;
         loadedOrdersMap = {};
@@ -952,8 +964,8 @@
           ordersCountText.textContent = `Showing ${from}–${to} of ${ordersFilter.total} orders`;
         }
 
-        if (ordersPrevBtn) ordersPrevBtn.disabled = ordersFilter.page === 0;
-        if (ordersNextBtn) ordersNextBtn.disabled = (ordersFilter.page + 1) * ordersFilter.limit >= ordersFilter.total;
+        if (ordersPrevBtn) ordersPrevBtn.disabled = page === 0;
+        if (ordersNextBtn) ordersNextBtn.disabled = (page + 1) * limit >= ordersFilter.total;
 
         if (orders.length === 0) {
           ordersTableBody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:3rem 1rem; color:var(--text-muted);">No matching orders found.</td></tr>`;
@@ -1009,9 +1021,9 @@
           });
         });
 
-      } catch (err) {
+      }, (err) => {
         ordersTableBody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:2rem; color:var(--danger);">Error: ${escapeHTML(err.message)}</td></tr>`;
-      }
+      });
     }
 
     function openOrderDetails(ord) {
@@ -1938,6 +1950,7 @@
       parseRupeesToPaise,
       calculateEstimate,
       initPricingController,
+      createOrdersRequestFence,
       createAdEditorState,
       executeAdArtworkUpload
     };

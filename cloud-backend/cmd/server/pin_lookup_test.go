@@ -462,9 +462,9 @@ func TestOrderStatus_AuthoritativeExpiry(t *testing.T) {
 	}
 	var res2 map[string]interface{}
 	_ = json.Unmarshal(w2.Body.Bytes(), &res2)
-	if res2["status"] != "EXPIRED" {
-		t.Errorf("expected status EXPIRED for expired order, got %v", res2["status"])
-	}
+	if res2["status"] != "PENDING_PAYMENT" || res2["pin_expired"] != true {
+        t.Errorf("expiry should be separate from persisted order status: %+v", res2)
+    }
 	if int64(res2["seconds_remaining"].(float64)) != 0 {
 		t.Errorf("expected seconds_remaining 0, got %v", res2["seconds_remaining"])
 	}

@@ -39,8 +39,9 @@
     return { valid: true, sheets };
   }
 
-  function computeActionState(kiosk, inFlight) {
-    const busy = Boolean(inFlight);
+  function computeActionState(kiosk, inFlight, verified) {
+    const available = verified && kiosk?.connected === true && kiosk?.telemetry_fresh === true;
+    const busy = Boolean(inFlight) || !available;
     const el = (kiosk && kiosk.eligibility) || {};
     return {
       canStart: !busy && Boolean(el.can_start_maintenance),
@@ -59,10 +60,43 @@
     return `${kiosk.estimated_sheets} / ${cap} (${cal}, seq ${kiosk.inventory_seq || 0})`;
   }
 
+  function createKioskRefresh({ read, onStart, onSuccess, onFailure }) {
+    let inFlight;
+    let revision = 0;
+    async function refresh() {
+      if (inFlight) return inFlight;
+      const request = ++revision;
+      onStart();
+      inFlight = (async () => {
+        try {
+          const kiosks = await read();
+          if (!Array.isArray(kiosks)) throw new Error('Kiosk state response was incomplete.');
+          if (request !== revision) return false;
+          onSuccess(kiosks);
+          return true;
+        } catch (err) {
+          if (request === revision) onFailure(err);
+          return false;
+        }
+      })();
+      try { return await inFlight; }
+      finally { inFlight = null; }
+    }
+    return {
+      refresh,
+      invalidate() { revision++; },
+      async afterMutation() {
+        if (inFlight) await inFlight;
+        return refresh();
+      }
+    };
+  }
+
   const exported = {
     statusBadgeClass,
     validateExactRefillInput,
     computeActionState,
+    createKioskRefresh,
     formatInventorySummary,
   };
   if (typeof module !== "undefined" && module.exports) {
@@ -77,7 +111,7 @@
     kiosks: [],
     selectedKioskID: null,
     inFlightMutation: false,
-    pollInFlight: false,
+    kioskState: "unavailable",
     pollTimer: null,
   };
 
@@ -237,7 +271,7 @@
     if (!state.kiosks.length) {
       const empty = document.createElement("p");
       empty.className = "muted";
-      empty.textContent = "No enabled kiosks assigned to your account.";
+      empty.textContent = state.kioskState === "verified" ? "No enabled kiosks assigned to your account." : "Current kiosk state is unavailable.";
       els.kioskList.appendChild(empty);
       els.detailSection.classList.add("hidden");
       return;
@@ -254,8 +288,9 @@
       const title = document.createElement("strong");
       title.textContent = k.display_name || k.kiosk_id;
       const badge = document.createElement("span");
-      badge.className = statusBadgeClass(k.status_category);
-      badge.textContent = k.status_category;
+      const category = state.kioskState === "verified" ? k.status_category : "STALE";
+      badge.className = statusBadgeClass(category);
+      badge.textContent = category;
       head.appendChild(title);
       head.appendChild(badge);
       const sub = document.createElement("div");
@@ -283,10 +318,12 @@
     els.detailSection.classList.remove("hidden");
     els.detailTitle.textContent = k.display_name || k.kiosk_id;
     els.detailSubtitle.textContent = `${k.kiosk_id}${k.location ? " · " + k.location : ""}`;
-    els.detailBadge.className = statusBadgeClass(k.status_category);
-    els.detailBadge.textContent = k.status_category;
+    const verified = state.kioskState === "verified";
+    const category = verified ? k.status_category : "STALE";
+    els.detailBadge.className = statusBadgeClass(category);
+    els.detailBadge.textContent = category;
 
-    els.mConn.textContent = k.connected ? (k.telemetry_fresh ? "Online (Fresh)" : "Online (Stale)") : "Offline";
+    els.mConn.textContent = !verified ? "Last known · current state unverified" : k.connected ? (k.telemetry_fresh ? "Online (Fresh)" : "Online (Stale)") : "Offline";
     els.mInv.textContent = formatInventorySummary(k);
     els.mTray.textContent = k.paper_tray_status || "UNKNOWN";
     els.mMaint.textContent = k.maintenance ? k.maintenance.state : "NONE";
@@ -300,42 +337,40 @@
       showBanner(els.detailMaintBanner, "", "info");
     }
 
-    const actions = computeActionState(k, state.inFlightMutation);
+    const actions = computeActionState(k, state.inFlightMutation, verified);
+    const stateReason = !verified ? "Refresh kiosk state before taking action." : "";
     els.startBtn.disabled = !actions.canStart;
-    els.startReason.textContent = actions.startReason || "Blocks customer admission and invalidates calibration.";
+    els.startReason.textContent = stateReason || actions.startReason || "Blocks customer admission and invalidates calibration.";
     els.refillBtn.disabled = !actions.canRefill;
     els.refillSheets.disabled = !actions.canRefill;
     els.refillCap.textContent = String(k.effective_capacity || 0);
-    els.refillReason.textContent = actions.refillReason || "Enter exact physical sheets loaded in tray.";
+    els.refillReason.textContent = stateReason || actions.refillReason || "Enter exact physical sheets loaded in tray.";
     els.endBtn.disabled = !actions.canEnd;
-    els.endReason.textContent = actions.endReason || "Requires healthy hardware and post-start calibration.";
+    els.endReason.textContent = stateReason || actions.endReason || "Requires healthy hardware and post-start calibration.";
   }
 
-  async function loadKiosks() {
-    if (!state.user || state.pollInFlight) return;
-    state.pollInFlight = true;
-    try {
-      const data = await apiFetch("/api/attendant/kiosks");
-      state.kiosks = Array.isArray(data.kiosks) ? data.kiosks : [];
+  const kioskRefresh = createKioskRefresh({
+    async read() { return (await apiFetch("/api/attendant/kiosks", { cache: "no-store" })).kiosks; },
+    onStart() {
+      state.kioskState = "checking";
+      renderKioskList();
+    },
+    onSuccess(kiosks) {
+      state.kioskState = "verified";
+      state.kiosks = kiosks;
       showBanner(els.globalBanner, "", "info");
       renderKioskList();
-    } catch (err) {
-      if (err.status === 401) {
-        stopPolling();
-        window.XeroxGoStaffSession.handleWorkspaceSessionExpired({
-          targetRoute: "/attendant",
-          onBeforeRedirect: () => {
-            state.user = null;
-            stopPolling();
-          },
-          navigateFn: (u) => window.location.replace(u),
-        });
-        return;
-      }
-      showBanner(els.globalBanner, err.message, "error");
-    } finally {
-      state.pollInFlight = false;
+    },
+    onFailure(err) {
+      state.kioskState = "unavailable";
+      if (err.status === 401) stopPolling();
+      showBanner(els.globalBanner, `Kiosk state unavailable. ${err.message}`, "error");
+      renderKioskList();
     }
+  });
+
+  function loadKiosks() {
+    return state.user && !state.inFlightMutation ? kioskRefresh.refresh() : Promise.resolve(false);
   }
 
   function schedulePoll() {
@@ -382,18 +417,27 @@
     loadKiosks().then(schedulePoll);
   }
 
-  async function runMutation(fn, successMsg) {
-    if (state.inFlightMutation) return;
+  async function runMutation(kioskID, action, fn, successMsg) {
+    const kiosk = state.kiosks.find(item => item.kiosk_id === kioskID);
+    if (!state.user || state.selectedKioskID !== kioskID ||
+        !computeActionState(kiosk, state.inFlightMutation, state.kioskState === "verified")[action]) return;
     state.inFlightMutation = true;
-    renderSelectedKiosk();
+    kioskRefresh.invalidate();
+    state.kioskState = "checking";
+    renderKioskList();
     showBanner(els.detailFeedback, "", "info");
+    let failure;
     try {
       await fn();
-      await loadKiosks();
-      showBanner(els.detailFeedback, successMsg, "success");
     } catch (err) {
-      await loadKiosks();
-      showBanner(els.detailFeedback, err.message, "error");
+      failure = err;
+    }
+    try {
+      const refreshed = state.user && await kioskRefresh.afterMutation();
+      if (state.selectedKioskID !== kioskID) return;
+      if (failure) showBanner(els.detailFeedback, failure.message, "error");
+      else if (refreshed) showBanner(els.detailFeedback, successMsg, "success");
+      else showBanner(els.detailFeedback, "Action accepted. Current kiosk state could not be verified. Refresh before taking another action.", "warn");
     } finally {
       state.inFlightMutation = false;
       renderSelectedKiosk();
@@ -435,6 +479,7 @@
     const ok = await confirmDialog("Start Preventative Maintenance", `Block customer service and start maintenance on ${k.display_name || k.kiosk_id}?`);
     if (!ok) return;
     await runMutation(
+      k.kiosk_id, "canStart",
       () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/maintenance/start`, { method: "POST", body: "{}" }),
       "Maintenance started and confirmed by kiosk."
     );
@@ -451,6 +496,7 @@
     }
     const maintSessID = (k.maintenance && k.maintenance.state === "ACTIVE") ? (k.maintenance.session_id || "") : "";
     await runMutation(
+      k.kiosk_id, "canRefill",
       () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/refill`, {
         method: "POST",
         body: JSON.stringify({
@@ -473,6 +519,7 @@
     const ok = await confirmDialog("End Maintenance", `Re-open customer service on ${k.display_name || k.kiosk_id}?`);
     if (!ok) return;
     await runMutation(
+      k.kiosk_id, "canEnd",
       () => apiFetch(`/api/attendant/kiosks/${encodeURIComponent(k.kiosk_id)}/maintenance/end`, {
         method: "POST",
         body: JSON.stringify({ maintenance_session_id: maintSessID }),
@@ -503,9 +550,12 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && state.user) {
-      loadKiosks().then(schedulePoll);
+      if (!state.inFlightMutation) kioskRefresh.afterMutation().then(schedulePoll);
     } else {
       stopPolling();
+      kioskRefresh.invalidate();
+      state.kioskState = "unavailable";
+      renderKioskList();
     }
   });
 

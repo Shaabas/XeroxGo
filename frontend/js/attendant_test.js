@@ -4,6 +4,7 @@ const {
   statusBadgeClass,
   validateExactRefillInput,
   computeActionState,
+  createKioskRefresh,
   formatInventorySummary,
 } = require("./attendant.js");
 
@@ -28,6 +29,7 @@ test("Attendant Portal — validateExactRefillInput rejects invalid or over-capa
 
 test("Attendant Portal — computeActionState prevents double submission and reflects eligibility", () => {
   const kiosk = {
+    connected: true, telemetry_fresh: true,
     eligibility: {
       can_start_maintenance: true,
       can_end_maintenance: false,
@@ -35,13 +37,13 @@ test("Attendant Portal — computeActionState prevents double submission and ref
       end_reason: "exact loaded-sheet calibration required",
     },
   };
-  const idleActions = computeActionState(kiosk, false);
+  const idleActions = computeActionState(kiosk, false, true);
   assert.equal(idleActions.canStart, true);
   assert.equal(idleActions.canEnd, false);
   assert.equal(idleActions.canRefill, true);
   assert.equal(idleActions.endReason, "exact loaded-sheet calibration required");
 
-  const busyActions = computeActionState(kiosk, true);
+  const busyActions = computeActionState(kiosk, true, true);
   assert.equal(busyActions.canStart, false);
   assert.equal(busyActions.canEnd, false);
   assert.equal(busyActions.canRefill, false);
@@ -55,4 +57,39 @@ test("Attendant Portal — formatInventorySummary shows calibrated state and seq
     inventory_seq: 7,
   });
   assert.equal(text, "42 / 150 (Calibrated, seq 7)");
+});
+
+test("Attendant refresh fences a pre-mutation poll and fails closed on post-mutation failure", async () => {
+  const kiosk = { connected: true, telemetry_fresh: true, eligibility: { can_refill: true } };
+  let verified = false;
+  const rendered = [];
+  const requests = [];
+  const refresh = createKioskRefresh({
+    read: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+    onStart: () => { verified = false; },
+    onSuccess: (kiosks) => { rendered.push(kiosks); verified = true; },
+    onFailure: (error) => { rendered.push(error.message); verified = false; },
+  });
+  const first = refresh.refresh();
+  requests[0].resolve([kiosk]);
+  await first;
+  assert.equal(computeActionState(kiosk, false, verified).canRefill, true);
+  const before = refresh.refresh();
+  refresh.invalidate();
+  const after = refresh.afterMutation();
+  assert.equal(requests.length, 2, "only one read at a time");
+  requests[1].resolve([{ ...kiosk, estimated_sheets: 25 }]);
+  await before;
+  assert.equal(requests.length, 3, "successful mutation requires a new read");
+  requests[2].reject(new Error("network unavailable"));
+  assert.equal(await after, false);
+  assert.equal(rendered.length, 2, "pre-mutation result was fenced");
+  assert.equal(rendered[1], "network unavailable");
+  assert.equal(computeActionState(kiosk, false, verified).canRefill, false);
+
+  const retry = refresh.refresh();
+  requests[3].resolve([{ ...kiosk, estimated_sheets: 90 }]);
+  assert.equal(await retry, true);
+  assert.equal(computeActionState(kiosk, false, verified).canRefill, true);
+  assert.equal(computeActionState({ ...kiosk, telemetry_fresh: false }, false, true).canRefill, false);
 });
