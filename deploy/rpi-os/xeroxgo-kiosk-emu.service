@@ -1,7 +1,7 @@
 # XeroxGo Emulator Kiosk Daemon systemd Unit (kiosk-emu)
 #
 # Dedicated headless emulator kiosk identity isolated from kiosk-demo.
-# Enabled at boot (emulator-first); switch modes via `sudo xeroxgo-printer physical|emulator`.
+# Disabled on boot; activated only via `sudo xeroxgo-printer emulator`.
 
 [Unit]
 Description=XeroxGo Emulator Kiosk Daemon (kiosk-emu)
@@ -53,6 +53,3 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=false
 ReadWritePaths=/home/xg1/xeroxgo-emu-live -/run/xeroxgo-cups-repair
-
-[Install]
-WantedBy=multi-user.target

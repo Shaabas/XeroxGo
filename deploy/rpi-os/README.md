@@ -6,11 +6,11 @@ This directory contains the systemd units, environment templates, and safe mode-
 
 | Mode | Kiosk Identity | Systemd Units | Environment File | SQLite DB & Jobs | Printer / Display / Input |
 | --- | --- | --- | --- | --- | --- |
-| **Physical** | `kiosk-demo` | `xeroxgo-kiosk.service` | `/etc/default/xeroxgo-kiosk` | `/var/kiosk/state.db`, `/var/kiosk/jobs` | Authoritative env config, `/dev/fb0`, `/dev/tty1` |
-| **Emulator (boot default)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `0.0.0.0:8081`, browser keyboard input (headless, no `/dev/tty1`) |
+| **Physical (boot default)** | `kiosk-demo` | `xeroxgo-kiosk.service` | `/etc/default/xeroxgo-kiosk` | `/var/kiosk/state.db`, `/var/kiosk/jobs` | Authoritative env config, `/dev/fb0`, `/dev/tty1` |
+| **Emulator (temporary)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `0.0.0.0:8081`, browser keyboard input (headless, no `/dev/tty1`) |
 
 - **Mutual exclusion:** `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` (plus `xeroxgo-emu-ipp.service` and `xeroxgo-emu-snmp.service`) declare `Conflicts=`, and `xeroxgo-printer` stops the opposite service before starting the target mode.
-- **Boot default & runtime repair authorization:** Only `xeroxgo-kiosk-emu.service` is enabled on boot (pulling in `xeroxgo-emu-ipp.service` and `xeroxgo-emu-snmp.service` via `Requires=`), while `xeroxgo-kiosk.service` is disabled on boot. Switching to `sudo xeroxgo-printer physical` keeps this emulator-first boot policy so a reboot returns safely to emulator mode. Repair authorization uses a root-controlled runtime symlink at `/run/xeroxgo-cups-repair/active-kiosk.env` (never persisted under `/etc/default/`). Both `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` establish this runtime link via `ExecStartPre=+` before accepting work, and `xeroxgo-cups-repair.service` fails closed if it is absent.
+- **Boot default & runtime repair authorization:** Only `xeroxgo-kiosk.service` is enabled on boot (`xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, and `xeroxgo-emu-snmp.service` remain disabled on boot, even when temporarily switched to `emulator`). Repair authorization uses a root-controlled runtime symlink at `/run/xeroxgo-cups-repair/active-kiosk.env` (never persisted under `/etc/default/`). Both `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` establish this runtime link via `ExecStartPre=+` before accepting work, and `xeroxgo-cups-repair.service` fails closed if it is absent.
 - **Trusted-network browser viewer & PIN input:** `xeroxgo-kiosk-emu.service` automatically binds the embedded browser viewer (`--preview-png=/home/xg1/xeroxgo-emu-live/screen.png`, `--viewer-addr=0.0.0.0:8081`, `--enable-browser-input=true`, `--enable-keypad=false`) when emulator mode is active, accessible directly from the trusted development network at:
   ```text
   http://10.108.99.225:8081
@@ -112,8 +112,8 @@ Because `/var/kiosk/state.db` inventory was previously calibrated against the em
 sudo sqlite3 /var/kiosk/state.db "UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;"
 test "$(sqlite3 -readonly /var/kiosk/state.db 'SELECT is_calibrated FROM printer_state WHERE id = 1;')" = "0"
 sudo systemctl daemon-reload
-sudo systemctl enable xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket
-sudo systemctl disable xeroxgo-kiosk.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
+sudo systemctl enable xeroxgo-kiosk.service xeroxgo-cups-repair.socket
+sudo systemctl disable xeroxgo-kiosk-emu.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
 ```
 - **Stop condition:** Do not enable services if `is_calibrated` in `/var/kiosk/state.db` is not `0`.
 - **Physical return gate:** Before returning `kiosk-demo` to customer service, count physical tray sheets and perform proper physical recalibration (`--refill=<sheets>` or attendant portal calibration).

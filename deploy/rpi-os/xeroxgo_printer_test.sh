@@ -144,9 +144,9 @@ EOF
     ln -s "$PHYS_ENV" "$ACTIVE_LINK"
 
     echo "active" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.active"
-    echo "disabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled"
+    echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled"
     echo "inactive" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.active"
-    echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
+    echo "disabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
     echo "inactive" > "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.active"
     echo "disabled" > "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.enabled"
     echo "inactive" > "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.active"
@@ -433,10 +433,10 @@ pass "authoritative env file accepts non-default physical endpoints"
 
 # 8. Boot-default enforcement failure fails loudly with interlock active
 reset_fixture
-echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled"
+echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
 echo "FAIL_DISABLE=1" >> "$MOCK_CFG"
 if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
-    fail "should fail when disabling physical boot unit fails"
+    fail "should fail when disabling emulator boot unit fails"
 elif [[ -e "$INTERLOCK_FILE" ]]; then
     pass "boot-default enforcement failure fails loudly and preserves interlock"
 else
@@ -513,17 +513,16 @@ else
     fail "status formatting mismatch: $status_out"
 fi
 
-# 15. Physical switch preserves emulator-first boot default
+# 15. Selecting emulator mode preserves physical-first boot default
 reset_fixture
 "$PRINTER_CTL" emulator >/dev/null
-"$PRINTER_CTL" physical >/dev/null
-if [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled")" == "enabled" ]] && \
-   [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled")" == "disabled" ]] && \
+if [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled")" == "enabled" ]] && \
+   [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled")" == "disabled" ]] && \
    [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.enabled")" == "disabled" ]] && \
    [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.enabled")" == "disabled" ]]; then
-    pass "physical switch preserves emulator-first boot default"
+    pass "emulator switch preserves physical-first boot default"
 else
-    fail "emulator-first boot default not preserved after physical switch"
+    fail "physical-first boot default not preserved after emulator switch"
 fi
 
 # 16. Invalid XEROXGO_VIEWER_TRUSTED_CIDR is rejected
