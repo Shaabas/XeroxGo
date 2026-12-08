@@ -28,37 +28,132 @@
     return null;
   }
 
+  const CANONICAL_UNAVAILABILITY_CODES = new Set([
+    'MAINTENANCE_ACTIVE',
+    'PRINTER_OFFLINE',
+    'TELEMETRY_MISSING',
+    'TELEMETRY_UNVERIFIED',
+    'TELEMETRY_STALE',
+    'EXECUTION_UNSAFE',
+    'PRINTER_ERROR',
+    'MALFORMED_TELEMETRY',
+    'PAPER_UNKNOWN',
+    'INSUFFICIENT_PAPER',
+    'PRINTER_NOT_ACCEPTING'
+  ]);
+
   function createAvailabilityController(options) {
     const opts = options || {};
     const targetKioskId = String(opts.kioskId || 'kiosk-demo').trim() || 'kiosk-demo';
     const fetchFn = opts.fetchImpl || (typeof fetch === 'function' ? fetch : null);
-    const timeoutMs = (typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0) ? opts.timeoutMs : 2500;
+    const timeoutMs = (typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0) ? opts.timeoutMs : 8000;
+    const readyIntervalMs = (typeof opts.readyIntervalMs === 'number' && opts.readyIntervalMs > 0) ? opts.readyIntervalMs : 5000;
+    const backoffIntervalsMs = Array.isArray(opts.backoffIntervalsMs) && opts.backoffIntervalsMs.length > 0
+      ? opts.backoffIntervalsMs
+      : [5000, 10000, 20000, 30000];
+    const doc = opts.documentImpl !== undefined ? opts.documentImpl : (typeof document !== 'undefined' ? document : null);
     const onStateChange = typeof opts.onStateChange === 'function' ? opts.onStateChange : null;
 
-    let state = 'CHECKING';
+    let connectivity = 'CHECKING';
+    let readiness = 'UNKNOWN';
+    let code = 'CHECKING';
     let inFlight = false;
     let seq = 0;
+    let consecutiveNonReady = 0;
+    let pollTimer = null;
+    let started = false;
+    let destroyed = false;
+    let wasHidden = Boolean(doc && doc.hidden);
+    let activeAbortController = null;
 
-    function setState(next) {
-      state = next;
+    function getState() {
+      if (connectivity === 'CHECKING' && readiness === 'UNKNOWN') {
+        return 'CHECKING';
+      }
+      if (connectivity === 'REACHABLE' && readiness === 'READY') {
+        return 'AVAILABLE';
+      }
+      return 'UNAVAILABLE';
+    }
+
+    function getSnapshot() {
+      return {
+        connectivity,
+        readiness,
+        code,
+        inFlight,
+        isReady: connectivity === 'REACHABLE' && readiness === 'READY'
+      };
+    }
+
+    function notifyChange() {
       if (onStateChange) {
-        onStateChange(next);
+        onStateChange(getState(), getSnapshot());
       }
     }
 
+    function clearPollTimer() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function nextDelayMs() {
+      if (connectivity === 'REACHABLE' && readiness === 'READY') {
+        return readyIntervalMs;
+      }
+      const idx = Math.max(0, Math.min(consecutiveNonReady - 1, backoffIntervalsMs.length - 1));
+      return backoffIntervalsMs[idx];
+    }
+
+    function scheduleNext() {
+      clearPollTimer();
+      if (!started || destroyed || inFlight) {
+        return;
+      }
+      if (doc && doc.hidden) {
+        return;
+      }
+      const delay = nextDelayMs();
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        if (!started || destroyed || (doc && doc.hidden)) {
+          return;
+        }
+        checkOnce().then(() => {
+          scheduleNext();
+        });
+      }, delay);
+    }
+
+    function recordNonReady() {
+      consecutiveNonReady = Math.min(consecutiveNonReady + 1, backoffIntervalsMs.length);
+    }
+
     async function checkOnce() {
-      if (inFlight) {
-        return state;
+      if (destroyed || inFlight) {
+        return getState();
       }
       if (!fetchFn) {
-        setState('UNAVAILABLE');
-        return state;
+        connectivity = 'UNREACHABLE';
+        readiness = 'UNKNOWN';
+        code = 'UNREACHABLE';
+        recordNonReady();
+        notifyChange();
+        return getState();
       }
 
       inFlight = true;
       const mySeq = ++seq;
       const controller = (typeof AbortController === 'function') ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      activeAbortController = controller;
+      let timedOut = false;
+      let shouldNotify = false;
+      const timer = controller ? setTimeout(() => {
+        timedOut = true;
+        try { controller.abort(); } catch (_) {}
+      }, timeoutMs) : null;
 
       try {
         const url = `/api/k/${encodeURIComponent(targetKioskId)}/availability`;
@@ -67,37 +162,155 @@
           cache: 'no-store',
           signal: controller ? controller.signal : undefined
         });
-        if (mySeq !== seq) {
-          return state;
+        if (destroyed || mySeq !== seq) {
+          return getState();
         }
-        if (!resp || !resp.ok) {
-          setState('UNAVAILABLE');
-          return state;
+        if (!resp || resp.status !== 200) {
+          connectivity = 'UNREACHABLE';
+          readiness = 'UNKNOWN';
+          code = 'SERVICE_UNAVAILABLE';
+          recordNonReady();
+          shouldNotify = true;
+          return getState();
         }
         const data = await resp.json();
-        if (mySeq !== seq) {
-          return state;
+        if (destroyed || mySeq !== seq) {
+          return getState();
         }
-        if (data && data.available === true) {
-          setState('AVAILABLE');
+        if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.available !== 'boolean' || typeof data.code !== 'string') {
+          connectivity = 'REACHABLE';
+          readiness = 'UNKNOWN';
+          code = 'INVALID_RESPONSE';
+          recordNonReady();
+          shouldNotify = true;
+          return getState();
+        }
+        const respCode = data.code.trim();
+        if (data.available === true && respCode === 'READY') {
+          connectivity = 'REACHABLE';
+          readiness = 'READY';
+          code = 'READY';
+          consecutiveNonReady = 0;
+        } else if (data.available === false && CANONICAL_UNAVAILABILITY_CODES.has(respCode)) {
+          connectivity = 'REACHABLE';
+          readiness = 'NOT_READY';
+          code = respCode;
+          recordNonReady();
         } else {
-          setState('UNAVAILABLE');
+          connectivity = 'REACHABLE';
+          readiness = 'UNKNOWN';
+          code = 'INVALID_RESPONSE';
+          recordNonReady();
         }
+        shouldNotify = true;
       } catch (_) {
-        if (mySeq === seq) {
-          setState('UNAVAILABLE');
+        if (!destroyed && mySeq === seq) {
+          connectivity = 'UNREACHABLE';
+          readiness = 'UNKNOWN';
+          code = timedOut ? 'TIMEOUT' : 'UNREACHABLE';
+          recordNonReady();
+          shouldNotify = true;
         }
       } finally {
         if (timer) clearTimeout(timer);
-        inFlight = false;
+        if (activeAbortController === controller) {
+          activeAbortController = null;
+        }
+        if (mySeq === seq) {
+          inFlight = false;
+        }
+        if (shouldNotify && !destroyed && mySeq === seq) {
+          notifyChange();
+        }
       }
-      return state;
+      return getState();
+    }
+
+    function handleVisibilityChange() {
+      if (!started || destroyed || !doc) {
+        return;
+      }
+      if (doc.hidden) {
+        wasHidden = true;
+        clearPollTimer();
+        return;
+      }
+      if (!wasHidden) {
+        return;
+      }
+      wasHidden = false;
+      clearPollTimer();
+      seq += 1;
+      inFlight = false;
+      if (activeAbortController) {
+        try { activeAbortController.abort(); } catch (_) {}
+        activeAbortController = null;
+      }
+      connectivity = 'CHECKING';
+      readiness = 'UNKNOWN';
+      code = 'CHECKING';
+      notifyChange();
+      checkOnce().then(() => {
+        scheduleNext();
+      });
+    }
+
+    function start() {
+      if (destroyed) {
+        return;
+      }
+      if (!started) {
+        started = true;
+        wasHidden = Boolean(doc && doc.hidden);
+        if (doc && typeof doc.addEventListener === 'function') {
+          doc.addEventListener('visibilitychange', handleVisibilityChange);
+        }
+      }
+      if (!doc || !doc.hidden) {
+        checkOnce().then(() => {
+          scheduleNext();
+        });
+      }
+    }
+
+    function retryNow() {
+      if (destroyed) {
+        return Promise.resolve(getState());
+      }
+      clearPollTimer();
+      if (inFlight) {
+        return Promise.resolve(getState());
+      }
+      return checkOnce().then((state) => {
+        scheduleNext();
+        return state;
+      });
+    }
+
+    function stop() {
+      started = false;
+      destroyed = true;
+      seq += 1;
+      inFlight = false;
+      clearPollTimer();
+      if (activeAbortController) {
+        try { activeAbortController.abort(); } catch (_) {}
+        activeAbortController = null;
+      }
+      if (doc && typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     }
 
     return {
-      getState: () => state,
+      getState,
+      getSnapshot,
       isInFlight: () => inFlight,
-      checkOnce
+      checkOnce,
+      start,
+      retryNow,
+      stop,
+      destroy: stop
     };
   }
 
@@ -327,6 +540,38 @@
   let activeRenderTask = null;
 
   let activeOrderId = null;
+  let isSubmittingOrder = false;
+  let availabilityCtrl = null;
+  let applyAvailabilityPresentationFn = null;
+
+  function hasCustomerWork() {
+    return cartItems.length > 0 || isSubmittingOrder || Boolean(activeOrderId);
+  }
+
+  function isKioskReadyForOrder() {
+    return !availabilityCtrl || availabilityCtrl.getSnapshot().isReady;
+  }
+
+  function updateOrderButtonEligibility() {
+    if (!btnReviewOrder) return;
+    if (isSubmittingOrder) {
+      btnReviewOrder.disabled = true;
+      return;
+    }
+    let readyCount = 0;
+    let totalCartPaise = 0;
+    let isProcessing = false;
+    for (const item of cartItems) {
+      if (item.status === 'processing') {
+        isProcessing = true;
+      } else if (item.status === 'ready') {
+        readyCount += 1;
+        totalCartPaise += (typeof item.pricePaise === 'number' ? item.pricePaise : 0);
+      }
+    }
+    const canProceed = pricingLoaded && !isProcessing && !isSubmittingOrder && readyCount > 0 && totalCartPaise > 0 && isKioskReadyForOrder();
+    btnReviewOrder.disabled = !canProceed;
+  }
   let activeDisplayCode = '';
   let activeRecoveryToken = '';
   let orderPollTimer = null;
@@ -545,6 +790,9 @@
   }
 
   function renderCart() {
+    if (typeof applyAvailabilityPresentationFn === 'function') {
+      applyAvailabilityPresentationFn();
+    }
     if (!cartDocList) return;
 
     if (cartItems.length === 0) {
@@ -765,12 +1013,13 @@
     }
 
     if (btnReviewOrder) {
-      btnReviewOrder.innerHTML = `
-        <span>Place Order</span>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-      `;
-      const canProceed = pricingLoaded && !isProcessing && readyCount > 0 && totalCartPaise > 0;
-      btnReviewOrder.disabled = !canProceed;
+      if (!isSubmittingOrder) {
+        btnReviewOrder.innerHTML = `
+          <span>Place Order</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        `;
+      }
+      updateOrderButtonEligibility();
     }
   }
 
@@ -2092,8 +2341,14 @@
 
   // --- View 4: Checkout & Order Submission Implementation ---
   async function submitOrder() {
+    if (isSubmittingOrder) return;
     if (!pricingLoaded) {
       showCartError('Pricing is currently unavailable. Please refresh or try again later.');
+      return;
+    }
+    if (!isKioskReadyForOrder()) {
+      showCartError('Kiosk is not ready to accept orders right now. Your documents remain in this page — please try again once the kiosk is ready.');
+      updateOrderButtonEligibility();
       return;
     }
     if (btnReviewOrder && btnReviewOrder.disabled) return;
@@ -2108,6 +2363,7 @@
       return;
     }
 
+    isSubmittingOrder = true;
     btnReviewOrder.disabled = true;
     const originalText = btnReviewOrder.innerHTML;
     btnReviewOrder.innerHTML = `<span>Generating PIN...</span>`;
@@ -2243,6 +2499,7 @@
       console.error('Order submission error:', orderErr);
       showCartError(`Could not create order: ${orderErr.message || orderErr}`);
     } finally {
+      isSubmittingOrder = false;
       renderCart();
     }
   }
@@ -2785,58 +3042,116 @@
     const availabilitySpinner = document.getElementById('availability-spinner');
     const availabilityTitle = document.getElementById('availability-title');
     const availabilityDesc = document.getElementById('availability-desc');
+    const availabilityRetryBtn = document.getElementById('availability-retry-btn');
+    const availabilityStatusBanner = document.getElementById('availability-status-banner');
     const portalSections = [viewCart, viewSettings, viewPreview, viewCheckout, pwaInstallBanner, pwaMiniPill, pwaGuideModal];
 
-    function applyAvailabilityState(availState) {
-      const accessible = (availState === 'AVAILABLE');
+    const AVAILABILITY_MESSAGES = {
+      CHECKING: {
+        title: 'Checking kiosk availability...',
+        desc: 'Please wait a moment.',
+        banner: 'Checking kiosk availability...'
+      },
+      MAINTENANCE_ACTIVE: {
+        title: 'Kiosk is in maintenance mode.',
+        desc: 'Service will resume automatically once maintenance is complete.',
+        banner: 'Kiosk is in maintenance mode. Your documents remain in this page, and you can place your order once it is ready.'
+      },
+      PAPER_UNKNOWN: {
+        title: 'Kiosk paper tray needs attention.',
+        desc: 'Service will resume automatically once the kiosk is ready.',
+        banner: 'Kiosk paper supply needs attention. Your documents remain in this page, and you can place your order once it is ready.'
+      },
+      INSUFFICIENT_PAPER: {
+        title: 'Kiosk is out of paper.',
+        desc: 'Service will resume automatically once the tray is refilled.',
+        banner: 'Kiosk is out of paper. Your documents remain in this page, and you can place your order once the tray is refilled.'
+      },
+      PRINTER_OFFLINE: {
+        title: 'Kiosk is currently offline.',
+        desc: 'Service will resume automatically once the kiosk reconnects.',
+        banner: 'Kiosk is currently offline. Your documents remain in this page, and you can place your order once it reconnects.'
+      },
+      DEFAULT: {
+        title: 'Temporarily unavailable. Please try again shortly.',
+        desc: 'Service will resume automatically once the kiosk is ready.',
+        banner: 'Kiosk availability could not be verified right now. Your documents remain in this page, and you can place your order once it is ready.'
+      }
+    };
+
+    function getAvailabilityMessage(snap) {
+      if (snap.connectivity === 'CHECKING' && snap.readiness === 'UNKNOWN') {
+        return AVAILABILITY_MESSAGES.CHECKING;
+      }
+      return AVAILABILITY_MESSAGES[snap.code] || AVAILABILITY_MESSAGES.DEFAULT;
+    }
+
+    function applyAvailabilityPresentation() {
+      if (!availabilityCtrl || window.__PORTAL_TEST__) {
+        return;
+      }
+      const snap = availabilityCtrl.getSnapshot();
+      const workActive = hasCustomerWork();
+      const showBarrier = !workActive && !snap.isReady;
+      const msg = getAvailabilityMessage(snap);
+
       for (const el of portalSections) {
         if (!el) continue;
-        el.inert = !accessible;
+        el.inert = showBarrier;
         if (typeof el.setAttribute === 'function' && typeof el.removeAttribute === 'function') {
-          if (!accessible) {
+          if (showBarrier) {
             el.setAttribute('aria-hidden', 'true');
           } else {
             el.removeAttribute('aria-hidden');
           }
         }
       }
-      if (availabilityBarrier && !window.__PORTAL_TEST__) {
-        availabilityBarrier.classList.toggle('hidden', accessible);
+      if (availabilityBarrier) {
+        availabilityBarrier.classList.toggle('hidden', !showBarrier);
       }
-      if (!accessible) {
+      if (showBarrier) {
+        const isChecking = snap.connectivity === 'CHECKING' && snap.readiness === 'UNKNOWN';
         if (availabilitySpinner) {
-          availabilitySpinner.classList.toggle('hidden', availState !== 'CHECKING');
+          availabilitySpinner.classList.toggle('hidden', !isChecking);
         }
         if (availabilityTitle) {
-          availabilityTitle.textContent = availState === 'CHECKING'
-            ? 'Checking kiosk availability...'
-            : 'Temporarily unavailable. Please try again shortly.';
+          availabilityTitle.textContent = msg.title;
         }
         if (availabilityDesc) {
-          availabilityDesc.textContent = availState === 'CHECKING'
-            ? 'Please wait a moment.'
-            : 'Service will resume automatically once the kiosk is ready.';
+          availabilityDesc.textContent = msg.desc;
         }
+        if (availabilityRetryBtn) {
+          availabilityRetryBtn.classList.toggle('hidden', isChecking);
+          availabilityRetryBtn.disabled = snap.inFlight;
+        }
+      }
+      if (availabilityStatusBanner) {
+        const showBanner = workActive && !snap.isReady && !activeOrderId;
+        availabilityStatusBanner.classList.toggle('hidden', !showBanner);
+        availabilityStatusBanner.textContent = showBanner ? msg.banner : '';
       }
     }
 
-    let availabilityCtrl = null;
+    applyAvailabilityPresentationFn = applyAvailabilityPresentation;
+
     if (availabilityBarrier && !window.__PORTAL_TEST__) {
-      applyAvailabilityState('CHECKING');
       availabilityCtrl = createAvailabilityController({
         kioskId: kioskID,
-        onStateChange: applyAvailabilityState
-      });
-      document.addEventListener('keydown', (e) => {
-        if (availabilityCtrl && availabilityCtrl.getState() !== 'AVAILABLE') {
-          e.preventDefault();
-          e.stopPropagation();
+        onStateChange: () => {
+          updateOrderButtonEligibility();
+          applyAvailabilityPresentation();
         }
-      }, true);
-      availabilityCtrl.checkOnce();
-      setInterval(() => {
-        availabilityCtrl.checkOnce();
-      }, 3000);
+      });
+      if (availabilityRetryBtn) {
+        availabilityRetryBtn.addEventListener('click', () => {
+          if (availabilityCtrl) {
+            availabilityRetryBtn.disabled = true;
+            availabilityCtrl.retryNow();
+          }
+        });
+      }
+      applyAvailabilityPresentation();
+      availabilityCtrl.start();
     }
   }
 

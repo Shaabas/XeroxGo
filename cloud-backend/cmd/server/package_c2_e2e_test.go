@@ -99,9 +99,14 @@ func TestPackageC2_E2E_RealDaemon_MaintenanceCalibrationReleaseAndMultiDocPrint(
 	if err != nil {
 		t.Fatalf("GET availability: %v", err)
 	}
+	var availBody struct {
+		Available bool   `json:"available"`
+		Code      string `json:"code"`
+	}
+	_ = json.NewDecoder(availRes.Body).Decode(&availBody)
 	_ = availRes.Body.Close()
-	if availRes.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 availability during maintenance, got %d", availRes.StatusCode)
+	if availRes.StatusCode != http.StatusOK || availBody.Available || availBody.Code != "MAINTENANCE_ACTIVE" {
+		t.Fatalf("expected 200 available=false code=MAINTENANCE_ACTIVE during maintenance, got %d %+v", availRes.StatusCode, availBody)
 	}
 	if err := createTestOrderWithArtifacts(ctx, st, store.Order{
 		OrderID: "ord-c2-blocked",

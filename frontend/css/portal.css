@@ -3246,3 +3246,40 @@ body {
   color: var(--text-muted);
   margin: 0;
 }
+
+.availability-retry-btn {
+  margin-top: 16px;
+  padding: 10px 18px;
+  border-radius: 10px;
+  border: 1px solid #cbd5e1;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.availability-retry-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.availability-retry-btn.hidden {
+  display: none;
+}
+
+.availability-status-banner {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.availability-status-banner.hidden {
+  display: none;
+}

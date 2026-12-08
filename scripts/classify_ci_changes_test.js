@@ -177,3 +177,16 @@ test('staff auth contract changes on either backend or frontend trigger both clo
   assert.equal(routeRegistration.cloud, true);
   assert.equal(routeRegistration.frontend, true);
 });
+
+test('availability backend and browser integration changes trigger both cloud and frontend', () => {
+  for (const p of [
+    'cloud-backend/cmd/server/session_handler.go',
+    'cloud-backend/internal/ws/hub.go',
+    'cloud-backend/cmd/server/availability_contract_test.go',
+    'tests/availability_browser_test.js'
+  ]) {
+    const res = classifyChangedFiles([p]);
+    assert.equal(res.cloud, true, `expected ${p} to trigger cloud`);
+    assert.equal(res.frontend, true, `expected ${p} to trigger frontend`);
+  }
+});

@@ -56,6 +56,7 @@
         <div id="availability-spinner" class="availability-spinner" aria-hidden="true"></div>
         <h2 id="availability-title" class="availability-title">Checking kiosk availability...</h2>
         <p id="availability-desc" class="availability-desc">Please wait a moment.</p>
+        <button id="availability-retry-btn" class="availability-retry-btn hidden" type="button">Check Again</button>
       </div>
     </div>
 
@@ -130,6 +131,9 @@
           <div class="indicator"></div>
         </div>
       </div>
+
+      <!-- Non-blocking Availability Status Banner (when customer has active draft/work) -->
+      <div id="availability-status-banner" class="availability-status-banner hidden" role="status" aria-live="polite"></div>
 
       <!-- Add Documents Dropzone Card -->
       <label for="file-input" class="cart-upload-card" id="cart-upload-card" tabindex="0" role="button" aria-label="Click to upload files">

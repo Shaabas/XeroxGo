@@ -206,7 +206,7 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 	}
 	startRes.Body.Close()
 
-	// Customer availability must reject with 503 available=false, and attendant detail must report MAINTENANCE_ACTIVE.
+	// Customer availability must report 200 available=false code=MAINTENANCE_ACTIVE, and attendant detail must report MAINTENANCE_ACTIVE.
 	availRes, err := http.Get(ts.URL + "/api/k/kiosk-assigned/availability")
 	if err != nil {
 		t.Fatalf("GET availability: %v", err)
@@ -214,8 +214,8 @@ func TestPackageC2_AttendantAPI_AuthzLifecycleAndDTO(t *testing.T) {
 	var availMap map[string]interface{}
 	_ = json.NewDecoder(availRes.Body).Decode(&availMap)
 	availRes.Body.Close()
-	if availRes.StatusCode != http.StatusServiceUnavailable || availMap["available"] != false {
-		t.Fatalf("expected 503 available=false during maintenance, got status=%d body=%+v", availRes.StatusCode, availMap)
+	if availRes.StatusCode != http.StatusOK || availMap["available"] != false || availMap["code"] != "MAINTENANCE_ACTIVE" {
+		t.Fatalf("expected 200 available=false code=MAINTENANCE_ACTIVE during maintenance, got status=%d body=%+v", availRes.StatusCode, availMap)
 	}
 	detRes := doAuth(http.MethodGet, "/api/attendant/kiosks/kiosk-assigned", "", "")
 	var detWrap struct {

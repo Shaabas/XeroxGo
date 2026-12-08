@@ -85,38 +85,49 @@ func (e *printerConditionError) Error() string {
 }
 
 func (s *appServer) checkPrinterCondition(kioskID string) (int, *printerConditionError) {
-	if s.hub == nil {
-		if s.cfg != nil && s.cfg.devMode {
-			return 150, nil
-		}
+	stock, condErr, verErr := s.checkPrinterConditionContext(context.Background(), kioskID)
+	if verErr != nil {
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
-			Code:       "PRINTER_OFFLINE",
-			Message:    "communication hub not available",
+			Code:       "PRINTER_ERROR",
+			Message:    "failed to verify kiosk readiness",
 		}
 	}
+	return stock, condErr
+}
 
-	connected, _, hasHealth, decision := s.hub.EvaluateKioskAvailability(kioskID)
+func (s *appServer) checkPrinterConditionContext(ctx context.Context, kioskID string) (int, *printerConditionError, error) {
+	if s.hub == nil {
+		if s.cfg != nil && s.cfg.devMode {
+			return 150, nil, nil
+		}
+		return 0, nil, errors.New("communication hub not available")
+	}
+
+	connected, _, hasHealth, decision, verErr := s.hub.EvaluateKioskAvailabilityContext(ctx, kioskID)
+	if verErr != nil {
+		return 0, nil, verErr
+	}
 	if !connected {
 		if s.cfg != nil && s.cfg.devMode && !hasHealth {
-			return 150, nil
+			return 150, nil, nil
 		}
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
 			Code:       decision.Code,
 			Message:    decision.Reason,
-		}
+		}, nil
 	}
 
 	if !hasHealth {
 		if s.cfg != nil && s.cfg.devMode {
-			return 150, nil
+			return 150, nil, nil
 		}
 		return 0, &printerConditionError{
 			StatusCode: http.StatusConflict,
 			Code:       decision.Code,
 			Message:    decision.Reason,
-		}
+		}, nil
 	}
 
 	if !decision.Available {
@@ -124,10 +135,10 @@ func (s *appServer) checkPrinterCondition(kioskID string) (int, *printerConditio
 			StatusCode: http.StatusConflict,
 			Code:       decision.Code,
 			Message:    decision.Reason,
-		}
+		}, nil
 	}
 
-	return decision.EffectiveStock, nil
+	return decision.EffectiveStock, nil, nil
 }
 
 func (s *appServer) checkOrderAvailabilityAndPaperCommitment(ctx context.Context, kioskID string, ord *store.Order, now time.Time) *printerConditionError {
@@ -1042,6 +1053,13 @@ func (s *appServer) executeKioskRefill(w http.ResponseWriter, r *http.Request, k
 	})
 }
 
+type availabilityResponse struct {
+	Available bool   `json:"available"`
+	Code      string `json:"code"`
+}
+
+const availabilityVerificationTimeout = 2 * time.Second
+
 // handleKioskAvailability returns the canonical customer-facing service availability for a kiosk.
 // GET /api/k/{kiosk_id}/availability
 func (s *appServer) handleKioskAvailability(w http.ResponseWriter, r *http.Request) {
@@ -1060,12 +1078,33 @@ func (s *appServer) handleKioskAvailability(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 
-	if _, condErr := s.checkPrinterCondition(kioskID); condErr != nil {
+	verifyCtx, cancel := context.WithTimeout(r.Context(), availabilityVerificationTimeout)
+	defer cancel()
+
+	if _, condErr, verErr := s.checkPrinterConditionContext(verifyCtx, kioskID); verErr != nil {
+		log.Printf("availability verification failed for kiosk %q: %v", kioskID, verErr)
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]bool{"available": false})
+		_ = json.NewEncoder(w).Encode(availabilityResponse{
+			Available: false,
+			Code:      "SERVICE_UNAVAILABLE",
+		})
+		return
+	} else if condErr != nil {
+		code := strings.TrimSpace(condErr.Code)
+		if code == "" {
+			code = "PRINTER_OFFLINE"
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(availabilityResponse{
+			Available: false,
+			Code:      code,
+		})
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]bool{"available": true})
+	_ = json.NewEncoder(w).Encode(availabilityResponse{
+		Available: true,
+		Code:      "READY",
+	})
 }
