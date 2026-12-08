@@ -202,7 +202,7 @@ func (s *appServer) handleDraftCurrent(w http.ResponseWriter, r *http.Request) {
 			"documents":  docOut,
 		})
 	case http.MethodDelete:
-		if err := s.db.RevokeCustomerDraft(r.Context(), draft.ID, s.nowUTC()); err != nil {
+		if err := s.db.RevokeCustomerDraft(r.Context(), draft.ID, time.Time{}); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to revoke draft")
 			return
 		}
@@ -390,7 +390,7 @@ func (s *appServer) handleDraftDocumentItem(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(formatDraftDocumentJSON(doc))
 	case http.MethodDelete:
-		if err := s.db.RevokeDraftDocument(r.Context(), draft.ID, docID, s.nowUTC()); err != nil {
+		if err := s.db.RevokeDraftDocument(r.Context(), draft.ID, docID, time.Time{}); err != nil {
 			if errors.Is(err, store.ErrDraftDocumentNotFound) {
 				writeJSONError(w, http.StatusNotFound, "document not found")
 				return
@@ -428,7 +428,7 @@ func (s *appServer) handleDraftDocumentComplete(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	doc, err := s.db.EnqueueDraftDocumentVerification(r.Context(), draft.ID, docID, attemptID, s.nowUTC())
+	doc, err := s.db.EnqueueDraftDocumentVerification(r.Context(), draft.ID, docID, attemptID, time.Time{})
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDraftDocumentNotFound):
@@ -490,7 +490,7 @@ func (s *appServer) processOneDraftVerification(ctx context.Context) bool {
 		return false
 	}
 	leaseID := "dvl_" + leaseHex
-	doc, err := s.db.ClaimNextDraftVerification(ctx, leaseID, draftVerificationLeaseDuration, s.nowUTC())
+	doc, err := s.db.ClaimNextDraftVerification(ctx, leaseID, draftVerificationLeaseDuration, time.Time{})
 	if err != nil {
 		log.Printf("[DRAFT_VERIFY] claim error: %v", err)
 		return false
@@ -528,11 +528,11 @@ func (s *appServer) verifyDraftDocument(ctx context.Context, doc *store.DraftDoc
 	rc, _, err := objStore.Get(verifyCtx, doc.ObjectKey)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
-			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source object not found", s.nowUTC())
+			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source object not found", time.Time{})
 			return
 		}
 		if errors.Is(err, objectstore.ErrTooLarge) {
-			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", s.nowUTC())
+			_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", time.Time{})
 			return
 		}
 		// Transient storage error: leave lease to expire for recovery.
@@ -548,21 +548,21 @@ func (s *appServer) verifyDraftDocument(ctx context.Context, doc *store.DraftDoc
 		return
 	}
 	if actualSize > objectstore.MaxObjectSizeBytes {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", s.nowUTC())
+		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "uploaded source exceeds 50 MB limit", time.Time{})
 		return
 	}
 	if actualSize != doc.ExpectedSizeBytes {
 		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID,
-			fmt.Sprintf("size mismatch: got %d bytes, expected %d", actualSize, doc.ExpectedSizeBytes), s.nowUTC())
+			fmt.Sprintf("size mismatch: got %d bytes, expected %d", actualSize, doc.ExpectedSizeBytes), time.Time{})
 		return
 	}
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(actualSHA, doc.ExpectedSHA256) {
-		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "sha256 checksum mismatch", s.nowUTC())
+		_ = s.db.FailDraftVerification(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, "sha256 checksum mismatch", time.Time{})
 		return
 	}
 
-	if err := s.db.PublishVerifiedDraftSource(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, actualSize, actualSHA, s.nowUTC()); err != nil {
+	if err := s.db.PublishVerifiedDraftSource(verifyCtx, doc.DraftID, doc.ID, doc.CurrentAttemptID, leaseID, actualSize, actualSHA, time.Time{}); err != nil {
 		if !errors.Is(err, store.ErrDraftVerificationFenced) {
 			log.Printf("[DRAFT_VERIFY] transient publish error for %s: %v", doc.ID, err)
 		}

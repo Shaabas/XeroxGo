@@ -192,6 +192,7 @@ func TestPostgresDrafts_AdmissionVsExpiry(t *testing.T) {
 	}
 
 	atExpiry := expiresAt
+	s.SetNowFunc(func() time.Time { return atExpiry })
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	var admitErr, expErr error
@@ -211,12 +212,12 @@ func TestPostgresDrafts_AdmissionVsExpiry(t *testing.T) {
 			CurrentAttemptID:  attID,
 			ObjectKey:         "drafts/" + draftID + "/" + docID + "/" + attID + "/source",
 			CleanupHorizonAt:  atExpiry.Add(DraftConservativeCleanupHorizon),
-		}, atExpiry)
+		}, time.Time{})
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		_, expErr = s.ExpireStaleCustomerDrafts(ctx, atExpiry)
+		_, expErr = s.ExpireStaleCustomerDrafts(ctx, time.Time{})
 	}()
 	close(start)
 	wg.Wait()
@@ -229,5 +230,70 @@ func TestPostgresDrafts_AdmissionVsExpiry(t *testing.T) {
 	}
 	if _, err := s.GetDraftDocumentForOwner(ctx, draftID, docID); !errors.Is(err, ErrDraftDocumentNotFound) {
 		t.Fatalf("expected no document persisted for expired draft, got %v", err)
+	}
+}
+
+func TestPostgresDrafts_ConcurrentCleanupAndRevocation(t *testing.T) {
+	s := getTestPostgresStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	s.SetNowFunc(func() time.Time { return now })
+	sha := strings.Repeat("f", 64)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	draftID := "dft_ccr_" + suffix
+	docID := "doc_ccr_" + suffix
+	attID := "att_ccr_" + suffix
+
+	if _, err := s.CreateCustomerDraft(ctx, draftID, "hash_"+draftID, time.Time{}, now.Add(DraftLifetime)); err != nil {
+		t.Fatalf("CreateCustomerDraft: %v", err)
+	}
+	if err := s.CreateDraftDocumentAndAttempt(ctx, DraftDocument{
+		ID:                docID,
+		DraftID:           draftID,
+		OriginalFilename:  "ccr.pdf",
+		ContentType:       "application/pdf",
+		ExpectedSizeBytes: 1024,
+		ExpectedSHA256:    sha,
+		CurrentAttemptID:  attID,
+		ObjectKey:         "drafts/" + draftID + "/" + docID + "/" + attID + "/source",
+		CleanupHorizonAt:  now.Add(-1 * time.Minute), // elapsed horizon
+	}, time.Time{}); err != nil {
+		t.Fatalf("CreateDraftDocumentAndAttempt: %v", err)
+	}
+	if err := s.RevokeDraftDocument(ctx, draftID, docID, time.Time{}); err != nil {
+		t.Fatalf("RevokeDraftDocument: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var delErr, revErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		delErr = s.MarkDraftAttemptDeleted(ctx, attID, time.Time{})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		revErr = s.RevokeCustomerDraft(ctx, draftID, time.Time{})
+	}()
+	close(start)
+	wg.Wait()
+
+	if delErr != nil {
+		t.Fatalf("MarkDraftAttemptDeleted failed: %v", delErr)
+	}
+	if revErr != nil {
+		t.Fatalf("RevokeCustomerDraft failed: %v", revErr)
+	}
+
+	finalDoc, err := s.GetDraftDocumentForOwner(ctx, draftID, docID)
+	if err != nil {
+		t.Fatalf("GetDraftDocumentForOwner: %v", err)
+	}
+	if finalDoc.State != DraftDocStateDeleted {
+		t.Fatalf("expected DELETED, got %s", finalDoc.State)
 	}
 }

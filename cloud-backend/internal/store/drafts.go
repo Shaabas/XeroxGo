@@ -97,10 +97,7 @@ func (s *Store) acquireDraftLockTx(ctx context.Context, tx *sql.Tx, draftID stri
 	return nil
 }
 
-func (s *Store) resolveLockTime(now time.Time) time.Time {
-	if !now.IsZero() {
-		return now.UTC()
-	}
+func (s *Store) resolveLockTime(_ time.Time) time.Time {
 	return s.AuthoritativeNow().UTC()
 }
 
@@ -1001,31 +998,102 @@ LIMIT ?;
 	return out, rows.Err()
 }
 
-func (s *Store) MarkDraftAttemptDeleted(ctx context.Context, attemptID string, now time.Time) error {
+func (s *Store) MarkDraftAttemptDeleted(ctx context.Context, attemptID string, _ time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	nowNS := s.resolveLockTime(now).UnixNano()
+
+	var draftID, docID string
+	if err := s.db.QueryRowContext(ctx, s.rebind(`
+SELECT draft_id, document_id FROM draft_upload_attempts WHERE attempt_id = ?;
+`), attemptID).Scan(&draftID, &docID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDraftDocumentNotFound
+		}
+		return err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return err
+	}
+	nowNS := s.AuthoritativeNow().UTC().UnixNano()
+
+	// Canonical lock order: customer_drafts -> draft_documents -> draft_upload_attempts.
+	var draftState string
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;
+`), draftID).Scan(&draftState); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDraftNotFound
+		}
+		return err
+	}
+
+	var docState, currentAttID string
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, current_attempt_id FROM draft_documents WHERE id = ? AND draft_id = ?`+s.forUpdateClause()+`;
+`), docID, draftID).Scan(&docState, &currentAttID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	var attState string
+	var horizonNS, deletedNS int64
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, cleanup_horizon_at_ns, object_deleted_at_ns
+FROM draft_upload_attempts WHERE attempt_id = ? AND draft_id = ?`+s.forUpdateClause()+`;
+`), attemptID, draftID).Scan(&attState, &horizonNS, &deletedNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDraftDocumentNotFound
+		}
+		return err
+	}
+
+	// Idempotent if already marked deleted.
+	if attState == DraftDocStateDeleted && deletedNS > 0 {
+		return tx.Commit()
+	}
+
+	// Revalidate cleanup eligibility after lock acquisition.
+	if nowNS < horizonNS {
+		return ErrDraftDocumentConflict
+	}
+	eligibleByState := attState == DraftDocStateRevoked || attState == DraftDocStateFailed || attState == DraftDocStateExpired ||
+		draftState == DraftStateExpired || draftState == DraftStateRevoked
+	if !eligibleByState {
+		return ErrDraftDocumentConflict
+	}
+
+	// Update document BEFORE attempt to match draft -> document -> attempt order.
+	if currentAttID == attemptID && docState != "" && docState != DraftDocStateDeleted {
+		if _, err := tx.ExecContext(ctx, s.rebind(`
+UPDATE draft_documents
+SET state = ?, worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
+WHERE id = ? AND draft_id = ? AND current_attempt_id = ? AND state != ?;
+`), DraftDocStateDeleted, nowNS, docID, draftID, attemptID, DraftDocStateDeleted); err != nil {
+			return err
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, object_deleted_at_ns = ?, updated_at_ns = ?
-WHERE attempt_id = ?;
-`), DraftDocStateDeleted, nowNS, nowNS, attemptID); err != nil {
+WHERE attempt_id = ? AND draft_id = ? AND object_deleted_at_ns = 0;
+`), DraftDocStateDeleted, nowNS, nowNS, attemptID, draftID)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`
-UPDATE draft_documents
-SET state = ?, updated_at_ns = ?
-WHERE current_attempt_id = ? AND state IN (?, ?, ?);
-`), DraftDocStateDeleted, nowNS, attemptID, DraftDocStateExpired, DraftDocStateRevoked, DraftDocStateFailed); err != nil {
-		return err
+	if n, rErr := res.RowsAffected(); rErr != nil {
+		return rErr
+	} else if n == 0 {
+		return ErrDraftDocumentConflict
 	}
+
 	return tx.Commit()
 }
 

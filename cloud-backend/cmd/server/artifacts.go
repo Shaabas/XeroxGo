@@ -368,8 +368,8 @@ func (s *appServer) runDocumentCleanupPhase(parentCtx, cycleCtx context.Context,
 		return
 	}
 
-	// 5. Expire stale customer drafts and delete expired/revoked/failed draft attempts whose provider auth expired.
-	if _, err := s.db.ExpireStaleCustomerDrafts(cycleCtx, s.nowUTC()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	// 5. Expire stale customer drafts and delete expired/revoked/failed draft attempts whose cleanup horizon elapsed.
+	if _, err := s.db.ExpireStaleCustomerDrafts(cycleCtx, time.Time{}); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		log.Printf("[RETENTION] expire customer drafts error: %v", err)
 	}
 	if cycleCtx.Err() != nil {
@@ -473,7 +473,7 @@ func (s *appServer) deletePendingDraftAttempts(parentCtx, cycleCtx context.Conte
 			continue
 		}
 		markCtx, markCancel := context.WithTimeout(parentCtx, 5*time.Second)
-		if err := s.db.MarkDraftAttemptDeleted(markCtx, att.AttemptID, s.nowUTC()); err != nil {
+		if err := s.db.MarkDraftAttemptDeleted(markCtx, att.AttemptID, time.Time{}); err != nil {
 			log.Printf("[RETENTION] mark draft attempt deleted %s failed: %v", att.AttemptID, err)
 		}
 		markCancel()
@@ -566,7 +566,7 @@ func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore object
 						att.State == store.DraftDocStateExpired) {
 					delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
 					if dErr := targetStore.Delete(delCtx, entry.Key); dErr == nil {
-						_ = s.db.MarkDraftAttemptDeleted(ctx, att.AttemptID, now)
+						_ = s.db.MarkDraftAttemptDeleted(ctx, att.AttemptID, time.Time{})
 					}
 					delCancel()
 				}
