@@ -40,8 +40,9 @@ type serverConfig struct {
 	colorEnabled   bool
 	policy         *contracts.ProductCapabilityPolicy
 	kioskSecret    []byte
-	proxySecret    string
-	publicURL      string
+	proxySecret               string
+	publicURL                 string
+	independentUploadsEnabled bool
 }
 
 type appServer struct {
@@ -1154,7 +1155,8 @@ func main() {
 		devMode:     devMode,
 		kioskSecret: kioskSecretBytes,
 		proxySecret: proxySecret,
-		publicURL:   publicURL,
+		publicURL:                 publicURL,
+		independentUploadsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("XEROXGO_INDEPENDENT_UPLOADS_ENABLED")), "true") || strings.TrimSpace(os.Getenv("XEROXGO_INDEPENDENT_UPLOADS_ENABLED")) == "1",
 	}
 
 	pinLimiter := NewPINRateLimiter(storeDB, 5, 2*time.Minute, 2*time.Minute)
@@ -1213,6 +1215,10 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/documents/preview", app.handleDocumentPreview)
 	mux.HandleFunc("/api/conversions", app.handleCreateConversion)
 	mux.HandleFunc("/api/conversions/", app.handleConversionRoutes)
+	if app.cfg != nil && app.cfg.independentUploadsEnabled {
+		mux.HandleFunc("/api/drafts", app.handleDraftRoot)
+		mux.HandleFunc("/api/drafts/", app.handleDraftRoutes)
+	}
 	mux.HandleFunc("/api/k/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/k/"), "/")
 		if len(parts) < 2 || !isValidRouteSegment(parts[0]) {

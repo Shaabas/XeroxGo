@@ -14,5 +14,8 @@
     "@vercel/config": "0.15.2",
     "playwright-core": "^1.65.2",
     "vercel": "68.6.0"
+  },
+  "dependencies": {
+    "tus-js-client": "4.3.1"
   }
 }
