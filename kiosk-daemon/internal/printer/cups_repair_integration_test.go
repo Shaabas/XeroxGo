@@ -1,7 +1,6 @@
 package printer
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -81,13 +80,19 @@ DefaultAuthType None
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	var cupsdOut bytes.Buffer
+	cupsdLogPath := filepath.Join(tmp, "logs/cupsd.log")
+	cupsdLogFile, err := os.Create(cupsdLogPath)
+	if err != nil {
+		t.Fatalf("create cupsd.log failed: %v", err)
+	}
 	cupsdCmd := exec.CommandContext(ctx, cupsdPath, "-s", filesConfPath, "-c", cupsdConfPath, "-f")
-	cupsdCmd.Stdout = &cupsdOut
-	cupsdCmd.Stderr = &cupsdOut
+	cupsdCmd.Stdout = cupsdLogFile
+	cupsdCmd.Stderr = cupsdLogFile
 	if err := cupsdCmd.Start(); err != nil {
+		_ = cupsdLogFile.Close()
 		t.Fatalf("failed to start isolated cupsd: %v", err)
 	}
+	_ = cupsdLogFile.Close()
 	t.Cleanup(func() {
 		if cupsdCmd.Process != nil {
 			_ = cupsdCmd.Process.Kill()
@@ -96,8 +101,9 @@ DefaultAuthType None
 	})
 
 	readCupsdDiagnostics := func() string {
+		cupsdOutBytes, _ := os.ReadFile(cupsdLogPath)
 		errLogBytes, _ := os.ReadFile(filepath.Join(tmp, "logs/error_log"))
-		return fmt.Sprintf("cupsd output:\n%s\ncupsd error_log:\n%s", cupsdOut.String(), string(errLogBytes))
+		return fmt.Sprintf("cupsd output:\n%s\ncupsd error_log:\n%s", string(cupsdOutBytes), string(errLogBytes))
 	}
 
 	runner := func(rCtx context.Context, name string, args ...string) ([]byte, error) {
