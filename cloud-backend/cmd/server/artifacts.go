@@ -128,6 +128,8 @@ func uploadVerifiedFileToStore(ctx context.Context, objStore objectstore.Store, 
 	return nil
 }
 
+var errArtifactIntegrity = errors.New("artifact integrity check failed")
+
 // downloadObjectToTempFile streams an object from objectstore into a bounded temporary file,
 // verifying size and optional SHA-256 checksum before returning the temp file path.
 func downloadObjectToTempFile(ctx context.Context, objStore objectstore.Store, workDir, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
@@ -173,15 +175,15 @@ func downloadObjectToTempFile(ctx context.Context, objStore objectstore.Store, w
 		return "", 0, objectstore.ErrTooLarge
 	}
 	if expectedSize > 0 && written != expectedSize {
-		return "", 0, fmt.Errorf("artifact size mismatch: got %d, expected %d", written, expectedSize)
+		return "", 0, fmt.Errorf("%w: size mismatch: got %d, expected %d", errArtifactIntegrity, written, expectedSize)
 	}
 	if info.SizeBytes > 0 && written != info.SizeBytes {
-		return "", 0, fmt.Errorf("artifact stream size mismatch: got %d, header %d", written, info.SizeBytes)
+		return "", 0, fmt.Errorf("%w: stream size mismatch: got %d, header %d", errArtifactIntegrity, written, info.SizeBytes)
 	}
 	if expectedSHA != "" {
 		actualSHA := hex.EncodeToString(h.Sum(nil))
 		if !strings.EqualFold(actualSHA, strings.TrimSpace(expectedSHA)) {
-			return "", 0, fmt.Errorf("artifact checksum mismatch")
+			return "", 0, fmt.Errorf("%w: checksum mismatch", errArtifactIntegrity)
 		}
 	}
 	if err := tmp.Close(); err != nil {

@@ -8,11 +8,9 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
-	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 )
 
@@ -141,59 +139,17 @@ func (s *appServer) processDraftSubmission(ctx context.Context, sub *store.Draft
 	if err := json.Unmarshal([]byte(sub.Payload), &payload); err != nil {
 		return "invalid submission"
 	}
-	objects, err := s.getObjectStore()
-	if err != nil {
-		return ""
-	}
-	work, err := os.MkdirTemp("", "draft_sources_*")
-	if err != nil {
-		return ""
-	}
-	defer os.RemoveAll(work)
 	sources := make([]orderSource, 0, len(payload.Documents))
 	options := make([]docItemMeta, 0, len(payload.Documents))
 	for _, item := range payload.Documents {
-		doc, err := s.db.GetDraftDocumentForOwner(ctx, sub.DraftID, item.ID)
-		if errors.Is(err, store.ErrDraftDocumentNotFound) || (err == nil && doc.State != store.DraftDocStateVerifiedSource) {
-			return "verified source is unavailable"
-		}
-		if err != nil {
-			return ""
-		}
-		src, _, err := objects.Get(ctx, doc.ObjectKey)
-		if errors.Is(err, objectstore.ErrNotFound) || errors.Is(err, objectstore.ErrTooLarge) {
-			return "verified source is unavailable or oversized"
-		}
-		if err != nil {
-			return ""
-		}
-		f, err := os.CreateTemp(work, "source_*")
-		if err != nil {
-			src.Close()
-			return ""
-		}
-		n, copyErr := io.Copy(f, io.LimitReader(src, maxDocumentSizeBytes+1))
-		closeErr := f.Close()
-		src.Close()
-		if copyErr != nil || closeErr != nil {
-			return ""
-		}
-		if n != doc.ActualSizeBytes || n <= 0 || n > maxDocumentSizeBytes {
-			return "verified source failed integrity check"
-		}
-		size, digest, err := computeFileSizeAndSHA256(f.Name())
-		if errors.Is(err, objectstore.ErrTooLarge) || (err == nil && (size != doc.ActualSizeBytes || !strings.EqualFold(digest, doc.ActualSHA256))) {
-			return "verified source failed integrity check"
-		}
-		if err != nil {
-			return ""
-		}
-		path := f.Name()
-		sources = append(sources, orderSource{filename: doc.OriginalFilename, open: func() (io.ReadCloser, error) { return os.Open(path) }})
+		sources = append(sources, orderSource{draftDocumentID: item.ID})
 		options = append(options, item.Options)
 	}
 	_, failure := s.processOrder(ctx, nil, payload.KioskID, sources, options, sub)
 	if failure != nil && ((failure.status >= 400 && failure.status < 500) || failure.code != "") {
+		if failure.code == "SOURCE_INTEGRITY" || failure.code == "SOURCE_UNAVAILABLE" {
+			return failure.message
+		}
 		return "document options, content or kiosk availability prevented order acceptance"
 	}
 	return ""

@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +23,7 @@ import (
 func TestDraftSubmissionLifecycle(t *testing.T) {
 	ctx := context.Background()
 	fake := objectstore.NewFakeStore()
-	app, db, _ := setupD21AppServer(t, fake)
+	app, db, jobsDir := setupD21AppServer(t, fake)
 	app.cfg.independentUploadsEnabled = true
 	h := app.routes()
 	const origin = "https://xeroxgo.example"
@@ -55,8 +58,8 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 		app.processNextDraftVerification(ctx)
 		return id, data
 	}
-	one, data := add(1)
-	two, _ := add(2)
+	one, _ := add(1)
+	two, data := add(2)
 	body := `{"kiosk_id":"test-kiosk","documents":[{"document_id":"` + one + `","options":{"copies":2}},{"document_id":"` + two + `"}]}`
 	submit := func(key, payload string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", origin+"/api/drafts/submissions", strings.NewReader(payload))
@@ -85,7 +88,35 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	}
 	bad := bytes.Clone(data)
 	bad[len(bad)-1] ^= 1
-	fake.PutDirect(docKeys[one], bad, "application/pdf")
+	fake.PutDirect(docKeys[two], bad, "application/pdf")
+	var uploads []string
+	fake.OnPut = func(_ context.Context, key string, _ []byte, _ string) error {
+		uploads = append(uploads, key)
+		return nil
+	}
+	assertClean := func() {
+		t.Helper()
+		if err := filepath.WalkDir(jobsDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				t.Errorf("unexpected retained temporary file %s", path)
+			}
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	fake.OnGet = func(_ context.Context, key string) error {
+		if key == docKeys[two] {
+			assertClean()
+			if len(uploads) != 1 {
+				t.Errorf("first document must be uploaded before downloading second: %v", uploads)
+			}
+		}
+		return nil
+	}
 	app.processOneDraftSubmission(ctx)
 	poll := func(location string) *httptest.ResponseRecorder {
 		return doDraftReq(t, h, "GET", location, nil, cookies, "")
@@ -93,7 +124,20 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	if response := poll(path); !strings.Contains(response.Body.String(), "failed integrity check") {
 		t.Fatal(response.Body.String())
 	}
-	fake.PutDirect(docKeys[one], data, "application/pdf")
+	assertClean()
+	if len(uploads) != 1 {
+		t.Fatalf("expected one staged artifact before failure: %v", uploads)
+	}
+	artifact, err := db.GetArtifact(ctx, uploads[0])
+	if err != nil || artifact == nil || artifact.State != store.ArtifactStateDeletePending {
+		t.Fatalf("failed submission artifact: %+v %v", artifact, err)
+	}
+	if order, err := db.GetOrder(ctx, artifact.OwnerID); order != nil || err != nil {
+		t.Fatalf("failed submission created an order: %+v %v", order, err)
+	}
+	fake.OnGet = nil
+	fake.OnPut = nil
+	fake.PutDirect(docKeys[two], data, "application/pdf")
 
 	// Two concurrent new keys can acquire only one pending slot.
 	var wg sync.WaitGroup
@@ -132,6 +176,9 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 		t.Fatal("worker did not recover expired lease")
 	}
 	response := poll(path)
+	if files, err := os.ReadDir(jobsDir); err != nil || len(files) != 0 {
+		t.Fatalf("workspace not cleaned after success: %v %v", files, err)
+	}
 	var accepted struct {
 		State   string
 		Order   string    `json:"order_id"`
