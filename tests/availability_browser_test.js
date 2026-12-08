@@ -90,6 +90,60 @@ function contentTypeFor(filePath) {
   return 'application/octet-stream';
 }
 
+async function startTestStorage() {
+  const objects = new Map();
+  const authorization = new Map();
+  const uploads = new Map();
+  const server = http.createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://localhost').pathname;
+    const send = (status, body = '', headers = {}) => { res.writeHead(status, headers); res.end(body); };
+    const origin = req.headers.origin || '*';
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'POST, HEAD, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Location, Upload-Offset, Upload-Length, Tus-Resumable');
+    if (req.method === 'OPTIONS') return send(204);
+    const body = [];
+    for await (const chunk of req) body.push(chunk);
+    const bytes = Buffer.concat(body);
+    if (path.startsWith('/storage/v1/object/upload/sign/')) {
+      const key = decodeURIComponent(path.split('/').slice(7).join('/'));
+      const token = 'fake.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now()/1000) + 3600, key })).toString('base64url') + '.sig';
+      authorization.set(token, key);
+      return send(200, JSON.stringify({ token }), { 'Content-Type': 'application/json' });
+    }
+    const tusPath = '/storage/v1/upload/resumable/sign';
+    if (path === tusPath && req.method === 'POST') {
+      const key = authorization.get(req.headers['x-signature']);
+      if (!key) return send(403);
+      const id = String(uploads.size + 1);
+      uploads.set(id, { key, size: Number(req.headers['upload-length']), bytes });
+      if (bytes.length === uploads.get(id).size) objects.set(key, bytes);
+      return send(201, '', { Location: tusPath + '/' + id, 'Tus-Resumable': '1.0.0', 'Upload-Offset': bytes.length });
+    }
+    if (path.startsWith(tusPath + '/')) {
+      const upload = uploads.get(path.slice(tusPath.length + 1));
+      if (!upload) return send(404);
+      if (req.method === 'PATCH') {
+        upload.bytes = Buffer.concat([upload.bytes, bytes]);
+        if (upload.bytes.length === upload.size) objects.set(upload.key, upload.bytes);
+      }
+      return send(204, '', { 'Tus-Resumable': '1.0.0', 'Upload-Offset': upload.bytes.length, 'Upload-Length': upload.size });
+    }
+    if (path.startsWith('/storage/v1/object/list/')) return send(200, '[]', { 'Content-Type': 'application/json' });
+    const objectPath = /^\/storage\/v1\/object\/[^/]+\/(.+)$/.exec(path);
+    if (!objectPath) return send(404);
+    const key = decodeURIComponent(objectPath[1]);
+    if (req.method === 'POST') { objects.set(key, bytes); return send(200, '{}'); }
+    if (req.method === 'DELETE') { objects.delete(key); return send(200, '{}'); }
+    const stored = objects.get(key);
+    if (!stored) return send(404);
+    send(200, req.method === 'HEAD' ? '' : stored, { 'Content-Type': 'application/pdf', 'Content-Length': stored.length });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { server, origin: 'http://127.0.0.1:' + server.address().port };
+}
+
 function createMinimalValidPDFBuffer() {
   const objects = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
@@ -286,6 +340,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
 
   let backendProc = null;
   let proxy = null;
+  let storage = null;
   let browser = null;
   let emuWs = null;
   const pageErrors = [];
@@ -299,6 +354,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
       await new Promise((res) => proxy.server.close(() => res()));
     }
     await stopChildProcess(backendProc);
+    if (storage) await new Promise(resolve => storage.server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -308,9 +364,14 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
   });
 
   const backendPort = await getFreePort();
+  storage = await startTestStorage();
   const env = {
     ...buildIsolatedBackendEnv({ tmpDir, dbPath, jobsDir }),
     PORT: String(backendPort),
+    XEROXGO_INDEPENDENT_UPLOADS_ENABLED: '1',
+    XEROXGO_STORAGE_URL: storage.origin,
+    XEROXGO_STORAGE_SECRET_KEY: 'local-test-storage-key',
+
   };
 
   backendProc = spawn(serverBinPath, [], {
@@ -460,7 +521,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
       }
     });
 
-    await page.route('**/api/k/kiosk-demo/upload', async (route) => {
+    await page.route('**/api/drafts/submissions', async (route) => {
       uploadRequests += 1;
       if (uploadMode === 'reject_409') {
         await route.fulfill({
@@ -530,7 +591,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
 
     // Authoritative backend rejection retains document in page
     uploadMode = 'reject_409';
-    const rejRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/k/kiosk-demo/upload'));
+    const rejRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/drafts/submissions'));
     await page.click('#btn-review-order');
     await rejRespPromise;
     await page.waitForSelector('#cart-alert:not(.hidden)', { timeout: 5000 });
@@ -539,7 +600,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     // Real order submission with concurrent availability drop: single-flight (exactly 1 upload) + real PIN creation
     uploadRequests = 0;
     uploadMode = 'slow_then_real';
-    const uploadRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/k/kiosk-demo/upload'));
+    const uploadRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/drafts/submissions'));
     await page.click('#btn-review-order');
     // Attempt rapid duplicate click while in-flight
     await page.evaluate(() => {
@@ -555,8 +616,8 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.equal(uploadRequests, 1, 'Exactly one upload request must be sent despite rapid duplicate click and concurrent availability drop');
     assert.equal(
       uploadStatus,
-      200,
-      `Real order upload failed: status=${uploadStatus}, body=${uploadBodyText.slice(0, 300)}, cartAlert=${cartAlertText}, backendLogs=${backendLogs.slice(-1200)}`
+      202,
+      `Real reference submission failed: status=${uploadStatus}, body=${uploadBodyText.slice(0, 300)}, cartAlert=${cartAlertText}, backendLogs=${backendLogs.slice(-1200)}`
     );
 
     await page.waitForSelector('#view-checkout.active-view', { timeout: 10000 });

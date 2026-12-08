@@ -57,6 +57,7 @@ function createMockElement(id) {
       save: () => {},
       restore: () => {},
       scale: () => {},
+      setTransform: () => {},
       translate: () => {}
     }),
     setAttribute: () => {},
@@ -92,45 +93,80 @@ global.window = {
         numPages: data && data._testNumPages ? data._testNumPages : 1,
         getPage: async () => ({
           getViewport: () => ({ width: 595, height: 842 }),
-          render: () => ({ promise: Promise.resolve() })
+          render: () => ({ promise: Promise.resolve(), cancel: () => {} })
         })
       })
     })
   }
 };
 
-global.Blob = class MockBlob {
-  constructor(parts, opts) {
-    this.parts = parts;
-    this.type = opts ? opts.type : '';
-    this.size = parts.reduce((acc, p) => acc + (p.byteLength || p.length || 0), 0);
+global.crypto = require('node:crypto').webcrypto;
+const uploadModule = require('./independent_upload.js');
+window.XeroxGoIndependentUpload = uploadModule;
+const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
+let admissionSeq = 0;
+let uploadCount = 0;
+let failTus = false;
+let heldFile = '';
+let startedHeldUpload;
+let abortedTus = false;
+const uploadedPages = new Map();
+const admitted = new Map();
+window.tus = class {};
+window.tus.Upload = class {
+  constructor(file, options) { this.file = file; this.options = options; }
+  start() {
+    uploadCount++;
+    if (this.file.name === heldFile) {
+      startedHeldUpload();
+      return;
+    }
+    if (failTus) {
+      failTus = false;
+      this.options.onError(new Error('upload connection lost'));
+      return;
+    }
+    uploadedPages.set(this.options.metadata.objectName, this.file.pages);
+    this.options.onProgress(this.file.size, this.file.size);
+    this.options.onSuccess();
   }
+  async abort() { abortedTus = true; }
+};
+global.window.location.hostname = 'localhost';
+global.sessionStorage = {
+  values: new Map(),
+  setItem(key, value) { this.values.set(key, value); },
+  getItem(key) { return this.values.get(key) || null; },
+  removeItem(key) { this.values.delete(key); }
+};
+let requests = [];
+const draftFetch = async (url, options = {}) => {
+  const method = options.method || 'GET';
+  requests.push([method, url]);
+  if (url === '/api/drafts' && method === 'POST') return reply({ draft_id: 'draft' }, 201);
+  if (url === '/api/drafts/documents' && method === 'POST') {
+    const body = JSON.parse(options.body);
+    const id = 'doc_' + ++admissionSeq;
+    const object = 'drafts/draft/' + id + '/att/source';
+    admitted.set(id, object);
+    return reply({ draft_id: 'draft', document_id: id, attempt_id: 'att', object_key: object,
+      expected_size_bytes: body.expected_size_bytes, expected_sha256: body.expected_sha256,
+      upload: { bucket: 'documents', token: 'signed', endpoint: 'https://example.storage.supabase.co/storage/v1/upload/resumable/sign' }
+    }, 201);
+  }
+  const match = /^\/api\/drafts\/documents\/(doc_\d+)(?:\/(complete|source\.pdf))?$/.exec(url);
+  if (match) {
+    const id = match[1];
+    if (method === 'DELETE') return reply({});
+    const pages = uploadedPages.get(admitted.get(id));
+    if (match[2] === 'source.pdf') return { ...reply({}), arrayBuffer: async () => ({ _testNumPages: pages }) };
+    return reply({ state: 'VERIFIED_SOURCE', document_id: id, page_count: pages });
+  }
+  return reply({}, 404);
 };
 
-global.File = class MockFile {
-  constructor(parts, name, opts) {
-    this.name = name;
-    this.type = opts ? opts.type : '';
-    this.size = parts.reduce((acc, p) => acc + (p.byteLength || p.length || 0), 0);
-  }
-};
-
-global.FormData = class MockFormData {
-  constructor() {
-    this.entries = [];
-  }
-  append(k, v) {
-    this.entries.push([k, v]);
-  }
-  has(k) {
-    return this.entries.some(([key]) => key === k);
-  }
-  getAll(k) {
-    return this.entries.filter(([key]) => key === k).map(([, v]) => v);
-  }
-};
-
-global.fetch = async () => ({ ok: false });
+global.fetch = draftFetch;
+test.beforeEach(() => { global.fetch = draftFetch; requests = []; });
 
 require('./portal.js');
 const portal = window.__portal;
@@ -151,13 +187,9 @@ function makeFakePdfFile(name, sizeBytes, numPages) {
     name,
     size: sizeBytes,
     type: 'application/pdf',
-    arrayBuffer: async () => {
-      const buf = new ArrayBuffer(Math.min(sizeBytes, 64));
-      return {
-        byteLength: sizeBytes,
-        slice: () => ({ _testNumPages: numPages, byteLength: sizeBytes })
-      };
-    }
+    pages: numPages,
+    arrayBuffer: async () => new Uint8Array([sizeBytes & 255, numPages]).buffer
+
   };
 }
 
@@ -242,11 +274,12 @@ test('4. Explicit duplex selection still works when supported and submits DUPLEX
 
   let capturedFormData = null;
   global.fetch = async (url, opts) => {
-    if (String(url).includes('/upload')) {
+    if (url === '/api/drafts/submissions') {
       capturedFormData = opts.body;
       return {
         ok: true,
         json: async () => ({
+          state: 'ACCEPTED',
           order_id: 'ord_test_1',
           display_code: '1234',
           pin_expires_at: new Date(Date.now() + 600000).toISOString(),
@@ -259,8 +292,9 @@ test('4. Explicit duplex selection still works when supported and submits DUPLEX
 
   await portal.submitOrder();
   assert.ok(capturedFormData, 'Order upload request must be sent');
-  const meta = JSON.parse(capturedFormData.getAll('metadata')[0]);
-  assert.equal(meta[0].duplex, 'DUPLEX_LONG_EDGE');
+  const payload = JSON.parse(capturedFormData);
+  assert.equal(payload.documents[0].options.duplex, 'DUPLEX_LONG_EDGE');
+  document.getElementById('btn-start-new-order').trigger('click');
 });
 
 test('5 & 6. File size below 50 MB and exactly 50,000,000 bytes are accepted', async () => {
@@ -310,28 +344,91 @@ test('7 & 12. 50 MB + 1 byte is rejected for PDF, Office, and Image, preserving 
   assert.equal(cartAlert.classList.contains('hidden'), false, 'Cart alert must be visible');
 });
 
-test('10 & 12. Combined order payload exceeding 50 MB is rejected before upload while preserving cart', async () => {
+test('Aggregate uploads over 50 MB submit immutable references across an ambiguous failure', async () => {
   resetPricingWithDuplex(true);
   portal.setCartItems([]);
-
-  const fileA = makeFakePdfFile('partA.pdf', 26_000_000, 1);
-  const fileB = makeFakePdfFile('partB.pdf', 26_000_000, 1);
-  await portal.handleFiles([fileA, fileB]);
-  await new Promise(r => setTimeout(r, 20));
-
-  assert.equal(portal.getCartItems().length, 2);
-
-  let uploadCalled = false;
-  global.fetch = async () => {
-    uploadCalled = true;
-    return { ok: true, json: async () => ({}) };
+  const a = makeFakePdfFile('large.pdf', 26_000_000, 1);
+  const b = { ...makeFakePdfFile('notes.docx', 26_000_000, 2), type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
+  await portal.handleFiles([a, b]);
+  await new Promise(r => setTimeout(r, 40));
+  const items = portal.getCartItems();
+  assert.deepEqual(items.map(item => item.status), ['ready', 'ready']);
+  assert.equal(items[1].totalPages, 2);
+  const posts = [];
+  let polls = 0;
+  global.fetch = async (url, options) => {
+    if (url === '/api/drafts/submissions') {
+      posts.push({ body: options.body, key: options.headers['Idempotency-Key'] });
+      if (posts.length === 1) throw new Error('response lost');
+      if (posts.length === 2) return reply({ state: 'PROCESSING', submission_id: 'sub_test' }, 202);
+      return reply({ state: 'ACCEPTED', display_code: '0012', order_id: 'ord_test_2', total_price_paise: 123,
+        pin_expires_at: new Date(Date.now() + 500000).toISOString() });
+    }
+    if (url === '/api/drafts/submissions/sub_test') {
+      polls++;
+      return reply({ state: 'FAILED', error: 'Check the selected pages' });
+    }
+    return draftFetch(url, options);
   };
-
   await portal.submitOrder();
+  const saved = [...sessionStorage.values.values()].find(value => value.includes(posts[0].key));
+  assert.ok(saved, 'ambiguous response must retain key and immutable payload');
+  portal.removeDoc(items[0].id);
+  assert.equal(portal.getCartItems().length, 2, 'pending order locks the document set');
+  await portal.submitOrder();
+  assert.deepEqual(posts[0], posts[1]);
+  assert.equal(polls, 1);
+  assert.match(document.getElementById('cart-alert').textContent, /selected pages/);
+  await portal.submitOrder();
+  assert.notEqual(posts[1].key, posts[2].key);
+  assert.deepEqual(JSON.parse(posts[2].body).documents.map(doc => doc.document_id), items.map(item => item.documentId));
+  assert.equal(document.getElementById('checkout-total-amount').textContent, portal.formatRupees(123));
+  document.getElementById('btn-start-new-order').trigger('click');
+});
 
-  assert.equal(uploadCalled, false, 'Combined > 50 MB order must be rejected before upload fetch');
-  assert.equal(portal.getCartItems().length, 2, 'Valid cart items must be preserved on combined-size rejection');
-  const cartAlert = document.getElementById('cart-alert');
-  assert.equal(cartAlert.classList.contains('hidden'), false);
-  assert.match(cartAlert.textContent, /50 MB/);
+test('Upload retry reuses its admission and removal aborts TUS and revokes the document', async () => {
+  portal.setCartItems([]);
+  failTus = true;
+  await portal.handleFiles([makeFakePdfFile('retry.pdf', 100, 1)]);
+  await new Promise(r => setTimeout(r, 40));
+  const item = portal.getCartItems()[0];
+  assert.equal(item.status, 'error');
+  const originalID = item.admission.document_id;
+  const before = uploadCount;
+  portal.retryDoc(item.id);
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(item.status, 'ready');
+  assert.equal(uploadCount, before + 1);
+  assert.equal(item.documentId, originalID);
+  heldFile = 'cancel.pdf';
+  const started = new Promise(resolve => { startedHeldUpload = resolve; });
+  await portal.handleFiles([makeFakePdfFile(heldFile, 100, 1)]);
+  await started;
+  const held = portal.getCartItems().find(doc => doc.name === heldFile);
+  portal.removeDoc(held.id);
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(abortedTus);
+  assert.ok(requests.some(([method, url]) => method === 'DELETE' && url.endsWith(held.admission.document_id)));
+  assert.ok(!portal.getCartItems().includes(held));
+  heldFile = '';
+  portal.removeDoc(item.id);
+});
+
+test('Unavailable draft service and expired draft produce recoverable errors without fallback', async () => {
+  portal.setCartItems([]);
+  global.fetch = async (url, options) => {
+    assert.match(url, /^\/api\/drafts/);
+    if (url === '/api/drafts') return { ok: false, status: 404, json: async () => { throw new SyntaxError('not JSON'); } };
+    return draftFetch(url, options);
+  };
+  await portal.handleFiles([makeFakePdfFile('unavailable.pdf', 100, 1)]);
+  await new Promise(r => setTimeout(r, 30));
+  const item = portal.getCartItems()[0];
+  assert.equal(item.status, 'error');
+  assert.match(item.errorMessage, /temporarily unavailable/);
+  global.fetch = async (url, options) => url === '/api/drafts/documents' ? reply({}, 410) : draftFetch(url, options);
+  portal.retryDoc(item.id);
+  await new Promise(r => setTimeout(r, 30));
+  assert.match(item.errorMessage, /session expired/);
+  portal.removeDoc(item.id);
 });

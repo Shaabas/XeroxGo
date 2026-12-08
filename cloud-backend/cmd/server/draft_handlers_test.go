@@ -33,9 +33,9 @@ func newTestDraftApp(t *testing.T, devMode bool) (*appServer, *objectstore.FakeS
 			jobsDir:                   t.TempDir(),
 			independentUploadsEnabled: true,
 		},
-		db:        s,
-		objStore:  fake,
-		convWake:  make(chan struct{}, 10),
+		db:       s,
+		objStore: fake,
+		convWake: make(chan struct{}, 10),
 	}
 	return app, fake, s
 }
@@ -175,7 +175,7 @@ func TestDraftAPI_VerificationConcurrencyMismatchesAndCleanup(t *testing.T) {
 	}
 	cookies := recDraft.Result().Cookies()
 
-	payload := []byte("verified-source-pdf-content")
+	payload := createTestPDFBytes(t, t.TempDir(), 1)
 	sum := sha256.Sum256(payload)
 	sha := hex.EncodeToString(sum[:])
 
@@ -291,10 +291,10 @@ func TestDraftAPI_VerificationConcurrencyMismatchesAndCleanup(t *testing.T) {
 
 	// Simulate process restart with a fresh appServer sharing the same DB and object store.
 	restartedApp := &appServer{
-		cfg:       app.cfg,
-		db:        s,
-		objStore:  fake,
-		convWake:  make(chan struct{}, 10),
+		cfg:      app.cfg,
+		db:       s,
+		objStore: fake,
+		convWake: make(chan struct{}, 10),
 	}
 	// Late-arriving object lands in storage after expiry/restart.
 	if err := fake.Put(ctx, lateKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {

@@ -741,7 +741,7 @@ WHERE id = ? AND draft_id = ? AND state = ? AND (lease_expires_at_ns = 0 OR leas
 
 // PublishVerifiedDraftSource atomically publishes VERIFIED_SOURCE only if the worker lease,
 // attempt ID, document state, and parent draft lifetime are all still valid under draft lock.
-func (s *Store) PublishVerifiedDraftSource(ctx context.Context, draftID, docID, attemptID, workerLeaseID string, actualSize int64, actualSHA256 string, now time.Time) error {
+func (s *Store) PublishVerifiedDraftSource(ctx context.Context, draftID, docID, attemptID, workerLeaseID string, actualSize int64, actualSHA256 string, now time.Time, sourcePDF ...DraftSourcePDF) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
@@ -807,7 +807,15 @@ WHERE attempt_id = ? AND draft_id = ? AND state = ?;
 	} else if attN == 0 {
 		return ErrDraftVerificationFenced
 	}
-
+	if len(sourcePDF) > 0 {
+		var key string
+		if err := tx.QueryRowContext(ctx, s.rebind("SELECT object_key FROM draft_documents WHERE id=?"), docID).Scan(&key); err != nil {
+			return err
+		}
+		if err := s.publishDraftSourcePDF(ctx, tx, docID, key, workerLeaseID, sourcePDF[0], nowNS); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

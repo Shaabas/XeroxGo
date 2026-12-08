@@ -151,6 +151,9 @@
     file,
     existingAdmission = null,
     onAdmission = null,
+    onUploaded = null,
+    alreadyUploaded = false,
+    signal,
     fetchImpl,
     tusLib,
     subtleCrypto,
@@ -166,7 +169,9 @@
       throw new Error(`File exceeds maximum size of ${MAX_SOURCE_SIZE_BYTES} bytes`);
     }
 
-    const doFetch = fetchImpl || fetch;
+    const rawFetch = fetchImpl || fetch;
+    const doFetch = (url, options) => rawFetch(url, { ...options, signal });
+    signal?.throwIfAborted();
     const tus = tusLib || (typeof window !== 'undefined' && window.tus);
     if (!tus || typeof tus.Upload !== 'function') {
       throw new Error('tus-js-client is required');
@@ -183,15 +188,26 @@
     }
 
     const runUpload = () => new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const finish = (err) => {
+        signal?.removeEventListener('abort', abort);
+        if (err) reject(err);
+        else resolve();
+      };
       const cfg = createTusUploadConfig({
         file,
         admission,
         onProgress,
-        onSuccess: () => resolve(),
-        onError: (err) => reject(err instanceof Error ? err : new Error(String(err))),
+        onSuccess: () => finish(),
+        onError: (err) => finish(err instanceof Error ? err : new Error(String(err))),
       });
       const upload = new tus.Upload(file, cfg);
-      const startUpload = () => upload.start();
+      const abort = () => {
+        Promise.resolve().then(() => upload.abort()).catch(() => {});
+        finish(signal.reason || new DOMException('Upload cancelled', 'AbortError'));
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      const startUpload = () => { if (!signal?.aborted) upload.start(); };
       if (typeof upload.findPreviousUploads === 'function') {
         Promise.resolve(upload.findPreviousUploads()).then((prev) => {
           if (Array.isArray(prev) && prev.length > 0 && typeof upload.resumeFromPreviousUpload === 'function') {
@@ -207,7 +223,11 @@
     });
 
     const activeQueue = queue || defaultUploadQueue;
-    await activeQueue.enqueue(runUpload);
+    if (!alreadyUploaded) {
+      await activeQueue.enqueue(runUpload);
+      onUploaded?.();
+    }
+    signal?.throwIfAborted();
 
     const compRes = await doFetch(`/api/drafts/documents/${encodeURIComponent(admission.document_id)}/complete`, {
       method: 'POST',
@@ -224,6 +244,7 @@
     while (docState.state === 'VERIFYING' && attempts < maxPollAttempts) {
       attempts += 1;
       await new Promise((r) => setTimeout(r, pollIntervalMs));
+      signal?.throwIfAborted();
       const pollRes = await doFetch(`/api/drafts/documents/${encodeURIComponent(admission.document_id)}`, {
         method: 'GET',
         credentials: 'same-origin',
