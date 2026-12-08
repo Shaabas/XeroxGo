@@ -220,7 +220,12 @@ case "$cmd" in
                 fi
                 ;;
             ActiveState) echo "$st" ;;
-            SubState) [[ "$st" == "active" ]] && echo "running" || echo "dead" ;;
+            SubState)
+                if [[ "$st" == "active" ]]; then echo "running"
+                elif [[ "$st" == "activating" ]]; then echo "auto-restart"
+                else echo "dead"
+                fi
+                ;;
             MainPID) [[ "$st" == "active" ]] && echo "${MOCK_MAIN_PID}" || echo "0" ;;
         esac
         ;;
@@ -468,6 +473,35 @@ if "$PRINTER_CTL" physical >/dev/null 2>&1; then
     fail "switching to physical mode must still be blocked when emulator CUPS queue has a job"
 else
     pass "switching to physical mode blocked when emulator CUPS queue has a job"
+fi
+
+# 13. Failed startup cleanup stops activating/auto-restarting emulator units
+reset_fixture
+echo "FAIL_EMU_START=1" >> "$MOCK_CFG"
+echo "activating" > "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.active"
+echo "activating" > "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.active"
+: > "$CALL_LOG"
+if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
+    fail "should fail when xeroxgo-kiosk-emu.service fails to start"
+elif [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.active")" == "inactive" ]] && \
+     [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.active")" == "inactive" ]] && \
+     grep -q "systemctl stop xeroxgo-emu-ipp.service" "$CALL_LOG"; then
+    pass "failed startup cleanup stops activating emulator units"
+else
+    fail "failed startup cleanup did not stop activating emulator units"
+fi
+
+# 14. Status formatting: no duplicate inactive output and preserves activating/failed states
+reset_fixture
+echo "activating" > "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.active"
+echo "failed" > "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.active"
+status_out=$("$PRINTER_CTL" status)
+if echo "$status_out" | grep -q "Emulator Service:   xeroxgo-kiosk-emu.service (inactive)" && \
+   echo "$status_out" | grep -q "Emulator IPP/SNMP:  xeroxgo-emu-ipp.service (activating), xeroxgo-emu-snmp.service (failed)" && \
+   ! echo "$status_out" | grep -q "inactiveinactive"; then
+    pass "status formatting has no duplicate inactive and preserves activating/failed states"
+else
+    fail "status formatting mismatch: $status_out"
 fi
 
 echo "Summary: PASS=${PASS}, FAIL=${FAIL}"
