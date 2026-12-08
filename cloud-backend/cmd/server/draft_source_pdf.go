@@ -60,7 +60,7 @@ func (s *appServer) prepareDraftSourcePDF(ctx context.Context, doc *store.DraftD
 			return
 		}
 	}
-	output, err := exec.CommandContext(ctx, "qpdf", "--show-npages", path).Output()
+	output, err := exec.CommandContext(ctx, "qpdf", "--warning-exit-0", "--show-npages", path).Output()
 	pages, parseErr := strconv.Atoi(strings.TrimSpace(string(output)))
 	if err != nil || parseErr != nil || pages <= 0 {
 		fail("unable to read PDF pages")
