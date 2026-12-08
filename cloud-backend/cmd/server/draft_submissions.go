@@ -89,6 +89,9 @@ func (s *appServer) handleDraftSubmission(w http.ResponseWriter, r *http.Request
 	if sub.Failure != "" {
 		response["error"] = sub.Failure
 	}
+	if sub.FailureCode != "" {
+		response["code"] = sub.FailureCode
+	}
 	if sub.Result != "" {
 		var order store.Order
 		if err = json.Unmarshal([]byte(sub.Result), &order); err != nil {
@@ -124,20 +127,69 @@ func (s *appServer) processOneDraftSubmission(ctx context.Context) bool {
 	}
 	workCtx, cancel := context.WithTimeout(ctx, 9*time.Minute)
 	defer cancel()
-	if reason := s.processDraftSubmission(workCtx, sub); reason != "" && ctx.Err() == nil {
-		if err = s.db.FailDraftSubmission(ctx, sub, reason); err != nil {
+	if code, reason := s.processDraftSubmission(workCtx, sub); reason != "" && ctx.Err() == nil {
+		if err = s.db.FailDraftSubmission(ctx, sub, code, reason); err != nil {
 			log.Printf("[DRAFT_SUBMISSION] record failure: %v", err)
 		}
 	} else if errors.Is(workCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-		_ = s.db.FailDraftSubmission(ctx, sub, "document processing timed out")
+		_ = s.db.FailDraftSubmission(ctx, sub, "PROCESSING_TIMEOUT", "Document processing timed out. Please try again.")
 	}
 	return true
 }
 
-func (s *appServer) processDraftSubmission(ctx context.Context, sub *store.DraftSubmission) string {
+func safeSubmissionFailure(failure *orderProcessingError) (string, string) {
+	if failure == nil {
+		return "", ""
+	}
+	code := strings.TrimSpace(failure.code)
+	switch code {
+	case "INSUFFICIENT_PAPER":
+		return code, "Not enough paper is available at this kiosk for this order. Reduce pages or copies, or try another kiosk."
+	case "PAPER_LOW":
+		return code, "Printer paper is too low for this order. Reduce pages or copies, or try another kiosk."
+	case "PRINTER_OFFLINE":
+		return code, "Kiosk printer is offline. Wait for it to reconnect or try another kiosk."
+	case "TELEMETRY_MISSING", "TELEMETRY_STALE", "PAPER_UNKNOWN":
+		return code, "Printer readiness telemetry is stale or unavailable. Please wait a moment and try again."
+	case "PRINTER_ERROR":
+		return code, "Kiosk printer reported a fault and cannot accept orders right now."
+	case "MAINTENANCE_ACTIVE":
+		return code, "Kiosk is currently in maintenance mode. Please try again later."
+	case "INVALID_DOCUMENT_SETTINGS":
+		return code, "Invalid document print settings or page range. Check your options and try again."
+	case "SOURCE_UNAVAILABLE":
+		return code, "One of your uploaded documents is no longer available. Remove or re-upload it and try again."
+	case "SOURCE_INTEGRITY":
+		return code, "One of your uploaded documents failed integrity check. Remove or re-upload it and try again."
+	case "DOCUMENT_TOO_LARGE":
+		return code, "One of your documents exceeds the 50 MB size limit."
+	case "DOCUMENT_PROCESSING_FAILED":
+		return code, "One of your documents could not be prepared for printing. Remove or re-upload it and try again."
+	case "DRAFT_EXPIRED":
+		return code, "Your upload session expired. Please upload your documents again."
+	case "SUBMISSION_CONFLICT":
+		return code, "Submission is no longer eligible because your draft or document state changed."
+	case "TEMPORARY_UNAVAILABLE":
+		return code, "Temporary server or storage issue while preparing your order. Please try again."
+	}
+	if failure.status >= 500 || failure.status == http.StatusBadGateway || failure.status == http.StatusServiceUnavailable {
+		if code == "" {
+			code = "TEMPORARY_UNAVAILABLE"
+		}
+		return code, "Temporary server or storage issue while preparing your order. Please try again."
+	}
+	if code == "" {
+		code = "DOCUMENT_PROCESSING_FAILED"
+	}
+	return code, "Document options, content, or kiosk availability prevented order acceptance."
+}
+
+func (s *appServer) processDraftSubmission(ctx context.Context, sub *store.DraftSubmission) (string, string) {
+	started := time.Now()
 	var payload draftSubmissionRequest
 	if err := json.Unmarshal([]byte(sub.Payload), &payload); err != nil {
-		return "invalid submission"
+		log.Printf("[DRAFT_SUBMISSION] submission_id=%s stage=decode_payload doc_index=-1 code=INVALID_DOCUMENT_SETTINGS elapsed_ms=%d", sub.ID, time.Since(started).Milliseconds())
+		return "INVALID_DOCUMENT_SETTINGS", "Invalid submission payload."
 	}
 	sources := make([]orderSource, 0, len(payload.Documents))
 	options := make([]docItemMeta, 0, len(payload.Documents))
@@ -146,11 +198,15 @@ func (s *appServer) processDraftSubmission(ctx context.Context, sub *store.Draft
 		options = append(options, item.Options)
 	}
 	_, failure := s.processOrder(ctx, nil, payload.KioskID, sources, options, sub)
-	if failure != nil && ((failure.status >= 400 && failure.status < 500) || failure.code != "") {
-		if failure.code == "SOURCE_INTEGRITY" || failure.code == "SOURCE_UNAVAILABLE" {
-			return failure.message
+	if failure != nil {
+		code, msg := safeSubmissionFailure(failure)
+		stage := failure.stage
+		if stage == "" {
+			stage = "process_order"
 		}
-		return "document options, content or kiosk availability prevented order acceptance"
+		log.Printf("[DRAFT_SUBMISSION] submission_id=%s stage=%s doc_index=%d code=%s elapsed_ms=%d", sub.ID, stage, failure.docIndex, code, time.Since(started).Milliseconds())
+		return code, msg
 	}
-	return ""
+	log.Printf("[DRAFT_SUBMISSION] submission_id=%s stage=accepted doc_index=-1 code=OK elapsed_ms=%d", sub.ID, time.Since(started).Milliseconds())
+	return "", ""
 }

@@ -2349,7 +2349,8 @@
       if (!data) return;
       if (data.state === 'FAILED') {
         savePendingSubmission(null);
-        throw new Error(data.error || 'The order could not be accepted. Check your options and retry.');
+        if (data.code === 'DRAFT_EXPIRED') expireCartDraft();
+        throw Object.assign(new Error(data.error || 'The order could not be accepted. Check your options and retry.'), { code: data.code || '' });
       }
       if (data.state !== 'ACCEPTED') throw new Error('The order is still processing. Retry to check its status.');
       if (!Number.isSafeInteger(data.total_price_paise) || !Number.isFinite(Date.parse(data.pin_expires_at))) {
@@ -2395,7 +2396,7 @@
       if ([400, 401, 409, 410].includes(orderErr.status)) savePendingSubmission(null);
       if ([401, 410].includes(orderErr.status)) expireCartDraft();
       console.error('Order submission error:', orderErr);
-      showCartError(`Could not create order: ${orderErr.message || orderErr}`);
+      showCartError(orderErr.code ? (orderErr.message || String(orderErr)) : `Could not create order: ${orderErr.message || orderErr}`);
     } finally {
       isSubmittingOrder = false;
       renderCart();

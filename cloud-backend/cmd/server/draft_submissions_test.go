@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
+	"xeroxgo/pkg/contracts"
 )
 
 func TestDraftSubmissionLifecycle(t *testing.T) {
@@ -243,10 +245,13 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	if preparedReads[preparedImage.Key] != 1 || preparedReads[preparedOffice.Key] != 1 {
 		t.Fatalf("order did not reuse converted PDFs: %v", preparedReads)
 	}
+	if preparedReads[docKeys[image]] != 0 || preparedReads[docKeys[office]] != 0 {
+		t.Fatalf("redundant original-object download for converted documents: %v", preparedReads)
+	}
 	if ord.Documents[2].OriginalFilename != "photo.png" || ord.Documents[3].OriginalFilename != "notes.docx" {
 		t.Fatalf("original filenames lost: %+v", ord.Documents)
 	}
-	if err = db.FailDraftSubmission(ctx, stale, "stale failure"); err != nil {
+	if err = db.FailDraftSubmission(ctx, stale, "SOURCE_UNAVAILABLE", "stale failure"); err != nil {
 		t.Fatal(err)
 	}
 	if after := poll(path); after.Body.String() != response.Body.String() {
@@ -273,5 +278,199 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	ord, err = db.GetOrder(ctx, accepted.Order)
 	if err != nil || ord.ClaimToken != accepted.Token || !ord.PINExpiresAt.Equal(accepted.Expires) {
 		t.Fatalf("revocation altered order: %+v %v", ord, err)
+	}
+}
+
+func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing.T) {
+	ctx := context.Background()
+	fake := objectstore.NewFakeStore()
+	app, db, _ := setupD21AppServer(t, fake)
+	app.cfg.independentUploadsEnabled = true
+	app.cfg.devMode = false
+	h := app.routes()
+	const origin = "https://xeroxgo.example"
+
+	root := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, origin)
+	if root.Code != 201 {
+		t.Fatalf("create draft: %d %s", root.Code, root.Body.String())
+	}
+	cookies := root.Result().Cookies()
+	var draft struct {
+		ID string `json:"draft_id"`
+	}
+	if err := json.Unmarshal(root.Body.Bytes(), &draft); err != nil {
+		t.Fatal(err)
+	}
+
+	pdfBytes := createTestPDFBytes(t, t.TempDir(), 1)
+	pdfHash := sha256.Sum256(pdfBytes)
+	pdfHex := hex.EncodeToString(pdfHash[:])
+	var docIDs []string
+	copiesPerDoc := []int{12, 12, 12, 12, 11} // 59 total sheets across 5 documents
+	for i := 0; i < 5; i++ {
+		admit := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{
+			"filename":            "doc.pdf",
+			"expected_size_bytes": len(pdfBytes),
+			"expected_sha256":     pdfHex,
+			"content_type":        "application/pdf",
+		}, cookies, origin)
+		if admit.Code != 201 {
+			t.Fatalf("admit %d: %d %s", i, admit.Code, admit.Body.String())
+		}
+		var ab map[string]any
+		_ = json.Unmarshal(admit.Body.Bytes(), &ab)
+		docID := ab["document_id"].(string)
+		attID := ab["attempt_id"].(string)
+		objKey := ab["object_key"].(string)
+		if err := fake.Put(ctx, objKey, bytes.NewReader(pdfBytes), int64(len(pdfBytes)), "application/pdf"); err != nil {
+			t.Fatal(err)
+		}
+		comp := doDraftReq(t, h, "POST", "/api/drafts/documents/"+docID+"/complete", map[string]any{"attempt_id": attID}, cookies, origin)
+		if comp.Code != 202 {
+			t.Fatalf("complete %d: %d", i, comp.Code)
+		}
+		app.processNextDraftVerification(ctx)
+		docIDs = append(docIDs, docID)
+	}
+
+	docsPayload := make([]map[string]any, 0, len(docIDs))
+	for i, id := range docIDs {
+		docsPayload = append(docsPayload, map[string]any{
+			"document_id": id,
+			"options": map[string]any{
+				"copies":          copiesPerDoc[i],
+				"duplex":          "SIMPLEX",
+				"color_mode":      "BW",
+				"page_range":      "",
+				"orientation":     "AUTO",
+				"pages_per_sheet": 1,
+			},
+		})
+	}
+	subBody := map[string]any{"kiosk_id": "kiosk-demo", "documents": docsPayload}
+
+	app.hub = ws.NewHub(db)
+	srv := httptest.NewServer(app.routes())
+	defer srv.Close()
+
+	submitWithKey := func(key string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(subBody)
+		req := httptest.NewRequest(http.MethodPost, "https://xeroxgo.example/api/drafts/submissions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Idempotency-Key", key)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	submitAndRun := func(key string) (int, map[string]any) {
+		rec := submitWithKey(key)
+		if rec.Code != 202 && rec.Code != 200 {
+			return rec.Code, nil
+		}
+		loc := rec.Header().Get("Location")
+		app.processOneDraftSubmission(ctx)
+		pollRec := doDraftReq(t, h, "GET", loc, nil, cookies, "")
+		var body map[string]any
+		_ = json.Unmarshal(pollRec.Body.Bytes(), &body)
+		return pollRec.Code, body
+	}
+
+	mkHealthy := func(sheets int) contracts.PrinterHealth {
+		now := time.Now().UTC()
+		return contracts.PrinterHealth{
+			Online:                 true,
+			State:                  "IDLE",
+			EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+			NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+			LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+			PaperTrayStatus:        "OK",
+			EstimatedSheets:        sheets,
+			ConfiguredTrayCapacity: 250,
+			InventoryCalibrated:    true,
+			ExecutionSafe:          true,
+			TonerLevelKnown:        true,
+			TonerLevelPercent:      90,
+			DrumLifeKnown:          true,
+			DrumLifePercent:        95,
+			EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, contracts.DefaultTelemetryMaxAge),
+			UpdatedAt: now,
+		}
+	}
+
+	getCalls := 0
+	putCalls := 0
+	fake.OnGet = func(_ context.Context, _ string) error { getCalls++; return nil }
+	fake.OnPut = func(_ context.Context, _ string, _ []byte, _ string) error { putCalls++; return nil }
+
+	// 1. Unavailable kiosk (PRINTER_OFFLINE) rejected in early feasibility before any object download/upload or artifact staging.
+	code, res := submitAndRun("sub-offline-1")
+	if code != 200 || res["state"] != "FAILED" || res["code"] != "PRINTER_OFFLINE" {
+		t.Fatalf("expected PRINTER_OFFLINE failure, got status=%d body=%+v", code, res)
+	}
+	if getCalls != 0 || putCalls != 0 {
+		t.Fatalf("early offline rejection performed expensive object transfer: gets=%d puts=%d", getCalls, putCalls)
+	}
+	var artifactCount int
+	if err := db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM document_artifacts WHERE kind=?", store.ArtifactKindOrderJobPDF).Scan(&artifactCount); err != nil || artifactCount != 0 {
+		t.Fatalf("expected 0 order artifacts after early rejection, got %d (err=%v)", artifactCount, err)
+	}
+
+	// 2. Connect healthy kiosk with only 30 sheets; 59-sheet order must be rejected with INSUFFICIENT_PAPER before any normalization/staging.
+	connLow, cancelLow := connectKioskWithHealth(t, srv.URL, "kiosk-demo", mkHealthy(30))
+	code, res = submitAndRun("sub-paper-1")
+	cancelLow()
+	_ = connLow.CloseNow()
+	time.Sleep(50 * time.Millisecond)
+	if code != 200 || res["state"] != "FAILED" || res["code"] != "INSUFFICIENT_PAPER" {
+		t.Fatalf("expected INSUFFICIENT_PAPER failure, got status=%d body=%+v", code, res)
+	}
+	if getCalls != 0 || putCalls != 0 {
+		t.Fatalf("early 59-sheet insufficient paper rejection performed expensive object transfer: gets=%d puts=%d", getCalls, putCalls)
+	}
+	if err := db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM document_artifacts WHERE kind=?", store.ArtifactKindOrderJobPDF).Scan(&artifactCount); err != nil || artifactCount != 0 {
+		t.Fatalf("expected 0 order artifacts after early insufficient paper rejection, got %d (err=%v)", artifactCount, err)
+	}
+
+	// 3. Availability change after early validation is caught at final acceptance.
+	connRace, cancelRace := connectKioskWithHealth(t, srv.URL, "kiosk-demo", mkHealthy(100))
+	disconnectedMidFlight := false
+	fake.OnGet = func(_ context.Context, _ string) error {
+		getCalls++
+		if !disconnectedMidFlight {
+			disconnectedMidFlight = true
+			cancelRace()
+			_ = connRace.CloseNow()
+			time.Sleep(50 * time.Millisecond)
+		}
+		return nil
+	}
+	code, res = submitAndRun("sub-race-offline")
+	fake.OnGet = func(_ context.Context, _ string) error { getCalls++; return nil }
+	if code != 200 || res["state"] != "FAILED" || res["code"] != "PRINTER_OFFLINE" {
+		t.Fatalf("expected final acceptance PRINTER_OFFLINE after mid-flight disconnect, got status=%d body=%+v", code, res)
+	}
+
+	// 4. Reconnect with 100 sheets: 59-sheet order succeeds; duplicate submission key cannot create duplicate order.
+	connOK, cancelOK := connectKioskWithHealth(t, srv.URL, "kiosk-demo", mkHealthy(100))
+	defer func() {
+		cancelOK()
+		_ = connOK.CloseNow()
+	}()
+	code, res = submitAndRun("sub-accept-59")
+	if code != 200 || res["state"] != "ACCEPTED" || int(res["total_sheets"].(float64)) != 59 {
+		t.Fatalf("expected ACCEPTED 59-sheet order, got status=%d body=%+v", code, res)
+	}
+	dupRec := submitWithKey("sub-accept-59")
+	if dupRec.Code != 200 {
+		t.Fatalf("expected idempotent 200 on duplicate key, got %d %s", dupRec.Code, dupRec.Body.String())
+	}
+	var orderCount int
+	if err := db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM orders").Scan(&orderCount); err != nil || orderCount != 1 {
+		t.Fatalf("expected exactly 1 order after duplicate submission, got %d (err=%v)", orderCount, err)
 	}
 }

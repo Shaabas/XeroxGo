@@ -28,15 +28,21 @@ CREATE INDEX IF NOT EXISTS idx_draft_submissions_claim ON draft_submissions(leas
 var ErrDraftSubmissionConflict = errors.New("draft submission conflict")
 
 type DraftSubmission struct {
-	ID        string
-	DraftID   string
-	Key       string
-	Payload   string
-	State     string
-	Lease     string
-	Result    string
-	Failure   string
-	Documents []string
+	ID          string
+	DraftID     string
+	Key         string
+	Payload     string
+	State       string
+	Lease       string
+	Result      string
+	Failure     string
+	FailureCode string
+	Documents   []string
+}
+
+type structuredSubmissionFailure struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message"`
 }
 
 const submissionColumns = "id, draft_id, request_key, payload, state, lease, result, failure, documents"
@@ -44,8 +50,20 @@ const submissionColumns = "id, draft_id, request_key, payload, state, lease, res
 func scanSubmission(row interface{ Scan(...any) error }) (*DraftSubmission, error) {
 	var sub DraftSubmission
 	var docs string
-	if err := row.Scan(&sub.ID, &sub.DraftID, &sub.Key, &sub.Payload, &sub.State, &sub.Lease, &sub.Result, &sub.Failure, &docs); err != nil {
+	var rawFailure string
+	if err := row.Scan(&sub.ID, &sub.DraftID, &sub.Key, &sub.Payload, &sub.State, &sub.Lease, &sub.Result, &rawFailure, &docs); err != nil {
 		return nil, err
+	}
+	if len(rawFailure) > 0 && rawFailure[0] == '{' {
+		var sf structuredSubmissionFailure
+		if err := json.Unmarshal([]byte(rawFailure), &sf); err == nil && sf.Message != "" {
+			sub.Failure = sf.Message
+			sub.FailureCode = sf.Code
+		} else {
+			sub.Failure = rawFailure
+		}
+	} else {
+		sub.Failure = rawFailure
 	}
 	return &sub, json.Unmarshal([]byte(docs), &sub.Documents)
 }
@@ -139,8 +157,14 @@ func (s *Store) ClaimDraftSubmission(ctx context.Context, lease string, duration
 	return sub, err
 }
 
-func (s *Store) FailDraftSubmission(ctx context.Context, sub *DraftSubmission, reason string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind("UPDATE draft_submissions SET state='FAILED',failure=? WHERE id=? AND lease=? AND lease_until_ns>? AND state='PROCESSING'"), reason, sub.ID, sub.Lease, s.AuthoritativeNow().UnixNano())
+func (s *Store) FailDraftSubmission(ctx context.Context, sub *DraftSubmission, code, reason string) error {
+	encoded := reason
+	if code != "" {
+		if raw, err := json.Marshal(structuredSubmissionFailure{Code: code, Message: reason}); err == nil {
+			encoded = string(raw)
+		}
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind("UPDATE draft_submissions SET state='FAILED',failure=? WHERE id=? AND lease=? AND lease_until_ns>? AND state='PROCESSING'"), encoded, sub.ID, sub.Lease, s.AuthoritativeNow().UnixNano())
 	return err
 }
 

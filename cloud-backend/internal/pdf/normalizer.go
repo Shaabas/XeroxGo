@@ -287,6 +287,52 @@ func NormalizeAndCountMode(
 	})
 }
 
+// CalculatePhysicalSheets computes physical paper sheets from imposed sides,
+// duplex mode, and copy count using canonical XeroxGo accounting rules.
+func CalculatePhysicalSheets(imposedSides int, duplex contracts.DuplexMode, copies int) (int, error) {
+	if imposedSides <= 0 || copies <= 0 {
+		return 0, errors.New("imposed sides and copies must be positive")
+	}
+	var sheetsPerCopy int
+	switch duplex {
+	case contracts.DuplexSimplex:
+		sheetsPerCopy = imposedSides
+	case contracts.DuplexLongEdge, contracts.DuplexShortEdge:
+		sheetsPerCopy = imposedSides/2 + imposedSides%2
+	default:
+		return 0, fmt.Errorf("unsupported duplex mode %q", duplex)
+	}
+	if sheetsPerCopy > math.MaxInt/copies {
+		return 0, errors.New("arithmetic overflow calculating total sheets")
+	}
+	return sheetsPerCopy * copies, nil
+}
+
+// EstimateRequiredSheets calculates required physical sheets from a verified
+// source PDF page count and print options without invoking subprocesses.
+func EstimateRequiredSheets(rawTotalPages int, opts NormalizeOptions) (int, error) {
+	if rawTotalPages <= 0 {
+		return 0, errors.New("source page count must be positive")
+	}
+	contentPages := rawTotalPages
+	if trimmedRange := strings.TrimSpace(opts.PageRange); trimmedRange != "" && !strings.EqualFold(trimmedRange, "all") {
+		selectedPages, err := ParsePageRange(trimmedRange, rawTotalPages)
+		if err != nil {
+			return 0, fmt.Errorf("invalid page range %q: %w", trimmedRange, err)
+		}
+		contentPages = len(selectedPages)
+	}
+	nup := opts.PagesPerSheet
+	if nup <= 0 {
+		nup = 1
+	}
+	if nup != 1 && nup != 2 && nup != 4 {
+		return 0, fmt.Errorf("unsupported pages_per_sheet value: %d", nup)
+	}
+	imposedSides := (contentPages + nup - 1) / nup
+	return CalculatePhysicalSheets(imposedSides, opts.Duplex, opts.Copies)
+}
+
 // NormalizeAndCountWithOptions normalizes an input PDF according to options,
 // supporting custom page ranges, duplex blank padding, and physical sheet calculations.
 func NormalizeAndCountWithOptions(
@@ -577,18 +623,10 @@ func NormalizeAndCountWithOptions(
 	}
 
 	// Step 9: Calculate physical sheets
-	var sheetsPerCopy int
-	switch opts.Duplex {
-	case contracts.DuplexSimplex:
-		sheetsPerCopy = imposedSides
-	case contracts.DuplexLongEdge, contracts.DuplexShortEdge:
-		sheetsPerCopy = imposedSides/2 + imposedSides%2
+	totalSheets, err := CalculatePhysicalSheets(imposedSides, opts.Duplex, opts.Copies)
+	if err != nil {
+		return nil, err
 	}
-
-	if opts.Copies > 0 && sheetsPerCopy > math.MaxInt/opts.Copies {
-		return nil, errors.New("arithmetic overflow calculating total sheets")
-	}
-	totalSheets := sheetsPerCopy * opts.Copies
 
 	// Step 10: Compute the SHA-256 checksum of the normalized output file
 	f, err := os.Open(outputPath)
