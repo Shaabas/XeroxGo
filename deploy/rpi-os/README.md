@@ -1,55 +1,119 @@
-# XeroxGo Raspberry Pi Deployment & Printer Switching
+# XeroxGo Raspberry Pi Dual-Mode Deployment
 
-This directory contains the systemd unit, environment defaults, and safe printer-switching utility for the Raspberry Pi `kiosk-demo` installation.
+This directory contains the systemd units, environment templates, and safe mode-switching utility for running **physical (`kiosk-demo`)** and **emulator (`kiosk-emu`)** kiosk identities on the Raspberry Pi with strict isolation.
+
+## Architecture
+
+| Mode | Kiosk Identity | Systemd Units | Environment File | SQLite DB & Jobs | Printer / Display / Input |
+| --- | --- | --- | --- | --- | --- |
+| **Physical (boot default)** | `kiosk-demo` | `xeroxgo-kiosk.service` | `/etc/default/xeroxgo-kiosk` | `/var/kiosk/state.db`, `/var/kiosk/jobs` | Authoritative env config, `/dev/fb0`, `/dev/tty1` |
+| **Emulator (temporary)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `127.0.0.1:8081`, `/dev/tty1` |
+
+- **Mutual exclusion:** `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` (plus `xeroxgo-emu-ipp.service` and `xeroxgo-emu-snmp.service`) declare `Conflicts=`, and `xeroxgo-printer` stops the opposite service before starting the target mode.
+- **Boot default & runtime repair authorization:** Only `xeroxgo-kiosk.service` is enabled on boot. Repair authorization uses a root-controlled runtime symlink at `/run/xeroxgo-cups-repair/active-kiosk.env` (never persisted under `/etc/default/`). Both `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` establish this runtime link via `ExecStartPre=+` before accepting work, and `xeroxgo-cups-repair.service` fails closed if it is absent.
+- **Trusted read-only browser viewer & PIN input:** `xeroxgo-kiosk-emu.service` binds the **read-only** browser viewer (`--preview-png=/home/xg1/xeroxgo-emu-live/screen.png`, `--viewer-addr=127.0.0.1:8081`) to loopback only. Access it over an SSH tunnel:
+  ```bash
+  ssh -N -L 8081:127.0.0.1:8081 xg1@10.108.99.225
+  # Then open http://127.0.0.1:8081 in a local browser (read-only)
+  ```
+  There is **no browser keypad**; `/dev/tty1` (`--enable-keypad=true --keypad-device=/dev/tty1`) requires a local keyboard or USB keypad attached to the Pi.
 
 ## Files
 
-- `xeroxgo-kiosk.service`: Systemd unit for `/home/xg1/xeroxgo-kiosk`, preserving `/dev/fb0` (optional when headless via `-/dev/fb0`), `/dev/tty1` keypad access, and `/var/kiosk` state. Passes `--cups-printer`, `--native-ipp-uri`, `--snmp-target`, and `--snmp-port`, and enforces `ConditionPathExists=!/etc/xeroxgo-printer.switching`.
-- `xeroxgo-kiosk.default`: Default `/etc/default/xeroxgo-kiosk` template for the physical HP LaserJet Tank 1020w (`HPTankTest`, `ipp://10.42.0.210:631/ipp/print`, SNMP `10.42.0.210:161`).
-- `xeroxgo-printer`: Safe switching utility (`emulator`, `physical <sheets>`, `status`).
-- `xeroxgo_printer_test.sh`: Focused shell test suite for `xeroxgo-printer`.
+- `xeroxgo-kiosk.service` / `xeroxgo-kiosk.default`: Physical `kiosk-demo` unit and env template.
+- `xeroxgo-kiosk-emu.service` / `xeroxgo-kiosk-emu.default`: Emulator `kiosk-emu` unit and env template.
+- `xeroxgo-emu-ipp.service` / `xeroxgo-emu-snmp.service`: Systemd wrappers reusing `/home/xg1/xeroxgo-emu/start.sh`, `stop.sh`, `start_snmp.sh`, `stop_snmp.sh`, and `emu.env`.
+- `xeroxgo-cups-repair.service` / `xeroxgo-cups-repair.socket`: Restricted root jam-repair helper reading `/run/xeroxgo-cups-repair/active-kiosk.env`, failing closed if absent.
+- `xeroxgo-printer`: Safe dual-mode switcher (`physical`, `emulator`, `status`), reading each kiosk's env file as authoritative without hardcoded physical endpoint overrides or automatic inventory resets. Unresolved emulator jobs after a reboot do not block returning to `emulator` mode for reconciliation.
+- `xeroxgo_printer_test.sh`: Focused switching, safety, mutual-exclusion, boot-default, and failure-recovery tests.
 
-## Printer Switching Commands
+## Staged Installation Sequence on Raspberry Pi
+
+Execute each stage in order. **STOP immediately** if any command fails or any check does not match its expected state.
+
+### Stage 1: Pre-Stop Check of Both SQLite Databases & CUPS Queues
+Check both SQLite databases and both CUPS queues **before** stopping the working kiosk:
+```bash
+sqlite3 -readonly /var/kiosk/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
+sqlite3 -readonly /home/xg1/xeroxgo-emu-live/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
+lpstat -o HPTankTest && lpstat -o XeroxGoHP1020wEmu
+```
+- **Stop condition:** Every SQLite count must be `0`, all commands must exit `0`, and both `lpstat -o` outputs must be empty.
+
+### Stage 2: Stop Both Kiosk Services & Repair Units and Confirm Termination
+```bash
+sudo systemctl stop xeroxgo-kiosk.service xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket xeroxgo-cups-repair.service
+for u in xeroxgo-kiosk.service xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket xeroxgo-cups-repair.service; do
+  ! systemctl is-active --quiet "$u"
+done
+```
+- **Stop condition:** Require successful `systemctl stop` execution and confirm every unit is inactive before proceeding.
+
+### Stage 3: Post-Stop Recheck of Both SQLite Databases & CUPS Queues
+Repeat the Stage 1 checks after stopping both kiosk services and repair units to close any admission race:
+```bash
+sqlite3 -readonly /var/kiosk/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
+sqlite3 -readonly /home/xg1/xeroxgo-emu-live/state.db "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('COMPLETED','FAILED_REFUNDABLE'); SELECT COUNT(*) FROM jobs WHERE outcome_version > outcome_synced_version;"
+lpstat -o HPTankTest && lpstat -o XeroxGoHP1020wEmu
+```
+- **Stop condition:** Every SQLite count must still be `0` and both `lpstat -o` outputs must be empty.
+
+### Stage 4: Stop Manually Launched Emulators Using `emu.env` & Verify Termination
+Source `/home/xg1/xeroxgo-emu/emu.env` for both stop and status verification:
+```bash
+(
+  set -euo pipefail
+  set -a; source /home/xg1/xeroxgo-emu/emu.env; set +a
+  /home/xg1/xeroxgo-emu/stop.sh
+  /home/xg1/xeroxgo-emu/stop_snmp.sh
+  /home/xg1/xeroxgo-emu/status.sh | grep -q "Status: STOPPED"
+  /home/xg1/xeroxgo-emu/status_snmp.sh | grep -q "SNMP Status: STOPPED"
+)
+```
+- **Stop condition:** Require zero exit status for all commands and `STOPPED` for both IPP and SNMP emulators.
+
+### Stage 5: Install Units and `xeroxgo-printer`
+```bash
+sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-kiosk.service /etc/systemd/system/xeroxgo-kiosk.service
+sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-kiosk-emu.service /etc/systemd/system/xeroxgo-kiosk-emu.service
+sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-emu-ipp.service /etc/systemd/system/xeroxgo-emu-ipp.service
+sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-emu-snmp.service /etc/systemd/system/xeroxgo-emu-snmp.service
+sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.socket /etc/systemd/system/xeroxgo-cups-repair.socket
+sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.service /etc/systemd/system/xeroxgo-cups-repair.service
+sudo install -o root -g root -m 0755 deploy/rpi-os/xeroxgo-printer /usr/local/sbin/xeroxgo-printer
+```
+
+### Stage 6: Preserve & Verify Separate Env Files, Identities, and Endpoints (`0600`)
+- Preserve `/etc/default/xeroxgo-kiosk`, `/var/kiosk/state.db`, and `/home/xg1/xeroxgo-emu-live/state.db`.
+- Restore physical printer settings in `/etc/default/xeroxgo-kiosk` if previously pointed at the emulator.
+- Create `/etc/default/xeroxgo-kiosk-emu` (`0600`, `root:root`) from `deploy/rpi-os/xeroxgo-kiosk-emu.default` with `kiosk-emu` credentials.
+- Explicitly verify the exact physical and emulator identities and printer endpoints before enabling boot defaults:
+```bash
+sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT)=' /etc/default/xeroxgo-kiosk
+sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT|XEROXGO_VIEWER_ADDR)=' /etc/default/xeroxgo-kiosk-emu
+```
+- **Stop condition:** Confirm `kiosk-demo` and `kiosk-emu` have their exact distinct `XEROXGO_KIOSK_ID`, distinct `XEROXGO_CUPS_PRINTER`, expected IPP/SNMP endpoints, and loopback-only `XEROXGO_VIEWER_ADDR=127.0.0.1:8081`.
+
+### Stage 7: Invalidate Stale Emulator-Derived Physical Calibration & Enable Boot Defaults
+Because `/var/kiosk/state.db` inventory was previously calibrated against the emulator, invalidate only `is_calibrated` (matching the `InvalidatePaperCalibration` invariant; preserving `estimated_sheets` and `jobs`) and verify `is_calibrated = 0` **before** enabling services:
+```bash
+sudo sqlite3 /var/kiosk/state.db "UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;"
+test "$(sqlite3 -readonly /var/kiosk/state.db 'SELECT is_calibrated FROM printer_state WHERE id = 1;')" = "0"
+sudo systemctl daemon-reload
+sudo systemctl enable xeroxgo-kiosk.service xeroxgo-cups-repair.socket
+sudo systemctl disable xeroxgo-kiosk-emu.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
+```
+- **Stop condition:** Do not enable services if `is_calibrated` in `/var/kiosk/state.db` is not `0`.
+- **Physical return gate:** Before returning `kiosk-demo` to customer service, count physical tray sheets and perform proper physical recalibration (`--refill=<sheets>` or attendant portal calibration).
+
+## Switching Commands
 
 ```bash
+sudo xeroxgo-printer physical
 sudo xeroxgo-printer emulator
-sudo xeroxgo-printer physical <sheets>
 sudo xeroxgo-printer status
 ```
 
-- `emulator` validates the isolated HP emulator (`XeroxGoHP1020wEmu`, `ipp://localhost:18631/ipp/print`, SNMP `127.0.0.1:1161`) as `xg1`, requires canonical `HEALTHY / IDLE` telemetry, reads its live SNMP paper inventory, stops `xeroxgo-kiosk.service` gracefully, rechecks durable SQLite and CUPS state, sets `/etc/xeroxgo-printer.switching`, updates `/etc/default/xeroxgo-kiosk` atomically (preserving secrets), calibrates `/var/kiosk/state.db` via `--refill`, clears the interlock, restarts `xeroxgo-kiosk.service`, and verifies `MainPID` process arguments.
-- `physical <sheets>` verifies live physical IPP and SNMP reachability and switches back to `HPTankTest` with an explicit integer sheet count (`0..150`).
-- `status` is strictly read-only.
-
 ## Interrupted-Switch Recovery
 
-If a switch fails or is interrupted after stopping the daemon (for example due to calibration failure or power loss), `/etc/xeroxgo-printer.switching` remains on disk and prevents `xeroxgo-kiosk.service` from starting with inconsistent configuration or inventory. To recover safely, resolve the underlying cause and rerun:
-
-```bash
-sudo xeroxgo-printer emulator
-# or:
-sudo xeroxgo-printer physical <sheets>
-```
-
-## Restricted CUPS Jam Repair Helper
-
-To allow the unprivileged `xg1` kiosk daemon (`NoNewPrivileges=true`, `ProtectSystem=strict`) to clear a retained `media-jam-error` from local CUPS `printer-state-reasons` after physical recovery is independently verified, install the root-owned helper and systemd socket:
-
-1. Build the ARM64 helper binary from repository root:
-   ```bash
-   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/xeroxgo-cups-repair-helper ./kiosk-daemon/cmd/cups-repair-helper
-   ```
-2. Install binary and systemd units as `root`:
-   ```bash
-   sudo install -o root -g root -m 0755 /tmp/xeroxgo-cups-repair-helper /usr/local/sbin/xeroxgo-cups-repair-helper
-   sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.socket /etc/systemd/system/xeroxgo-cups-repair.socket
-   sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-cups-repair.service /etc/systemd/system/xeroxgo-cups-repair.service
-   sudo install -o root -g root -m 0644 deploy/rpi-os/xeroxgo-kiosk.service /etc/systemd/system/xeroxgo-kiosk.service
-   ```
-3. Enable and start the socket (the service activates on demand):
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now xeroxgo-cups-repair.socket
-   ```
-
-The socket `/run/xeroxgo-cups-repair/repair.sock` is owned by `xg1:xg1` (`0660`). The helper resolves the permitted CUPS queue solely from root-owned `/etc/default/xeroxgo-kiosk` (`XEROXGO_CUPS_PRINTER`), accepts only `remove_retained_media_jam`, verifies local idle/empty-queue/reason-set preconditions before mutation, removes only `media-jam-error`, and verifies the post-repair CUPS state.
+If a switch fails or is interrupted, `/etc/xeroxgo-printer.switching` remains on disk and prevents either kiosk service or the repair helper from starting until resolved. Rerun `sudo xeroxgo-printer physical` or `sudo xeroxgo-printer emulator` after resolving the underlying issue.

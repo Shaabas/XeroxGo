@@ -1,0 +1,31 @@
+# /etc/default/xeroxgo-kiosk-emu
+# Configuration file for emulator XeroxGo Kiosk Daemon (kiosk-emu)
+# Keep root-owned (0600) with real kiosk-emu credentials.
+
+# Cloud backend WebSocket endpoint (use wss:// for production HTTPS/WSS)
+XEROXGO_CLOUD_WS_URL=wss://xeroxgo-cloud.onrender.com/ws
+
+# Dedicated emulator kiosk identity (isolated from kiosk-demo)
+XEROXGO_KIOSK_ID=kiosk-emu
+
+# Shared kiosk authentication secret for kiosk-emu (replace on Pi)
+# XEROXGO_KIOSK_SECRET=<REPLACE_WITH_KIOSK_EMU_SECRET>
+
+# Isolated HP 1020w emulator CUPS queue
+XEROXGO_CUPS_PRINTER=XeroxGoHP1020wEmu
+
+# Native IPP endpoint URI for the HP 1020w emulator
+XEROXGO_NATIVE_IPP_URI=ipp://localhost:18631/ipp/print
+
+# SNMP monitoring endpoint for the HP 1020w emulator
+XEROXGO_SNMP_TARGET=127.0.0.1
+XEROXGO_SNMP_PORT=1161
+
+# Printer model name displayed on kiosk screen
+XEROXGO_PRINTER_MODEL="HP LaserJet Tank 1020w"
+
+# URL rendered on the idle QR code (targets kiosk-emu directly)
+XEROXGO_IDLE_QR_CONTENT=https://xeroxgo.vercel.app/k/kiosk-emu
+
+# Browser viewer bind address (loopback-only for trusted local / SSH-tunneled access)
+XEROXGO_VIEWER_ADDR=127.0.0.1:8081

@@ -1,0 +1,60 @@
+# XeroxGo Emulator Kiosk Daemon systemd Unit (kiosk-emu)
+#
+# Dedicated emulator kiosk identity isolated from kiosk-demo.
+# Temporary mode: do not enable on boot; start/stop via `sudo xeroxgo-printer emulator|physical`.
+
+[Unit]
+Description=XeroxGo Emulator Kiosk Daemon (kiosk-emu)
+Documentation=https://github.com/Shaabas/XeroxGo
+Requires=xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
+After=network-online.target time-sync.target cups.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
+Wants=network-online.target time-sync.target
+Conflicts=getty@tty1.service xeroxgo-kiosk.service
+ConditionPathExists=!/etc/xeroxgo-printer.switching
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=3
+
+User=xg1
+Group=xg1
+SupplementaryGroups=lp input tty
+
+# Reuse existing TTY keypad PIN input mechanism when kiosk-demo is stopped
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+TTYVTDisallocate=no
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+
+Environment=XEROXGO_SNMP_PORT=1161
+Environment=XEROXGO_VIEWER_ADDR=127.0.0.1:8081
+EnvironmentFile=-/etc/default/xeroxgo-kiosk-emu
+
+ExecStartPre=+/bin/sh -c 'install -d -o root -g root -m 0755 /run/xeroxgo-cups-repair && ln -sfn /etc/default/xeroxgo-kiosk-emu /run/xeroxgo-cups-repair/active-kiosk.env'
+
+ExecStart=/home/xg1/xeroxgo-kiosk \
+  --cloud-url=${XEROXGO_CLOUD_WS_URL} \
+  --kiosk-id=${XEROXGO_KIOSK_ID} \
+  --cups-printer=${XEROXGO_CUPS_PRINTER} \
+  --native-ipp-uri=${XEROXGO_NATIVE_IPP_URI} \
+  --snmp-target=${XEROXGO_SNMP_TARGET} \
+  --snmp-port=${XEROXGO_SNMP_PORT} \
+  --printer-model="${XEROXGO_PRINTER_MODEL}" \
+  --state-db=/home/xg1/xeroxgo-emu-live/state.db \
+  --download-dir=/home/xg1/xeroxgo-emu-live/jobs \
+  --preview-png=/home/xg1/xeroxgo-emu-live/screen.png \
+  --viewer-addr=${XEROXGO_VIEWER_ADDR} \
+  --idle-qr-content=${XEROXGO_IDLE_QR_CONTENT} \
+  --enable-keypad=true \
+  --keypad-device=/dev/tty1
+
+# Security hardening and device access
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=false
+ReadWritePaths=/home/xg1/xeroxgo-emu-live -/dev/tty1 -/run/xeroxgo-cups-repair
+DeviceAllow=/dev/tty1 rw

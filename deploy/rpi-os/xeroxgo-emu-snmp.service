@@ -1,0 +1,19 @@
+[Unit]
+Description=XeroxGo HP 1020w SNMP Printer Emulator
+After=network-online.target
+Wants=network-online.target
+Conflicts=xeroxgo-kiosk.service
+
+[Service]
+Type=forking
+Restart=on-failure
+RestartSec=3
+
+User=xg1
+Group=xg1
+WorkingDirectory=/home/xg1/xeroxgo-emu
+EnvironmentFile=/home/xg1/xeroxgo-emu/emu.env
+PIDFile=/home/xg1/xeroxgo-emu/snmp_responder.pid
+
+ExecStart=/home/xg1/xeroxgo-emu/start_snmp.sh
+ExecStop=/home/xg1/xeroxgo-emu/stop_snmp.sh
