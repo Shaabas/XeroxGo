@@ -559,7 +559,7 @@ func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore object
 					delCancel()
 					continue
 				}
-				if !now.Before(att.ProviderAuthExpiresAt) &&
+				if !now.Before(att.CleanupHorizonAt) &&
 					(att.State == store.DraftDocStateDeleted ||
 						att.State == store.DraftDocStateRevoked ||
 						att.State == store.DraftDocStateFailed ||

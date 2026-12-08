@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	DraftLifetime                  = 2 * time.Hour
+	DraftLifetime                   = 2 * time.Hour
 	DraftConservativeCleanupHorizon = 24 * time.Hour
 
 	DraftStateActive  = "ACTIVE"
@@ -49,42 +49,44 @@ type CustomerDraft struct {
 
 // DraftDocument represents an independently admitted source document within a CustomerDraft.
 type DraftDocument struct {
-	ID                    string
-	DraftID               string
-	OriginalFilename      string
-	ContentType           string
-	ExpectedSizeBytes     int64
-	ExpectedSHA256        string
-	CurrentAttemptID      string
-	ObjectKey             string
-	State                 string
-	ProviderAuthExpiresAt time.Time
-	ActualSizeBytes       int64
-	ActualSHA256          string
-	FailureReason         string
-	WorkerLeaseID         string
-	LeaseExpiresAt        time.Time
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	ID                string
+	DraftID           string
+	OriginalFilename  string
+	ContentType       string
+	ExpectedSizeBytes int64
+	ExpectedSHA256    string
+	CurrentAttemptID  string
+	ObjectKey         string
+	State             string
+	TokenExpiresAt    time.Time
+	CleanupHorizonAt  time.Time
+	ActualSizeBytes   int64
+	ActualSHA256      string
+	FailureReason     string
+	WorkerLeaseID     string
+	LeaseExpiresAt    time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
-// DraftUploadAttempt tracks every issued upload attempt key and its safe cleanup horizon
-// so outstanding or late-arriving objects are never orphaned from cleanup.
+// DraftUploadAttempt tracks every issued upload attempt key, actual provider token expiry,
+// and conservative cleanup horizon so outstanding or late-arriving objects are never orphaned.
 type DraftUploadAttempt struct {
-	AttemptID             string
-	DocumentID            string
-	DraftID               string
-	ObjectKey             string
-	State                 string
-	ProviderAuthExpiresAt time.Time
-	NextRetryAt           time.Time
-	ObjectDeletedAt       time.Time
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	AttemptID        string
+	DocumentID       string
+	DraftID          string
+	ObjectKey        string
+	State            string
+	TokenExpiresAt   time.Time
+	CleanupHorizonAt time.Time
+	NextRetryAt      time.Time
+	ObjectDeletedAt  time.Time
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
-// acquireDraftLockTx enforces consistent lock ordering (advisory lock on draftID before
-// customer_drafts -> draft_documents -> draft_upload_attempts) in PostgreSQL.
+// acquireDraftLockTx enforces consistent lock ordering across all draft operations:
+// advisory_xact_lock(draftID) -> customer_drafts -> draft_documents -> draft_upload_attempts.
 func (s *Store) acquireDraftLockTx(ctx context.Context, tx *sql.Tx, draftID string) error {
 	if s.dialect != "postgres" {
 		return nil
@@ -93,6 +95,20 @@ func (s *Store) acquireDraftLockTx(ctx context.Context, tx *sql.Tx, draftID stri
 		return fmt.Errorf("acquire draft lock %q: %w", draftID, err)
 	}
 	return nil
+}
+
+func (s *Store) resolveLockTime(now time.Time) time.Time {
+	if !now.IsZero() {
+		return now.UTC()
+	}
+	return s.AuthoritativeNow().UTC()
+}
+
+func (s *Store) forUpdateClause() string {
+	if s.dialect == "postgres" {
+		return " FOR UPDATE"
+	}
+	return ""
 }
 
 func (s *Store) CreateCustomerDraft(ctx context.Context, id, ownerTokenHash string, now, expiresAt time.Time) (*CustomerDraft, error) {
@@ -104,13 +120,11 @@ func (s *Store) CreateCustomerDraft(ctx context.Context, id, ownerTokenHash stri
 	if id == "" || ownerTokenHash == "" {
 		return nil, errors.New("id and owner_token_hash are required")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
+	now = s.resolveLockTime(now)
 	if expiresAt.IsZero() {
 		expiresAt = now.Add(DraftLifetime)
 	}
-	nowNS := now.UTC().UnixNano()
+	nowNS := now.UnixNano()
 	expNS := expiresAt.UTC().UnixNano()
 
 	_, err := s.db.ExecContext(ctx, s.rebind(`
@@ -125,8 +139,8 @@ VALUES (?, ?, ?, ?, ?, ?);
 		OwnerTokenHash: ownerTokenHash,
 		State:          DraftStateActive,
 		ExpiresAt:      expiresAt.UTC(),
-		CreatedAt:      now.UTC(),
-		UpdatedAt:      now.UTC(),
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}, nil
 }
 
@@ -140,9 +154,8 @@ func (s *Store) GetCustomerDraftByTokenHash(ctx context.Context, ownerTokenHash 
 	if ownerTokenHash == "" {
 		return nil, ErrDraftNotFound
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
+	now = s.resolveLockTime(now)
+
 	var d CustomerDraft
 	var expNS, createdNS, updatedNS int64
 	err := s.db.QueryRowContext(ctx, s.rebind(`
@@ -163,21 +176,18 @@ WHERE owner_token_hash = ?;
 	if d.State == DraftStateRevoked {
 		return nil, ErrDraftRevoked
 	}
-	if d.State == DraftStateExpired || !now.UTC().Before(d.ExpiresAt) {
+	if d.State == DraftStateExpired || !now.Before(d.ExpiresAt) {
 		return nil, ErrDraftExpired
 	}
 	return &d, nil
 }
 
-// RevokeCustomerDraft revokes a draft and all non-deleted documents/attempts within it under draft lock.
+// RevokeCustomerDraft revokes a draft and all non-deleted documents/attempts within it
+// under consistent lock order.
 func (s *Store) RevokeCustomerDraft(ctx context.Context, draftID string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -187,26 +197,23 @@ func (s *Store) RevokeCustomerDraft(ctx context.Context, draftID string, now tim
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
 		return err
 	}
+	nowNS := s.resolveLockTime(now).UnixNano()
 
-	res, err := tx.ExecContext(ctx, s.rebind(`
+	var existingState string
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT state FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;`), draftID).Scan(&existingState); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDraftNotFound
+		}
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE customer_drafts
 SET state = ?, updated_at_ns = ?
-WHERE id = ? AND state IN (?, ?);
-`), DraftStateRevoked, nowNS, draftID, DraftStateActive, DraftStateExpired)
-	if err != nil {
+WHERE id = ? AND state != ?;
+`), DraftStateRevoked, nowNS, draftID, DraftStateRevoked); err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		var existingState string
-		if qErr := tx.QueryRowContext(ctx, s.rebind(`SELECT state FROM customer_drafts WHERE id = ?;`), draftID).Scan(&existingState); errors.Is(qErr, sql.ErrNoRows) {
-			return ErrDraftNotFound
-		} else if qErr != nil {
-			return qErr
-		}
-	}
-
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET state = ?, worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
@@ -230,11 +237,6 @@ func (s *Store) CreateDraftDocumentAndAttempt(ctx context.Context, doc DraftDocu
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
-	authExpNS := doc.ProviderAuthExpiresAt.UTC().UnixNano()
 	if doc.ExpectedSizeBytes <= 0 || doc.ExpectedSizeBytes > 50_000_000 {
 		return errors.New("expected_size_bytes out of bounds")
 	}
@@ -251,11 +253,23 @@ func (s *Store) CreateDraftDocumentAndAttempt(ctx context.Context, doc DraftDocu
 	if err := s.acquireDraftLockTx(ctx, tx, doc.DraftID); err != nil {
 		return err
 	}
+	nowTime := s.resolveLockTime(now)
+	nowNS := nowTime.UnixNano()
+
+	horizon := doc.CleanupHorizonAt
+	if horizon.IsZero() {
+		horizon = nowTime.Add(DraftConservativeCleanupHorizon)
+	}
+	horizonNS := horizon.UTC().UnixNano()
+	var tokenExpNS int64
+	if !doc.TokenExpiresAt.IsZero() {
+		tokenExpNS = doc.TokenExpiresAt.UTC().UnixNano()
+	}
 
 	var draftState string
 	var draftExpNS int64
 	err = tx.QueryRowContext(ctx, s.rebind(`
-SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?;
+SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;
 `), doc.DraftID).Scan(&draftState, &draftExpNS)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -273,84 +287,138 @@ SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?;
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 INSERT INTO draft_documents (
 	id, draft_id, original_filename, content_type, expected_size_bytes, expected_sha256,
-	current_attempt_id, object_key, state, provider_auth_expires_at_ns,
+	current_attempt_id, object_key, state, token_expires_at_ns, cleanup_horizon_at_ns,
 	actual_size_bytes, actual_sha256, failure_reason, worker_lease_id, lease_expires_at_ns,
 	created_at_ns, updated_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', 0, ?, ?);
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', 0, ?, ?);
 `), doc.ID, doc.DraftID, doc.OriginalFilename, doc.ContentType, doc.ExpectedSizeBytes, strings.ToLower(doc.ExpectedSHA256),
-		doc.CurrentAttemptID, doc.ObjectKey, DraftDocStateUploading, authExpNS, nowNS, nowNS); err != nil {
+		doc.CurrentAttemptID, doc.ObjectKey, DraftDocStateUploading, tokenExpNS, horizonNS, nowNS, nowNS); err != nil {
 		return fmt.Errorf("insert draft document %q: %w", doc.ID, err)
 	}
 
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 INSERT INTO draft_upload_attempts (
 	attempt_id, document_id, draft_id, object_key, state,
-	provider_auth_expires_at_ns, next_retry_at_ns, object_deleted_at_ns,
+	token_expires_at_ns, cleanup_horizon_at_ns, next_retry_at_ns, object_deleted_at_ns,
 	created_at_ns, updated_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?);
-`), doc.CurrentAttemptID, doc.ID, doc.DraftID, doc.ObjectKey, DraftAttemptStateSigned, authExpNS, nowNS, nowNS); err != nil {
+) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?);
+`), doc.CurrentAttemptID, doc.ID, doc.DraftID, doc.ObjectKey, DraftAttemptStateSigned, tokenExpNS, horizonNS, nowNS, nowNS); err != nil {
 		return fmt.Errorf("insert draft upload attempt %q: %w", doc.CurrentAttemptID, err)
 	}
 
 	return tx.Commit()
 }
 
-// ExtendDraftAttemptCleanupHorizon monotonically extends (never shortens) the safe cleanup
-// horizon for a persisted document and attempt after inspecting the issued provider token expiry.
-func (s *Store) ExtendDraftAttemptCleanupHorizon(ctx context.Context, draftID, docID, attemptID string, minHorizon, now time.Time) error {
+// RecordIssuedDraftTokenExpiry transactionally records the actual provider token expiry
+// and monotonically extends (never shortens) the conservative cleanup horizon.
+// Rejects recording if the draft or document was revoked or expired while signing was in flight.
+func (s *Store) RecordIssuedDraftTokenExpiry(ctx context.Context, draftID, docID, attemptID string, tokenExpiresAt, minCleanupHorizon, now time.Time) (time.Time, error) {
 	if s == nil || s.db == nil {
-		return errors.New("store not initialized")
+		return time.Time{}, errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
+	if tokenExpiresAt.IsZero() {
+		return time.Time{}, errors.New("token_expires_at is required")
 	}
-	minNS := minHorizon.UTC().UnixNano()
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
-		return err
+		return time.Time{}, err
+	}
+	nowNS := s.resolveLockTime(now).UnixNano()
+
+	var draftState string
+	var draftExpNS int64
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;
+`), draftID).Scan(&draftState, &draftExpNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, ErrDraftNotFound
+		}
+		return time.Time{}, err
+	}
+	if draftState == DraftStateRevoked {
+		return time.Time{}, ErrDraftRevoked
+	}
+	if draftState != DraftStateActive || nowNS >= draftExpNS {
+		return time.Time{}, ErrDraftExpired
 	}
 
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+	var docState, currentAtt string
+	var existingHorizonNS int64
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, current_attempt_id, cleanup_horizon_at_ns
+FROM draft_documents WHERE id = ? AND draft_id = ?`+s.forUpdateClause()+`;
+`), docID, draftID).Scan(&docState, &currentAtt, &existingHorizonNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, ErrDraftDocumentNotFound
+		}
+		return time.Time{}, err
+	}
+	if docState != DraftDocStateUploading || currentAtt != attemptID {
+		return time.Time{}, ErrDraftDocumentConflict
+	}
+
+	tokenExpNS := tokenExpiresAt.UTC().UnixNano()
+	finalHorizonNS := existingHorizonNS
+	if minNS := minCleanupHorizon.UTC().UnixNano(); minNS > finalHorizonNS {
+		finalHorizonNS = minNS
+	}
+
+	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
-SET provider_auth_expires_at_ns = CASE WHEN provider_auth_expires_at_ns < ? THEN ? ELSE provider_auth_expires_at_ns END,
-    updated_at_ns = ?
-WHERE id = ? AND draft_id = ? AND current_attempt_id = ?;
-`), minNS, minNS, nowNS, docID, draftID, attemptID); err != nil {
-		return err
+SET token_expires_at_ns = ?, cleanup_horizon_at_ns = ?, updated_at_ns = ?
+WHERE id = ? AND draft_id = ? AND current_attempt_id = ? AND state = ?;
+`), tokenExpNS, finalHorizonNS, nowNS, docID, draftID, attemptID, DraftDocStateUploading)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n, rErr := res.RowsAffected(); rErr != nil {
+		return time.Time{}, rErr
+	} else if n == 0 {
+		return time.Time{}, ErrDraftDocumentConflict
 	}
 
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+	attRes, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
-SET provider_auth_expires_at_ns = CASE WHEN provider_auth_expires_at_ns < ? THEN ? ELSE provider_auth_expires_at_ns END,
-    updated_at_ns = ?
-WHERE attempt_id = ? AND draft_id = ?;
-`), minNS, minNS, nowNS, attemptID, draftID); err != nil {
-		return err
+SET token_expires_at_ns = ?, cleanup_horizon_at_ns = ?, updated_at_ns = ?
+WHERE attempt_id = ? AND draft_id = ? AND state = ?;
+`), tokenExpNS, finalHorizonNS, nowNS, attemptID, draftID, DraftAttemptStateSigned)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n, rErr := attRes.RowsAffected(); rErr != nil {
+		return time.Time{}, rErr
+	} else if n == 0 {
+		return time.Time{}, ErrDraftDocumentConflict
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, finalHorizonNS).UTC(), nil
 }
 
 func scanDraftDocument(row interface{ Scan(...any) error }) (*DraftDocument, error) {
 	var d DraftDocument
-	var authExpNS, leaseExpNS, createdNS, updatedNS int64
+	var tokenExpNS, horizonNS, leaseExpNS, createdNS, updatedNS int64
 	err := row.Scan(
 		&d.ID, &d.DraftID, &d.OriginalFilename, &d.ContentType, &d.ExpectedSizeBytes, &d.ExpectedSHA256,
-		&d.CurrentAttemptID, &d.ObjectKey, &d.State, &authExpNS,
+		&d.CurrentAttemptID, &d.ObjectKey, &d.State, &tokenExpNS, &horizonNS,
 		&d.ActualSizeBytes, &d.ActualSHA256, &d.FailureReason, &d.WorkerLeaseID, &leaseExpNS,
 		&createdNS, &updatedNS,
 	)
 	if err != nil {
 		return nil, err
 	}
-	d.ProviderAuthExpiresAt = time.Unix(0, authExpNS).UTC()
+	if tokenExpNS > 0 {
+		d.TokenExpiresAt = time.Unix(0, tokenExpNS).UTC()
+	}
+	d.CleanupHorizonAt = time.Unix(0, horizonNS).UTC()
 	if leaseExpNS > 0 {
 		d.LeaseExpiresAt = time.Unix(0, leaseExpNS).UTC()
 	}
@@ -361,7 +429,7 @@ func scanDraftDocument(row interface{ Scan(...any) error }) (*DraftDocument, err
 
 const draftDocSelectCols = `
 SELECT id, draft_id, original_filename, content_type, expected_size_bytes, expected_sha256,
-       current_attempt_id, object_key, state, provider_auth_expires_at_ns,
+       current_attempt_id, object_key, state, token_expires_at_ns, cleanup_horizon_at_ns,
        actual_size_bytes, actual_sha256, failure_reason, worker_lease_id, lease_expires_at_ns,
        created_at_ns, updated_at_ns
 FROM draft_documents`
@@ -405,15 +473,12 @@ ORDER BY created_at_ns ASC;
 	return out, rows.Err()
 }
 
-// RevokeDraftDocument immediately prevents publication of a document and marks its attempts revoked.
+// RevokeDraftDocument immediately prevents publication of a document and marks its attempts revoked
+// under consistent lock order.
 func (s *Store) RevokeDraftDocument(ctx context.Context, draftID, docID string, now time.Time) error {
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -421,6 +486,15 @@ func (s *Store) RevokeDraftDocument(ctx context.Context, draftID, docID string, 
 	defer func() { _ = tx.Rollback() }()
 
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+		return err
+	}
+	nowNS := s.resolveLockTime(now).UnixNano()
+
+	var draftState string
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT state FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;`), draftID).Scan(&draftState); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDraftNotFound
+		}
 		return err
 	}
 
@@ -455,10 +529,6 @@ func (s *Store) EnqueueDraftDocumentVerification(ctx context.Context, draftID, d
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -469,11 +539,12 @@ func (s *Store) EnqueueDraftDocumentVerification(ctx context.Context, draftID, d
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
 		return nil, err
 	}
+	nowNS := s.resolveLockTime(now).UnixNano()
 
 	var draftState string
 	var draftExpNS int64
 	if err := tx.QueryRowContext(ctx, s.rebind(`
-SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?;
+SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;
 `), draftID).Scan(&draftState, &draftExpNS); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrDraftNotFound
@@ -488,7 +559,7 @@ SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?;
 	}
 
 	doc, err := scanDraftDocument(tx.QueryRowContext(ctx, s.rebind(draftDocSelectCols+`
-WHERE id = ? AND draft_id = ?;
+WHERE id = ? AND draft_id = ?`+s.forUpdateClause()+`;
 `), docID, draftID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -550,25 +621,20 @@ WHERE id = ? AND draft_id = ?;
 	}
 }
 
-// ClaimNextDraftVerification atomically claims the next VERIFYING document with no active lease
-// (or an expired lease for restart recovery).
+// ClaimNextDraftVerification scans candidates without locking, then acquires locks in canonical order
+// (advisory_xact_lock(draftID) -> customer_drafts -> draft_documents) and revalidates eligibility
+// using authoritative time after lock acquisition.
 func (s *Store) ClaimNextDraftVerification(ctx context.Context, workerLeaseID string, leaseDuration time.Duration, now time.Time) (*DraftDocument, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
-	leaseExpNS := now.UTC().Add(leaseDuration).UnixNano()
+	scanNowNS := s.resolveLockTime(now).UnixNano()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
+	type candidate struct {
+		docID   string
+		draftID string
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	query := `
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
 SELECT d.id, d.draft_id
 FROM draft_documents d
 JOIN customer_drafts c ON c.id = d.draft_id
@@ -577,23 +643,80 @@ WHERE d.state = ?
   AND c.state = ?
   AND c.expires_at_ns > ?
 ORDER BY d.updated_at_ns ASC
-LIMIT 1`
-	if s.dialect == "postgres" {
-		query += " FOR UPDATE OF d SKIP LOCKED;"
-	} else {
-		query += ";"
-	}
-
-	var docID, draftID string
-	if err := tx.QueryRowContext(ctx, s.rebind(query), DraftDocStateVerifying, nowNS, DraftStateActive, nowNS).Scan(&docID, &draftID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
+LIMIT 10;
+`), DraftDocStateVerifying, scanNowNS, DraftStateActive, scanNowNS)
+	if err != nil {
 		return nil, err
 	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.docID, &c.draftID); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	for _, cand := range candidates {
+		doc, claimed, err := s.tryClaimCandidate(ctx, cand.draftID, cand.docID, workerLeaseID, leaseDuration, now)
+		if err != nil {
+			return nil, err
+		}
+		if claimed {
+			return doc, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Store) tryClaimCandidate(ctx context.Context, draftID, docID, workerLeaseID string, leaseDuration time.Duration, now time.Time) (*DraftDocument, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	lockNow := s.resolveLockTime(now)
+	nowNS := lockNow.UnixNano()
+	leaseExpNS := lockNow.Add(leaseDuration).UnixNano()
+
+	var draftState string
+	var draftExpNS int64
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;
+`), draftID).Scan(&draftState, &draftExpNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if draftState != DraftStateActive || nowNS >= draftExpNS {
+		return nil, false, nil
+	}
+
+	doc, err := scanDraftDocument(tx.QueryRowContext(ctx, s.rebind(draftDocSelectCols+`
+WHERE id = ? AND draft_id = ?`+s.forUpdateClause()+`;
+`), docID, draftID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if doc.State != DraftDocStateVerifying {
+		return nil, false, nil
+	}
+	if !doc.LeaseExpiresAt.IsZero() && doc.LeaseExpiresAt.UnixNano() > nowNS {
+		return nil, false, nil
 	}
 
 	res, err := tx.ExecContext(ctx, s.rebind(`
@@ -602,21 +725,21 @@ SET worker_lease_id = ?, lease_expires_at_ns = ?, updated_at_ns = ?
 WHERE id = ? AND draft_id = ? AND state = ? AND (lease_expires_at_ns = 0 OR lease_expires_at_ns <= ?);
 `), workerLeaseID, leaseExpNS, nowNS, docID, draftID, DraftDocStateVerifying, nowNS)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil || n == 0 {
-		return nil, err
+		return nil, false, err
 	}
 
-	doc, err := scanDraftDocument(tx.QueryRowContext(ctx, s.rebind(draftDocSelectCols+` WHERE id = ?;`), docID))
+	updated, err := scanDraftDocument(tx.QueryRowContext(ctx, s.rebind(draftDocSelectCols+` WHERE id = ?;`), docID))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return doc, nil
+	return updated, true, nil
 }
 
 // PublishVerifiedDraftSource atomically publishes VERIFIED_SOURCE only if the worker lease,
@@ -625,10 +748,6 @@ func (s *Store) PublishVerifiedDraftSource(ctx context.Context, draftID, docID, 
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -638,6 +757,21 @@ func (s *Store) PublishVerifiedDraftSource(ctx context.Context, draftID, docID, 
 
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
 		return err
+	}
+	nowNS := s.resolveLockTime(now).UnixNano()
+
+	var draftState string
+	var draftExpNS int64
+	if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, expires_at_ns FROM customer_drafts WHERE id = ?`+s.forUpdateClause()+`;
+`), draftID).Scan(&draftState, &draftExpNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDraftVerificationFenced
+		}
+		return err
+	}
+	if draftState != DraftStateActive || nowNS >= draftExpNS {
+		return ErrDraftVerificationFenced
 	}
 
 	res, err := tx.ExecContext(ctx, s.rebind(`
@@ -649,16 +783,9 @@ WHERE id = ?
   AND current_attempt_id = ?
   AND state = ?
   AND worker_lease_id = ?
-  AND lease_expires_at_ns > ?
-  AND EXISTS (
-      SELECT 1 FROM customer_drafts c
-      WHERE c.id = draft_documents.draft_id
-        AND c.state = ?
-        AND c.expires_at_ns > ?
-  );
+  AND lease_expires_at_ns > ?;
 `), DraftDocStateVerifiedSource, actualSize, strings.ToLower(actualSHA256), nowNS,
-		docID, draftID, attemptID, DraftDocStateVerifying, workerLeaseID, nowNS,
-		DraftStateActive, nowNS)
+		docID, draftID, attemptID, DraftDocStateVerifying, workerLeaseID, nowNS)
 	if err != nil {
 		return err
 	}
@@ -692,10 +819,6 @@ func (s *Store) FailDraftVerification(ctx context.Context, draftID, docID, attem
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -706,6 +829,7 @@ func (s *Store) FailDraftVerification(ctx context.Context, draftID, docID, attem
 	if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
 		return err
 	}
+	nowNS := s.resolveLockTime(now).UnixNano()
 
 	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
@@ -746,87 +870,104 @@ WHERE attempt_id = ? AND draft_id = ? AND state = ?;
 	return tx.Commit()
 }
 
-// ExpireStaleCustomerDrafts marks expired ACTIVE drafts and their non-deleted documents/attempts as EXPIRED.
+// ExpireStaleCustomerDrafts marks expired ACTIVE drafts and their non-deleted documents/attempts as EXPIRED
+// under canonical per-draft lock order.
 func (s *Store) ExpireStaleCustomerDrafts(ctx context.Context, now time.Time) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
+	scanNowNS := s.resolveLockTime(now).UnixNano()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+SELECT id FROM customer_drafts WHERE state = ? AND expires_at_ns <= ? LIMIT 100;
+`), DraftStateActive, scanNowNS)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	var draftIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		draftIDs = append(draftIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
 
-	res, err := tx.ExecContext(ctx, s.rebind(`
+	var total int64
+	for _, draftID := range draftIDs {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return total, err
+		}
+		if err := s.acquireDraftLockTx(ctx, tx, draftID); err != nil {
+			_ = tx.Rollback()
+			return total, err
+		}
+		nowNS := s.resolveLockTime(now).UnixNano()
+		res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE customer_drafts
 SET state = ?, updated_at_ns = ?
-WHERE state = ? AND expires_at_ns <= ?;
-`), DraftStateExpired, nowNS, DraftStateActive, nowNS)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+WHERE id = ? AND state = ? AND expires_at_ns <= ?;
+`), DraftStateExpired, nowNS, draftID, DraftStateActive, nowNS)
+		if err != nil {
+			_ = tx.Rollback()
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_documents
 SET state = ?, worker_lease_id = '', lease_expires_at_ns = 0, updated_at_ns = ?
-WHERE state NOT IN (?, ?, ?)
-  AND EXISTS (
-      SELECT 1 FROM customer_drafts c
-      WHERE c.id = draft_documents.draft_id AND c.state = ?
-  );
-`), DraftDocStateExpired, nowNS, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired, DraftStateExpired); err != nil {
-		return 0, err
-	}
-
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+WHERE draft_id = ? AND state NOT IN (?, ?, ?);
+`), DraftDocStateExpired, nowNS, draftID, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired); err != nil {
+				_ = tx.Rollback()
+				return total, err
+			}
+			if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE state NOT IN (?, ?, ?)
-  AND EXISTS (
-      SELECT 1 FROM customer_drafts c
-      WHERE c.id = draft_upload_attempts.draft_id AND c.state = ?
-  );
-`), DraftDocStateExpired, nowNS, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired, DraftStateExpired); err != nil {
-		return 0, err
+WHERE draft_id = ? AND state NOT IN (?, ?, ?);
+`), DraftDocStateExpired, nowNS, draftID, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired); err != nil {
+				_ = tx.Rollback()
+				return total, err
+			}
+			total += n
+		}
+		if err := tx.Commit(); err != nil {
+			return total, err
+		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return total, nil
 }
 
-// ListDraftAttemptsDueForCleanup returns draft upload attempts whose safe cleanup horizon
+// ListDraftAttemptsDueForCleanup returns draft upload attempts whose conservative cleanup horizon
 // has elapsed and whose draft/document is in a terminal cleanup-eligible state (EXPIRED, REVOKED, FAILED).
 func (s *Store) ListDraftAttemptsDueForCleanup(ctx context.Context, now time.Time, limit int) ([]DraftUploadAttempt, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
 	if limit <= 0 {
 		limit = 100
 	}
-	nowNS := now.UTC().UnixNano()
+	nowNS := s.resolveLockTime(now).UnixNano()
 
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
 SELECT a.attempt_id, a.document_id, a.draft_id, a.object_key, a.state,
-       a.provider_auth_expires_at_ns, a.next_retry_at_ns, a.object_deleted_at_ns,
+       a.token_expires_at_ns, a.cleanup_horizon_at_ns, a.next_retry_at_ns, a.object_deleted_at_ns,
        a.created_at_ns, a.updated_at_ns
 FROM draft_upload_attempts a
 JOIN customer_drafts c ON c.id = a.draft_id
 WHERE a.object_deleted_at_ns = 0
   AND a.next_retry_at_ns <= ?
-  AND a.provider_auth_expires_at_ns <= ?
+  AND a.cleanup_horizon_at_ns <= ?
   AND (a.state IN (?, ?, ?) OR c.state IN (?, ?))
-ORDER BY a.provider_auth_expires_at_ns ASC
+ORDER BY a.cleanup_horizon_at_ns ASC
 LIMIT ?;
 `), nowNS, nowNS,
 		DraftDocStateRevoked, DraftDocStateFailed, DraftDocStateExpired,
@@ -838,12 +979,15 @@ LIMIT ?;
 	var out []DraftUploadAttempt
 	for rows.Next() {
 		var a DraftUploadAttempt
-		var authExpNS, retryNS, delNS, createdNS, updatedNS int64
+		var tokenExpNS, horizonNS, retryNS, delNS, createdNS, updatedNS int64
 		if err := rows.Scan(&a.AttemptID, &a.DocumentID, &a.DraftID, &a.ObjectKey, &a.State,
-			&authExpNS, &retryNS, &delNS, &createdNS, &updatedNS); err != nil {
+			&tokenExpNS, &horizonNS, &retryNS, &delNS, &createdNS, &updatedNS); err != nil {
 			return nil, err
 		}
-		a.ProviderAuthExpiresAt = time.Unix(0, authExpNS).UTC()
+		if tokenExpNS > 0 {
+			a.TokenExpiresAt = time.Unix(0, tokenExpNS).UTC()
+		}
+		a.CleanupHorizonAt = time.Unix(0, horizonNS).UTC()
 		if retryNS > 0 {
 			a.NextRetryAt = time.Unix(0, retryNS).UTC()
 		}
@@ -861,10 +1005,7 @@ func (s *Store) MarkDraftAttemptDeleted(ctx context.Context, attemptID string, n
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
-	nowNS := now.UTC().UnixNano()
+	nowNS := s.resolveLockTime(now).UnixNano()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -892,21 +1033,19 @@ func (s *Store) ScheduleDraftAttemptCleanupRetry(ctx context.Context, attemptID 
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
-	if now.IsZero() {
-		now = s.AuthoritativeNow()
-	}
+	nowNS := s.resolveLockTime(now).UnixNano()
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET next_retry_at_ns = ?, updated_at_ns = ?
 WHERE attempt_id = ?;
-`), nextRetryAt.UTC().UnixNano(), now.UTC().UnixNano(), attemptID)
+`), nextRetryAt.UTC().UnixNano(), nowNS, attemptID)
 	return err
 }
 
-// ForceDraftAttemptHorizonForTest adjusts provider_auth_expires_at_ns in tests to simulate elapsed cleanup horizons.
+// ForceDraftAttemptHorizonForTest adjusts cleanup_horizon_at_ns in tests to simulate elapsed cleanup horizons.
 func (s *Store) ForceDraftAttemptHorizonForTest(ctx context.Context, attemptID string, horizon time.Time) error {
 	_, err := s.db.ExecContext(ctx, s.rebind(`
-UPDATE draft_upload_attempts SET provider_auth_expires_at_ns = ? WHERE attempt_id = ?;
+UPDATE draft_upload_attempts SET cleanup_horizon_at_ns = ? WHERE attempt_id = ?;
 `), horizon.UTC().UnixNano(), attemptID)
 	return err
 }
@@ -916,22 +1055,25 @@ func (s *Store) GetDraftAttemptByObjectKey(ctx context.Context, objectKey string
 		return nil, errors.New("store not initialized")
 	}
 	var a DraftUploadAttempt
-	var authExpNS, retryNS, delNS, createdNS, updatedNS int64
+	var tokenExpNS, horizonNS, retryNS, delNS, createdNS, updatedNS int64
 	err := s.db.QueryRowContext(ctx, s.rebind(`
 SELECT attempt_id, document_id, draft_id, object_key, state,
-       provider_auth_expires_at_ns, next_retry_at_ns, object_deleted_at_ns,
+       token_expires_at_ns, cleanup_horizon_at_ns, next_retry_at_ns, object_deleted_at_ns,
        created_at_ns, updated_at_ns
 FROM draft_upload_attempts
 WHERE object_key = ?;
 `), objectKey).Scan(&a.AttemptID, &a.DocumentID, &a.DraftID, &a.ObjectKey, &a.State,
-		&authExpNS, &retryNS, &delNS, &createdNS, &updatedNS)
+		&tokenExpNS, &horizonNS, &retryNS, &delNS, &createdNS, &updatedNS)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	a.ProviderAuthExpiresAt = time.Unix(0, authExpNS).UTC()
+	if tokenExpNS > 0 {
+		a.TokenExpiresAt = time.Unix(0, tokenExpNS).UTC()
+	}
+	a.CleanupHorizonAt = time.Unix(0, horizonNS).UTC()
 	if retryNS > 0 {
 		a.NextRetryAt = time.Unix(0, retryNS).UTC()
 	}

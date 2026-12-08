@@ -291,16 +291,16 @@ func (s *appServer) handleDraftDocumentsCollection(w http.ResponseWriter, r *htt
 
 	// Persist authorization record with conservative cleanup horizon BEFORE issuing signed token.
 	if err := s.db.CreateDraftDocumentAndAttempt(r.Context(), store.DraftDocument{
-		ID:                    docID,
-		DraftID:               draft.ID,
-		OriginalFilename:      filename,
-		ContentType:           contentType,
-		ExpectedSizeBytes:     req.ExpectedSizeBytes,
-		ExpectedSHA256:        shaHex,
-		CurrentAttemptID:      attID,
-		ObjectKey:             objectKey,
-		ProviderAuthExpiresAt: cleanupHorizon,
-	}, now); err != nil {
+		ID:                docID,
+		DraftID:           draft.ID,
+		OriginalFilename:  filename,
+		ContentType:       contentType,
+		ExpectedSizeBytes: req.ExpectedSizeBytes,
+		ExpectedSHA256:    shaHex,
+		CurrentAttemptID:  attID,
+		ObjectKey:         objectKey,
+		CleanupHorizonAt:  cleanupHorizon,
+	}, time.Time{}); err != nil {
 		switch {
 		case errors.Is(err, store.ErrDraftExpired):
 			writeJSONError(w, http.StatusGone, "draft expired")
@@ -317,32 +317,52 @@ func (s *appServer) handleDraftDocumentsCollection(w http.ResponseWriter, r *htt
 	grant, err := signer.CreateSignedUploadToken(signCtx, objectKey)
 	if err != nil {
 		// Revoke persisted authorization if token issuance fails; key is never reused.
-		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, s.nowUTC())
+		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, time.Time{})
 		writeJSONError(w, http.StatusBadGateway, "failed to issue signed upload token")
 		return
 	}
 
 	if grant.TokenExpiresAt.IsZero() {
-		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, s.nowUTC())
+		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, time.Time{})
 		writeJSONError(w, http.StatusBadGateway, "signed upload token missing expiry")
 		return
 	}
-	tokenHorizon := grant.TokenExpiresAt.Add(15 * time.Minute)
-	if tokenHorizon.After(cleanupHorizon) {
-		cleanupHorizon = tokenHorizon
-		_ = s.db.ExtendDraftAttemptCleanupHorizon(r.Context(), draft.ID, docID, attID, cleanupHorizon, s.nowUTC())
+
+	finalHorizon, recErr := s.db.RecordIssuedDraftTokenExpiry(
+		r.Context(),
+		draft.ID,
+		docID,
+		attID,
+		grant.TokenExpiresAt,
+		grant.TokenExpiresAt.Add(15*time.Minute),
+		time.Time{},
+	)
+	if recErr != nil {
+		switch {
+		case errors.Is(recErr, store.ErrDraftExpired):
+			writeJSONError(w, http.StatusGone, "draft expired")
+		case errors.Is(recErr, store.ErrDraftRevoked):
+			writeJSONError(w, http.StatusUnauthorized, "draft revoked")
+		case errors.Is(recErr, store.ErrDraftDocumentConflict):
+			writeJSONError(w, http.StatusConflict, "document authorization revoked or superseded")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "failed to persist token expiry")
+		}
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"draft_id":           draft.ID,
-		"document_id":        docID,
-		"attempt_id":         attID,
-		"object_key":         objectKey,
-		"state":              store.DraftDocStateUploading,
-		"token_expires_at":   grant.TokenExpiresAt.Format(time.RFC3339),
-		"cleanup_horizon_at": cleanupHorizon.Format(time.RFC3339),
+		"draft_id":            draft.ID,
+		"document_id":         docID,
+		"attempt_id":          attID,
+		"object_key":          objectKey,
+		"expected_size_bytes": req.ExpectedSizeBytes,
+		"expected_sha256":     shaHex,
+		"state":               store.DraftDocStateUploading,
+		"token_expires_at":    grant.TokenExpiresAt.Format(time.RFC3339),
+		"cleanup_horizon_at":  finalHorizon.Format(time.RFC3339),
 		"upload": map[string]string{
 			"bucket":   grant.Bucket,
 			"endpoint": grant.Endpoint,
@@ -439,20 +459,25 @@ func (s *appServer) handleDraftDocumentComplete(w http.ResponseWriter, r *http.R
 }
 
 func formatDraftDocumentJSON(d *store.DraftDocument) map[string]any {
+	tokenExp := ""
+	if !d.TokenExpiresAt.IsZero() {
+		tokenExp = d.TokenExpiresAt.Format(time.RFC3339)
+	}
 	return map[string]any{
-		"document_id":              d.ID,
-		"draft_id":                 d.DraftID,
-		"original_filename":        d.OriginalFilename,
-		"content_type":             d.ContentType,
-		"expected_size_bytes":      d.ExpectedSizeBytes,
-		"expected_sha256":          d.ExpectedSHA256,
-		"attempt_id":               d.CurrentAttemptID,
-		"object_key":               d.ObjectKey,
-		"state":                    d.State,
-		"provider_auth_expires_at": d.ProviderAuthExpiresAt.Format(time.RFC3339),
-		"actual_size_bytes":        d.ActualSizeBytes,
-		"actual_sha256":            d.ActualSHA256,
-		"failure_reason":           d.FailureReason,
+		"document_id":        d.ID,
+		"draft_id":           d.DraftID,
+		"original_filename":  d.OriginalFilename,
+		"content_type":       d.ContentType,
+		"expected_size_bytes": d.ExpectedSizeBytes,
+		"expected_sha256":    d.ExpectedSHA256,
+		"attempt_id":         d.CurrentAttemptID,
+		"object_key":         d.ObjectKey,
+		"state":              d.State,
+		"token_expires_at":   tokenExp,
+		"cleanup_horizon_at": d.CleanupHorizonAt.Format(time.RFC3339),
+		"actual_size_bytes":  d.ActualSizeBytes,
+		"actual_sha256":      d.ActualSHA256,
+		"failure_reason":     d.FailureReason,
 	}
 }
 

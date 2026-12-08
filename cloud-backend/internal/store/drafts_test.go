@@ -54,9 +54,9 @@ func TestDraft_VerificationLeaseFencingRevocationAndRestartRecovery(t *testing.T
 		ContentType:           "application/pdf",
 		ExpectedSizeBytes:     1024,
 		ExpectedSHA256:        sha,
-		CurrentAttemptID:      "att_1",
-		ObjectKey:             "drafts/dft_2/doc_1/att_1/source",
-		ProviderAuthExpiresAt: now.Add(2 * time.Hour),
+		CurrentAttemptID:  "att_1",
+		ObjectKey:         "drafts/dft_2/doc_1/att_1/source",
+		CleanupHorizonAt:  now.Add(24 * time.Hour),
 	}, now)
 	if err != nil {
 		t.Fatalf("CreateDraftDocumentAndAttempt: %v", err)
@@ -115,17 +115,17 @@ func TestDraft_CleanupPreservesOutstandingAuthorizations(t *testing.T) {
 	if _, err := s.CreateCustomerDraft(ctx, "dft_3", "hash_3", now, now.Add(DraftLifetime)); err != nil {
 		t.Fatalf("CreateCustomerDraft: %v", err)
 	}
-	authExp := now.Add(2 * time.Hour)
+	horizon := now.Add(24 * time.Hour)
 	err := s.CreateDraftDocumentAndAttempt(ctx, DraftDocument{
-		ID:                    "doc_3",
-		DraftID:               "dft_3",
-		OriginalFilename:      "late.pdf",
-		ContentType:           "application/pdf",
-		ExpectedSizeBytes:     2048,
-		ExpectedSHA256:        strings.Repeat("b", 64),
-		CurrentAttemptID:      "att_3",
-		ObjectKey:             "drafts/dft_3/doc_3/att_3/source",
-		ProviderAuthExpiresAt: authExp,
+		ID:                "doc_3",
+		DraftID:           "dft_3",
+		OriginalFilename:  "late.pdf",
+		ContentType:       "application/pdf",
+		ExpectedSizeBytes: 2048,
+		ExpectedSHA256:    strings.Repeat("b", 64),
+		CurrentAttemptID:  "att_3",
+		ObjectKey:         "drafts/dft_3/doc_3/att_3/source",
+		CleanupHorizonAt:  horizon,
 	}, now)
 	if err != nil {
 		t.Fatalf("CreateDraftDocumentAndAttempt: %v", err)
@@ -135,17 +135,17 @@ func TestDraft_CleanupPreservesOutstandingAuthorizations(t *testing.T) {
 		t.Fatalf("RevokeDraftDocument: %v", err)
 	}
 
-	// While provider auth is still unexpired, attempt must NOT be deleted/discarded.
+	// While cleanup horizon is still unexpired, attempt must NOT be deleted/discarded.
 	dueBefore, err := s.ListDraftAttemptsDueForCleanup(ctx, now.Add(1*time.Hour), 50)
 	if err != nil {
 		t.Fatalf("ListDraftAttemptsDueForCleanup: %v", err)
 	}
 	if len(dueBefore) != 0 {
-		t.Fatalf("expected 0 attempts due before provider auth expiry, got %d", len(dueBefore))
+		t.Fatalf("expected 0 attempts due before cleanup horizon, got %d", len(dueBefore))
 	}
 
-	// After provider auth expires, attempt becomes due for cleanup.
-	dueAfter, err := s.ListDraftAttemptsDueForCleanup(ctx, authExp.Add(1*time.Second), 50)
+	// After cleanup horizon expires, attempt becomes due for cleanup.
+	dueAfter, err := s.ListDraftAttemptsDueForCleanup(ctx, horizon.Add(1*time.Second), 50)
 	if err != nil {
 		t.Fatalf("ListDraftAttemptsDueForCleanup after expiry: %v", err)
 	}

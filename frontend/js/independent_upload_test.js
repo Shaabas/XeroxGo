@@ -116,16 +116,51 @@ test('Independent upload — rejects > 50,000,000 bytes and completes valid mult
   assert.equal(pollCount, 1);
 });
 
-test('Resumption and default shared queue — resumes existing attempt without re-signing and caps concurrency at 2', async () => {
+test('Resumption and default shared queue — failed initial transfer retries existing attempt without re-signing', async () => {
   let signCalls = 0;
   let resumedFrom = null;
   let active = 0;
   let maxActive = 0;
+  let attemptNum = 0;
+
+  const expectedSha = 'ab'.repeat(32);
+  const subtleMock = {
+    digest: async (alg, buf) => {
+      const bytes = new Uint8Array(buf);
+      if (bytes.length > 0 && bytes[0] === 0x99) {
+        return new Uint8Array(32).fill(0x99).buffer;
+      }
+      return new Uint8Array(32).fill(0xab).buffer;
+    },
+  };
 
   const fetchMock = async (url) => {
     if (url === '/api/drafts/documents') {
       signCalls += 1;
-      throw new Error('must not re-sign when existingAdmission is provided');
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          draft_id: 'dft_r',
+          document_id: 'doc_resume',
+          attempt_id: 'att_r1',
+          object_key: 'drafts/dft_r/doc_resume/att_r1/source',
+          expected_size_bytes: 2048,
+          expected_sha256: expectedSha,
+          upload: {
+            bucket: 'xeroxgo-documents',
+            endpoint: 'https://proj.storage.supabase.co/storage/v1/upload/resumable/sign',
+            token: 'tok_r1',
+          },
+        }),
+      };
+    }
+    if (url === '/api/drafts/documents/doc_resume/complete') {
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({ document_id: 'doc_resume', state: 'VERIFYING' }),
+      };
     }
     return {
       ok: true,
@@ -134,49 +169,90 @@ test('Resumption and default shared queue — resumes existing attempt without r
     };
   };
 
-  class ResumingFakeTus {
+  class FailThenResumeTus {
     constructor(_file, opts) {
       this.opts = opts;
       this.fp = null;
     }
     async findPreviousUploads() {
       this.fp = await this.opts.fingerprint();
+      if (attemptNum === 0) return [];
       return [{ uploadUrl: 'https://proj.storage.supabase.co/storage/v1/upload/resumable/sign/res_1', urlStorageKey: this.fp }];
     }
     resumeFromPreviousUpload(prev) {
       resumedFrom = prev;
     }
     start() {
+      attemptNum += 1;
       active += 1;
       if (active > maxActive) maxActive = active;
       setTimeout(() => {
         active -= 1;
-        this.opts.onSuccess();
-      }, 20);
+        if (attemptNum === 1) {
+          this.opts.onError(new Error('transient network drop'));
+        } else {
+          this.opts.onSuccess();
+        }
+      }, 15);
     }
   }
 
-  const existingAdmission = {
-    draft_id: 'dft_r',
-    document_id: 'doc_resume',
-    attempt_id: 'att_r1',
-    object_key: 'drafts/dft_r/doc_resume/att_r1/source',
-    upload: {
-      bucket: 'xeroxgo-documents',
-      endpoint: 'https://proj.storage.supabase.co/storage/v1/upload/resumable/sign',
-      token: 'tok_r1',
-    },
+  const file = {
+    name: 'r.pdf',
+    size: 2048,
+    type: 'application/pdf',
+    arrayBuffer: async () => new Uint8Array([0x01]).buffer,
   };
 
+  let capturedAdmission = null;
+  await assert.rejects(
+    () => uploadDocumentIndependently({
+      file,
+      onAdmission: (adm) => { capturedAdmission = adm; },
+      fetchImpl: fetchMock,
+      tusLib: { Upload: FailThenResumeTus },
+      subtleCrypto: subtleMock,
+      pollIntervalMs: 5,
+    }),
+    /transient network drop/
+  );
+
+  assert.ok(capturedAdmission && capturedAdmission.attempt_id === 'att_r1');
+  assert.equal(signCalls, 1);
+
+  // Retry with mismatched file size/checksum must fail before touching TUS or re-signing.
+  await assert.rejects(
+    () => uploadDocumentIndependently({
+      file: { name: 'other.pdf', size: 1024, type: 'application/pdf', arrayBuffer: async () => new Uint8Array([0x01]).buffer },
+      existingAdmission: capturedAdmission,
+      fetchImpl: fetchMock,
+      tusLib: { Upload: FailThenResumeTus },
+      subtleCrypto: subtleMock,
+    }),
+    /size mismatch/i
+  );
+  await assert.rejects(
+    () => uploadDocumentIndependently({
+      file: { name: 'other.pdf', size: 2048, type: 'application/pdf', arrayBuffer: async () => new Uint8Array([0x99]).buffer },
+      existingAdmission: capturedAdmission,
+      fetchImpl: fetchMock,
+      tusLib: { Upload: FailThenResumeTus },
+      subtleCrypto: subtleMock,
+    }),
+    /SHA-256 mismatch/i
+  );
+
+  // Retry with the exact same file resumes existing attempt without another admission request.
   const results = await Promise.all([1, 2, 3].map(() => uploadDocumentIndependently({
-    file: { name: 'r.pdf', size: 2048, type: 'application/pdf' },
-    existingAdmission,
+    file,
+    existingAdmission: capturedAdmission,
     fetchImpl: fetchMock,
-    tusLib: { Upload: ResumingFakeTus },
+    tusLib: { Upload: FailThenResumeTus },
+    subtleCrypto: subtleMock,
     pollIntervalMs: 5,
   })));
 
-  assert.equal(signCalls, 0);
+  assert.equal(signCalls, 1, 'retry must not issue another admission request');
   assert.ok(resumedFrom && resumedFrom.urlStorageKey.includes('att_r1'));
   assert.equal(maxActive, 2);
   assert.ok(results.every((r) => r.state === 'VERIFIED_SOURCE'));

@@ -101,9 +101,56 @@
     };
   }
 
+  async function admitDocument({ file, fetchImpl, subtleCrypto }) {
+    if (!file || typeof file.size !== 'number' || file.size <= 0) {
+      throw new Error('File must be non-empty');
+    }
+    if (file.size > MAX_SOURCE_SIZE_BYTES) {
+      throw new Error(`File exceeds maximum size of ${MAX_SOURCE_SIZE_BYTES} bytes`);
+    }
+    const doFetch = fetchImpl || fetch;
+    const expectedSha256 = await computeFileSHA256Hex(file, subtleCrypto);
+    const admitRes = await doFetch('/api/drafts/documents', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: file.name || 'document',
+        content_type: file.type || 'application/octet-stream',
+        expected_size_bytes: file.size,
+        expected_sha256: expectedSha256,
+      }),
+    });
+    const admission = await admitRes.json();
+    if (!admitRes.ok) {
+      throw new Error(admission.error || `Document admission failed (${admitRes.status})`);
+    }
+    if (typeof admission.expected_size_bytes !== 'number') {
+      admission.expected_size_bytes = file.size;
+    }
+    if (!admission.expected_sha256) {
+      admission.expected_sha256 = expectedSha256;
+    }
+    return admission;
+  }
+
+  async function validateFileAgainstAdmission(file, admission, subtleCrypto) {
+    if (!admission || typeof admission.expected_size_bytes !== 'number' || !admission.expected_sha256) {
+      throw new Error('Existing admission missing size or checksum expectations');
+    }
+    if (file.size !== admission.expected_size_bytes) {
+      throw new Error(`File size mismatch on retry: got ${file.size}, expected ${admission.expected_size_bytes}`);
+    }
+    const actualSha = await computeFileSHA256Hex(file, subtleCrypto);
+    if (actualSha.toLowerCase() !== String(admission.expected_sha256).toLowerCase()) {
+      throw new Error('File SHA-256 mismatch against existing admission');
+    }
+  }
+
   async function uploadDocumentIndependently({
     file,
     existingAdmission = null,
+    onAdmission = null,
     fetchImpl,
     tusLib,
     subtleCrypto,
@@ -126,23 +173,13 @@
     }
 
     let admission = existingAdmission;
-    if (!admission) {
-      const expectedSha256 = await computeFileSHA256Hex(file, subtleCrypto);
-      const admitRes = await doFetch('/api/drafts/documents', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: file.name || 'document',
-          content_type: file.type || 'application/octet-stream',
-          expected_size_bytes: file.size,
-          expected_sha256: expectedSha256,
-        }),
-      });
-      admission = await admitRes.json();
-      if (!admitRes.ok) {
-        throw new Error(admission.error || `Document admission failed (${admitRes.status})`);
-      }
+    if (admission) {
+      await validateFileAgainstAdmission(file, admission, subtleCrypto);
+    } else {
+      admission = await admitDocument({ file, fetchImpl: doFetch, subtleCrypto });
+    }
+    if (typeof onAdmission === 'function') {
+      onAdmission(admission);
     }
 
     const runUpload = () => new Promise((resolve, reject) => {
@@ -208,6 +245,7 @@
     computeFileSHA256Hex,
     createUploadQueue,
     createTusUploadConfig,
+    admitDocument,
     uploadDocumentIndependently,
   };
 }));
