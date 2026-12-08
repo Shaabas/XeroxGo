@@ -1,14 +1,14 @@
-# XeroxGo Kiosk Spooler & HDMI Display Daemon systemd Unit
+# XeroxGo Physical Kiosk Spooler & HDMI Display Daemon systemd Unit (kiosk-demo)
 #
 # Configured for Raspberry Pi OS framebuffer (/dev/fb0) with full
-# terminal cursor suppression and display isolation.
+# terminal cursor suppression, physical keypad, and mutual exclusion with kiosk-emu.
 
 [Unit]
-Description=XeroxGo Kiosk Spooler & HDMI Display Daemon
+Description=XeroxGo Kiosk Spooler & HDMI Display Daemon (kiosk-demo)
 Documentation=https://github.com/Shaabas/XeroxGo
-After=network-online.target time-sync.target
+After=network-online.target time-sync.target cups.service
 Wants=network-online.target time-sync.target
-Conflicts=getty@tty1.service
+Conflicts=getty@tty1.service xeroxgo-kiosk-emu.service
 ConditionPathExists=!/etc/xeroxgo-printer.switching
 
 [Service]
