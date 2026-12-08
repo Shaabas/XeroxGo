@@ -6,16 +6,17 @@ This directory contains the systemd units, environment templates, and safe mode-
 
 | Mode | Kiosk Identity | Systemd Units | Environment File | SQLite DB & Jobs | Printer / Display / Input |
 | --- | --- | --- | --- | --- | --- |
-| **Physical (boot default)** | `kiosk-demo` | `xeroxgo-kiosk.service` | `/etc/default/xeroxgo-kiosk` | `/var/kiosk/state.db`, `/var/kiosk/jobs` | Authoritative env config, `/dev/fb0`, `/dev/tty1` |
-| **Emulator (temporary)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `0.0.0.0:8081`, `/dev/tty1` |
+| **Physical** | `kiosk-demo` | `xeroxgo-kiosk.service` | `/etc/default/xeroxgo-kiosk` | `/var/kiosk/state.db`, `/var/kiosk/jobs` | Authoritative env config, `/dev/fb0`, `/dev/tty1` |
+| **Emulator (boot default)** | `kiosk-emu` | `xeroxgo-kiosk-emu.service`, `xeroxgo-emu-ipp.service`, `xeroxgo-emu-snmp.service` | `/etc/default/xeroxgo-kiosk-emu` | `/home/xg1/xeroxgo-emu-live/state.db`, `/home/xg1/xeroxgo-emu-live/jobs` | `XeroxGoHP1020wEmu` (`localhost:18631`, SNMP `127.0.0.1:1161`), viewer `0.0.0.0:8081`, browser keyboard input (headless, no `/dev/tty1`) |
 
 - **Mutual exclusion:** `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` (plus `xeroxgo-emu-ipp.service` and `xeroxgo-emu-snmp.service`) declare `Conflicts=`, and `xeroxgo-printer` stops the opposite service before starting the target mode.
-- **Boot default & runtime repair authorization:** Only `xeroxgo-kiosk.service` is enabled on boot. Repair authorization uses a root-controlled runtime symlink at `/run/xeroxgo-cups-repair/active-kiosk.env` (never persisted under `/etc/default/`). Both `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` establish this runtime link via `ExecStartPre=+` before accepting work, and `xeroxgo-cups-repair.service` fails closed if it is absent.
-- **Trusted LAN read-only browser viewer & PIN input:** `xeroxgo-kiosk-emu.service` automatically binds the embedded **read-only** browser viewer (`--preview-png=/home/xg1/xeroxgo-emu-live/screen.png`, `--viewer-addr=0.0.0.0:8081`) when emulator mode is active, accessible directly from the trusted development network at:
+- **Boot default & runtime repair authorization:** Only `xeroxgo-kiosk-emu.service` is enabled on boot (pulling in `xeroxgo-emu-ipp.service` and `xeroxgo-emu-snmp.service` via `Requires=`), while `xeroxgo-kiosk.service` is disabled on boot. Switching to `sudo xeroxgo-printer physical` keeps this emulator-first boot policy so a reboot returns safely to emulator mode. Repair authorization uses a root-controlled runtime symlink at `/run/xeroxgo-cups-repair/active-kiosk.env` (never persisted under `/etc/default/`). Both `xeroxgo-kiosk.service` and `xeroxgo-kiosk-emu.service` establish this runtime link via `ExecStartPre=+` before accepting work, and `xeroxgo-cups-repair.service` fails closed if it is absent.
+- **Trusted-network browser viewer & PIN input:** `xeroxgo-kiosk-emu.service` automatically binds the embedded browser viewer (`--preview-png=/home/xg1/xeroxgo-emu-live/screen.png`, `--viewer-addr=0.0.0.0:8081`, `--enable-browser-input=true`, `--enable-keypad=false`) when emulator mode is active, accessible directly from the trusted development network at:
   ```text
   http://10.108.99.225:8081
   ```
-  The viewer is **unauthenticated and development-only** — it must only be used on a trusted development network and **must not be exposed to the public internet**. Physical mode (`kiosk-demo`) never exposes the viewer. There is **no browser keypad**; `/dev/tty1` (`--enable-keypad=true --keypad-device=/dev/tty1`) requires a local keyboard or USB keypad attached to the Pi.
+  - **Trusted-network restriction (`XEROXGO_VIEWER_TRUSTED_CIDR`):** All viewer routes (`/`, `/screen.png`, `/status`, `POST /input`) enforce `XEROXGO_VIEWER_TRUSTED_CIDR` against the actual remote socket IP (ignoring forwarded headers) plus loopback (`127.0.0.1`, `::1`). When `XEROXGO_VIEWER_TRUSTED_CIDR` is empty, only loopback clients are permitted; an invalid CIDR fails closed. Set `XEROXGO_VIEWER_TRUSTED_CIDR=10.108.99.0/24` (or your trusted LAN subnet) in `/etc/default/xeroxgo-kiosk-emu` for LAN browser access.
+  - **Browser keyboard controls (no on-screen keypad):** Focusing the viewer page forwards key presses (`0`–`9` digits, `Enter` submit, `Backspace` delete, `C` clear, `Escape` cancel) via same-origin `POST /input` without requiring `/dev/tty1` or a physical USB keypad. Physical mode (`kiosk-demo`) never exposes the viewer or browser input and continues using `/dev/tty1`.
 
 ## Files
 
@@ -101,9 +102,9 @@ sudo install -o root -g root -m 0755 deploy/rpi-os/xeroxgo-printer /usr/local/sb
 - Explicitly verify the exact physical and emulator identities and printer endpoints before enabling boot defaults:
 ```bash
 sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT)=' /etc/default/xeroxgo-kiosk
-sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT|XEROXGO_VIEWER_ADDR)=' /etc/default/xeroxgo-kiosk-emu
+sudo grep -E '^(XEROXGO_KIOSK_ID|XEROXGO_CUPS_PRINTER|XEROXGO_NATIVE_IPP_URI|XEROXGO_SNMP_TARGET|XEROXGO_SNMP_PORT|XEROXGO_VIEWER_ADDR|XEROXGO_VIEWER_TRUSTED_CIDR)=' /etc/default/xeroxgo-kiosk-emu
 ```
-- **Stop condition:** Confirm `kiosk-demo` and `kiosk-emu` have their exact distinct `XEROXGO_KIOSK_ID`, distinct `XEROXGO_CUPS_PRINTER`, expected IPP/SNMP endpoints, and approved `XEROXGO_VIEWER_ADDR=0.0.0.0:8081` (or loopback).
+- **Stop condition:** Confirm `kiosk-demo` and `kiosk-emu` have their exact distinct `XEROXGO_KIOSK_ID`, distinct `XEROXGO_CUPS_PRINTER`, expected IPP/SNMP endpoints, approved `XEROXGO_VIEWER_ADDR=0.0.0.0:8081` (or loopback), and explicit `XEROXGO_VIEWER_TRUSTED_CIDR` (empty for loopback-only, or trusted subnet such as `10.108.99.0/24`).
 
 ### Stage 7: Invalidate Stale Emulator-Derived Physical Calibration & Enable Boot Defaults
 Because `/var/kiosk/state.db` inventory was previously calibrated against the emulator, invalidate only `is_calibrated` (matching the `InvalidatePaperCalibration` invariant; preserving `estimated_sheets` and `jobs`) and verify `is_calibrated = 0` **before** enabling services:
@@ -111,8 +112,8 @@ Because `/var/kiosk/state.db` inventory was previously calibrated against the em
 sudo sqlite3 /var/kiosk/state.db "UPDATE printer_state SET is_calibrated = 0, inventory_seq = inventory_seq + 1 WHERE id = 1 AND is_calibrated = 1;"
 test "$(sqlite3 -readonly /var/kiosk/state.db 'SELECT is_calibrated FROM printer_state WHERE id = 1;')" = "0"
 sudo systemctl daemon-reload
-sudo systemctl enable xeroxgo-kiosk.service xeroxgo-cups-repair.socket
-sudo systemctl disable xeroxgo-kiosk-emu.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
+sudo systemctl enable xeroxgo-kiosk-emu.service xeroxgo-cups-repair.socket
+sudo systemctl disable xeroxgo-kiosk.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
 ```
 - **Stop condition:** Do not enable services if `is_calibrated` in `/var/kiosk/state.db` is not `0`.
 - **Physical return gate:** Before returning `kiosk-demo` to customer service, count physical tray sheets and perform proper physical recalibration (`--refill=<sheets>` or attendant portal calibration).

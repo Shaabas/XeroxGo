@@ -275,6 +275,8 @@ func main() {
 	allowColor := flag.Bool("allow-color", false, "Allow color print jobs under configured printer capability policy (default false for HP LaserJet Tank 1020w)")
 	allowDuplex := flag.Bool("allow-duplex", false, "Allow duplex (double-sided) print jobs under configured printer capability policy (default false for HP LaserJet Tank 1020w)")
 	viewerAddr := flag.String("viewer-addr", "", "HTTP address to serve the live preview browser viewer (e.g. :8081 or 0.0.0.0:8081). If empty, viewer HTTP server is disabled.")
+	viewerTrustedCIDR := flag.String("viewer-trusted-cidr", "", "Optional trusted CIDR subnet permitted to access the browser viewer in addition to loopback (empty = loopback only)")
+	enableBrowserInput := flag.Bool("enable-browser-input", false, "Enable browser keyboard PIN input over POST /input on the embedded viewer (emulator mode only)")
 	enableSound := flag.Bool("enable-sound", true, "Enable sound playback on job completion (degrades gracefully if hardware unavailable)")
 	simulatedFailure := flag.String("simulated-failure", "", "Simulated failure condition: none, paper-empty, jam, offline")
 	simulatedFailureSheet := flag.Int("simulated-failure-sheet", 0, "Sheet number after which to inject simulated failure (0 = fail at start/health)")
@@ -509,6 +511,12 @@ func main() {
 		}
 	}
 
+	var browserInputSink *input.SimulatedSource
+	if *enableBrowserInput {
+		browserInputSink = input.NewSimulatedSource(64)
+		defer browserInputSink.Close()
+	}
+
 	var viewerServer *viewer.Server
 	if strings.TrimSpace(*viewerAddr) != "" {
 		vServer, vErr := viewer.NewServer(viewer.Config{
@@ -516,6 +524,8 @@ func main() {
 			PreviewPNG:  *previewPNG,
 			SoundPlayer: soundPlayer,
 			KioskID:     *kioskID,
+			TrustedCIDR: *viewerTrustedCIDR,
+			InputSink:   browserInputSink,
 		})
 		if vErr != nil {
 			log.Printf("[WARN] Failed to initialize live monitor viewer on %s: %v", *viewerAddr, vErr)
@@ -535,7 +545,10 @@ func main() {
 	}
 
 	var inputSource input.Source
-	if *enableKeypad || strings.TrimSpace(*keypadDevice) != "" {
+	if browserInputSink != nil && !*enableKeypad && strings.TrimSpace(*keypadDevice) == "" {
+		inputSource = browserInputSink
+		log.Printf("XeroxGo kiosk daemon: browser keyboard input enabled (no physical TTY required)")
+	} else if *enableKeypad || strings.TrimSpace(*keypadDevice) != "" {
 		devPath := strings.TrimSpace(*keypadDevice)
 		if devPath != "" {
 			ttySrc, err := input.OpenTTYSource(devPath)

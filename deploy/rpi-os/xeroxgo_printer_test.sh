@@ -36,10 +36,10 @@ MOCK_MAIN_PID="$$"
 mkdir -p "${PROC_ROOT}/${MOCK_MAIN_PID}"
 
 write_proc_cmdline() {
-    local tid="$1" q="$2" ipp="$3" shost="$4" sport="$5" db="$6" viewer="${7:-}"
-    python3 - "${PROC_ROOT}/${MOCK_MAIN_PID}/cmdline" "$tid" "$q" "$ipp" "$shost" "$sport" "$db" "$viewer" <<'PY'
+    local tid="$1" q="$2" ipp="$3" shost="$4" sport="$5" db="$6" viewer="${7:-}" trusted_cidr="${8:-}"
+    python3 - "${PROC_ROOT}/${MOCK_MAIN_PID}/cmdline" "$tid" "$q" "$ipp" "$shost" "$sport" "$db" "$viewer" "$trusted_cidr" <<'PY'
 import sys
-path, tid, q, ipp, shost, sport, db, viewer = sys.argv[1:9]
+path, tid, q, ipp, shost, sport, db, viewer, trusted_cidr = sys.argv[1:10]
 args = [
     "/home/xg1/xeroxgo-kiosk",
     f"--kiosk-id={tid}",
@@ -51,6 +51,8 @@ args = [
 ]
 if viewer:
     args.append(f"--viewer-addr={viewer}")
+    args.append("--enable-browser-input=true")
+    args.append(f"--viewer-trusted-cidr={trusted_cidr}")
 with open(path, "wb") as fh:
     fh.write(b"\x00".join(a.encode() for a in args) + b"\x00")
 PY
@@ -96,6 +98,7 @@ XEROXGO_NATIVE_IPP_URI=ipp://localhost:18631/ipp/print
 XEROXGO_SNMP_TARGET=127.0.0.1
 XEROXGO_SNMP_PORT=1161
 XEROXGO_VIEWER_ADDR=0.0.0.0:8081
+XEROXGO_VIEWER_TRUSTED_CIDR=10.108.99.0/24
 XEROXGO_KIOSK_SECRET=emulator_secret_do_not_clobber
 EOF
     chmod 600 "$EMU_ENV"
@@ -141,9 +144,9 @@ EOF
     ln -s "$PHYS_ENV" "$ACTIVE_LINK"
 
     echo "active" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.active"
-    echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled"
+    echo "disabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled"
     echo "inactive" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.active"
-    echo "disabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
+    echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
     echo "inactive" > "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.active"
     echo "disabled" > "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.enabled"
     echo "inactive" > "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.active"
@@ -214,7 +217,7 @@ case "$cmd" in
             NeedDaemonReload) echo "no" ;;
             ExecStart)
                 if [[ "$unit" == "xeroxgo-kiosk-emu.service" ]]; then
-                    echo "--kiosk-id=kiosk-emu --cups-printer=XeroxGoHP1020wEmu --native-ipp-uri=ipp://localhost:18631/ipp/print --snmp-target=127.0.0.1 --snmp-port=1161 --state-db=${EMU_DB} --viewer-addr=0.0.0.0:8081"
+                    echo "--kiosk-id=kiosk-emu --cups-printer=XeroxGoHP1020wEmu --native-ipp-uri=ipp://localhost:18631/ipp/print --snmp-target=127.0.0.1 --snmp-port=1161 --state-db=${EMU_DB} --viewer-addr=0.0.0.0:8081 --viewer-trusted-cidr=10.108.99.0/24 --enable-browser-input=true"
                 else
                     echo "--kiosk-id=kiosk-demo --cups-printer=HPTankTest --native-ipp-uri=ipp://10.42.0.210:631/ipp/print --snmp-target=10.42.0.210 --snmp-port=161 --state-db=${PHYS_DB}"
                 fi
@@ -247,12 +250,12 @@ case "$cmd" in
             fi
             echo "active" > "${UNIT_STATE_DIR}/${unit}.active"
             if [[ "$unit" == "xeroxgo-kiosk-emu.service" ]]; then
-                write_proc_cmdline "kiosk-emu" "XeroxGoHP1020wEmu" "ipp://localhost:18631/ipp/print" "127.0.0.1" "1161" "$EMU_DB" "0.0.0.0:8081"
+                write_proc_cmdline "kiosk-emu" "XeroxGoHP1020wEmu" "ipp://localhost:18631/ipp/print" "127.0.0.1" "1161" "$EMU_DB" "0.0.0.0:8081" "10.108.99.0/24"
                 if [[ "${START_OPPOSITE_ON_EMU:-0}" == "1" ]]; then
                     echo "active" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.active"
                 fi
             elif [[ "$unit" == "xeroxgo-kiosk.service" ]]; then
-                write_proc_cmdline "kiosk-demo" "HPTankTest" "ipp://10.42.0.210:631/ipp/print" "10.42.0.210" "161" "$PHYS_DB" ""
+                write_proc_cmdline "kiosk-demo" "HPTankTest" "ipp://10.42.0.210:631/ipp/print" "10.42.0.210" "161" "$PHYS_DB" "" ""
             fi
         done
         ;;
@@ -430,10 +433,10 @@ pass "authoritative env file accepts non-default physical endpoints"
 
 # 8. Boot-default enforcement failure fails loudly with interlock active
 reset_fixture
-echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled"
+echo "enabled" > "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled"
 echo "FAIL_DISABLE=1" >> "$MOCK_CFG"
 if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
-    fail "should fail when disabling emulator boot unit fails"
+    fail "should fail when disabling physical boot unit fails"
 elif [[ -e "$INTERLOCK_FILE" ]]; then
     pass "boot-default enforcement failure fails loudly and preserves interlock"
 else
@@ -508,6 +511,28 @@ if echo "$status_out" | grep -q "Emulator Service:   xeroxgo-kiosk-emu.service (
     pass "status formatting has no duplicate inactive and preserves activating/failed states"
 else
     fail "status formatting mismatch: $status_out"
+fi
+
+# 15. Physical switch preserves emulator-first boot default
+reset_fixture
+"$PRINTER_CTL" emulator >/dev/null
+"$PRINTER_CTL" physical >/dev/null
+if [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk-emu.service.enabled")" == "enabled" ]] && \
+   [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-kiosk.service.enabled")" == "disabled" ]] && \
+   [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-emu-ipp.service.enabled")" == "disabled" ]] && \
+   [[ "$(cat "${UNIT_STATE_DIR}/xeroxgo-emu-snmp.service.enabled")" == "disabled" ]]; then
+    pass "physical switch preserves emulator-first boot default"
+else
+    fail "emulator-first boot default not preserved after physical switch"
+fi
+
+# 16. Invalid XEROXGO_VIEWER_TRUSTED_CIDR is rejected
+reset_fixture
+sed -i 's|10\.108\.99\.0/24|not-a-cidr|' "$EMU_ENV"
+if "$PRINTER_CTL" emulator >/dev/null 2>&1; then
+    fail "should reject invalid XEROXGO_VIEWER_TRUSTED_CIDR"
+else
+    pass "invalid XEROXGO_VIEWER_TRUSTED_CIDR rejected"
 fi
 
 echo "Summary: PASS=${PASS}, FAIL=${FAIL}"
