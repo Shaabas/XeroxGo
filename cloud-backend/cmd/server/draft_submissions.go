@@ -149,12 +149,24 @@ func safeSubmissionFailure(failure *orderProcessingError) (string, string) {
 		return code, "Printer paper is too low for this order. Reduce pages or copies, or try another kiosk."
 	case "PRINTER_OFFLINE":
 		return code, "Kiosk printer is offline. Wait for it to reconnect or try another kiosk."
-	case "TELEMETRY_MISSING", "TELEMETRY_STALE", "PAPER_UNKNOWN":
+	case "TELEMETRY_MISSING", "TELEMETRY_STALE":
 		return code, "Printer readiness telemetry is stale or unavailable. Please wait a moment and try again."
+	case "TELEMETRY_UNVERIFIED":
+		return code, "Printer readiness could not be verified. Please wait a moment and try again."
+	case "MALFORMED_TELEMETRY":
+		return code, "Kiosk reported invalid printer telemetry. Please try again or use another kiosk."
+	case "PAPER_UNKNOWN":
+		return code, "Printer paper inventory cannot be verified and may require attendant calibration. Please try another kiosk or wait for attendant calibration."
+	case "EXECUTION_UNSAFE":
+		return code, "Kiosk safety barrier is active and cannot accept orders right now."
+	case "PRINTER_NOT_ACCEPTING":
+		return code, "Kiosk printer is currently not accepting print jobs. Please try again shortly."
 	case "PRINTER_ERROR":
 		return code, "Kiosk printer reported a fault and cannot accept orders right now."
 	case "MAINTENANCE_ACTIVE":
 		return code, "Kiosk is currently in maintenance mode. Please try again later."
+	case "PROCESSING_TIMEOUT":
+		return code, "Document processing timed out. Please try again."
 	case "INVALID_DOCUMENT_SETTINGS":
 		return code, "Invalid document print settings or page range. Check your options and try again."
 	case "SOURCE_UNAVAILABLE":
@@ -198,6 +210,10 @@ func (s *appServer) processDraftSubmission(ctx context.Context, sub *store.Draft
 		options = append(options, item.Options)
 	}
 	_, failure := s.processOrder(ctx, nil, payload.KioskID, sources, options, sub)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		log.Printf("[DRAFT_SUBMISSION] submission_id=%s stage=timeout doc_index=-1 code=PROCESSING_TIMEOUT elapsed_ms=%d", sub.ID, time.Since(started).Milliseconds())
+		return "PROCESSING_TIMEOUT", "Document processing timed out. Please try again."
+	}
 	if failure != nil {
 		code, msg := safeSubmissionFailure(failure)
 		stage := failure.stage

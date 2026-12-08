@@ -476,6 +476,9 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 			if sheetErr != nil {
 				return nil, &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: sheetErr.Error(), stage: "early_feasibility", docIndex: idx}
 			}
+			if docSheets > math.MaxInt-estimatedTotalSheets {
+				return nil, &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: "total sheet count overflow", stage: "early_feasibility", docIndex: idx}
+			}
 			estimatedTotalSheets += docSheets
 			preloadedDocs[idx] = preloadedDraftDoc{doc: doc, sourcePDF: sourcePDF, opts: docOpts}
 		}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -472,5 +473,146 @@ func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing
 	var orderCount int
 	if err := db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM orders").Scan(&orderCount); err != nil || orderCount != 1 {
 		t.Fatalf("expected exactly 1 order after duplicate submission, got %d (err=%v)", orderCount, err)
+	}
+}
+
+func TestDraftSubmission_SixUpAndStorageTimeoutFailures(t *testing.T) {
+	ctx := context.Background()
+	fake := objectstore.NewFakeStore()
+	app, db, _ := setupD21AppServer(t, fake)
+	app.cfg.independentUploadsEnabled = true
+	app.cfg.devMode = false
+	h := app.routes()
+	const origin = "https://xeroxgo.example"
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	now := time.Now().UTC()
+	conn, cancel := connectKioskWithHealth(t, srv.URL, "kiosk-demo", contracts.PrinterHealth{
+		Online:                 true,
+		State:                  "IDLE",
+		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+		PaperTrayStatus:        "OK",
+		EstimatedSheets:        50,
+		ConfiguredTrayCapacity: 250,
+		InventoryCalibrated:    true,
+		ExecutionSafe:          true,
+		TonerLevelKnown:        true,
+		TonerLevelPercent:      90,
+		DrumLifeKnown:          true,
+		DrumLifePercent:        95,
+		EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, contracts.DefaultTelemetryMaxAge),
+		UpdatedAt:              now,
+	})
+	defer func() {
+		cancel()
+		_ = conn.CloseNow()
+	}()
+
+	root := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, origin)
+	if root.Code != 201 {
+		t.Fatalf("create draft: %d", root.Code)
+	}
+	cookies := root.Result().Cookies()
+
+	sixPagePDF := createTestPDFBytes(t, t.TempDir(), 6)
+	hash := sha256.Sum256(sixPagePDF)
+	admit := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{
+		"filename":            "six.pdf",
+		"expected_size_bytes": len(sixPagePDF),
+		"expected_sha256":     hex.EncodeToString(hash[:]),
+		"content_type":        "application/pdf",
+	}, cookies, origin)
+	if admit.Code != 201 {
+		t.Fatalf("admit: %d %s", admit.Code, admit.Body.String())
+	}
+	var ab map[string]any
+	_ = json.Unmarshal(admit.Body.Bytes(), &ab)
+	docID := ab["document_id"].(string)
+	if err := fake.Put(ctx, ab["object_key"].(string), bytes.NewReader(sixPagePDF), int64(len(sixPagePDF)), "application/pdf"); err != nil {
+		t.Fatal(err)
+	}
+	comp := doDraftReq(t, h, "POST", "/api/drafts/documents/"+docID+"/complete", map[string]any{"attempt_id": ab["attempt_id"].(string)}, cookies, origin)
+	if comp.Code != 202 {
+		t.Fatalf("complete: %d", comp.Code)
+	}
+	app.processNextDraftVerification(ctx)
+
+	subBody := map[string]any{
+		"kiosk_id": "kiosk-demo",
+		"documents": []map[string]any{{
+			"document_id": docID,
+			"options": map[string]any{
+				"copies":          1,
+				"duplex":          "SIMPLEX",
+				"color_mode":      "BW",
+				"page_range":      "",
+				"orientation":     "AUTO",
+				"pages_per_sheet": 6,
+			},
+		}},
+	}
+	submitKey := func(key string) string {
+		raw, _ := json.Marshal(subBody)
+		req := httptest.NewRequest("POST", "https://xeroxgo.example/api/drafts/submissions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Idempotency-Key", key)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 202 {
+			t.Fatalf("submit %s: %d %s", key, rec.Code, rec.Body.String())
+		}
+		return rec.Header().Get("Location")
+	}
+
+	// 1. Temporary storage failure -> FAILED with TEMPORARY_UNAVAILABLE (not stuck in PROCESSING)
+	fake.OnGet = func(_ context.Context, _ string) error { return errors.New("storage timeout") }
+	locStorage := submitKey("sub-storage-err")
+	app.processOneDraftSubmission(ctx)
+	fake.OnGet = nil
+	pollStorage := doDraftReq(t, h, "GET", locStorage, nil, cookies, "")
+	var bodyStorage map[string]any
+	_ = json.Unmarshal(pollStorage.Body.Bytes(), &bodyStorage)
+	if bodyStorage["state"] != "FAILED" || bodyStorage["code"] != "TEMPORARY_UNAVAILABLE" {
+		t.Fatalf("expected FAILED/TEMPORARY_UNAVAILABLE on storage error, got %+v", bodyStorage)
+	}
+
+	// 2. Worker deadline expiry -> FAILED with PROCESSING_TIMEOUT (not DOCUMENT_PROCESSING_FAILED)
+	locTimeout := submitKey("sub-deadline-err")
+	subClaimed, err := db.ClaimDraftSubmission(ctx, "lease-timeout", time.Minute)
+	if err != nil || subClaimed == nil {
+		t.Fatalf("claim failed: %v %+v", err, subClaimed)
+	}
+	expiredCtx, expiredCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer expiredCancel()
+	codeTimeout, msgTimeout := app.processDraftSubmission(expiredCtx, subClaimed)
+	if codeTimeout != "PROCESSING_TIMEOUT" || msgTimeout == "" {
+		t.Fatalf("expected PROCESSING_TIMEOUT, got code=%q msg=%q", codeTimeout, msgTimeout)
+	}
+	if err := db.FailDraftSubmission(ctx, subClaimed, codeTimeout, msgTimeout); err != nil {
+		t.Fatalf("FailDraftSubmission failed: %v", err)
+	}
+	pollTimeout := doDraftReq(t, h, "GET", locTimeout, nil, cookies, "")
+	var bodyTimeout map[string]any
+	_ = json.Unmarshal(pollTimeout.Body.Bytes(), &bodyTimeout)
+	if bodyTimeout["state"] != "FAILED" || bodyTimeout["code"] != "PROCESSING_TIMEOUT" {
+		t.Fatalf("expected FAILED/PROCESSING_TIMEOUT, got %+v", bodyTimeout)
+	}
+
+	// 3. Successful 6-up draft submission (6 pages / 6-up = 1 sheet)
+	locSix := submitKey("sub-six-up-ok")
+	app.processOneDraftSubmission(ctx)
+	pollSix := doDraftReq(t, h, "GET", locSix, nil, cookies, "")
+	var bodySix map[string]any
+	_ = json.Unmarshal(pollSix.Body.Bytes(), &bodySix)
+	if bodySix["state"] != "ACCEPTED" || int(bodySix["total_sheets"].(float64)) != 1 {
+		t.Fatalf("expected ACCEPTED 6-up 1-sheet order, got %+v", bodySix)
 	}
 }

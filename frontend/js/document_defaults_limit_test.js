@@ -392,6 +392,56 @@ test('Aggregate uploads over 50 MB submit immutable references across an ambiguo
   document.getElementById('btn-start-new-order').trigger('click');
 });
 
+test('Structured submission failure displays specific message, preserves cart/settings, and permits retry', async () => {
+  resetPricingWithDuplex(true);
+  portal.setCartItems([]);
+  await portal.handleFiles([makeFakePdfFile('multi.pdf', 1000, 4)]);
+  await new Promise(r => setTimeout(r, 40));
+  const items = portal.getCartItems();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].settings.sides, 'Single-sided', 'Single-sided default must remain unchanged');
+
+  const keys = [];
+  let subCalls = 0;
+  global.fetch = async (url, options) => {
+    if (url === '/api/drafts/submissions') {
+      keys.push(options.headers['Idempotency-Key']);
+      subCalls++;
+      if (subCalls === 1) return reply({ state: 'PROCESSING', submission_id: 'sub_struct_1' }, 202);
+      if (subCalls === 2) throw new Error('network drop');
+      return reply({
+        state: 'ACCEPTED',
+        display_code: '4455',
+        order_id: 'ord_struct_ok',
+        total_price_paise: 800,
+        pin_expires_at: new Date(Date.now() + 500000).toISOString(),
+      });
+    }
+    if (url === '/api/drafts/submissions/sub_struct_1') {
+      return reply({
+        state: 'FAILED',
+        code: 'INSUFFICIENT_PAPER',
+        error: 'Not enough paper is available at this kiosk for this order. Reduce pages or copies, or try another kiosk.',
+      });
+    }
+    return draftFetch(url, options);
+  };
+
+  await portal.submitOrder();
+  const alertText = document.getElementById('cart-alert').textContent;
+  assert.match(alertText, /Not enough paper is available at this kiosk/);
+  assert.equal(portal.getCartItems().length, 1, 'Cart contents must survive recoverable rejection');
+  assert.equal(portal.getCartItems()[0].settings.sides, 'Single-sided', 'Settings must survive recoverable rejection');
+
+  // Ambiguous transport failure preserves the newly created idempotency key
+  await portal.submitOrder();
+  assert.notEqual(keys[0], keys[1], 'Definitive recoverable rejection must permit a new submission key');
+  await portal.submitOrder();
+  assert.equal(keys[1], keys[2], 'Ambiguous transport failure must preserve the active submission key');
+  assert.equal(document.getElementById('checkout-total-amount').textContent, portal.formatRupees(800));
+  document.getElementById('btn-start-new-order').trigger('click');
+});
+
 test('Upload retry reuses its admission and removal aborts TUS and revokes the document', async () => {
   portal.setCartItems([]);
   failTus = true;

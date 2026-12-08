@@ -287,6 +287,31 @@ func NormalizeAndCountMode(
 	})
 }
 
+// ValidatePagesPerSheet validates supported N-up values (1, 2, 4, 6; <= 0 defaults to 1).
+func ValidatePagesPerSheet(nup int) (int, error) {
+	if nup <= 0 {
+		return 1, nil
+	}
+	switch nup {
+	case 1, 2, 4, 6:
+		return nup, nil
+	default:
+		return 0, fmt.Errorf("unsupported pages_per_sheet value: %d", nup)
+	}
+}
+
+// ImposedSides calculates imposed output sides from contentPages and nup using overflow-safe ceiling division.
+func ImposedSides(contentPages, nup int) (int, error) {
+	if contentPages <= 0 {
+		return 0, errors.New("content page count must be positive")
+	}
+	validNup, err := ValidatePagesPerSheet(nup)
+	if err != nil {
+		return 0, err
+	}
+	return 1 + (contentPages-1)/validNup, nil
+}
+
 // CalculatePhysicalSheets computes physical paper sheets from imposed sides,
 // duplex mode, and copy count using canonical XeroxGo accounting rules.
 func CalculatePhysicalSheets(imposedSides int, duplex contracts.DuplexMode, copies int) (int, error) {
@@ -322,14 +347,10 @@ func EstimateRequiredSheets(rawTotalPages int, opts NormalizeOptions) (int, erro
 		}
 		contentPages = len(selectedPages)
 	}
-	nup := opts.PagesPerSheet
-	if nup <= 0 {
-		nup = 1
+	imposedSides, err := ImposedSides(contentPages, opts.PagesPerSheet)
+	if err != nil {
+		return 0, err
 	}
-	if nup != 1 && nup != 2 && nup != 4 {
-		return 0, fmt.Errorf("unsupported pages_per_sheet value: %d", nup)
-	}
-	imposedSides := (contentPages + nup - 1) / nup
 	return CalculatePhysicalSheets(imposedSides, opts.Duplex, opts.Copies)
 }
 
@@ -524,7 +545,10 @@ func NormalizeAndCountWithOptions(
 			return nil, fmt.Errorf("invalid imposed page count %q: %w", strings.TrimSpace(string(outImposedPages)), err)
 		}
 
-		expectedImposedPages := int(math.Ceil(float64(contentPages) / float64(nup)))
+		expectedImposedPages, err := ImposedSides(contentPages, nup)
+		if err != nil {
+			return nil, err
+		}
 		if actualImposedPages != expectedImposedPages {
 			return nil, fmt.Errorf("imposed page count mismatch: expected %d (from %d content pages / %d-up), got %d", expectedImposedPages, contentPages, nup, actualImposedPages)
 		}
