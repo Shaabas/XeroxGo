@@ -160,7 +160,7 @@ const draftFetch = async (url, options = {}) => {
     if (method === 'DELETE') return reply({});
     const pages = uploadedPages.get(admitted.get(id));
     if (match[2] === 'source.pdf') return { ...reply({}), arrayBuffer: async () => ({ _testNumPages: pages }) };
-    return reply({ state: 'VERIFIED_SOURCE', document_id: id, page_count: pages });
+    return reply({ state: pages ? 'VERIFIED_SOURCE' : 'UPLOADING', draft_id: 'draft', document_id: id, attempt_id: 'att', page_count: pages });
   }
   return reply({}, 404);
 };
@@ -375,13 +375,19 @@ test('Aggregate uploads over 50 MB submit immutable references across an ambiguo
   assert.ok(saved, 'ambiguous response must retain key and immutable payload');
   portal.removeDoc(items[0].id);
   assert.equal(portal.getCartItems().length, 2, 'pending order locks the document set');
+  const snapshot = [...items];
+  portal.setCartItems([]);
+  portal.renderCart();
+  assert.equal(document.getElementById('btn-review-order').disabled, false, 'pending recovery must work with an empty cart');
   await portal.submitOrder();
   assert.deepEqual(posts[0], posts[1]);
+  portal.setCartItems(snapshot);
+  portal.renderCart();
   assert.equal(polls, 1);
   assert.match(document.getElementById('cart-alert').textContent, /selected pages/);
   await portal.submitOrder();
   assert.notEqual(posts[1].key, posts[2].key);
-  assert.deepEqual(JSON.parse(posts[2].body).documents.map(doc => doc.document_id), items.map(item => item.documentId));
+  assert.deepEqual(JSON.parse(posts[2].body).documents.map(doc => doc.document_id), snapshot.map(item => item.documentId));
   assert.equal(document.getElementById('checkout-total-amount').textContent, portal.formatRupees(123));
   document.getElementById('btn-start-new-order').trigger('click');
 });
@@ -431,4 +437,50 @@ test('Unavailable draft service and expired draft produce recoverable errors wit
   await new Promise(r => setTimeout(r, 30));
   assert.match(item.errorMessage, /session expired/);
   portal.removeDoc(item.id);
+});
+
+test('New submission requires the whole cart to be ready, even on a direct submit call', async () => {
+  resetPricingWithDuplex(true);
+  portal.setCartItems([]);
+  await portal.handleFiles([makeFakePdfFile('ready.pdf', 100, 1)]);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  failTus = true;
+  await portal.handleFiles([makeFakePdfFile('failed.pdf', 100, 1)]);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const [ready, failed] = portal.getCartItems();
+  assert.equal(ready.status, 'ready');
+  assert.equal(failed.status, 'error');
+  const button = document.getElementById('btn-review-order');
+  assert.equal(button.disabled, true);
+  button.disabled = false;
+  await portal.submitOrder();
+  assert.ok(!requests.some(([, url]) => url === '/api/drafts/submissions'));
+  assert.match(document.getElementById('cart-alert').textContent, /retry or remove/i);
+  portal.removeDoc(failed.id);
+  assert.equal(button.disabled, false);
+  portal.removeDoc(ready.id);
+});
+
+test('An expired draft invalidates the entire cart and requires explicit removal before starting a new draft', async () => {
+  resetPricingWithDuplex(true);
+  portal.setCartItems([]);
+  await portal.handleFiles([makeFakePdfFile('existing.pdf', 100, 1)]);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const ready = portal.getCartItems()[0];
+  global.fetch = async (url, opts) => url === '/api/drafts/documents' ? reply({}, 410) : draftFetch(url, opts);
+  await portal.handleFiles([makeFakePdfFile('expired.pdf', 100, 1)]);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.deepEqual(portal.getCartItems().map(item => item.status), ['error', 'error']);
+  const count = requests.length;
+  await portal.handleFiles([makeFakePdfFile('fresh.pdf', 100, 1)]);
+  portal.retryDoc(ready.id);
+  assert.equal(requests.length, count);
+  assert.equal(portal.getCartItems().length, 2);
+  for (const item of [...portal.getCartItems()]) portal.removeDoc(item.id);
+  global.fetch = draftFetch;
+  requests.length = 0;
+  await portal.handleFiles([makeFakePdfFile('fresh.pdf', 100, 1)]);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(portal.getCartItems()[0].status, 'ready');
+  assert.ok(requests.some(([method, url]) => method === 'POST' && url === '/api/drafts'));
 });

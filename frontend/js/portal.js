@@ -552,24 +552,18 @@
     return !availabilityCtrl || availabilityCtrl.getSnapshot().isReady;
   }
 
+  function cartReadyForSubmission() {
+    return !draftExpired && cartItems.length > 0 && cartItems.every(item => item.status === 'ready');
+  }
+
   function updateOrderButtonEligibility() {
     if (!btnReviewOrder) return;
     if (isSubmittingOrder) {
       btnReviewOrder.disabled = true;
       return;
     }
-    let readyCount = 0;
-    let totalCartPaise = 0;
-    let isProcessing = false;
-    for (const item of cartItems) {
-      if (item.status === 'processing') {
-        isProcessing = true;
-      } else if (item.status === 'ready') {
-        readyCount += 1;
-        totalCartPaise += (typeof item.pricePaise === 'number' ? item.pricePaise : 0);
-      }
-    }
-    const canProceed = Boolean(pendingSubmission) || (pricingLoaded && !isProcessing && !isSubmittingOrder && readyCount > 0 && totalCartPaise > 0 && isKioskReadyForOrder());
+    const totalCartPaise = cartItems.reduce((total, item) => total + (item.pricePaise || 0), 0);
+    const canProceed = Boolean(pendingSubmission) || (pricingLoaded && cartReadyForSubmission() && totalCartPaise > 0 && isKioskReadyForOrder());
     btnReviewOrder.disabled = !canProceed;
   }
   let activeDisplayCode = '';
@@ -1060,13 +1054,16 @@
       item.pdfDoc?.destroy?.();
     }
     cartItems = cartItems.filter(item => item.id !== docId);
-    if (cartItems.length === 0) draftPromise = null;
+    if (cartItems.length === 0) {
+      draftPromise = null;
+      draftExpired = false;
+    }
     renderCart();
   }
 
   function retryDoc(docId) {
     const item = cartItems.find(it => it.id === docId);
-    if (!item || pendingSubmission || isSubmittingOrder) return;
+    if (!item || item.status !== 'error' || pendingSubmission || isSubmittingOrder || draftExpired) return;
     item.status = 'processing';
     item.statusText = 'Waiting to upload…';
     item.errorMessage = '';
@@ -1080,6 +1077,19 @@
   const imageExtensions = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
 
   let draftPromise = null;
+  let draftExpired = false;
+  const expiredDraftMessage = 'Your document session expired. Remove the expired documents and add them again.';
+
+  function expireCartDraft() {
+    draftExpired = cartItems.length > 0;
+    if (!draftExpired) draftPromise = null;
+    for (const item of cartItems) {
+      item.abortController?.abort();
+      item.status = 'error';
+      item.errorMessage = expiredDraftMessage;
+    }
+    showCartError(expiredDraftMessage);
+  }
   let documentQueue = null;
   const submissionStorageKey = 'xeroxgo-pending-submission-v1';
   let pendingSubmission = null;
@@ -1091,7 +1101,7 @@
     const message = response.status === 404 || response.status === 503
       ? 'Document service is temporarily unavailable. Try again later.'
       : response.status === 410 || response.status === 401
-        ? 'Your document session expired. Remove the expired documents and add them again.'
+        ? expiredDraftMessage
         : body.error || 'The document request could not be completed.';
     throw Object.assign(new Error(message), { status: response.status });
   }
@@ -1147,17 +1157,22 @@
       documentQueue ||= uploader.createUploadQueue();
       const result = await documentQueue.enqueue(async () => {
         signal.throwIfAborted();
-        await ensureDraft();
+        const draft = await ensureDraft();
         signal.throwIfAborted();
         const state = await uploader.uploadDocumentIndependently({
           file,
           signal,
           existingAdmission: item.admission,
+          expectedDraftId: draft.draft_id,
           alreadyUploaded: item.uploaded,
           onUploaded: () => { item.uploaded = true; },
           onAdmission: admission => {
+            if (item.admission?.document_id !== admission.document_id) item.uploaded = false;
+            if (!current() || admission.draft_id !== draft.draft_id) {
+              deleteDraftDocument(admission).catch(() => {});
+              return;
+            }
             item.admission = admission;
-            if (!current()) deleteDraftDocument(admission).catch(() => {});
           },
           onProgress: (sent, total) => {
             if (!current()) return;
@@ -1168,11 +1183,7 @@
         });
         signal.throwIfAborted();
         if (state.state !== 'VERIFIED_SOURCE') {
-          if (['FAILED', 'REVOKED', 'EXPIRED', 'DELETED'].includes(state.state)) {
-            await deleteDraftDocument(item.admission).catch(() => {});
-            item.admission = null;
-            item.uploaded = false;
-          }
+
           throw new Error(state.failure_reason || 'Document preparation is pending. Retry to check again.');
         }
         const details = await draftRequest('/api/drafts/documents/' + encodeURIComponent(state.document_id), { signal }).then(r => r.json());
@@ -1224,8 +1235,9 @@
     } catch (err) {
       if (!current()) return;
       if ([401, 410].includes(err.status)) {
-        item.admission = null;
-        item.uploaded = false;
+        expireCartDraft();
+        renderCart();
+        return;
       }
       console.error('File processing error for', file.name, err);
       item.status = 'error';
@@ -1237,6 +1249,10 @@
 
   async function handleFiles(files) {
     if (pendingSubmission || isSubmittingOrder || !files || files.length === 0) return;
+    if (draftExpired) {
+      showCartError(expiredDraftMessage);
+      return;
+    }
     if (cartAlert) cartAlert.classList.add('hidden');
 
     const newItems = [];
@@ -2225,17 +2241,13 @@
       updateOrderButtonEligibility();
       return;
     }
+    if (!pendingSubmission && !cartReadyForSubmission()) {
+      showCartError(draftExpired ? expiredDraftMessage : cartItems.length
+        ? 'Wait for every document to finish, or retry or remove any failed documents.'
+        : 'Please add at least one document to proceed.');
+      return;
+    }
     if (!pendingSubmission && btnReviewOrder?.disabled) return;
-    const readyItems = cartItems.filter(it => it.status === 'ready');
-    const processingItems = cartItems.filter(it => it.status === 'processing');
-    if (!pendingSubmission && processingItems.length > 0) {
-      showCartError('Please wait for files to finish loading.');
-      return;
-    }
-    if (!pendingSubmission && readyItems.length === 0) {
-      showCartError('Please add at least one document to proceed.');
-      return;
-    }
 
     isSubmittingOrder = true;
     btnReviewOrder.disabled = true;
@@ -2243,7 +2255,7 @@
 
     try {
       if (!pendingSubmission) {
-        const documents = readyItems.map(item => {
+        const documents = cartItems.map(item => {
           const isDoubleSided = item.settings.sides === 'Double-sided';
           const duplexModeStr = isDoubleSided ? 'DUPLEX_LONG_EDGE' : 'SIMPLEX';
 
@@ -2316,7 +2328,7 @@
       switchView('checkout');
     } catch (orderErr) {
       if ([400, 401, 409, 410].includes(orderErr.status)) savePendingSubmission(null);
-      if ([401, 410].includes(orderErr.status)) draftPromise = null;
+      if ([401, 410].includes(orderErr.status)) expireCartDraft();
       console.error('Order submission error:', orderErr);
       showCartError(`Could not create order: ${orderErr.message || orderErr}`);
     } finally {
@@ -2483,6 +2495,7 @@
     btnStartNewOrder.addEventListener('click', () => {
       savePendingSubmission(null);
       draftPromise = null;
+      draftExpired = false;
       if (orderPollTimer) clearInterval(orderPollTimer);
       if (expiryCountdownTimer) clearInterval(expiryCountdownTimer);
       cartItems.forEach(it => {

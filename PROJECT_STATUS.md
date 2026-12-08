@@ -4,3 +4,8 @@
 - One accepted order per draft. A submission key identifies immutable options, and accepted replays return the original PIN and expiry. Revocation and expiry fence pending work. Acceptance atomically publishes canonical artifacts, reserves paper and creates the order.
 - P2 integrates owned source PDF preparation and the customer portal. Original uploads are independent, with a 50,000,000-byte limit per document. Layout and preliminary price are estimates. The checkout uses the accepted server receipt.
 - P2 may merge after review without deployment. Subsequent work remains subject to project review. Production activation requires P4 qualification, explicit owner approval and backend-first deployment. The draft feature remains disabled by default. An unavailable draft API gives a recoverable portal error.
+
+## Outstanding work
+
+- **P3** — Confirm the remaining implementation scope with the owner. Track the backend-first cutover sequence, staging smoke tests for the portal-to-print flow, rollback criteria, and retirement of the old backend routes once the old portal is retired.
+- **P4** — Qualify the full workflow in staging before activation. Signed upload blockers remain open: verify that Supabase rejects both TUS POST and PATCH after the observed two-hour token expiry; verify what happens when two resources created with the same token race to finalize; characterize replay abuse and incomplete resource retention and establish appropriate rate limits; and verify late-arriving objects are reconciled after the recorded provider authorization horizon without touching active orders or conversions. Signed grants cannot be assumed to be single-use or individually revocable. See [R1.2 activation gates](docs/r1-2-durable-independent-uploads.md).
