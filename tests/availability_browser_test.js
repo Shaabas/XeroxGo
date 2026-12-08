@@ -416,10 +416,82 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
   const createTrackedPage = async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
+    const consoleErrors = [];
+    const failedRequests = [];
+    const tracedResponses = [];
+    const sanitizeUrlPath = (rawUrl) => {
+      try {
+        const u = new URL(rawUrl);
+        return u.pathname;
+      } catch (_) {
+        return String(rawUrl || '').split('?')[0];
+      }
+    };
     page.on('pageerror', (err) => {
       pageErrors.push(String(err && err.stack ? err.stack : err));
     });
-    return { context, page };
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on('requestfailed', (req) => {
+      failedRequests.push({
+        method: req.method(),
+        path: sanitizeUrlPath(req.url()),
+        error: req.failure()?.errorText || 'unknown',
+      });
+    });
+    page.on('response', (res) => {
+      const p = sanitizeUrlPath(res.url());
+      if (
+        p.startsWith('/api/drafts/') ||
+        p.startsWith('/storage/v1/upload/') ||
+        p === '/api/pricing' ||
+        p.endsWith('/availability') ||
+        p.startsWith('/vendor/pdf')
+      ) {
+        tracedResponses.push({
+          method: res.request().method(),
+          path: p,
+          status: res.status(),
+        });
+      }
+    });
+    return { context, page, consoleErrors, failedRequests, tracedResponses };
+  };
+
+  const collectFailureDiagnostics = async ({ page, kioskId, consoleErrors, failedRequests, tracedResponses }) => {
+    const domState = await page.evaluate(() => {
+      const docCards = Array.from(document.querySelectorAll('.doc-card')).map((el) => el.textContent?.trim() || '');
+      const cartAlert = document.getElementById('cart-alert')?.textContent?.trim() || '';
+      const cartTotal = document.getElementById('cart-total-amount')?.textContent?.trim() || '';
+      const btn = document.getElementById('btn-review-order');
+      return {
+        docCards,
+        cartAlert,
+        cartTotal,
+        reviewBtnDisabled: btn ? btn.disabled : null,
+        pdfjsInitialized: Boolean(window.pdfjsLib),
+      };
+    }).catch((e) => ({ evalError: e.message }));
+
+    let backendAvail = null;
+    try {
+      const r = await fetch(`http://127.0.0.1:${backendPort}/api/k/${encodeURIComponent(kioskId)}/availability`);
+      backendAvail = { status: r.status, body: await r.json().catch(() => null) };
+    } catch (e) {
+      backendAvail = { error: e.message };
+    }
+
+    return JSON.stringify({
+      domState,
+      backendAvail,
+      consoleErrors: consoleErrors.slice(-20),
+      failedRequests: failedRequests.slice(-20),
+      tracedResponses: tracedResponses.slice(-30),
+      backendLogsTail: backendLogs.slice(-2000),
+    }, null, 2);
   };
 
   // 1. Canonical kiosk selection: /, /k/kiosk-demo, /k/kiosk-emu
@@ -451,7 +523,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     emuWs.send(JSON.stringify({ type: 'health', health: makeHealthPayload({ calibrated: false, inventorySeq: 1 }) }));
     await waitForBackendAvailability(backendPort, 'kiosk-emu', (r) => r.status === 200 && r.body.available === false && r.body.code === 'PAPER_UNKNOWN');
 
-    const { context, page } = await createTrackedPage();
+    const { context, page, consoleErrors, failedRequests, tracedResponses } = await createTrackedPage();
     await page.goto(`${baseUrl}/k/kiosk-emu`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#availability-retry-btn:not(.hidden)', { timeout: 10000 });
     assert.equal(
@@ -482,10 +554,15 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
       // Upload a document while genuinely READY
       await page.setInputFiles('#file-input', samplePdfPath);
       await page.waitForSelector('.doc-card', { timeout: 10000 });
-      await page.waitForFunction(() => {
-        const btn = document.getElementById('btn-review-order');
-        return btn && !btn.disabled;
-      }, undefined, { timeout: 10000 });
+      try {
+        await page.waitForFunction(() => {
+          const btn = document.getElementById('btn-review-order');
+          return btn && !btn.disabled;
+        }, undefined, { timeout: 10000 });
+      } catch (err) {
+        const diag = await collectFailureDiagnostics({ page, kioskId: 'kiosk-emu', consoleErrors, failedRequests, tracedResponses });
+        throw new Error(`${err.message}\nFailure diagnostics:\n${diag}`);
+      }
     } finally {
       stopReadyHeartbeat();
     }
