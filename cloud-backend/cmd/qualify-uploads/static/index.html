@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>XeroxGo R1 Upload Qualification Harness</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; }
+    .row { margin: 0.75rem 0; }
+    pre { background: #111; color: #eee; padding: 1rem; overflow: auto; max-height: 300px; }
+  </style>
+</head>
+<body>
+  <h1>XeroxGo R1 Signed Resumable Upload Qualification</h1>
+  <div class="row">
+    <input id="fileInput" type="file" />
+    <button id="uploadBtn" type="button">Upload</button>
+  </div>
+  <div class="row">
+    Progress: <span id="progress">0%</span>
+  </div>
+  <pre id="log"></pre>
+
+  <script src="/tus.min.js"></script>
+  <script>
+    const logEl = document.getElementById('log');
+    const progressEl = document.getElementById('progress');
+
+    function logLine(msg) {
+      logEl.textContent += msg + '\n';
+    }
+
+    async function sha256Hex(blob) {
+      const buf = await blob.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    // Exposed helper for Playwright qualification tests and manual browser checks.
+    window.qualifyUpload = async function qualifyUpload({
+      file,
+      draftId = 'draft-ui',
+      overrideToken = null,
+      overrideHeaders = {},
+      overrideMetadata = {},
+      overrideEndpoint = null,
+      interruptAfterBytes = 0,
+      abortAfterBytes = 0,
+      chunkSize = 6 * 1024 * 1024,
+      onProgress = null,
+    }) {
+      const sha256 = await sha256Hex(file);
+      const signRes = await fetch('/qualify/sign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          draft_id: draftId,
+          filename: file.name || 'synthetic.pdf',
+          size_bytes: file.size,
+          sha256_hex: sha256,
+        }),
+      });
+      const signBody = await signRes.json();
+      if (!signRes.ok) {
+        return { stage: 'sign', status: signRes.status, error: signBody.error || 'sign failed' };
+      }
+
+      const token = overrideToken !== null ? overrideToken : signBody.token;
+      const endpoint = overrideEndpoint || signBody.endpoint;
+
+      const runTusAttempt = (resumeFromPrevious = false) => new Promise((resolve) => {
+        const offsets = [];
+        let interrupted = false;
+        let lastStatus = null;
+
+        const upload = new tus.Upload(file, {
+          endpoint,
+          retryDelays: resumeFromPrevious ? [0, 1000] : [],
+          chunkSize,
+          uploadDataDuringCreation: true,
+          removeFingerprintOnSuccess: true,
+          headers: {
+            'x-signature': token,
+            'x-upsert': 'false',
+            ...overrideHeaders,
+          },
+          metadata: {
+            bucketName: signBody.bucket,
+            objectName: signBody.object_key,
+            contentType: file.type || 'application/pdf',
+            cacheControl: '3600',
+            ...overrideMetadata,
+          },
+          onAfterResponse: function (req, res) {
+            lastStatus = res.getStatus();
+            const threshold = interruptAfterBytes || abortAfterBytes;
+            if (!resumeFromPrevious && !interrupted && threshold > 0 && (lastStatus === 204 || lastStatus === 201)) {
+              const offsetHeader = res.getHeader('Upload-Offset');
+              const confirmedOffset = offsetHeader ? Number(offsetHeader) : 0;
+              if (confirmedOffset >= threshold && confirmedOffset < file.size) {
+                interrupted = true;
+                Promise.resolve(upload.abort(false)).then(() => {
+                  resolve({
+                    stage: 'interrupted',
+                    bytesUploaded: confirmedOffset,
+                    bytesTotal: file.size,
+                    offsets,
+                    lastStatus,
+                    uploadUrl: upload.url,
+                    signBody,
+                    sha256,
+                  });
+                });
+              }
+            }
+          },
+          onProgress: function (bytesUploaded, bytesTotal) {
+            offsets.push(bytesUploaded);
+            const pct = bytesTotal > 0 ? ((bytesUploaded / bytesTotal) * 100).toFixed(1) : '0.0';
+            progressEl.textContent = pct + '%';
+            if (typeof onProgress === 'function') {
+              onProgress(bytesUploaded, bytesTotal);
+            }
+          },
+          onError: function (error) {
+            const status = error && error.originalResponse ? error.originalResponse.getStatus() : lastStatus;
+            resolve({
+              stage: 'tus_error',
+              status,
+              error: String(error),
+              offsets,
+              signBody,
+              sha256,
+            });
+          },
+          onSuccess: function () {
+            resolve({
+              stage: 'tus_success',
+              status: lastStatus,
+              offsets,
+              uploadUrl: upload.url,
+              signBody,
+              sha256,
+            });
+          },
+        });
+
+        if (resumeFromPrevious) {
+          upload.findPreviousUploads().then((prev) => {
+            if (prev.length > 0) {
+              upload.resumeFromPreviousUpload(prev[0]);
+            }
+            upload.start();
+          });
+        } else {
+          upload.start();
+        }
+      });
+
+      const first = await runTusAttempt(false);
+      return { ...first, resume: () => runTusAttempt(true) };
+    };
+
+    document.getElementById('uploadBtn').addEventListener('click', async () => {
+      const file = document.getElementById('fileInput').files[0];
+      if (!file) return;
+      logLine('Starting upload: ' + file.name + ' (' + file.size + ' bytes)');
+      const res = await window.qualifyUpload({ file });
+      logLine('Upload result: ' + JSON.stringify({ stage: res.stage, status: res.status, offsets: res.offsets }));
+      if (res.stage === 'tus_success') {
+        const compRes = await fetch('/qualify/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            upload_id: res.signBody.upload_id,
+            draft_id: res.signBody.draft_id,
+            expected_size: file.size,
+            expected_sha256: res.sha256,
+          }),
+        });
+        logLine('Complete (' + compRes.status + '): ' + await compRes.text());
+      }
+    });
+  </script>
+</body>
+</html>
