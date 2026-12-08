@@ -49,7 +49,11 @@ DECLARE
         'kiosks',
         'attendant_kiosks',
         'kiosk_maintenance',
-        'document_artifacts'
+        'document_artifacts',
+        -- R1.2 independent upload draft tables
+        'customer_drafts',
+        'draft_documents',
+        'draft_upload_attempts'
     ];
 BEGIN
     -- 1. Preflight assertions (fail closed)
