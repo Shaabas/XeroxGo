@@ -1,9 +1,11 @@
 package spooler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
+	"log"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -1003,6 +1005,10 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			t.Fatalf("NewClient: %v", err)
 		}
 		setHealthySnapshot(client, time.Now().UTC())
+		var logBuf bytes.Buffer
+		origLogOut := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origLogOut)
 		var cupsCompleted atomic.Bool
 		poller := func(context.Context) printer.HardwareTelemetry {
 			if snmpCalls.Add(1) < 5 {
@@ -1015,6 +1021,9 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		}
 		if err := client.monitorCUPSWithPendingRetry(ctx, stored, nil, poller, &cupsCompleted); err != nil {
 			t.Fatalf("expected post-completion settling to succeed, got %v", err)
+		}
+		if gotLogs := logBuf.String(); !strings.Contains(gotLogs, "Completion verification still pending for job "+stored.Command.JobID+" (attempt 1): completion verification pending for job "+stored.Command.JobID) {
+			t.Fatalf("expected completion retry log to include pendingErr.Reason, got %q", gotLogs)
 		}
 		if !cupsCompleted.Load() {
 			t.Fatal("expected cupsCompleted to be true")
