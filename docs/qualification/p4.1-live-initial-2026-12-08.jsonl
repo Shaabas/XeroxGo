@@ -1,0 +1,22 @@
+{"utc":"2026-12-08T10:24:57.801461499Z","step":"expiry.pdf sign","http":200}
+{"utc":"2026-12-08T10:24:57.801656654Z","step":"expiry.pdf token window","issued_utc":"2026-12-08T10:24:57Z","expires_utc":"2026-12-08T12:24:57Z"}
+{"utc":"2026-12-08T10:24:59.542414072Z","step":"expiry pre-expiry POST","http":201,"offset":16}
+{"utc":"2026-12-08T10:25:00.378532316Z","step":"expiry pre-expiry PATCH","http":204,"offset":32}
+{"utc":"2026-12-08T10:25:00.77084774Z","step":"race.pdf sign","http":200}
+{"utc":"2026-12-08T10:25:00.770915998Z","step":"race.pdf token window","issued_utc":"2026-12-08T10:25:00Z","expires_utc":"2026-12-08T12:25:00Z"}
+{"utc":"2026-12-08T10:25:00.770939852Z","step":"candidate 1","bytes":341,"sha256":"3610d00f31bf10d1309a8295d8d476046a0dcd311424d78ec916a87f6447b293"}
+{"utc":"2026-12-08T10:25:01.361109202Z","step":"resource 1 create incomplete","http":201,"offset":16}
+{"utc":"2026-12-08T10:25:01.36116131Z","step":"candidate 2","bytes":341,"sha256":"36fe82cf9ea15610ea8abe87949a9f9c51928e1ab9bc0d7d9751c6586919d187"}
+{"utc":"2026-12-08T10:25:01.810780066Z","step":"resource 2 create incomplete","http":201,"offset":16}
+{"utc":"2026-12-08T10:25:02.386830861Z","step":"resource 1 pre-race HEAD","http":200,"offset":16,"length":341}
+{"utc":"2026-12-08T10:25:02.92152981Z","step":"resource 2 pre-race HEAD","http":200,"offset":16,"length":341}
+{"utc":"2026-12-08T10:25:03.613917078Z","step":"resource 1 concurrent final PATCH","http":204,"offset":341}
+{"utc":"2026-12-08T10:25:04.150259351Z","step":"resource 2 concurrent final PATCH","http":409}
+{"utc":"2026-12-08T10:25:05.383767297Z","step":"race stored content","http":200,"bytes":341,"sha256":"3610d00f31bf10d1309a8295d8d476046a0dcd311424d78ec916a87f6447b293"}
+{"utc":"2026-12-08T10:25:06.01967269Z","step":"same grant overwrite POST with x-upsert true","http":409}
+{"utc":"2026-12-08T10:25:06.590847168Z","step":"stored content after overwrite","http":200,"bytes":341,"sha256":"3610d00f31bf10d1309a8295d8d476046a0dcd311424d78ec916a87f6447b293"}
+{"utc":"2026-12-08T10:25:07.222230788Z","step":"race.pdf delete exact key","http":400,"provider_status":400}
+{"utc":"2026-12-08T10:25:07.589154647Z","step":"incomplete retention HEAD after race","http":200,"offset":32,"length":341}
+{"utc":"2026-12-08T10:25:07.589210151Z","step":"post-expiry checks pending","expires_utc":"2026-12-08T12:24:57Z"}
+{"utc":"2026-12-08T10:26:08.764566719Z","step":"race.pdf delete exact key","http":200}
+{"utc":"2026-12-08T10:26:09.481365828Z","step":"race.pdf verify absence","http":400,"provider_status":404}
