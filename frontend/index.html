@@ -20,7 +20,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png" />
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
 
-  <link rel="stylesheet" href="/css/portal.css?v=2.0.1" />
+  <link rel="stylesheet" href="/css/portal.css?v=2.0.2" />
   <script type="module">
     import * as pdfjsLib from '/vendor/pdf.min.mjs';
     window.pdfjsLib = pdfjsLib;
@@ -34,7 +34,7 @@
   </script>
   <script src="/vendor/tus-4.3.1.min.js" defer></script>
   <script src="/js/independent_upload.js" defer></script>
-  <script src="/js/portal.js?v=2.1.1" defer></script>
+  <script src="/js/portal.js?v=2.1.2" defer></script>
   <script>
     (function() {
       var match = window.location.pathname.match(/\/k\/([^/]+)/);
@@ -478,10 +478,6 @@
 
         <div class="pin-expiry-text hidden" id="pin-expiry-text"></div>
 
-        <div id="checkout-recovery" class="checkout-recovery hidden">
-          <span>Recovery PIN <strong id="checkout-recovery-pin"></strong></span>
-        </div>
-        <div id="checkout-unpaid-copy"></div>
         <button type="button" id="btn-copy-pin" class="btn-copy-pin hidden" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>

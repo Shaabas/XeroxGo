@@ -3199,37 +3199,18 @@ body {
   margin-top: 9px;
 }
 
-.checkout-status-unavailable,
-.checkout-recovery {
+.checkout-status-unavailable {
   display: flex;
   align-items: center;
   gap: 8px;
   border-top: 1px solid var(--border-light);
   text-align: left;
-}
-
-.checkout-status-unavailable {
   margin-top: 14px;
   padding-top: 12px;
 }
 
 .checkout-status-unavailable svg {
   flex: none;
-}
-
-.checkout-recovery {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  margin-top: 20px;
-  padding-top: 14px;
-  color: var(--text-muted);
-  font-size: 13px;
-}
-
-.checkout-recovery strong {
-  margin-left: 8px;
-  color: var(--primary-blue);
-  letter-spacing: 0.13em;
 }
 
 .availability-barrier {

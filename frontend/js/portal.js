@@ -401,10 +401,9 @@
         : waitingForExpiry ? 'PIN validity is unavailable. Checking again…'
         : paperJam ? `A paper jam interrupted printing. ${message}` : message,
       details: (progress + count + fault).trim(),
-      recoveryPIN: status === 'PAID_WAITING',
       expiryText: countingDown ? `PIN expires in ${time}` : '',
       countingDown,
-      showPIN: countingDown || status === 'PAID_WAITING',
+      showPIN: countingDown,
       showPaymentNotice: countingDown,
       canStartNewOrder: status === 'COMPLETED' || (available && expired && snapshot.pin_expired === true),
       progress: status === 'COMPLETED' ? 100 : activePrint && total > 0
@@ -624,9 +623,6 @@
   const checkoutIconGlyph = document.getElementById('checkout-icon-glyph');
   const checkoutIconUse = document.getElementById('checkout-icon-use');
   const checkoutIconWarning = document.getElementById('checkout-icon-warning');
-  const checkoutRecovery = document.getElementById('checkout-recovery');
-  const checkoutRecoveryPIN = document.getElementById('checkout-recovery-pin');
-  const checkoutUnpaidCopy = document.getElementById('checkout-unpaid-copy');
   const checkoutPaymentNotice = document.getElementById('checkout-payment-notice');
   const checkoutStatusUnavailable = document.getElementById('checkout-status-unavailable');
   const pinExpiryText = document.getElementById('pin-expiry-text');
@@ -2459,14 +2455,8 @@
       checkoutIconWarning.classList.toggle('hidden', !warning);
       if (!warning) checkoutIconUse.setAttribute('href', `#checkout-icon-${state.icon}`);
     }
-    const showRecovery = showPIN && state.recoveryPIN;
-    const showUnpaid = showPIN && !state.recoveryPIN;
-    pinDigitBoxes.classList.toggle('hidden', !showUnpaid);
-    pinBoxes.forEach((box, i) => { box.textContent = showUnpaid ? activeDisplayCode[i] : '-'; });
-    checkoutRecovery.classList.toggle('hidden', !showRecovery);
-    checkoutRecoveryPIN.textContent = showRecovery ? activeDisplayCode : '';
-    const copyContainer = showRecovery ? checkoutRecovery : checkoutUnpaidCopy;
-    if (btnCopyPin.parentElement !== copyContainer) copyContainer.appendChild(btnCopyPin);
+    pinDigitBoxes.classList.toggle('hidden', !showPIN);
+    pinBoxes.forEach((box, i) => { box.textContent = showPIN ? activeDisplayCode[i] : '-'; });
     btnCopyPin.classList.toggle('hidden', !showPIN);
     btnCopyPin.disabled = !showPIN;
     pinExpiryText.classList.toggle('hidden', !state.expiryText);
@@ -2501,10 +2491,6 @@
         if (activeOrderId !== orderId) return;
         checkoutSnapshot = data;
         checkoutStatusAvailable = true;
-        // A paid waiting order may have received a replacement PIN at the kiosk.
-        if (data.status === 'PAID_WAITING' && /^\d{4}$/.test(data.display_code)) {
-          activeDisplayCode = data.display_code;
-        }
         renderCheckout();
       },
       onUnavailable() {

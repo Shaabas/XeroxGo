@@ -781,12 +781,13 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     await title.filter({ hasText: 'Payment received' }).waitFor();
     assert.equal(await expiry.isVisible(), false);
     assert.equal(await startNew.isVisible(), false);
-    assert.equal(await copy.isEnabled(), true);
-    assert.equal(await page.locator('#checkout-recovery-pin').textContent(), '2468', 'A rotated paid recovery PIN remains available');
-    assert.equal(await page.locator('#checkout-recovery #btn-copy-pin').isVisible(), true);
-    await copy.click();
-    assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join(''), '2468']);
+    assert.equal(await copy.isVisible(), false);
+    assert.equal(await copy.isDisabled(), true);
     assert.equal(await page.locator('#pin-digit-boxes').isVisible(), false);
+    assert.doesNotMatch(await page.locator('#view-checkout').innerText(), /2468|Recovery PIN/);
+    await copy.dispatchEvent('click');
+    assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
+    assert.ok(await page.evaluate(() => Object.keys(sessionStorage).some(key => key.startsWith('xeroxgo_recovery_'))));
     await screenshot('paid-waiting');
     assert.ok(await page.evaluate(() => Object.keys(sessionStorage).some(key => key.startsWith('xeroxgo_recovery_'))));
 

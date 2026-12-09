@@ -82,12 +82,11 @@ test('Unpaid PIN counts down in MM:SS and cannot be copied or replaced at local 
   assert.equal(checkoutState(confirmed, now, true).showPIN, false, 'server expiry wins if the browser clock is behind');
 });
 
-test('Payment confirmation before or after local zero supersedes expiry and keeps the recovery PIN', () => {
+test('Payment confirmation before or after local zero supersedes expiry and hides the PIN controls', () => {
   for (const elapsed of [60000, 62000]) {
     const waiting = checkoutState(paid, now + elapsed, true);
     assert.equal(waiting.title, 'Payment received');
-    assert.equal(waiting.showPIN, true);
-    assert.equal(waiting.recoveryPIN, true);
+    assert.equal(waiting.showPIN, false);
     assert.equal(waiting.icon, 'card');
     assert.equal(waiting.progress, null);
     assert.equal(waiting.countingDown, false);
@@ -97,7 +96,7 @@ test('Payment confirmation before or after local zero supersedes expiry and keep
   }
   const unavailable = checkoutState(paid, now + 62000, false);
   assert.equal(unavailable.title, 'Payment received');
-  assert.equal(unavailable.showPIN, true);
+  assert.equal(unavailable.showPIN, false);
   assert.equal(unavailable.canStartNewOrder, false);
 });
 
