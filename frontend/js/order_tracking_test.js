@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { pollOrderStatus, describePINExpiry } = require('./portal.js');
+const { pollOrderStatus, checkoutState } = require('./portal.js');
 
 test('Status polls wait for the body, fence stopped orders, and stop at persisted completion', async (t) => {
   let resolveOld;
@@ -60,10 +60,80 @@ test('A stalled response body times out and its late result cannot overwrite rec
   assert.deepEqual(seen, ['unavailable', 'COMPLETED']);
 });
 
-test('PIN expiry is distinct from paid order state and missing expiry has no fallback', () => {
-  assert.match(describePINExpiry(100, 101, 'PAID_WAITING'), /order remains active.*recovery help/);
-  assert.match(describePINExpiry(100, 101, 'PAUSED_ERROR'), /order remains active/);
-  assert.match(describePINExpiry(100, 101, 'PENDING_PAYMENT'), /check your order status before placing another order/i);
-  assert.equal(describePINExpiry(NaN, 101, 'PENDING_PAYMENT'), 'PIN expiry unavailable.');
-  assert.equal(describePINExpiry(100, 101, 'COMPLETED'), '');
+const now = Date.parse('2026-12-09T00:00:00Z');
+const expiry = new Date(now + 61000).toISOString();
+const unpaid = { status: 'PENDING_PAYMENT', pin_expires_at: expiry, pin_expired: false };
+const paid = { status: 'PAID_WAITING', pin_expires_at: '2100-01-01T00:00:00Z' };
+
+test('Unpaid PIN counts down in MM:SS and cannot be copied or replaced at local zero', () => {
+  assert.equal(checkoutState(unpaid, now, true).expiryText, 'PIN expires in 01:01');
+  assert.equal(checkoutState(unpaid, now + 60500, true).expiryText, 'PIN expires in 00:01');
+  const zero = checkoutState(unpaid, now + 61000, true);
+  assert.equal(zero.title, 'Your PIN has expired');
+  assert.equal(zero.expiryText, '');
+  assert.equal(zero.countingDown, false);
+  assert.equal(zero.showPIN, false);
+  assert.equal(zero.showPaymentNotice, false);
+  assert.equal(zero.canStartNewOrder, false);
+  const confirmed = { ...unpaid, pin_expired: true };
+  assert.equal(checkoutState(confirmed, now + 61000, true).canStartNewOrder, true);
+  assert.equal(checkoutState(confirmed, now + 61000, false).canStartNewOrder, false);
+  assert.equal(checkoutState(confirmed, now, true).showPIN, false, 'server expiry wins if the browser clock is behind');
+});
+
+test('Payment confirmation before or after local zero supersedes expiry and keeps the recovery PIN', () => {
+  for (const elapsed of [60000, 62000]) {
+    const waiting = checkoutState(paid, now + elapsed, true);
+    assert.equal(waiting.title, 'Payment received');
+    assert.equal(waiting.showPIN, true);
+    assert.equal(waiting.countingDown, false);
+    assert.equal(waiting.expiryText, '');
+    assert.equal(waiting.showPaymentNotice, false);
+    assert.equal(waiting.canStartNewOrder, false);
+  }
+  const unavailable = checkoutState(paid, now + 62000, false);
+  assert.equal(unavailable.title, 'Payment received');
+  assert.equal(unavailable.showPIN, true);
+  assert.equal(unavailable.canStartNewOrder, false);
+});
+
+test('Every later lifecycle state removes payment controls and preserves authoritative progress', () => {
+  for (const [status, label] of [
+    ['DISPATCHED', 'Waiting to print'],
+    ['SPOOLING', 'Preparing to print'],
+    ['PRINTING', 'Printing'],
+    ['PAUSED_ERROR', 'Paused'],
+    ['FAILED_REFUNDABLE', 'Failed'],
+    ['COMPLETED', 'Completed'],
+  ]) {
+    const snapshot = { ...paid, status, total_pages: 5, pages_printed: 5, total_documents: 2, completed_documents: 1 };
+    const state = checkoutState(snapshot, now, true);
+    assert.equal(state.label, label);
+    assert.equal(state.showPIN, false);
+    assert.equal(state.expiryText, '');
+    assert.equal(state.countingDown, false);
+    assert.equal(state.showPaymentNotice, false);
+    assert.equal(state.canStartNewOrder, status === 'COMPLETED');
+    assert.equal(state.progress, status === 'COMPLETED' ? 100 : 99);
+    assert.match(state.details, /1 of 2 documents complete/);
+    if (status === 'PRINTING') assert.match(state.details, /5 of 5 pages recorded/);
+    if (status === 'PAUSED_ERROR' || status === 'FAILED_REFUNDABLE') {
+      const fault = checkoutState({ ...snapshot, error_reason: 'Paper jam' }, now, true);
+      assert.match(fault.message, /attendant.*recovery|attendant.*recover/i);
+      assert.match(fault.details, /Paper jam/);
+      assert.doesNotMatch(fault.message, /refunded|reprint/i);
+    }
+  }
+});
+
+test('Missing or invalid unpaid expiry withholds PIN controls and does not fall back to a timer', () => {
+  for (const pin_expires_at of [undefined, null, 'invalid', 123]) {
+    const state = checkoutState({ status: 'PENDING_PAYMENT', pin_expires_at }, now, true);
+    assert.equal(state.expiryText, '');
+    assert.equal(state.countingDown, false);
+    assert.equal(state.showPIN, false);
+    assert.equal(state.canStartNewOrder, false);
+    assert.match(state.message, /validity is unavailable/);
+  }
+  assert.equal(checkoutState(null, now, true).title, 'Checking your order');
 });

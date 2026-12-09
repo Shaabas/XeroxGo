@@ -336,7 +336,9 @@
           })
         ]);
         if (stopped) return;
-        if (controller.signal.aborted || data.order_id !== orderId) throw new Error('Order status unavailable');
+        if (controller.signal.aborted || data.order_id !== orderId || !Object.hasOwn(checkoutStates, data.status)) {
+          throw new Error('Order status unavailable');
+        }
         failures = 0;
         onStatus(data);
         if (['COMPLETED', 'FAILED_REFUNDABLE'].includes(data.status)) stopped = true;
@@ -359,17 +361,50 @@
     };
   }
 
-  function describePINExpiry(expiryMs, nowMs, status) {
-    if (status === 'COMPLETED' || status === 'FAILED_REFUNDABLE') return '';
-    if (!Number.isFinite(expiryMs)) return 'PIN expiry unavailable.';
-    const seconds = Math.max(0, Math.ceil((expiryMs - nowMs) / 1000));
-    if (seconds === 0) {
-      return status !== 'PENDING_PAYMENT'
-        ? 'Pickup PIN expired. Your order remains active. Ask the attendant for recovery help.'
-        : 'Pickup PIN expired. Check your order status before placing another order.';
-    }
-    const minutes = Math.floor(seconds / 60);
-    return `PIN expires in ${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+  const checkoutStates = {
+    PENDING_PAYMENT: ['Awaiting payment', 'Your order is ready!', 'Enter this PIN at the XeroxGo kiosk to continue.'],
+    PAID_WAITING: ['Waiting to print', 'Payment received', 'Waiting for the printer. Keep your PIN for kiosk recovery.'],
+    DISPATCHED: ['Waiting to print', 'Waiting to print', 'Waiting for the kiosk to start printing.'],
+    SPOOLING: ['Preparing to print', 'Preparing to print', 'The kiosk is preparing your documents.'],
+    PRINTING: ['Printing', 'Printing your documents', 'The printer is working on your order.'],
+    PAUSED_ERROR: ['Paused', 'Printing paused', 'Ask the attendant to check what has printed and help recover this order.'],
+    FAILED_REFUNDABLE: ['Failed', 'Printing stopped', 'Ask the attendant to check the output and help with recovery.'],
+    COMPLETED: ['Completed', 'Printing complete', 'Your documents have finished printing.'],
+  };
+
+  function checkoutState(snapshot, now, available) {
+    const status = snapshot?.status;
+    const unpaid = status === 'PENDING_PAYMENT';
+    const expiry = unpaid && typeof snapshot.pin_expires_at === 'string' ? Date.parse(snapshot.pin_expires_at) : NaN;
+    const expired = unpaid && (snapshot.pin_expired === true || expiry <= now);
+    const countingDown = unpaid && !expired && Number.isFinite(expiry);
+    const seconds = countingDown ? Math.ceil((expiry - now) / 1000) : 0;
+    const time = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+    const [label, title, message] = checkoutStates[status] || ['Checking', 'Checking your order', 'Waiting for the kiosk status.'];
+    const total = snapshot?.total_pages || 0;
+    const printed = snapshot?.pages_printed || 0;
+    const count = snapshot?.total_documents > 0
+      ? ` ${snapshot.completed_documents || 0} of ${snapshot.total_documents} documents complete.` : '';
+    const progress = status === 'PRINTING' && total > 0 ? ` ${printed} of ${total} pages recorded.` : '';
+    const fault = ['PAUSED_ERROR', 'FAILED_REFUNDABLE'].includes(status) && snapshot.error_reason
+      ? ` Printer report: ${snapshot.error_reason}.` : '';
+    return {
+      status,
+      label: expired ? 'PIN expired' : label,
+      title: expired ? 'Your PIN has expired' : title,
+      message: expired
+        ? available && snapshot.pin_expired === true
+          ? 'This unpaid order has expired. You can start another order.'
+          : 'Checking payment status before you can start another order.'
+        : unpaid && !countingDown ? 'PIN validity is unavailable. Checking again…' : message,
+      details: progress + count + fault,
+      expiryText: countingDown ? `PIN expires in ${time}` : '',
+      countingDown,
+      showPIN: countingDown || status === 'PAID_WAITING',
+      showPaymentNotice: countingDown,
+      canStartNewOrder: status === 'COMPLETED' || (available && expired && snapshot.pin_expired === true),
+      progress: status === 'COMPLETED' ? 100 : total > 0 ? Math.min(99, Math.max(0, Math.round(printed / total * 100))) : 0,
+    };
   }
 
   function isValidMobileAdImagePath(rawPath) {
@@ -389,7 +424,7 @@
         getDocSelectedPages,
         createAvailabilityController,
         pollOrderStatus,
-        describePINExpiry,
+        checkoutState,
         isValidMobileAdImagePath,
         parseSafeAdLinkUrl,
         createBannerController,
@@ -577,6 +612,12 @@
     document.getElementById('pin-box-2'),
     document.getElementById('pin-box-3')
   ];
+  const pinDigitBoxes = document.getElementById('pin-digit-boxes');
+  const checkoutTitle = document.getElementById('checkout-title');
+  const checkoutSubtitle = document.getElementById('checkout-subtitle');
+  const checkoutCheck = document.getElementById('checkout-check');
+  const checkoutPaymentNotice = document.getElementById('checkout-payment-notice');
+  const checkoutStatusUnavailable = document.getElementById('checkout-status-unavailable');
   const pinExpiryText = document.getElementById('pin-expiry-text');
   const btnCopyPin = document.getElementById('btn-copy-pin');
   const btnCopyPinLabel = document.getElementById('btn-copy-pin-label');
@@ -627,11 +668,11 @@
     btnReviewOrder.disabled = !canProceed;
   }
   let activeDisplayCode = '';
-  let activeRecoveryToken = '';
   let stopOrderStatusPolling = null;
-  let checkoutOrderStatus = 'PENDING_PAYMENT';
+  let checkoutSnapshot = null;
   let checkoutStatusAvailable = true;
   let expiryCountdownTimer = null;
+  let copyLabelTimer = null;
 
   // --- Fast Client-Side Preview Page Helpers ---
   function getPreviewPageList(doc, settings) {
@@ -2353,15 +2394,15 @@
         throw Object.assign(new Error(data.error || 'The order could not be accepted. Check your options and retry.'), { code: data.code || '' });
       }
       if (data.state !== 'ACCEPTED') throw new Error('The order is still processing. Retry to check its status.');
-      if (!Number.isSafeInteger(data.total_price_paise) || !Number.isFinite(Date.parse(data.pin_expires_at))) {
+      if (!data.order_id || !Number.isSafeInteger(data.total_price_paise)) {
         throw new Error('The order receipt is incomplete. Retry to retrieve it.');
       }
       activeOrderId = data.order_id;
-      activeRecoveryToken = (data.recovery_token || data.claim_token || '').trim();
-      if (activeOrderId && activeRecoveryToken) {
+      const recoveryToken = (data.recovery_token || data.claim_token || '').trim();
+      if (recoveryToken) {
         try {
-          sessionStorage.setItem('xeroxgo_recovery_' + activeOrderId, activeRecoveryToken);
-          localStorage.setItem('xeroxgo_recovery_' + activeOrderId, activeRecoveryToken);
+          sessionStorage.setItem('xeroxgo_recovery_' + activeOrderId, recoveryToken);
+          localStorage.setItem('xeroxgo_recovery_' + activeOrderId, recoveryToken);
         } catch (_) { }
       }
       const pinCode = data.display_code ? String(data.display_code).trim() : '';
@@ -2369,13 +2410,6 @@
         throw new Error('Order was created but server returned an invalid or missing 4-digit PIN. Please try again.');
       }
       activeDisplayCode = pinCode;
-
-      // Populate Checkout View
-      for (let i = 0; i < 4; i++) {
-        if (pinBoxes[i]) {
-          pinBoxes[i].textContent = activeDisplayCode[i] || '-';
-        }
-      }
 
       if (checkoutDocsCount) {
         checkoutDocsCount.textContent = `${pending.count} file${pending.count > 1 ? 's' : ''}`;
@@ -2385,10 +2419,9 @@
         checkoutTotalAmount.textContent = formatRupees(totalPaise);
       }
 
-      checkoutOrderStatus = 'PENDING_PAYMENT';
+      checkoutSnapshot = null;
       checkoutStatusAvailable = true;
-      updateCheckoutStatus({status: checkoutOrderStatus, pin_expires_at: data.pin_expires_at});
-      startExpiryCountdown(data.pin_expires_at);
+      renderCheckout();
       startOrderStatusPolling(activeOrderId);
 
       switchView('checkout');
@@ -2403,21 +2436,39 @@
     }
   }
 
-  let authoritativeExpiryMs = NaN;
+  function renderCheckout() {
+    const state = checkoutState(checkoutSnapshot, Date.now(), checkoutStatusAvailable);
+    const showPIN = state.showPIN && /^\d{4}$/.test(activeDisplayCode);
+    checkoutTitle.textContent = state.title;
+    checkoutSubtitle.textContent = state.message;
+    checkoutCheck.classList.toggle('hidden', !showPIN && state.status !== 'COMPLETED');
+    pinDigitBoxes.classList.toggle('hidden', !showPIN);
+    pinBoxes.forEach((box, i) => { box.textContent = showPIN ? activeDisplayCode[i] : '-'; });
+    btnCopyPin.classList.toggle('hidden', !showPIN);
+    btnCopyPin.disabled = !showPIN;
+    pinExpiryText.classList.toggle('hidden', !state.expiryText);
+    pinExpiryText.textContent = state.expiryText;
+    checkoutPaymentNotice.classList.toggle('hidden', !state.showPaymentNotice);
+    btnStartNewOrder.classList.toggle('hidden', !state.canStartNewOrder);
+    btnStartNewOrder.disabled = !state.canStartNewOrder;
 
-  function renderPINExpiry() {
-    if (!pinExpiryText) return;
-    const text = describePINExpiry(authoritativeExpiryMs, Date.now(), checkoutOrderStatus);
-    pinExpiryText.textContent = !checkoutStatusAvailable && text.startsWith('Pickup PIN expired')
-      ? 'Pickup PIN expired. Order status unavailable. Ask the attendant before placing another order.'
-      : text;
-  }
+    checkoutLiveStatusBox.classList.remove('hidden');
+    checkoutStatusPill.className = `status-pill status-${state.status || 'PENDING_PAYMENT'}`;
+    checkoutStatusPill.textContent = state.label;
+    checkoutProgressBar.style.width = state.progress + '%';
+    checkoutStatusMsg.textContent = state.details.trim();
+    checkoutStatusMsg.classList.toggle('hidden', !state.details);
+    checkoutStatusUnavailable.classList.toggle('hidden', checkoutStatusAvailable);
 
-  function startExpiryCountdown(expiryISO) {
-    if (expiryCountdownTimer) clearInterval(expiryCountdownTimer);
-    authoritativeExpiryMs = Date.parse(expiryISO);
-    renderPINExpiry();
-    if (Number.isFinite(authoritativeExpiryMs)) expiryCountdownTimer = setInterval(renderPINExpiry, 1000);
+    if (state.countingDown && expiryCountdownTimer === null) {
+      const orderId = activeOrderId;
+      expiryCountdownTimer = setInterval(() => {
+        if (activeOrderId === orderId) renderCheckout();
+      }, 1000);
+    } else if (!state.countingDown) {
+      clearInterval(expiryCountdownTimer);
+      expiryCountdownTimer = null;
+    }
   }
 
   function startOrderStatusPolling(orderId) {
@@ -2425,123 +2476,55 @@
     stopOrderStatusPolling = pollOrderStatus({
       orderId,
       onStatus(data) {
-        if (activeOrderId === orderId) updateCheckoutStatus(data);
+        if (activeOrderId !== orderId) return;
+        checkoutSnapshot = data;
+        checkoutStatusAvailable = true;
+        // A paid waiting order may have received a replacement PIN at the kiosk.
+        if (data.status === 'PAID_WAITING' && /^\d{4}$/.test(data.display_code)) {
+          activeDisplayCode = data.display_code;
+        }
+        renderCheckout();
       },
       onUnavailable() {
         if (activeOrderId !== orderId) return;
         checkoutStatusAvailable = false;
-        checkoutLiveStatusBox?.classList.remove('hidden');
-        if (checkoutStatusMsg) checkoutStatusMsg.textContent = 'Live status unavailable. Checking again…';
-        renderPINExpiry();
+        renderCheckout();
       },
     });
   }
 
-  function updateCheckoutStatus(statusData) {
-    if (!statusData || !checkoutLiveStatusBox) return;
-    const st = statusData.status;
-    checkoutOrderStatus = st;
-    checkoutStatusAvailable = true;
-    if ('pin_expires_at' in statusData) {
-      const expiry = Date.parse(statusData.pin_expires_at);
-      if (!Object.is(expiry, authoritativeExpiryMs)) startExpiryCountdown(statusData.pin_expires_at);
-    }
-    renderPINExpiry();
-    const messages = {
-      PENDING_PAYMENT: ['Awaiting payment', 'Enter the PIN at the kiosk to continue.'],
-      PAID_WAITING: ['Waiting to print', 'Payment received. Waiting for the printer.'],
-      DISPATCHED: ['Waiting to print', 'Waiting for the kiosk to start printing.'],
-      SPOOLING: ['Preparing to print', 'The kiosk is preparing your documents.'],
-      PRINTING: ['Printing', 'The printer is working on your order.'],
-      PAUSED_ERROR: ['Paused', 'Printing paused. Ask the attendant to check what has printed before placing another order.'],
-      FAILED_REFUNDABLE: ['Failed', 'Printing stopped. Ask the attendant to check the output and help with recovery.'],
-      COMPLETED: ['Completed', 'Your documents have finished printing.'],
-    };
-    checkoutLiveStatusBox.classList.remove('hidden');
-    const [label, message] = messages[st] || ['Waiting', 'Waiting for the next order update.'];
-    if (checkoutStatusPill) {
-      checkoutStatusPill.className = `status-pill status-${messages[st] ? st : 'PENDING_PAYMENT'}`;
-      checkoutStatusPill.textContent = label;
-    }
-    const total = statusData.total_pages || 0;
-    const printed = statusData.pages_printed || 0;
-    const pct = st === 'COMPLETED' ? 100 : total > 0 ? Math.min(99, Math.max(0, Math.round(printed / total * 100))) : 0;
-    if (checkoutProgressBar) checkoutProgressBar.style.width = pct + '%';
-    if (checkoutStatusMsg) {
-      const count = statusData.total_documents > 0
-        ? ` ${statusData.completed_documents || 0} of ${statusData.total_documents} documents complete.` : '';
-      const progress = st === 'PRINTING' && total > 0 ? ` ${printed} of ${total} pages recorded.` : '';
-      const fault = ['PAUSED_ERROR', 'FAILED_REFUNDABLE'].includes(st) && statusData.error_reason
-        ? ` Printer report: ${statusData.error_reason}.` : '';
-      checkoutStatusMsg.textContent = message + count + progress + fault;
-    }
-    if (['COMPLETED', 'FAILED_REFUNDABLE'].includes(st)) {
-      clearInterval(expiryCountdownTimer);
-      expiryCountdownTimer = null;
-    }
-  }
-
-  async function requestRecoveryPIN() {
-    const orderId = activeOrderId;
-    if (!orderId) return null;
-    let token = activeRecoveryToken;
-    if (!token) {
-      try {
-        token = sessionStorage.getItem('xeroxgo_recovery_' + activeOrderId) ||
-          localStorage.getItem('xeroxgo_recovery_' + activeOrderId) || '';
-      } catch (_) { }
-    }
-    if (!token) return null;
-    try {
-      const resp = await fetch(`/api/orders/${encodeURIComponent(orderId)}/recovery-pin`, {
-        method: 'POST',
-        headers: {
-          'X-Recovery-Token': token
-        }
-      });
-      if (!resp.ok) return null;
-      const recData = await resp.json();
-      if (activeOrderId === orderId && recData?.display_code) {
-        activeDisplayCode = String(recData.display_code).trim();
-        for (let i = 0; i < 4; i++) {
-          if (pinBoxes[i]) {
-            pinBoxes[i].textContent = activeDisplayCode[i] || '-';
-          }
-        }
-        if (recData.pin_expires_at) {
-          startExpiryCountdown(recData.pin_expires_at);
-          startOrderStatusPolling(orderId);
-        }
-        return recData;
-      }
-    } catch (_) { }
-    return null;
-  }
-
   function setupCheckoutEventListeners() {
     btnCopyPin.addEventListener('click', async () => {
-      if (!activeDisplayCode) return;
+      const orderId = activeOrderId;
+      const pin = activeDisplayCode;
+      const canCopy = () => orderId === activeOrderId && pin === activeDisplayCode &&
+        /^\d{4}$/.test(pin) && checkoutState(checkoutSnapshot, Date.now(), checkoutStatusAvailable).showPIN;
+      if (!canCopy()) return;
       try {
-        await navigator.clipboard.writeText(activeDisplayCode);
-        if (btnCopyPinLabel) {
-          const original = btnCopyPinLabel.textContent;
-          btnCopyPinLabel.textContent = 'Copied!';
-          setTimeout(() => {
-            btnCopyPinLabel.textContent = original;
-          }, 2000);
-        }
+        await navigator.clipboard.writeText(pin);
+        if (!canCopy()) return;
+        clearTimeout(copyLabelTimer);
+        btnCopyPinLabel.textContent = 'Copied!';
+        copyLabelTimer = setTimeout(() => {
+          if (activeOrderId === orderId) btnCopyPinLabel.textContent = 'Copy PIN';
+        }, 2000);
       } catch (_) {
-        alert(`PIN: ${activeDisplayCode}`);
+        if (canCopy()) alert(`PIN: ${pin}`);
       }
     });
 
     btnStartNewOrder.addEventListener('click', () => {
+      if (!checkoutState(checkoutSnapshot, Date.now(), checkoutStatusAvailable).canStartNewOrder) return;
       savePendingSubmission(null);
       draftPromise = null;
       draftExpired = false;
       stopOrderStatusPolling?.();
       stopOrderStatusPolling = null;
-      if (expiryCountdownTimer) clearInterval(expiryCountdownTimer);
+      clearInterval(expiryCountdownTimer);
+      expiryCountdownTimer = null;
+      clearTimeout(copyLabelTimer);
+      btnCopyPinLabel.textContent = 'Copy PIN';
+      checkoutSnapshot = null;
       cartItems.forEach(it => {
         if (it.abortController) {
           try { it.abortController.abort(); } catch (_) { }
@@ -2551,7 +2534,6 @@
       cartItems = [];
       activeOrderId = null;
       activeDisplayCode = '';
-      activeRecoveryToken = '';
       switchView('cart');
       renderCart();
     });

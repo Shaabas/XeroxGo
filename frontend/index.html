@@ -440,25 +440,25 @@
 
       <!-- Ready Card -->
       <div class="checkout-ready-card">
-        <div class="checkout-check-circle">
+        <div id="checkout-check" class="checkout-check-circle">
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="20 6 9 17 4 12"/>
           </svg>
         </div>
-        <h2 class="checkout-ready-title">Your order is ready!</h2>
-        <p class="checkout-ready-subtitle">Enter this PIN at the XeroxGo kiosk to continue.</p>
+        <h2 id="checkout-title" class="checkout-ready-title">Checking your order</h2>
+        <p id="checkout-subtitle" class="checkout-ready-subtitle"></p>
 
         <!-- 4 Large PIN Digit Boxes -->
-        <div class="pin-digit-boxes" id="pin-digit-boxes">
+        <div class="pin-digit-boxes hidden" id="pin-digit-boxes">
           <div class="pin-digit-box" id="pin-box-0">-</div>
           <div class="pin-digit-box" id="pin-box-1">-</div>
           <div class="pin-digit-box" id="pin-box-2">-</div>
           <div class="pin-digit-box" id="pin-box-3">-</div>
         </div>
 
-        <div class="pin-expiry-text" id="pin-expiry-text">Checking PIN validity…</div>
+        <div class="pin-expiry-text hidden" id="pin-expiry-text"></div>
 
-        <button type="button" id="btn-copy-pin" class="btn-copy-pin">
+        <button type="button" id="btn-copy-pin" class="btn-copy-pin hidden" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
             <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
@@ -480,7 +480,7 @@
       </div>
 
       <!-- Kiosk Notice -->
-      <p class="checkout-footer-notice">
+      <p id="checkout-payment-notice" class="checkout-footer-notice hidden">
         Payment will be completed at the kiosk. Keep this page open or copy your PIN.
       </p>
 
@@ -494,11 +494,12 @@
           <div id="checkout-progress-bar" class="progress-bar-fill" style="width:0%;"></div>
         </div>
         <div id="checkout-status-msg" class="checkout-status-msg"></div>
+        <div id="checkout-status-unavailable" class="checkout-status-msg hidden" role="status">Live status unavailable. Checking again…</div>
       </div>
 
       <!-- Action to Start New Order -->
       <div style="text-align:center; margin-top:1.5rem; margin-bottom:2rem;">
-        <button type="button" id="btn-start-new-order" class="btn-new-order">Print More Documents</button>
+        <button type="button" id="btn-start-new-order" class="btn-new-order hidden" disabled>Print More Documents</button>
       </div>
     </section>
 
