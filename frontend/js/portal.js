@@ -666,12 +666,12 @@
   }
 
   function cartReadyForSubmission() {
-    return !draftExpired && cartItems.length > 0 && cartItems.every(item => item.status === 'ready');
+    return cartItems.length > 0 && cartItems.every(item => item.status === 'ready');
   }
 
   function updateOrderButtonEligibility() {
     if (!btnReviewOrder) return;
-    if (isSubmittingOrder) {
+    if (isSubmittingOrder || activeOrderId) {
       btnReviewOrder.disabled = true;
       return;
     }
@@ -1162,25 +1162,16 @@
         item.abortController.abort();
       } catch (_) { }
     }
-    if (item) {
-      deleteDraftDocument(item.admission).catch(error => {
-        if (![401, 410].includes(error.status)) showCartError(error.message);
-      });
-      item.pdfDoc?.destroy?.();
-    }
+    if (item) item.pdfDoc?.destroy?.();
     cartItems = cartItems.filter(item => item.id !== docId);
-    if (cartItems.length === 0) {
-      draftPromise = null;
-      draftExpired = false;
-    }
     renderCart();
   }
 
   function retryDoc(docId) {
     const item = cartItems.find(it => it.id === docId);
-    if (!item || item.status !== 'error' || pendingSubmission || isSubmittingOrder || draftExpired) return;
+    if (!item || item.status !== 'error' || pendingSubmission || isSubmittingOrder) return;
     item.status = 'processing';
-    item.statusText = 'Waiting to upload…';
+    item.statusText = 'Reading document…';
     item.errorMessage = '';
     item.abortController = new AbortController();
     renderCart();
@@ -1191,21 +1182,7 @@
   const officeExtensions = ['.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.odt', '.ods', '.odp', '.rtf', '.txt'];
   const imageExtensions = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
 
-  let draftPromise = null;
-  let draftExpired = false;
-  const expiredDraftMessage = 'Your document session expired. Remove the expired documents and add them again.';
-
-  function expireCartDraft() {
-    draftExpired = cartItems.length > 0;
-    if (!draftExpired) draftPromise = null;
-    for (const item of cartItems) {
-      item.abortController?.abort();
-      item.status = 'error';
-      item.errorMessage = expiredDraftMessage;
-    }
-    showCartError(expiredDraftMessage);
-  }
-  let documentQueue = null;
+  // Only reconcile a durable submission already saved by the prior portal.
   const submissionStorageKey = 'xeroxgo-pending-submission-v1';
   let pendingSubmission = null;
 
@@ -1219,21 +1196,6 @@
         ? expiredDraftMessage
         : body.error || 'The document request could not be completed.';
     throw Object.assign(new Error(message), { status: response.status });
-  }
-
-  function ensureDraft() {
-    if (!draftPromise) {
-      // One cookie-setting request per cart, shared by concurrent uploads.
-      draftPromise = draftRequest('/api/drafts', { method: 'POST' })
-        .then(response => response.json())
-        .catch(error => { draftPromise = null; throw error; });
-    }
-    return draftPromise;
-  }
-
-  function deleteDraftDocument(admission) {
-    if (admission) return draftRequest('/api/drafts/documents/' + encodeURIComponent(admission.document_id), { method: 'DELETE' });
-    return Promise.resolve();
   }
 
   function savePendingSubmission(value) {
@@ -1260,74 +1222,280 @@
     return pending === pendingSubmission ? data : null;
   }
 
+  async function convertImageToPdf(selectedFile) {
+    if (!window.PDFLib) {
+      throw new Error('PDF processing library not loaded.');
+    }
+    const pdfDoc = await window.PDFLib.PDFDocument.create();
+    const page = pdfDoc.addPage([595.28, 841.89]); // A4 (72 DPI)
+
+    const nameLower = selectedFile.name.toLowerCase();
+    const isJpg = nameLower.endsWith('.jpg') || nameLower.endsWith('.jpeg') || selectedFile.type === 'image/jpeg';
+    const isPng = nameLower.endsWith('.png') || selectedFile.type === 'image/png';
+
+    let embeddedImage;
+    if (isJpg) {
+      const bytes = await selectedFile.arrayBuffer();
+      embeddedImage = await pdfDoc.embedJpg(bytes);
+    } else if (isPng) {
+      const bytes = await selectedFile.arrayBuffer();
+      embeddedImage = await pdfDoc.embedPng(bytes);
+    } else {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(selectedFile);
+      });
+      const img = new Image();
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = dataUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const pngDataUrl = canvas.toDataURL('image/png');
+      const pngBytes = Uint8Array.from(atob(pngDataUrl.split(',')[1]), c => c.charCodeAt(0));
+      embeddedImage = await pdfDoc.embedPng(pngBytes);
+    }
+
+    const margin = 36;
+    const maxWidth = 595.28 - (margin * 2);
+    const maxHeight = 841.89 - (margin * 2);
+    const { width, height } = embeddedImage.scaleToFit(maxWidth, maxHeight);
+
+    page.drawImage(embeddedImage, {
+      x: (595.28 - width) / 2,
+      y: (841.89 - height) / 2,
+      width,
+      height,
+    });
+
+    return await pdfDoc.save();
+  }
+
+  async function convertDocumentOnServer(selectedFile, signal, onStatusUpdate) {
+    if (selectedFile && typeof selectedFile.size === 'number' && selectedFile.size > MAX_DOCUMENT_BYTES) {
+      throw new Error('File exceeds 50 MB size limit');
+    }
+    const formData = new FormData();
+    formData.append('file', selectedFile);
+
+    let lastStatusMsg = '';
+    const reportStatus = (msg) => {
+      if (onStatusUpdate && msg !== lastStatusMsg) {
+        lastStatusMsg = msg;
+        onStatusUpdate(msg);
+      }
+    };
+
+    // 1. Initial Job Submission (POST /api/conversions)
+    reportStatus('Uploading for conversion...');
+    if (typeof kioskID === 'string' && kioskID && formData && typeof formData.has === 'function' && !formData.has('kiosk_id')) {
+      formData.append('kiosk_id', kioskID);
+    }
+
+    let resp;
+    try {
+      resp = await fetch('/api/conversions', { method: 'POST', body: formData, signal });
+    } catch (err) {
+      if (signal && signal.aborted) throw new Error('Cancelled');
+      // Do not retry POST or fall back to sync endpoint. Ambiguous network failures
+      // must not trigger duplicate conversion jobs.
+      throw new Error('Network error while uploading document for conversion: ' + (err.message || 'connection failed'));
+    }
+
+    if (!resp.ok) {
+      let errDetail = '';
+      try {
+        errDetail = await resp.text();
+      } catch (_) { }
+
+      if (resp.status === 413) {
+        throw new Error('File exceeds server size limit (50 MB)');
+      } else if (resp.status === 400) {
+        throw new Error(errDetail || 'Unsupported file format or invalid document');
+      } else if (resp.status >= 500) {
+        throw new Error('Conversion service error on server: ' + (errDetail || 'internal error'));
+      }
+      throw new Error(errDetail || `Conversion submission failed (HTTP ${resp.status})`);
+    }
+
+    let createData;
+    try {
+      createData = await resp.json();
+    } catch (err) {
+      throw new Error('Invalid JSON response received from conversion server');
+    }
+
+    const jobId = createData.job_id;
+    const token = createData.token;
+    if (!jobId || !token) {
+      throw new Error('Conversion server response missing job_id or token');
+    }
+
+    const pollUrl = createData.poll_url || `/api/conversions/${encodeURIComponent(jobId)}?token=${encodeURIComponent(token)}`;
+    let status = createData.status || 'queued';
+    let downloadUrl = null;
+
+    reportStatus('Waiting in conversion queue...');
+
+    // 2. Status Polling Loop (GET pollUrl)
+    const startTime = Date.now();
+    const maxPollTimeMs = 90000; // 90 seconds
+    const pollIntervalMs = 1200;
+    let consecutiveNetworkErrors = 0;
+    const maxConsecutiveNetworkErrors = 3;
+
+    while (status === 'queued' || status === 'processing') {
+      if (signal && signal.aborted) throw new Error('Cancelled');
+      if (Date.now() - startTime > maxPollTimeMs) {
+        throw new Error('Document conversion timed out after 90 seconds');
+      }
+
+      reportStatus(status === 'processing' ? 'Converting pages on server...' : 'Waiting in conversion queue...');
+
+      await new Promise(r => setTimeout(r, pollIntervalMs));
+      if (signal && signal.aborted) throw new Error('Cancelled');
+
+      let pollResp;
+      try {
+        pollResp = await fetch(pollUrl, { signal });
+        consecutiveNetworkErrors = 0; // reset on successful network exchange
+      } catch (pollErr) {
+        if (signal && signal.aborted) throw new Error('Cancelled');
+        consecutiveNetworkErrors++;
+        // Transient network glitch during polling: do NOT create duplicate job, retry status check
+        if (consecutiveNetworkErrors <= maxConsecutiveNetworkErrors) {
+          reportStatus('Connection interrupted, retrying status check...');
+          continue;
+        }
+        throw new Error('Network error while checking conversion progress: ' + (pollErr.message || 'connection failed'));
+      }
+
+      if (pollResp.status === 404) {
+        throw new Error('Conversion job expired or not found on server');
+      }
+      if (pollResp.status === 401 || pollResp.status === 403) {
+        throw new Error('Unauthorized to query conversion job status');
+      }
+      if (!pollResp.ok) {
+        let pollErrDetail = '';
+        try { pollErrDetail = await pollResp.text(); } catch (_) { }
+        throw new Error(`Failed to query conversion progress (HTTP ${pollResp.status}): ${pollErrDetail || pollResp.statusText}`);
+      }
+
+      let pollData;
+      try {
+        pollData = await pollResp.json();
+      } catch (jsonErr) {
+        throw new Error('Malformed JSON received while polling conversion progress');
+      }
+
+      status = pollData.status;
+      if (status === 'completed') {
+        downloadUrl = pollData.download_url;
+        break;
+      } else if (status === 'failed') {
+        throw new Error(pollData.error_message || 'Conversion engine failed to convert document');
+      } else if (status === 'expired') {
+        throw new Error('Conversion job expired before completion');
+      }
+    }
+
+    // 3. Artifact Download (GET downloadUrl)
+    if (!downloadUrl) {
+      downloadUrl = `/api/conversions/${encodeURIComponent(jobId)}/pdf?token=${encodeURIComponent(token)}`;
+    }
+
+    reportStatus('Downloading converted PDF...');
+
+    let pdfResp;
+    try {
+      pdfResp = await fetch(downloadUrl, { signal });
+    } catch (dlErr) {
+      if (signal && signal.aborted) throw new Error('Cancelled');
+      throw new Error('Network error while downloading converted PDF: ' + (dlErr.message || 'connection failed'));
+    }
+
+    if (!pdfResp.ok) {
+      if (pdfResp.status === 404) {
+        throw new Error('Converted PDF artifact not found or expired');
+      }
+      throw new Error(`Failed to download converted PDF (HTTP ${pdfResp.status})`);
+    }
+
+    return await pdfResp.arrayBuffer();
+  }
+
   async function processDocItem(item) {
     const file = item.file;
     const controller = item.abortController;
     const signal = controller.signal;
     const current = () => !signal.aborted && item.abortController === controller && cartItems.includes(item);
+    const nameLower = file.name.toLowerCase();
+    const isOffice = officeExtensions.some(ext => nameLower.endsWith(ext));
+    const isImage = imageExtensions.some(ext => nameLower.endsWith(ext)) || file.type.startsWith('image/');
+    const isPdf = nameLower.endsWith('.pdf') || file.type === 'application/pdf';
 
     try {
-      const uploader = window.XeroxGoIndependentUpload;
-      if (!uploader) throw new Error('Document uploads are temporarily unavailable.');
-      documentQueue ||= uploader.createUploadQueue();
-      const result = await documentQueue.enqueue(async () => {
-        signal.throwIfAborted();
-        const draft = await ensureDraft();
-        signal.throwIfAborted();
-        const state = await uploader.uploadDocumentIndependently({
-          file,
-          signal,
-          existingAdmission: item.admission,
-          expectedDraftId: draft.draft_id,
-          alreadyUploaded: item.uploaded,
-          onUploaded: () => { item.uploaded = true; },
-          onAdmission: admission => {
-            if (item.admission?.document_id !== admission.document_id) item.uploaded = false;
-            if (!current() || admission.draft_id !== draft.draft_id) {
-              deleteDraftDocument(admission).catch(() => {});
-              return;
-            }
-            item.admission = admission;
-          },
-          onProgress: (sent, total) => {
-            if (!current()) return;
-            item.statusText = sent >= total ? 'Verifying and preparing PDF…' : `Uploading ${Math.floor(100 * sent / total)}%`;
-            updateCardDOM(item.id);
-          },
-          fetchImpl: draftRequest,
+      let pdfBytes = null;
+      if (isPdf) {
+        item.statusText = 'Reading PDF...';
+        updateCardDOM(item.id);
+        pdfBytes = await file.arrayBuffer();
+      } else if (isImage) {
+        item.statusText = 'Optimizing image...';
+        updateCardDOM(item.id);
+        pdfBytes = await convertImageToPdf(file);
+      } else if (isOffice) {
+        pdfBytes = await convertDocumentOnServer(file, signal, (statusMsg) => {
+          if (!current()) return;
+          item.statusText = statusMsg;
+          updateCardDOM(item.id);
         });
-        signal.throwIfAborted();
-        if (state.state !== 'VERIFIED_SOURCE') {
+      }
 
-          throw new Error(state.failure_reason || 'Document preparation is pending. Retry to check again.');
-        }
-        const details = await draftRequest('/api/drafts/documents/' + encodeURIComponent(state.document_id), { signal }).then(r => r.json());
-        const pdfPath = '/api/drafts/documents/' + encodeURIComponent(state.document_id) + '/source.pdf';
-        const pdfBytes = await draftRequest(pdfPath, { signal }).then(r => r.arrayBuffer());
-        signal.throwIfAborted();
-        if (!window.pdfjsLib) throw new Error('PDF viewing engine not initialized');
-        const loading = window.pdfjsLib.getDocument({ data: pdfBytes });
-        const cancel = () => { loading.destroy?.().catch?.(() => {}); };
-        signal.addEventListener('abort', cancel, { once: true });
-        try {
-          const pdfDoc = await loading.promise;
-          if (pdfDoc.numPages !== details.page_count) {
-            await pdfDoc.destroy?.();
-            throw new Error('Source PDF page count changed. Retry the document.');
-          }
-          return { pdfDoc, documentId: state.document_id };
-        } finally {
-          signal.removeEventListener('abort', cancel);
-        }
-      });
+      if (!current()) return;
+
+      if (!pdfBytes || pdfBytes.byteLength === 0) {
+        throw new Error('Document is empty');
+      }
+      if (pdfBytes.byteLength > MAX_DOCUMENT_BYTES) {
+        throw new Error('Prepared document exceeds the 50 MB size limit.');
+      }
+
+      item.statusText = 'Reading pages...';
+      updateCardDOM(item.id);
+
+      if (!window.pdfjsLib) {
+        throw new Error('PDF viewing engine not initialized');
+      }
+
+      const loadingTask = window.pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+      const cancel = () => { loadingTask.destroy?.().catch?.(() => {}); };
+      signal.addEventListener('abort', cancel, { once: true });
+      let pdfDoc;
+      try {
+        pdfDoc = await loadingTask.promise;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
       if (!current()) {
-        await result.pdfDoc.destroy?.();
+        await pdfDoc.destroy?.();
         return;
       }
-      const totalPages = result.pdfDoc.numPages;
-      item.pdfDoc = result.pdfDoc;
-      item.documentId = result.documentId;
+      const totalPages = pdfDoc.numPages;
+
+      item.pdfBytes = pdfBytes;
+      item.pdfDoc = pdfDoc;
       item.totalPages = totalPages;
+      item.isImage = isImage;
+      item.isOffice = isOffice;
       item.settings = {
         pageSelection: 'All',
         rangeFrom: 1,
@@ -1344,16 +1512,12 @@
       item.status = 'ready';
       item.statusText = '';
       item.previewPending = false;
+      item.authoritativePricePaise = null;
       item.totalSheets = totalPages;
       item.pricePaise = calculateDocPrice(totalPages, item.settings);
       renderCart();
     } catch (err) {
       if (!current()) return;
-      if ([401, 410].includes(err.status)) {
-        expireCartDraft();
-        renderCart();
-        return;
-      }
       console.error('File processing error for', file.name, err);
       item.status = 'error';
       item.errorMessage = err.message || 'Processing failed';
@@ -1364,10 +1528,6 @@
 
   async function handleFiles(files) {
     if (pendingSubmission || isSubmittingOrder || !files || files.length === 0) return;
-    if (draftExpired) {
-      showCartError(expiredDraftMessage);
-      return;
-    }
     if (cartAlert) cartAlert.classList.add('hidden');
 
     const newItems = [];
@@ -1396,9 +1556,10 @@
         name: file.name,
         size: file.size,
         status: 'processing',
-        statusText: 'Waiting to upload…',
+        statusText: 'Reading document…',
         errorMessage: '',
         abortController: new AbortController(),
+        pdfBytes: null,
         pdfDoc: null,
         totalPages: 0,
         isImage: isImage,
@@ -2346,7 +2507,7 @@
 
   // --- View 4: Checkout & Order Submission Implementation ---
   async function submitOrder() {
-    if (isSubmittingOrder) return;
+    if (isSubmittingOrder || activeOrderId) return;
     if (!pendingSubmission && !pricingLoaded) {
       showCartError('Pricing is currently unavailable. Please refresh or try again later.');
       return;
@@ -2357,7 +2518,7 @@
       return;
     }
     if (!pendingSubmission && !cartReadyForSubmission()) {
-      showCartError(draftExpired ? expiredDraftMessage : cartItems.length
+      showCartError(cartItems.length
         ? 'Wait for every document to finish, or retry or remove any failed documents.'
         : 'Please add at least one document to proceed.');
       return;
@@ -2369,11 +2530,34 @@
     btnReviewOrder.innerHTML = `<span>Generating PIN...</span>`;
 
     try {
-      if (!pendingSubmission) {
-        const documents = cartItems.map(item => {
+      let data;
+      let documentCount;
+      if (pendingSubmission) {
+        // Never convert an unresolved durable submission into a new multipart order.
+        const pending = pendingSubmission;
+        data = await resolveSubmission(pending);
+        if (!data) return;
+        if (data.state === 'FAILED') {
+          savePendingSubmission(null);
+          throw Object.assign(new Error(data.error || 'The order could not be accepted. Check your options and retry.'), { code: data.code || '' });
+        }
+        if (data.state !== 'ACCEPTED') throw new Error('The order is still processing. Retry to check its status.');
+        documentCount = pending.count;
+      } else {
+        const formData = new FormData();
+        const metadata = [];
+        let totalOrderPayloadBytes = 0;
+        for (const item of cartItems) {
+          let filePayload = item.file;
+          if (item.isImage || item.isOffice) {
+            if (!item.pdfBytes?.byteLength) throw new Error('Prepared document is missing. Remove it and add it again.');
+            filePayload = new File([item.pdfBytes], item.name.replace(/\.[^.]+$/, '') + '.pdf', { type: 'application/pdf' });
+          }
+          if (filePayload.size > MAX_DOCUMENT_BYTES) throw new Error('"' + item.name + '" exceeds the 50 MB size limit.');
+          totalOrderPayloadBytes += filePayload.size;
+          if (totalOrderPayloadBytes > MAX_DOCUMENT_BYTES) throw new Error('Combined order documents exceed the 50 MB limit.');
+          formData.append('files', filePayload);
           const isDoubleSided = item.settings.sides === 'Double-sided';
-          const duplexModeStr = isDoubleSided ? 'DUPLEX_LONG_EDGE' : 'SIMPLEX';
-
           let pageRangeVal = '';
           if (item.settings.pageSelection === 'Custom Range') {
             const from = item.settings.rangeFrom || 1;
@@ -2385,29 +2569,41 @@
           } else if (item.settings.customPageRange) {
             pageRangeVal = item.settings.customPageRange;
           }
-
-          return { document_id: item.documentId, options: {
+          metadata.push({
             copies: item.settings.copies || 1,
-            duplex: duplexModeStr,
+            duplex: isDoubleSided ? 'DUPLEX_LONG_EDGE' : 'SIMPLEX',
             color_mode: item.settings.mode === 'Color' ? 'COLOR' : 'BW',
             page_range: pageRangeVal,
             orientation: (item.settings.orientation || 'Auto').toUpperCase(),
             pages_per_sheet: parseInt(item.settings.pagesPerSheet, 10) || 1
-          } };
-        });
-        savePendingSubmission({ key: crypto.randomUUID(), payload: JSON.stringify({ kiosk_id: kioskID, documents }), count: documents.length, kioskID });
+          });
+        }
+        formData.append('metadata', JSON.stringify(metadata));
+        let response;
+        try {
+          response = await fetch(`/api/k/${encodeURIComponent(kioskID)}/upload`, { method: 'POST', body: formData });
+        } catch (_) {
+          // The request may have committed. No automatic retry of this non-idempotent endpoint.
+          throw new Error('Order response was interrupted. Check the kiosk or ask an attendant before retrying.');
+        }
+        if (!response.ok) {
+          const raw = await response.text().catch(() => '');
+          let details = {};
+          try { details = JSON.parse(raw) || {}; } catch (_) {}
+          if (response.status >= 500) {
+            throw new Error('Could not confirm the order. Check the kiosk or ask an attendant before retrying.');
+          }
+          throw Object.assign(new Error(details.error || raw || 'Order rejected (HTTP ' + response.status + ')'), { code: details.code || '' });
+        }
+        try {
+          data = await response.json();
+        } catch (_) {
+          throw new Error('Order response was incomplete. Check the kiosk or ask an attendant before retrying.');
+        }
+        documentCount = metadata.length;
       }
-      const pending = pendingSubmission;
-      const data = await resolveSubmission(pending);
-      if (!data) return;
-      if (data.state === 'FAILED') {
-        savePendingSubmission(null);
-        if (data.code === 'DRAFT_EXPIRED') expireCartDraft();
-        throw Object.assign(new Error(data.error || 'The order could not be accepted. Check your options and retry.'), { code: data.code || '' });
-      }
-      if (data.state !== 'ACCEPTED') throw new Error('The order is still processing. Retry to check its status.');
-      if (!data.order_id || !Number.isSafeInteger(data.total_price_paise)) {
-        throw new Error('The order receipt is incomplete. Retry to retrieve it.');
+      if (!data?.order_id || !Number.isSafeInteger(data.total_price_paise) || !/^\d{4}$/.test(String(data.display_code || '').trim())) {
+        throw new Error(pendingSubmission ? 'The order receipt is incomplete. Retry to retrieve it.' : 'Order receipt is incomplete. Check the kiosk or ask an attendant before retrying.');
       }
       activeOrderId = data.order_id;
       const recoveryToken = (data.recovery_token || data.claim_token || '').trim();
@@ -2424,7 +2620,7 @@
       activeDisplayCode = pinCode;
 
       if (checkoutDocsCount) {
-        checkoutDocsCount.textContent = `${pending.count} file${pending.count > 1 ? 's' : ''}`;
+        checkoutDocsCount.textContent = `${documentCount} file${documentCount > 1 ? 's' : ''}`;
       }
       if (checkoutTotalAmount) {
         const totalPaise = data.total_price_paise;
@@ -2439,7 +2635,6 @@
       switchView('checkout');
     } catch (orderErr) {
       if ([400, 401, 409, 410].includes(orderErr.status)) savePendingSubmission(null);
-      if ([401, 410].includes(orderErr.status)) expireCartDraft();
       console.error('Order submission error:', orderErr);
       showCartError(orderErr.code ? (orderErr.message || String(orderErr)) : `Could not create order: ${orderErr.message || orderErr}`);
     } finally {
@@ -2529,8 +2724,6 @@
     btnStartNewOrder.addEventListener('click', () => {
       if (!checkoutState(checkoutSnapshot, Date.now(), checkoutStatusAvailable).canStartNewOrder) return;
       savePendingSubmission(null);
-      draftPromise = null;
-      draftExpired = false;
       stopOrderStatusPolling?.();
       stopOrderStatusPolling = null;
       clearInterval(expiryCountdownTimer);

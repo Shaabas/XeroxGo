@@ -618,7 +618,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
       }
     });
 
-    await page.route('**/api/drafts/submissions', async (route) => {
+    await page.route('**/api/k/kiosk-demo/upload', async (route) => {
       uploadRequests += 1;
       if (uploadMode === 'reject_409') {
         await route.fulfill({
@@ -688,7 +688,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
 
     // Authoritative backend rejection retains document in page
     uploadMode = 'reject_409';
-    const rejRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/drafts/submissions'));
+    const rejRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/k/kiosk-demo/upload'));
     await page.click('#btn-review-order');
     await rejRespPromise;
     await page.waitForSelector('#cart-alert:not(.hidden)', { timeout: 5000 });
@@ -697,7 +697,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     // Real order submission with concurrent availability drop: single-flight (exactly 1 upload) + real PIN creation
     uploadRequests = 0;
     uploadMode = 'slow_then_real';
-    const uploadRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/drafts/submissions'));
+    const uploadRespPromise = page.waitForResponse((res) => res.url().endsWith('/api/k/kiosk-demo/upload'));
     await page.click('#btn-review-order');
     // Attempt rapid duplicate click while in-flight
     await page.evaluate(() => {
@@ -713,8 +713,8 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.equal(uploadRequests, 1, 'Exactly one upload request must be sent despite rapid duplicate click and concurrent availability drop');
     assert.equal(
       uploadStatus,
-      202,
-      `Real reference submission failed: status=${uploadStatus}, body=${uploadBodyText.slice(0, 300)}, cartAlert=${cartAlertText}, backendLogs=${backendLogs.slice(-1200)}`
+      200,
+      `Real multipart submission failed: status=${uploadStatus}, body=${uploadBodyText.slice(0, 300)}, cartAlert=${cartAlertText}, backendLogs=${backendLogs.slice(-1200)}`
     );
 
     await page.waitForSelector('#view-checkout.active-view', { timeout: 10000 });
