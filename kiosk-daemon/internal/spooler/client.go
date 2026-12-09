@@ -4180,8 +4180,8 @@ func (c *Client) monitorCUPSWithPendingRetry(
 		if jobCtx.Err() != nil || c.isHardwareFaultActive() {
 			return err
 		}
-		log.Printf("[SPOOLER] Completion verification still pending for job %s (attempt %d); continuing evidence-only verification",
-			job.Command.JobID, attempt+1)
+		log.Printf("[SPOOLER] Completion verification still pending for job %s (attempt %d): %s; continuing evidence-only verification",
+			job.Command.JobID, attempt+1, c.sanitizeError(pendingErr))
 	}
 }
 

@@ -50,6 +50,7 @@ ExecStart=/home/xg1/xeroxgo-kiosk \
 
 # Security hardening and device access
 NoNewPrivileges=true
+PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=false
 ReadWritePaths=/home/xg1/xeroxgo-emu-live -/run/xeroxgo-cups-repair

@@ -534,5 +534,15 @@ else
     pass "invalid XEROXGO_VIEWER_TRUSTED_CIDR rejected"
 fi
 
+# 17. Both kiosk daemon systemd units set PrivateTmp=true with ProtectSystem=strict
+for unit_file in "$SCRIPT_DIR/xeroxgo-kiosk.service" "$SCRIPT_DIR/xeroxgo-kiosk-emu.service"; do
+    unit_name="$(basename "$unit_file")"
+    if grep -qx 'ProtectSystem=strict' "$unit_file" && grep -qx 'PrivateTmp=true' "$unit_file"; then
+        pass "$unit_name sets ProtectSystem=strict and PrivateTmp=true"
+    else
+        fail "$unit_name missing ProtectSystem=strict or PrivateTmp=true"
+    fi
+done
+
 echo "Summary: PASS=${PASS}, FAIL=${FAIL}"
 [[ "$FAIL" -eq 0 ]]
