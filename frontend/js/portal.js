@@ -1053,7 +1053,7 @@
         return;
       }
 
-      const defaultSides = totalPages > 1 ? 'Double-sided' : 'Single-sided';
+      const defaultSides = 'Single-sided';
       item.pdfBytes = pdfBytes;
       item.pdfDoc = pdfDoc;
       item.totalPages = totalPages;
@@ -1450,7 +1450,7 @@
         customPageRange: '',
         copies: 1,
         mode: 'B&W',
-        sides: doc.totalPages > 1 ? 'Double-sided' : 'Single-sided',
+        sides: 'Single-sided',
         orientation: 'Auto',
         pagesPerSheet: '1'
       };
