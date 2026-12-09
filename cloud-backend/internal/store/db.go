@@ -3021,6 +3021,14 @@ func (s *Store) GetCommittedPaperSheets(ctx context.Context, kioskID, excludeOrd
 	return s.getCommittedPaperSheetsTx(ctx, s.db, kioskID, excludeOrderID, now.UTC().UnixNano())
 }
 
+// activeOrderCheckoutSQL checks whether the order aliased as o still has a payable kiosk session.
+const activeOrderCheckoutSQL = `EXISTS (
+    SELECT 1 FROM kiosk_sessions ks
+    WHERE ks.order_id = o.order_id
+      AND ks.status = 'PAYMENT_PENDING'
+      AND ks.expires_at_ns > ?
+)`
+
 func (s *Store) getCommittedPaperSheetsTx(ctx context.Context, q queryable, kioskID, excludeOrderID string, nowNS int64) (int, error) {
 	kioskID = strings.TrimSpace(kioskID)
 	excludeOrderID = strings.TrimSpace(excludeOrderID)
@@ -3040,12 +3048,7 @@ FROM (
       AND (? = '' OR o.order_id != ?)
       AND (
           o.pin_expires_at_ns > ?
-          OR EXISTS (
-              SELECT 1 FROM kiosk_sessions ks
-              WHERE ks.order_id = o.order_id
-                AND ks.status = 'PAYMENT_PENDING'
-                AND ks.expires_at_ns > ?
-          )
+          OR ` + activeOrderCheckoutSQL + `
       )
 
     UNION ALL

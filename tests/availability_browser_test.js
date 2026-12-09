@@ -718,20 +718,114 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     );
 
     await page.waitForSelector('#view-checkout.active-view', { timeout: 10000 });
+    if (process.env.XEROXGO_CHECKOUT_SCREENSHOTS) await page.setViewportSize({ width: 420, height: 850 });
+    await page.evaluate(() => {
+      window.checkoutCopiedPINs = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (pin) => { window.checkoutCopiedPINs.push(pin); } },
+      });
+    });
+    const expiry = page.locator('#pin-expiry-text');
+    const copy = page.locator('#btn-copy-pin');
+    const startNew = page.locator('#btn-start-new-order');
+    const title = page.locator('#checkout-title');
+    const unavailable = page.locator('#checkout-status-unavailable');
+    const screenshot = async (name) => {
+      const dir = process.env.XEROXGO_CHECKOUT_SCREENSHOTS;
+      if (!dir) return;
+      fs.mkdirSync(dir, { recursive: true });
+      await page.screenshot({ path: path.join(dir, name + '.png'), fullPage: true, animations: 'disabled' });
+    };
+    await expiry.waitFor({ state: 'visible' });
+    assert.match(await expiry.textContent(), /^PIN expires in \d{2}:\d{2}$/);
     const pinDigits = await page.locator('.pin-digit-box').allTextContents();
     assert.match(pinDigits.join(''), /^\d{4}$/, 'Checkout must display valid 4-digit PIN');
+    assert.equal(await copy.isEnabled(), true);
+    assert.equal(await startNew.isVisible(), false);
+    await screenshot('valid-unpaid');
+    await copy.click();
+    assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
 
-    // Existing order remains visible and order status polling remains independent during availability drop
-    const orderPollPromise = page.waitForResponse(
-      (res) => /\/api\/orders\/[^/]+\/status$/.test(new URL(res.url()).pathname) && res.status() === 200,
-      { timeout: 10000 }
-    );
-    await orderPollPromise;
-    assert.equal(await page.locator('#view-checkout').evaluate((el) => el.classList.contains('active-view')), true);
-    assert.equal(await page.locator('#availability-barrier').evaluate((el) => el.classList.contains('hidden')), true);
+    // The real backend provided the initial receipt and tracking state. Drive the
+    // subsequent snapshots at the HTTP boundary without dispatching a print job.
+    let snapshot;
+    let trackingAvailable = false;
+    await page.route('**/api/orders/*/status', async (route) => {
+      if (!trackingAvailable) {
+        await route.fulfill({ status: 503 });
+        return;
+      }
+      const orderId = new URL(route.request().url()).pathname.split('/')[3];
+      await route.fulfill({ json: { order_id: orderId, ...snapshot } });
+    });
+    await unavailable.waitFor({ state: 'visible' });
+    assert.equal(await title.textContent(), 'Your order is ready!');
+    assert.equal(await page.locator('#availability-barrier').isVisible(), false);
 
-    // Start New Order clears activeOrderId & cart -> empty session + unavailable shows barrier immediately
-    await page.click('#btn-start-new-order');
+    snapshot = { status: 'PENDING_PAYMENT', pin_expires_at: new Date(Date.now() - 1000).toISOString(), pin_expired: false };
+    trackingAvailable = true;
+    await title.filter({ hasText: 'Your PIN has expired' }).waitFor();
+    assert.equal(await unavailable.isVisible(), false);
+    assert.equal(await expiry.isVisible(), false);
+    assert.equal(await copy.isDisabled(), true);
+    assert.equal(await page.locator('#checkout-icon-warning').isVisible(), true);
+    await copy.dispatchEvent('click');
+    assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
+    assert.equal(await page.locator('#pin-digit-boxes').isVisible(), false);
+    assert.equal(await startNew.isVisible(), false, 'Local expiry alone must not make the order replaceable');
+    const subtitle = page.locator('#checkout-subtitle');
+    snapshot = { ...snapshot, pin_expired: true, can_start_new_order: false };
+    await subtitle.filter({ hasText: 'Checkout is still in progress' }).waitFor();
+    assert.equal(await startNew.isVisible(), false);
+    assert.equal(await copy.isDisabled(), true);
+    assert.equal(await expiry.isVisible(), false);
+    await screenshot('expired-active-checkout');
+
+    snapshot = { ...snapshot, can_start_new_order: true };
+    await startNew.waitFor({ state: 'visible' });
+    await screenshot('expired');
+    trackingAvailable = false;
+    await unavailable.waitFor({ state: 'visible' });
+    assert.equal(await startNew.isVisible(), false, 'A tracking failure revokes the visible replacement action');
+
+    snapshot = { ...snapshot, can_start_new_order: false };
+    trackingAvailable = true;
+    await subtitle.filter({ hasText: 'Checkout is still in progress' }).waitFor();
+    snapshot = { status: 'PAID_WAITING', can_start_new_order: false, pin_expires_at: '2100-01-01T00:00:00Z', display_code: '2468' };
+    await title.filter({ hasText: 'Payment received' }).waitFor();
+    assert.equal(await expiry.isVisible(), false);
+    assert.equal(await startNew.isVisible(), false);
+    assert.equal(await copy.isVisible(), false);
+    assert.equal(await copy.isDisabled(), true);
+    assert.equal(await page.locator('#pin-digit-boxes').isVisible(), false);
+    assert.doesNotMatch(await page.locator('#view-checkout').innerText(), /2468|Recovery PIN/);
+    await copy.dispatchEvent('click');
+    assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
+    assert.ok(await page.evaluate(() => Object.keys(sessionStorage).some(key => key.startsWith('xeroxgo_recovery_'))));
+    await screenshot('paid-waiting');
+
+    snapshot = { ...snapshot, status: 'PRINTING', total_pages: 1, pages_printed: 0, total_documents: 1, completed_documents: 0 };
+    await title.filter({ hasText: 'Printing your documents' }).waitFor();
+    assert.match(await page.locator('#checkout-status-msg').textContent(), /0 of 1 pages recorded.*0 of 1 documents complete/);
+    assert.equal(await copy.isVisible(), false);
+    assert.equal(await page.locator('#checkout-payment-notice').isVisible(), false);
+    assert.equal(await page.locator('.checkout-ready-card #checkout-progress').isVisible(), true);
+    assert.equal(await page.getByText('Kiosk Progress', { exact: true }).count(), 0);
+    await screenshot('printing');
+
+    snapshot = { ...snapshot, status: 'PAUSED_ERROR', error_reason: 'Paper jam' };
+    await title.filter({ hasText: 'Printing paused' }).waitFor();
+    assert.match(await page.locator('#checkout-subtitle').textContent(), /paper jam.*eligible for a refund/i);
+    assert.equal(await page.locator('#checkout-icon-warning').isVisible(), true);
+    assert.equal(await startNew.isVisible(), false);
+    await screenshot('paused');
+
+    snapshot = { ...snapshot, status: 'COMPLETED', pages_printed: 1, completed_documents: 1 };
+    await title.filter({ hasText: 'Printing complete' }).waitFor();
+    assert.equal(await copy.isVisible(), false);
+    assert.equal(await expiry.isVisible(), false);
+    await screenshot('completed');
+    await startNew.click();
     await page.waitForSelector('#availability-barrier:not(.hidden)', { timeout: 10000 });
     await context.close();
   }

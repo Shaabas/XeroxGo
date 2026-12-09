@@ -162,6 +162,11 @@ const draftFetch = async (url, options = {}) => {
     if (match[2] === 'source.pdf') return { ...reply({}), arrayBuffer: async () => ({ _testNumPages: pages }) };
     return reply({ state: pages ? 'VERIFIED_SOURCE' : 'UPLOADING', draft_id: 'draft', document_id: id, attempt_id: 'att', page_count: pages });
   }
+  const orderId = /^\/api\/orders\/([^/]+)\/status$/.exec(url)?.[1];
+  if (orderId === 'ord_test_1') {
+    return reply({ order_id: orderId, status: 'PENDING_PAYMENT', pin_expired: true, can_start_new_order: true });
+  }
+  if (orderId) return reply({ order_id: orderId, status: 'COMPLETED' });
   return reply({}, 404);
 };
 
@@ -170,6 +175,13 @@ test.beforeEach(() => { global.fetch = draftFetch; requests = []; });
 
 require('./portal.js');
 const portal = window.__portal;
+
+async function startNewOrderAfterStatus() {
+  await new Promise(resolve => setImmediate(resolve));
+  const button = document.getElementById('btn-start-new-order');
+  assert.equal(button.disabled, false);
+  button.trigger('click');
+}
 
 function resetPricingWithDuplex(duplexEnabled) {
   portal.setPricingConfig({
@@ -287,14 +299,14 @@ test('4. Explicit duplex selection still works when supported and submits DUPLEX
         })
       };
     }
-    return { ok: false };
+    return draftFetch(url, opts);
   };
 
   await portal.submitOrder();
   assert.ok(capturedFormData, 'Order upload request must be sent');
   const payload = JSON.parse(capturedFormData);
   assert.equal(payload.documents[0].options.duplex, 'DUPLEX_LONG_EDGE');
-  document.getElementById('btn-start-new-order').trigger('click');
+  await startNewOrderAfterStatus();
 });
 
 test('5 & 6. File size below 50 MB and exactly 50,000,000 bytes are accepted', async () => {
@@ -389,7 +401,7 @@ test('Aggregate uploads over 50 MB submit immutable references across an ambiguo
   assert.notEqual(posts[1].key, posts[2].key);
   assert.deepEqual(JSON.parse(posts[2].body).documents.map(doc => doc.document_id), snapshot.map(item => item.documentId));
   assert.equal(document.getElementById('checkout-total-amount').textContent, portal.formatRupees(123));
-  document.getElementById('btn-start-new-order').trigger('click');
+  await startNewOrderAfterStatus();
 });
 
 test('Structured submission failure displays specific message, preserves cart/settings, and permits retry', async () => {
@@ -439,7 +451,7 @@ test('Structured submission failure displays specific message, preserves cart/se
   await portal.submitOrder();
   assert.equal(keys[1], keys[2], 'Ambiguous transport failure must preserve the active submission key');
   assert.equal(document.getElementById('checkout-total-amount').textContent, portal.formatRupees(800));
-  document.getElementById('btn-start-new-order').trigger('click');
+  await startNewOrderAfterStatus();
 });
 
 test('Upload retry reuses its admission and removal aborts TUS and revokes the document', async () => {

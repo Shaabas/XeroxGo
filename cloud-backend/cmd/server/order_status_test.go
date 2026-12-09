@@ -71,6 +71,9 @@ func TestOrderStatusTracksAllDocumentsAndPersistedOrderState(t *testing.T) {
 	}
 	advance("job_tracking_two", contracts.JobStatusCompleted, 3, 2, "")
 	completed := check(contracts.JobStatusCompleted, 2, 5, 4)
+	if !completed.CanStartNewOrder {
+		t.Fatal("completed order must allow starting another order")
+	}
 	if len(completed.DocumentFaults) != 0 || completed.ErrorReason != "" {
 		t.Fatalf("stale fault on complete order: %+v", completed)
 	}
@@ -86,5 +89,72 @@ func TestOrderStatusTracksAllDocumentsAndPersistedOrderState(t *testing.T) {
 	}
 	if failed := read(id); failed.Code != 503 {
 		t.Fatalf("database failure HTTP %d", failed.Code)
+	}
+}
+
+func TestOrderStatusReplacementAfterPINExpiry(t *testing.T) {
+	for _, scenario := range []string{"no session", "canceled", "expired", "captured"} {
+		t.Run(scenario, func(t *testing.T) {
+			app, db, _ := newTestPINServer(t, "")
+			ctx := context.Background()
+			const orderID, kioskID = "ord_replacement", "kiosk_tracking"
+			now := time.Now().UTC().Truncate(time.Second)
+			db.SetNowFunc(func() time.Time { return now })
+			pinExpiry := now.Add(time.Minute)
+			order := createTestOrder(t, db, orderID, "job_replacement", kioskID, "0123", contracts.JobStatusPendingPayment, pinExpiry)
+			check := func(status contracts.JobStatus, pinExpired, canReplace bool) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				app.handleOrderStatus(rec, httptest.NewRequest(http.MethodGet, "/api/orders/"+orderID+"/status", nil))
+				var got struct {
+					Status           contracts.JobStatus `json:"status"`
+					PINExpired       bool                `json:"pin_expired"`
+					CanStartNewOrder *bool               `json:"can_start_new_order"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK ||
+					got.Status != status || got.PINExpired != pinExpired || got.CanStartNewOrder == nil || *got.CanStartNewOrder != canReplace {
+					t.Fatalf("at %s, want status %s, expired %t, replacement %t; got HTTP %d: %s", now, status, pinExpired, canReplace, rec.Code, rec.Body)
+				}
+			}
+
+			check(contracts.JobStatusPendingPayment, false, false)
+			if scenario == "no session" {
+				now = pinExpiry
+				check(contracts.JobStatusPendingPayment, true, true)
+				return
+			}
+			session, err := db.CreateOrGetKioskSessionWithPaperCheck(ctx, kioskID, orderID, 20, kioskCheckoutSessionDuration, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !session.ExpiresAt.After(pinExpiry) {
+				t.Fatalf("session expiry %s must be after PIN expiry %s", session.ExpiresAt, pinExpiry)
+			}
+			now = pinExpiry
+			check(contracts.JobStatusPendingPayment, true, false)
+
+			switch scenario {
+			case "canceled":
+				if err := db.CancelKioskSession(ctx, session.SessionID, kioskID, now); err != nil {
+					t.Fatal(err)
+				}
+				check(contracts.JobStatusPendingPayment, true, true)
+			case "expired":
+				now = session.ExpiresAt.Add(-time.Nanosecond)
+				check(contracts.JobStatusPendingPayment, true, false)
+				now = session.ExpiresAt
+				check(contracts.JobStatusPendingPayment, true, true)
+			case "captured":
+				now = pinExpiry.Add(time.Second)
+				capture, err := db.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
+					PaymentID: "pay_replacement", OrderID: orderID, KioskID: kioskID, SessionID: session.SessionID,
+					AmountPaise: order.PricePaise, Provider: "test_fixture", Status: "captured",
+				}, now)
+				if err != nil || !capture.DispatchEligible {
+					t.Fatalf("valid checkout should accept payment after PIN expiry: %+v, %v", capture, err)
+				}
+				check(contracts.JobStatusDispatched, false, false)
+			}
+		})
 	}
 }
