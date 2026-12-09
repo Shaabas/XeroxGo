@@ -768,6 +768,7 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.equal(await unavailable.isVisible(), false);
     assert.equal(await expiry.isVisible(), false);
     assert.equal(await copy.isDisabled(), true);
+    assert.equal(await page.locator('#checkout-icon-warning').isVisible(), true);
     await copy.dispatchEvent('click');
     assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
     assert.equal(await page.locator('#pin-digit-boxes').isVisible(), false);
@@ -781,7 +782,12 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.equal(await expiry.isVisible(), false);
     assert.equal(await startNew.isVisible(), false);
     assert.equal(await copy.isEnabled(), true);
-    assert.equal((await page.locator('.pin-digit-box').allTextContents()).join(''), '2468', 'A rotated paid recovery PIN remains available');
+    assert.equal(await page.locator('#checkout-recovery-pin').textContent(), '2468', 'A rotated paid recovery PIN remains available');
+    assert.equal(await page.locator('#checkout-recovery #btn-copy-pin').isVisible(), true);
+    await copy.click();
+    assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join(''), '2468']);
+    assert.equal(await page.locator('#pin-digit-boxes').isVisible(), false);
+    await screenshot('paid-waiting');
     assert.ok(await page.evaluate(() => Object.keys(sessionStorage).some(key => key.startsWith('xeroxgo_recovery_'))));
 
     snapshot = { ...snapshot, status: 'PRINTING', total_pages: 1, pages_printed: 0, total_documents: 1, completed_documents: 0 };
@@ -789,7 +795,16 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.match(await page.locator('#checkout-status-msg').textContent(), /0 of 1 pages recorded.*0 of 1 documents complete/);
     assert.equal(await copy.isVisible(), false);
     assert.equal(await page.locator('#checkout-payment-notice').isVisible(), false);
+    assert.equal(await page.locator('.checkout-ready-card #checkout-progress').isVisible(), true);
+    assert.equal(await page.getByText('Kiosk Progress', { exact: true }).count(), 0);
     await screenshot('printing');
+
+    snapshot = { ...snapshot, status: 'PAUSED_ERROR', error_reason: 'Paper jam' };
+    await title.filter({ hasText: 'Printing paused' }).waitFor();
+    assert.match(await page.locator('#checkout-subtitle').textContent(), /paper jam.*eligible for a refund/i);
+    assert.equal(await page.locator('#checkout-icon-warning').isVisible(), true);
+    assert.equal(await startNew.isVisible(), false);
+    await screenshot('paused');
 
     snapshot = { ...snapshot, status: 'COMPLETED', pages_printed: 1, completed_documents: 1 };
     await title.filter({ hasText: 'Printing complete' }).waitFor();

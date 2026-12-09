@@ -3037,15 +3037,31 @@ body {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.02);
 }
 
-.checkout-check-circle {
+.checkout-icon {
   width: 52px;
   height: 52px;
   border-radius: 50%;
-  background: var(--accent-green-light);
+  background: var(--primary-blue-light);
+  color: var(--primary-blue);
   display: flex;
   align-items: center;
   justify-content: center;
   margin: 0 auto 14px;
+}
+
+.checkout-icon[data-icon="check"],
+.checkout-icon[data-icon="card"] {
+  background: var(--accent-green-light);
+  color: #16a34a;
+}
+
+.checkout-icon[data-icon="warning"] {
+  background: #fee2e2;
+}
+
+.checkout-icon img {
+  width: 30px;
+  transform: translateY(-1px);
 }
 
 .checkout-ready-title {
@@ -3058,14 +3074,15 @@ body {
 .checkout-ready-subtitle {
   font-size: 13px;
   color: var(--text-muted);
-  margin: 0 0 22px;
+  margin: 0;
+  line-height: 1.45;
 }
 
 .pin-digit-boxes {
   display: flex;
   justify-content: center;
   gap: 8px;
-  margin-bottom: 16px;
+  margin: 20px 0 16px;
   max-width: 100%;
 }
 
@@ -3166,28 +3183,53 @@ body {
   background: #e2e8f0;
 }
 
-.checkout-live-status {
-  background: #ffffff;
-  border: 1px solid var(--border-light);
-  border-radius: 16px;
-  padding: 14px 18px;
-  margin-top: 14px;
+.checkout-progress {
+  margin-top: 20px;
   text-align: left;
 }
 
-.live-status-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-main);
+.checkout-progress .progress-bar-bg {
+  height: 10px;
 }
 
 .checkout-status-msg {
-  font-size: 12px;
   color: var(--text-muted);
-  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  margin-top: 9px;
+}
+
+.checkout-status-unavailable,
+.checkout-recovery {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--border-light);
+  text-align: left;
+}
+
+.checkout-status-unavailable {
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.checkout-status-unavailable svg {
+  flex: none;
+}
+
+.checkout-recovery {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 20px;
+  padding-top: 14px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.checkout-recovery strong {
+  margin-left: 8px;
+  color: var(--primary-blue);
+  letter-spacing: 0.13em;
 }
 
 .availability-barrier {

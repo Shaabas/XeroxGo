@@ -362,14 +362,14 @@
   }
 
   const checkoutStates = {
-    PENDING_PAYMENT: ['Awaiting payment', 'Your order is ready!', 'Enter this PIN at the XeroxGo kiosk to continue.'],
-    PAID_WAITING: ['Waiting to print', 'Payment received', 'Waiting for the printer. Keep your PIN for kiosk recovery.'],
-    DISPATCHED: ['Waiting to print', 'Waiting to print', 'Waiting for the kiosk to start printing.'],
-    SPOOLING: ['Preparing to print', 'Preparing to print', 'The kiosk is preparing your documents.'],
-    PRINTING: ['Printing', 'Printing your documents', 'The printer is working on your order.'],
-    PAUSED_ERROR: ['Paused', 'Printing paused', 'Ask the attendant to check what has printed and help recover this order.'],
-    FAILED_REFUNDABLE: ['Failed', 'Printing stopped', 'Ask the attendant to check the output and help with recovery.'],
-    COMPLETED: ['Completed', 'Printing complete', 'Your documents have finished printing.'],
+    PENDING_PAYMENT: ['check', 'Your order is ready!', 'Enter this PIN at the XeroxGo kiosk to continue.'],
+    PAID_WAITING: ['card', 'Payment received', 'Waiting for the printer.'],
+    DISPATCHED: ['send', 'Waiting to print', 'The order has been sent to the kiosk.'],
+    SPOOLING: ['files', 'Preparing to print', 'The kiosk is preparing your documents.'],
+    PRINTING: ['printer', 'Printing your documents', 'Payment received.'],
+    PAUSED_ERROR: ['warning', 'Printing paused', 'If your order can’t be completed, it’s eligible for a refund.'],
+    FAILED_REFUNDABLE: ['warning', 'Printing stopped', 'Your order couldn’t be completed. It’s eligible for a refund.'],
+    COMPLETED: ['check', 'Printing complete', 'Your documents have finished printing.'],
   };
 
   function checkoutState(snapshot, now, available) {
@@ -380,30 +380,35 @@
     const countingDown = unpaid && !expired && Number.isFinite(expiry);
     const seconds = countingDown ? Math.ceil((expiry - now) / 1000) : 0;
     const time = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
-    const [label, title, message] = checkoutStates[status] || ['Checking', 'Checking your order', 'Waiting for the kiosk status.'];
+    const [icon, title, message] = checkoutStates[status] || ['clock', 'Checking your order', 'Waiting for your order status.'];
+    const waitingForExpiry = unpaid && !expired && !countingDown;
+    const activePrint = ['PRINTING', 'PAUSED_ERROR', 'FAILED_REFUNDABLE'].includes(status);
     const total = snapshot?.total_pages || 0;
     const printed = snapshot?.pages_printed || 0;
-    const count = snapshot?.total_documents > 0
+    const count = (activePrint || status === 'COMPLETED') && snapshot.total_documents > 0
       ? ` ${snapshot.completed_documents || 0} of ${snapshot.total_documents} documents complete.` : '';
-    const progress = status === 'PRINTING' && total > 0 ? ` ${printed} of ${total} pages recorded.` : '';
-    const fault = ['PAUSED_ERROR', 'FAILED_REFUNDABLE'].includes(status) && snapshot.error_reason
-      ? ` Printer report: ${snapshot.error_reason}.` : '';
+    const progress = activePrint && total > 0 ? ` ${printed} of ${total} pages recorded.` : '';
+    const reason = ['PAUSED_ERROR', 'FAILED_REFUNDABLE'].includes(status) ? snapshot.error_reason?.trim() : '';
+    const paperJam = status === 'PAUSED_ERROR' && /(?:\b|_)jam(?:med)?\b/i.test(reason || '');
+    const fault = reason && !paperJam ? ` Printer report: ${reason}` : '';
     return {
-      status,
-      label: expired ? 'PIN expired' : label,
-      title: expired ? 'Your PIN has expired' : title,
+      icon: expired ? 'warning' : waitingForExpiry ? 'offline' : icon,
+      title: expired ? 'Your PIN has expired' : waitingForExpiry ? 'Checking PIN validity' : title,
       message: expired
         ? available && snapshot.pin_expired === true
           ? 'This unpaid order has expired. You can start another order.'
           : 'Checking payment status before you can start another order.'
-        : unpaid && !countingDown ? 'PIN validity is unavailable. Checking again…' : message,
-      details: progress + count + fault,
+        : waitingForExpiry ? 'PIN validity is unavailable. Checking again…'
+        : paperJam ? `A paper jam interrupted printing. ${message}` : message,
+      details: (progress + count + fault).trim(),
+      recoveryPIN: status === 'PAID_WAITING',
       expiryText: countingDown ? `PIN expires in ${time}` : '',
       countingDown,
       showPIN: countingDown || status === 'PAID_WAITING',
       showPaymentNotice: countingDown,
       canStartNewOrder: status === 'COMPLETED' || (available && expired && snapshot.pin_expired === true),
-      progress: status === 'COMPLETED' ? 100 : total > 0 ? Math.min(99, Math.max(0, Math.round(printed / total * 100))) : 0,
+      progress: status === 'COMPLETED' ? 100 : activePrint && total > 0
+        ? Math.min(99, Math.max(0, Math.round(printed / total * 100))) : null,
     };
   }
 
@@ -615,7 +620,13 @@
   const pinDigitBoxes = document.getElementById('pin-digit-boxes');
   const checkoutTitle = document.getElementById('checkout-title');
   const checkoutSubtitle = document.getElementById('checkout-subtitle');
-  const checkoutCheck = document.getElementById('checkout-check');
+  const checkoutIcon = document.getElementById('checkout-icon');
+  const checkoutIconGlyph = document.getElementById('checkout-icon-glyph');
+  const checkoutIconUse = document.getElementById('checkout-icon-use');
+  const checkoutIconWarning = document.getElementById('checkout-icon-warning');
+  const checkoutRecovery = document.getElementById('checkout-recovery');
+  const checkoutRecoveryPIN = document.getElementById('checkout-recovery-pin');
+  const checkoutUnpaidCopy = document.getElementById('checkout-unpaid-copy');
   const checkoutPaymentNotice = document.getElementById('checkout-payment-notice');
   const checkoutStatusUnavailable = document.getElementById('checkout-status-unavailable');
   const pinExpiryText = document.getElementById('pin-expiry-text');
@@ -623,8 +634,8 @@
   const btnCopyPinLabel = document.getElementById('btn-copy-pin-label');
   const checkoutDocsCount = document.getElementById('checkout-docs-count');
   const checkoutTotalAmount = document.getElementById('checkout-total-amount');
-  const checkoutLiveStatusBox = document.getElementById('checkout-live-status-box');
-  const checkoutStatusPill = document.getElementById('checkout-status-pill');
+  const checkoutProgress = document.getElementById('checkout-progress');
+  const checkoutProgressTrack = document.getElementById('checkout-progress-track');
   const checkoutProgressBar = document.getElementById('checkout-progress-bar');
   const checkoutStatusMsg = document.getElementById('checkout-status-msg');
   const btnStartNewOrder = document.getElementById('btn-start-new-order');
@@ -2441,9 +2452,21 @@
     const showPIN = state.showPIN && /^\d{4}$/.test(activeDisplayCode);
     checkoutTitle.textContent = state.title;
     checkoutSubtitle.textContent = state.message;
-    checkoutCheck.classList.toggle('hidden', !showPIN && state.status !== 'COMPLETED');
-    pinDigitBoxes.classList.toggle('hidden', !showPIN);
-    pinBoxes.forEach((box, i) => { box.textContent = showPIN ? activeDisplayCode[i] : '-'; });
+    if (checkoutIcon.dataset.icon !== state.icon) {
+      checkoutIcon.dataset.icon = state.icon;
+      const warning = state.icon === 'warning';
+      checkoutIconGlyph.classList.toggle('hidden', warning);
+      checkoutIconWarning.classList.toggle('hidden', !warning);
+      if (!warning) checkoutIconUse.setAttribute('href', `#checkout-icon-${state.icon}`);
+    }
+    const showRecovery = showPIN && state.recoveryPIN;
+    const showUnpaid = showPIN && !state.recoveryPIN;
+    pinDigitBoxes.classList.toggle('hidden', !showUnpaid);
+    pinBoxes.forEach((box, i) => { box.textContent = showUnpaid ? activeDisplayCode[i] : '-'; });
+    checkoutRecovery.classList.toggle('hidden', !showRecovery);
+    checkoutRecoveryPIN.textContent = showRecovery ? activeDisplayCode : '';
+    const copyContainer = showRecovery ? checkoutRecovery : checkoutUnpaidCopy;
+    if (btnCopyPin.parentElement !== copyContainer) copyContainer.appendChild(btnCopyPin);
     btnCopyPin.classList.toggle('hidden', !showPIN);
     btnCopyPin.disabled = !showPIN;
     pinExpiryText.classList.toggle('hidden', !state.expiryText);
@@ -2452,11 +2475,10 @@
     btnStartNewOrder.classList.toggle('hidden', !state.canStartNewOrder);
     btnStartNewOrder.disabled = !state.canStartNewOrder;
 
-    checkoutLiveStatusBox.classList.remove('hidden');
-    checkoutStatusPill.className = `status-pill status-${state.status || 'PENDING_PAYMENT'}`;
-    checkoutStatusPill.textContent = state.label;
-    checkoutProgressBar.style.width = state.progress + '%';
-    checkoutStatusMsg.textContent = state.details.trim();
+    checkoutProgress.classList.toggle('hidden', state.progress === null && !state.details);
+    checkoutProgressTrack.classList.toggle('hidden', state.progress === null);
+    checkoutProgressBar.style.width = (state.progress ?? 0) + '%';
+    checkoutStatusMsg.textContent = state.details;
     checkoutStatusMsg.classList.toggle('hidden', !state.details);
     checkoutStatusUnavailable.classList.toggle('hidden', checkoutStatusAvailable);
 
