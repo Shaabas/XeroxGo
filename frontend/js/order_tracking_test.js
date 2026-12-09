@@ -77,9 +77,23 @@ test('Unpaid PIN counts down in MM:SS and cannot be copied or replaced at local 
   assert.equal(zero.showPaymentNotice, false);
   assert.equal(zero.canStartNewOrder, false);
   const confirmed = { ...unpaid, pin_expired: true };
-  assert.equal(checkoutState(confirmed, now + 61000, true).canStartNewOrder, true);
-  assert.equal(checkoutState(confirmed, now + 61000, false).canStartNewOrder, false);
+  assert.equal(checkoutState(confirmed, now + 61000, true).canStartNewOrder, false, 'missing permission fails closed');
+  const replaceable = { ...confirmed, can_start_new_order: true };
+  assert.equal(checkoutState(replaceable, now + 61000, true).canStartNewOrder, true);
+  assert.equal(checkoutState(replaceable, now + 61000, false).canStartNewOrder, false);
   assert.equal(checkoutState(confirmed, now, true).showPIN, false, 'server expiry wins if the browser clock is behind');
+});
+
+test('An active checkout holds an expired unpaid order until the server permits replacement', () => {
+  const active = { ...unpaid, pin_expired: true, can_start_new_order: false };
+  const state = checkoutState(active, now + 61000, true);
+  assert.match(state.message, /Checkout is still in progress/);
+  assert.equal(state.showPIN, false);
+  assert.equal(state.countingDown, false);
+  assert.equal(state.canStartNewOrder, false);
+  const outage = checkoutState(active, now + 61000, false);
+  assert.match(outage.message, /Checking payment status/);
+  assert.equal(outage.canStartNewOrder, false);
 });
 
 test('Payment confirmation before or after local zero supersedes expiry and hides the PIN controls', () => {

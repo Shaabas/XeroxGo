@@ -164,7 +164,7 @@ const draftFetch = async (url, options = {}) => {
   }
   const orderId = /^\/api\/orders\/([^/]+)\/status$/.exec(url)?.[1];
   if (orderId === 'ord_test_1') {
-    return reply({ order_id: orderId, status: 'PENDING_PAYMENT', pin_expired: true });
+    return reply({ order_id: orderId, status: 'PENDING_PAYMENT', pin_expired: true, can_start_new_order: true });
   }
   if (orderId) return reply({ order_id: orderId, status: 'COMPLETED' });
   return reply({}, 404);

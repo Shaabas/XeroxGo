@@ -381,6 +381,9 @@
     const seconds = countingDown ? Math.ceil((expiry - now) / 1000) : 0;
     const time = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
     const [icon, title, message] = checkoutStates[status] || ['clock', 'Checking your order', 'Waiting for your order status.'];
+    const confirmedExpired = available && unpaid && snapshot.pin_expired === true;
+    const canReplace = confirmedExpired && snapshot.can_start_new_order === true;
+    const checkoutInProgress = confirmedExpired && snapshot.can_start_new_order === false;
     const waitingForExpiry = unpaid && !expired && !countingDown;
     const activePrint = ['PRINTING', 'PAUSED_ERROR', 'FAILED_REFUNDABLE'].includes(status);
     const total = snapshot?.total_pages || 0;
@@ -395,9 +398,11 @@
       icon: expired ? 'warning' : waitingForExpiry ? 'offline' : icon,
       title: expired ? 'Your PIN has expired' : waitingForExpiry ? 'Checking PIN validity' : title,
       message: expired
-        ? available && snapshot.pin_expired === true
+        ? canReplace
           ? 'This unpaid order has expired. You can start another order.'
-          : 'Checking payment status before you can start another order.'
+          : checkoutInProgress
+            ? 'Checkout is still in progress. You can finish paying at the kiosk.'
+            : 'Checking payment status before you can start another order.'
         : waitingForExpiry ? 'PIN validity is unavailable. Checking again…'
         : paperJam ? `A paper jam interrupted printing. ${message}` : message,
       details: (progress + count + fault).trim(),
@@ -405,7 +410,7 @@
       countingDown,
       showPIN: countingDown,
       showPaymentNotice: countingDown,
-      canStartNewOrder: status === 'COMPLETED' || (available && expired && snapshot.pin_expired === true),
+      canStartNewOrder: status === 'COMPLETED' || canReplace,
       progress: status === 'COMPLETED' ? 100 : activePrint && total > 0
         ? Math.min(99, Math.max(0, Math.round(printed / total * 100))) : null,
     };

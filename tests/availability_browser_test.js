@@ -773,11 +773,25 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
     assert.equal(await page.locator('#pin-digit-boxes').isVisible(), false);
     assert.equal(await startNew.isVisible(), false, 'Local expiry alone must not make the order replaceable');
-    snapshot.pin_expired = true;
+    const subtitle = page.locator('#checkout-subtitle');
+    snapshot = { ...snapshot, pin_expired: true, can_start_new_order: false };
+    await subtitle.filter({ hasText: 'Checkout is still in progress' }).waitFor();
+    assert.equal(await startNew.isVisible(), false);
+    assert.equal(await copy.isDisabled(), true);
+    assert.equal(await expiry.isVisible(), false);
+    await screenshot('expired-active-checkout');
+
+    snapshot = { ...snapshot, can_start_new_order: true };
     await startNew.waitFor({ state: 'visible' });
     await screenshot('expired');
+    trackingAvailable = false;
+    await unavailable.waitFor({ state: 'visible' });
+    assert.equal(await startNew.isVisible(), false, 'A tracking failure revokes the visible replacement action');
 
-    snapshot = { status: 'PAID_WAITING', pin_expires_at: '2100-01-01T00:00:00Z', display_code: '2468' };
+    snapshot = { ...snapshot, can_start_new_order: false };
+    trackingAvailable = true;
+    await subtitle.filter({ hasText: 'Checkout is still in progress' }).waitFor();
+    snapshot = { status: 'PAID_WAITING', can_start_new_order: false, pin_expires_at: '2100-01-01T00:00:00Z', display_code: '2468' };
     await title.filter({ hasText: 'Payment received' }).waitFor();
     assert.equal(await expiry.isVisible(), false);
     assert.equal(await startNew.isVisible(), false);
@@ -789,7 +803,6 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.deepEqual(await page.evaluate(() => window.checkoutCopiedPINs), [pinDigits.join('')]);
     assert.ok(await page.evaluate(() => Object.keys(sessionStorage).some(key => key.startsWith('xeroxgo_recovery_'))));
     await screenshot('paid-waiting');
-    assert.ok(await page.evaluate(() => Object.keys(sessionStorage).some(key => key.startsWith('xeroxgo_recovery_'))));
 
     snapshot = { ...snapshot, status: 'PRINTING', total_pages: 1, pages_printed: 0, total_documents: 1, completed_documents: 0 };
     await title.filter({ hasText: 'Printing your documents' }).waitFor();

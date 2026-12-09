@@ -1014,13 +1014,6 @@ func (s *appServer) handleOrderStatus(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if snapshot.PINExpiresAt != nil {
-		remaining := snapshot.PINExpiresAt.Sub(s.nowUTC())
-		snapshot.PINExpired = remaining <= 0
-		if remaining > 0 {
-			snapshot.SecondsRemaining = int64(math.Ceil(remaining.Seconds()))
-		}
-	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(snapshot)
 }
