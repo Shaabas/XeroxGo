@@ -28,11 +28,11 @@ import (
 	"time"
 
 	"xeroxgo/cloud-backend/internal/objectstore"
-	"xeroxgo/cloud-backend/internal/pdf"
 	"xeroxgo/cloud-backend/internal/pricing"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 type serverConfig struct {
@@ -467,7 +467,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 			if optErr != nil {
 				return nil, &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: optErr.Error(), stage: "early_feasibility", docIndex: idx}
 			}
-			docSheets, sheetErr := pdf.EstimateRequiredSheets(sourcePDF.Pages, pdf.NormalizeOptions{
+			plan, sheetErr := printplan.Build(sourcePDF.Pages, printplan.Options{
 				Copies:        docOpts.Copies,
 				Duplex:        docOpts.Duplex,
 				ColorMode:     docOpts.ColorMode,
@@ -478,6 +478,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 			if sheetErr != nil {
 				return nil, &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: sheetErr.Error(), stage: "early_feasibility", docIndex: idx}
 			}
+			docSheets := plan.ExpectedTotalPhysicalSheets
 			if docSheets > math.MaxInt-estimatedTotalSheets {
 				return nil, &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: "total sheet count overflow", stage: "early_feasibility", docIndex: idx}
 			}
