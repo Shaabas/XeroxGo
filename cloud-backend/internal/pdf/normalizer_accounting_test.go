@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 func TestEstimateRequiredSheets_ParityAndEdgeCases(t *testing.T) {
@@ -45,18 +46,26 @@ func TestEstimateRequiredSheets_ParityAndEdgeCases(t *testing.T) {
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := EstimateRequiredSheets(tc.rawPages, tc.opts)
+			plan, err := printplan.Build(tc.rawPages, printplan.Options{
+				Copies:        tc.opts.Copies,
+				Duplex:        tc.opts.Duplex,
+				ColorMode:     tc.opts.ColorMode,
+				PageRange:     tc.opts.PageRange,
+				Orientation:   tc.opts.Orientation,
+				PagesPerSheet: tc.opts.PagesPerSheet,
+			})
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("expected error, got %d sheets", got)
+					t.Fatalf("expected error, got %d sheets", plan.ExpectedTotalPhysicalSheets)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("unexpected EstimateRequiredSheets error: %v", err)
+				t.Fatalf("unexpected printplan.Build error: %v", err)
 			}
+			got := plan.ExpectedTotalPhysicalSheets
 			if got != tc.want {
-				t.Fatalf("EstimateRequiredSheets = %d, want %d", got, tc.want)
+				t.Fatalf("printplan.Build.ExpectedTotalPhysicalSheets = %d, want %d", got, tc.want)
 			}
 			if _, gsErr := exec.LookPath("gs"); gsErr == nil {
 				outPDF := filepath.Join(tmpDir, "norm_"+string(rune('a'+i))+".pdf")
@@ -65,7 +74,10 @@ func TestEstimateRequiredSheets_ParityAndEdgeCases(t *testing.T) {
 					t.Fatalf("NormalizeAndCountWithOptions failed: %v", normErr)
 				}
 				if res.TotalSheets != got {
-					t.Fatalf("parity mismatch: EstimateRequiredSheets=%d, NormalizeAndCountWithOptions.TotalSheets=%d", got, res.TotalSheets)
+					t.Fatalf("parity mismatch: printplan=%d, NormalizeAndCountWithOptions.TotalSheets=%d", got, res.TotalSheets)
+				}
+				if res.TotalPages != plan.ContentSidesPerCopy {
+					t.Fatalf("parity mismatch: printplan.ContentSidesPerCopy=%d, NormalizeAndCountWithOptions.TotalPages=%d", plan.ContentSidesPerCopy, res.TotalPages)
 				}
 			}
 		})

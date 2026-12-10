@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"strings"
 
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 type NormalizedResult struct {
@@ -143,93 +143,6 @@ func ImposePDF(ctx context.Context, inputPath, outputPath string, nup int, orien
 	return nil
 }
 
-// ParsePageRange parses and validates custom page ranges like "1-5", "1,3,5", "1-3,7"
-// against the maximum available pages in the document.
-// It returns the 1-based page indices in the order specified, deduplicated.
-func ParsePageRange(rangeStr string, maxPages int) ([]int, error) {
-	rangeStr = strings.TrimSpace(rangeStr)
-	if maxPages < 1 {
-		return nil, fmt.Errorf("invalid document page count: %d", maxPages)
-	}
-	if rangeStr == "" || strings.EqualFold(rangeStr, "all") {
-		pages := make([]int, maxPages)
-		for i := 0; i < maxPages; i++ {
-			pages[i] = i + 1
-		}
-		return pages, nil
-	}
-
-	parts := strings.Split(rangeStr, ",")
-	var result []int
-	seen := make(map[int]bool)
-
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return nil, errors.New("empty segment in page range")
-		}
-
-		if strings.Contains(part, "-") {
-			segs := strings.Split(part, "-")
-			if len(segs) != 2 {
-				return nil, fmt.Errorf("invalid range syntax %q", part)
-			}
-			startStr := strings.TrimSpace(segs[0])
-			endStr := strings.TrimSpace(segs[1])
-			if startStr == "" || endStr == "" {
-				return nil, fmt.Errorf("invalid range syntax %q", part)
-			}
-
-			start, err := strconv.Atoi(startStr)
-			if err != nil {
-				return nil, fmt.Errorf("invalid range start %q: %w", startStr, err)
-			}
-			end, err := strconv.Atoi(endStr)
-			if err != nil {
-				return nil, fmt.Errorf("invalid range end %q: %w", endStr, err)
-			}
-
-			if start < 1 {
-				return nil, fmt.Errorf("page number %d is invalid (must be >= 1)", start)
-			}
-			if start > end {
-				return nil, fmt.Errorf("invalid page range %d-%d: start exceeds end", start, end)
-			}
-			if end > maxPages {
-				return nil, fmt.Errorf("page %d in range exceeds document page count of %d", end, maxPages)
-			}
-
-			for p := start; p <= end; p++ {
-				if !seen[p] {
-					seen[p] = true
-					result = append(result, p)
-				}
-			}
-		} else {
-			p, err := strconv.Atoi(part)
-			if err != nil {
-				return nil, fmt.Errorf("invalid page number %q: %w", part, err)
-			}
-			if p < 1 {
-				return nil, fmt.Errorf("page number %d is invalid (must be >= 1)", p)
-			}
-			if p > maxPages {
-				return nil, fmt.Errorf("page number %d exceeds document page count of %d", p, maxPages)
-			}
-			if !seen[p] {
-				seen[p] = true
-				result = append(result, p)
-			}
-		}
-	}
-
-	if len(result) == 0 {
-		return nil, errors.New("no pages selected")
-	}
-
-	return result, nil
-}
-
 // ExtractPageRange extracts a subset of pages into outputPath using qpdf,
 // preserving the exact requested page order.
 func ExtractPageRange(ctx context.Context, inputPath, outputPath string, pages []int) error {
@@ -287,73 +200,6 @@ func NormalizeAndCountMode(
 	})
 }
 
-// ValidatePagesPerSheet validates supported N-up values (1, 2, 4, 6; <= 0 defaults to 1).
-func ValidatePagesPerSheet(nup int) (int, error) {
-	if nup <= 0 {
-		return 1, nil
-	}
-	switch nup {
-	case 1, 2, 4, 6:
-		return nup, nil
-	default:
-		return 0, fmt.Errorf("unsupported pages_per_sheet value: %d", nup)
-	}
-}
-
-// ImposedSides calculates imposed output sides from contentPages and nup using overflow-safe ceiling division.
-func ImposedSides(contentPages, nup int) (int, error) {
-	if contentPages <= 0 {
-		return 0, errors.New("content page count must be positive")
-	}
-	validNup, err := ValidatePagesPerSheet(nup)
-	if err != nil {
-		return 0, err
-	}
-	return 1 + (contentPages-1)/validNup, nil
-}
-
-// CalculatePhysicalSheets computes physical paper sheets from imposed sides,
-// duplex mode, and copy count using canonical XeroxGo accounting rules.
-func CalculatePhysicalSheets(imposedSides int, duplex contracts.DuplexMode, copies int) (int, error) {
-	if imposedSides <= 0 || copies <= 0 {
-		return 0, errors.New("imposed sides and copies must be positive")
-	}
-	var sheetsPerCopy int
-	switch duplex {
-	case contracts.DuplexSimplex:
-		sheetsPerCopy = imposedSides
-	case contracts.DuplexLongEdge, contracts.DuplexShortEdge:
-		sheetsPerCopy = imposedSides/2 + imposedSides%2
-	default:
-		return 0, fmt.Errorf("unsupported duplex mode %q", duplex)
-	}
-	if sheetsPerCopy > math.MaxInt/copies {
-		return 0, errors.New("arithmetic overflow calculating total sheets")
-	}
-	return sheetsPerCopy * copies, nil
-}
-
-// EstimateRequiredSheets calculates required physical sheets from a verified
-// source PDF page count and print options without invoking subprocesses.
-func EstimateRequiredSheets(rawTotalPages int, opts NormalizeOptions) (int, error) {
-	if rawTotalPages <= 0 {
-		return 0, errors.New("source page count must be positive")
-	}
-	contentPages := rawTotalPages
-	if trimmedRange := strings.TrimSpace(opts.PageRange); trimmedRange != "" && !strings.EqualFold(trimmedRange, "all") {
-		selectedPages, err := ParsePageRange(trimmedRange, rawTotalPages)
-		if err != nil {
-			return 0, fmt.Errorf("invalid page range %q: %w", trimmedRange, err)
-		}
-		contentPages = len(selectedPages)
-	}
-	imposedSides, err := ImposedSides(contentPages, opts.PagesPerSheet)
-	if err != nil {
-		return 0, err
-	}
-	return CalculatePhysicalSheets(imposedSides, opts.Duplex, opts.Copies)
-}
-
 // NormalizeAndCountWithOptions normalizes an input PDF according to options,
 // supporting custom page ranges, duplex blank padding, and physical sheet calculations.
 func NormalizeAndCountWithOptions(
@@ -378,20 +224,14 @@ func NormalizeAndCountWithOptions(
 		return nil, fmt.Errorf("copies must be at least 1, got %d", opts.Copies)
 	}
 
-	nup := opts.PagesPerSheet
-	if nup <= 0 {
-		nup = 1
-	}
-	if nup != 1 && nup != 2 && nup != 4 && nup != 6 {
-		return nil, fmt.Errorf("invalid pages_per_sheet %d: only 1, 2, 4, and 6 are supported", nup)
+	nup, err := printplan.ValidatePagesPerSheet(opts.PagesPerSheet)
+	if err != nil {
+		return nil, err
 	}
 
-	orientation := strings.ToUpper(strings.TrimSpace(opts.Orientation))
-	if orientation == "" {
-		orientation = "AUTO"
-	}
-	if orientation != "AUTO" && orientation != "PORTRAIT" && orientation != "LANDSCAPE" {
-		return nil, fmt.Errorf("invalid orientation %q: only AUTO, PORTRAIT, and LANDSCAPE are supported", opts.Orientation)
+	orientation, err := printplan.ValidateOrientation(opts.Orientation)
+	if err != nil {
+		return nil, err
 	}
 
 	switch opts.Duplex {
@@ -445,20 +285,27 @@ func NormalizeAndCountWithOptions(
 		return nil, fmt.Errorf("invalid raw page count %q: %w", strings.TrimSpace(string(outRawPages)), err)
 	}
 
-	// Step 4: Handle page range selection
+	// Step 4: Build canonical print plan and extract custom page range if needed
+	plan, err := printplan.Build(rawTotalPages, printplan.Options{
+		Copies:        opts.Copies,
+		Duplex:        opts.Duplex,
+		ColorMode:     opts.ColorMode,
+		PageRange:     opts.PageRange,
+		Orientation:   orientation,
+		PagesPerSheet: nup,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	workingInputPath := inputPath
-	contentPages := rawTotalPages
+	contentPages := plan.SelectedPageCount
 
-	if trimmedRange := strings.TrimSpace(opts.PageRange); trimmedRange != "" && !strings.EqualFold(trimmedRange, "all") {
-		selectedPages, err := ParsePageRange(trimmedRange, rawTotalPages)
-		if err != nil {
-			return nil, fmt.Errorf("invalid page range %q: %w", trimmedRange, err)
-		}
-
+	if !plan.AllPages {
 		// Check if extraction is needed (subset of pages or reordered)
-		needsExtraction := len(selectedPages) != rawTotalPages
+		needsExtraction := len(plan.SelectedPages) != rawTotalPages
 		if !needsExtraction {
-			for i, p := range selectedPages {
+			for i, p := range plan.SelectedPages {
 				if p != i+1 {
 					needsExtraction = true
 					break
@@ -475,12 +322,11 @@ func NormalizeAndCountWithOptions(
 			_ = tmpExtracted.Close()
 			defer os.Remove(tmpExtractedName)
 
-			if err := ExtractPageRange(ctx, inputPath, tmpExtractedName, selectedPages); err != nil {
+			if err := ExtractPageRange(ctx, inputPath, tmpExtractedName, plan.SelectedPages); err != nil {
 				return nil, fmt.Errorf("failed to extract selected pages: %w", err)
 			}
 			workingInputPath = tmpExtractedName
 		}
-		contentPages = len(selectedPages)
 	}
 
 	// Step 5: Apply N-Up imposition and explicit orientation if requested
@@ -512,12 +358,8 @@ func NormalizeAndCountWithOptions(
 			return nil, fmt.Errorf("invalid imposed page count %q: %w", strings.TrimSpace(string(outImposedPages)), err)
 		}
 
-		expectedImposedPages, err := ImposedSides(contentPages, nup)
-		if err != nil {
-			return nil, err
-		}
-		if actualImposedPages != expectedImposedPages {
-			return nil, fmt.Errorf("imposed page count mismatch: expected %d (from %d content pages / %d-up), got %d", expectedImposedPages, contentPages, nup, actualImposedPages)
+		if actualImposedPages != plan.ContentSidesPerCopy {
+			return nil, fmt.Errorf("imposed page count mismatch: expected %d (from %d content pages / %d-up), got %d", plan.ContentSidesPerCopy, contentPages, nup, actualImposedPages)
 		}
 
 		workingInputPath = tmpImposedName
@@ -613,11 +455,8 @@ func NormalizeAndCountWithOptions(
 		return nil, fmt.Errorf("normalized page count mismatch: expected %d, got %d", expectedOutputPages, actualOutputPages)
 	}
 
-	// Step 9: Calculate physical sheets
-	totalSheets, err := CalculatePhysicalSheets(imposedSides, opts.Duplex, opts.Copies)
-	if err != nil {
-		return nil, err
-	}
+	// Step 9: Use canonical print-plan physical sheets
+	totalSheets := plan.ExpectedTotalPhysicalSheets
 
 	// Step 10: Compute the SHA-256 checksum of the normalized output file
 	f, err := os.Open(outputPath)

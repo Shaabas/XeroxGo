@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 func generateThreePagePDF(t *testing.T, dir string) string {
@@ -419,7 +420,7 @@ func TestParsePageRange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ParsePageRange(tt.rangeStr, tt.maxPages)
+			got, err := printplan.ParsePageRange(tt.rangeStr, tt.maxPages)
 			if (err != nil) != tt.shouldErr {
 				t.Fatalf("ParsePageRange(%q, %d) error = %v, shouldErr = %v", tt.rangeStr, tt.maxPages, err, tt.shouldErr)
 			}
