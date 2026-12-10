@@ -1172,7 +1172,7 @@
     if (item) {
       retirePDFView(item.pdfView);
       const draft = draftPromise;
-      const removal = item.ingestion?.then(async () => {
+      const removal = Promise.resolve(item.ingestion).catch(() => {}).then(async () => {
         if (!draft) return;
         try {
           await draft;
@@ -1181,18 +1181,18 @@
           if (![401, 404, 410].includes(error.status)) showCartError(error.message);
         }
       });
-      if (cartItems.length === 1) documentWork = Promise.all([documentWork, removal]);
+      pendingDraftCleanup = Promise.all([pendingDraftCleanup, removal]).then(() => {});
     }
     cartItems = cartItems.filter(item => item.id !== docId);
     if (!cartItems.length && !pendingSubmission) {
-      documentWork = documentWork.then(() => { draftPromise = null; });
+      draftPromise = null;
     }
     renderCart();
   }
 
   function retryDoc(docId) {
     const item = cartItems.find(it => it.id === docId);
-    if (!item || item.status !== 'error' || pendingSubmission || isSubmittingOrder) return;
+    if (!item || item.status !== 'error' || item.ingesting || pendingSubmission || isSubmittingOrder) return;
     item.status = 'processing';
     item.statusText = 'Waiting to upload…';
     item.errorMessage = '';
@@ -1206,8 +1206,11 @@
   const imageExtensions = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
 
   const expiredDraftMessage = 'Your document session expired. Remove the expired documents and add them again.';
+  const MAX_CONCURRENT_UPLOADS = 2;
   let draftPromise = null;
-  let documentWork = Promise.resolve();
+  let pendingDraftCleanup = Promise.resolve();
+  let activeUploadCount = 0;
+  const uploadWaiters = [];
 
   const submissionStorageKey = 'xeroxgo-pending-submission-v1';
   let pendingSubmission = null;
@@ -1249,17 +1252,86 @@
   }
 
   function queueDocItem(item) {
-    item.ingestion = documentWork = documentWork.then(() => processDocItem(item));
+    if (!item || item.ingesting) return item?.ingestion;
+    item.ingesting = true;
+    const run = processDocItem(item).finally(() => {
+      if (item.ingestion === run) {
+        item.ingesting = false;
+      }
+    });
+    item.ingestion = run;
+    return run;
   }
 
   function ensureDraft() {
     if (!draftPromise) {
-      draftPromise = draftRequest('/api/drafts', { method: 'POST' }).catch(error => {
-        draftPromise = null;
-        throw error;
-      });
+      const cleanup = pendingDraftCleanup;
+      const created = cleanup
+        .then(() => draftRequest('/api/drafts', { method: 'POST' }))
+        .catch(error => {
+          if (draftPromise === created) draftPromise = null;
+          throw error;
+        });
+      draftPromise = created;
     }
     return draftPromise;
+  }
+
+  function abortableDelay(ms, signal) {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function createSlotReleaser() {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeUploadCount--;
+      while (activeUploadCount < MAX_CONCURRENT_UPLOADS && uploadWaiters.length > 0) {
+        const next = uploadWaiters.shift();
+        if (next.signal?.aborted) continue;
+        if (next.signal && next.onAbort) {
+          next.signal.removeEventListener('abort', next.onAbort);
+        }
+        activeUploadCount++;
+        next.resolve(createSlotReleaser());
+      }
+    };
+  }
+
+  function acquireUploadSlot(signal) {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    if (activeUploadCount < MAX_CONCURRENT_UPLOADS) {
+      activeUploadCount++;
+      return Promise.resolve(createSlotReleaser());
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, signal, onAbort: null };
+      if (signal) {
+        waiter.onAbort = () => {
+          const idx = uploadWaiters.indexOf(waiter);
+          if (idx !== -1) uploadWaiters.splice(idx, 1);
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      uploadWaiters.push(waiter);
+    });
   }
 
   const draftDocumentPath = item => '/api/drafts/documents/' + encodeURIComponent(item.id);
@@ -1311,30 +1383,27 @@
     return item.pdfRefresh;
   }
 
-  async function processDocItem(item) {
-    const controller = item.abortController;
-    const { signal } = controller;
-    const current = () => !signal.aborted && item.abortController === controller && cartItems.includes(item);
-    if (!current()) return;
+  async function uploadDocItem(item, current, signal) {
+    const path = draftDocumentPath(item);
+    const releaseSlot = await acquireUploadSlot(signal);
+    const deadline = Date.now() + 15 * 60 * 1000;
     try {
-      await ensureDraft();
-      if (!current()) return;
-      const path = draftDocumentPath(item);
       let uploadAttempts = 0;
-      const deadline = Date.now() + 15 * 60 * 1000;
-      let data;
       while (current() && Date.now() < deadline) {
+        let data;
         try {
           data = await (await draftRequest(path, { signal })).json();
         } catch (error) {
           if (error.status !== 404) throw error;
           data = null;
         }
-        if (data?.state === 'VERIFIED_SOURCE') break;
-        if (data && !['UPLOADING', 'VERIFYING'].includes(data.state)) {
+        if (data?.state === 'VERIFIED_SOURCE' || data?.state === 'VERIFYING') {
+          return { data, deadline };
+        }
+        if (data && data.state !== 'UPLOADING') {
           throw new Error(data.failure_reason || 'Document processing failed. Remove it and select another file.');
         }
-        if ((!data || (data.state === 'UPLOADING' && !data.upload_active)) && uploadAttempts < 2) {
+        if ((!data || !data.upload_active) && uploadAttempts < 2) {
           let grant;
           try {
             grant = await (await draftRequest('/api/drafts/documents', {
@@ -1344,10 +1413,10 @@
             })).json();
           } catch (error) {
             if (error.status !== 409) throw error;
-            await new Promise(resolve => setTimeout(resolve, 1000));
+            await abortableDelay(1000, signal);
             continue;
           }
-          if (!current()) return;
+          if (!current()) return null;
           item.statusText = 'Uploading original…';
           updateCardDOM(item.id);
           uploadAttempts++;
@@ -1366,7 +1435,7 @@
               item.statusText = 'Waiting for upload capacity…';
               updateCardDOM(item.id);
               const delay = Math.max(1, Math.min(10, Number(response.headers.get('Retry-After')) || 2));
-              await new Promise(resolve => setTimeout(resolve, delay * 1000));
+              await abortableDelay(delay * 1000, signal);
             }
           } catch (error) {
             if (signal.aborted) throw error;
@@ -1376,44 +1445,78 @@
           if (response?.status === 429) throw new Error('Upload is busy. Select Retry to try again.');
           continue;
         }
-        if ((!data || (data.state === 'UPLOADING' && !data.upload_active)) && uploadAttempts >= 2) {
+        if ((!data || !data.upload_active) && uploadAttempts >= 2) {
           throw new Error('Upload did not finish. Select Retry to authorize a new attempt.');
         }
-        item.statusText = data?.state === 'VERIFYING' ? 'Preparing PDF…' : 'Confirming upload…';
+        item.statusText = 'Confirming upload…';
         updateCardDOM(item.id);
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await abortableDelay(1000, signal);
       }
+      return current() ? { data: null, deadline } : null;
+    } finally {
+      releaseSlot();
+    }
+  }
+
+  async function prepareDocItem(item, initialData, current, signal, deadline) {
+    const path = draftDocumentPath(item);
+    let data = initialData;
+    while (current() && data && data.state !== 'VERIFIED_SOURCE' && Date.now() < deadline) {
+      if (!['UPLOADING', 'VERIFYING'].includes(data.state)) {
+        throw new Error(data.failure_reason || 'Document processing failed. Remove it and select another file.');
+      }
+      item.statusText = data.state === 'VERIFYING' ? 'Preparing PDF…' : 'Confirming upload…';
+      updateCardDOM(item.id);
+      await abortableDelay(1000, signal);
       if (!current()) return;
-      if (data?.state !== 'VERIFIED_SOURCE') throw new Error('Document is still processing. Select Retry to check again.');
-      const view = await loadDocumentPDF(data, signal);
-      if (!current()) {
-        retirePDFView(view);
-        return;
-      }
-      const totalPages = data.page_count;
-      item.sourceSize = data.source_size_bytes;
-      item.pdfView = view;
-      item.totalPages = totalPages;
-      item.settings = {
-        pageSelection: 'All',
-        rangeFrom: 1,
-        rangeTo: totalPages,
-        selectedPages: Array.from({ length: totalPages }, (_, idx) => idx + 1),
-        customPageRange: '',
-        copies: 1,
-        mode: 'B&W',
-        sides: 'Single-sided',
-        orientation: 'Auto',
-        pagesPerSheet: '1'
-      };
-      item.selectedPages = Array.from({ length: totalPages }, (_, idx) => idx + 1);
-      item.status = 'ready';
-      item.statusText = '';
-      item.previewPending = false;
-      item.authoritativePricePaise = null;
-      item.totalSheets = totalPages;
-      item.pricePaise = calculateDocPrice(totalPages, item.settings);
-      renderCart();
+      data = await (await draftRequest(path, { signal })).json();
+    }
+    if (!current()) return;
+    if (data?.state !== 'VERIFIED_SOURCE') {
+      throw new Error('Document is still processing. Select Retry to check again.');
+    }
+    const view = await loadDocumentPDF(data, signal);
+    if (!current()) {
+      retirePDFView(view);
+      return;
+    }
+    const totalPages = data.page_count;
+    item.sourceSize = data.source_size_bytes;
+    item.pdfView = view;
+    item.totalPages = totalPages;
+    item.settings = {
+      pageSelection: 'All',
+      rangeFrom: 1,
+      rangeTo: totalPages,
+      selectedPages: Array.from({ length: totalPages }, (_, idx) => idx + 1),
+      customPageRange: '',
+      copies: 1,
+      mode: 'B&W',
+      sides: 'Single-sided',
+      orientation: 'Auto',
+      pagesPerSheet: '1'
+    };
+    item.selectedPages = Array.from({ length: totalPages }, (_, idx) => idx + 1);
+    item.status = 'ready';
+    item.statusText = '';
+    item.previewPending = false;
+    item.authoritativePricePaise = null;
+    item.totalSheets = totalPages;
+    item.pricePaise = calculateDocPrice(totalPages, item.settings);
+    renderCart();
+  }
+
+  async function processDocItem(item) {
+    const controller = item.abortController;
+    const { signal } = controller;
+    const current = () => !signal.aborted && item.abortController === controller && cartItems.includes(item);
+    if (!current()) return;
+    try {
+      await ensureDraft();
+      if (!current()) return;
+      const uploadResult = await uploadDocItem(item, current, signal);
+      if (!current() || !uploadResult) return;
+      await prepareDocItem(item, uploadResult.data, current, signal, uploadResult.deadline);
     } catch (err) {
       if (!current()) return;
       console.error('File processing error for', item.name, err);
