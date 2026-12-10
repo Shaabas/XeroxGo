@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -135,6 +137,24 @@ func TestPrepareSourcePDFForPrint_RealQPDF(t *testing.T) {
 				cleanup()
 				t.Fatalf("extracted page count = %d, want %d", gotPages, tc.wantExtracted)
 			}
+			// Verify actual selected page identities and ordering in the extracted PDF.
+			if tc.name == "reordered_8_3_1" {
+				qdfOut, qdfErr := exec.Command("qpdf", "--qdf", "--object-streams=disable", path, "-").CombinedOutput()
+				if qdfErr != nil {
+					cleanup()
+					t.Fatalf("qpdf --qdf failed: %v", qdfErr)
+				}
+				rePage := regexp.MustCompile(`\(Page (\d+)\)`)
+				matches := rePage.FindAllStringSubmatch(string(qdfOut), -1)
+				var gotOrder []string
+				for _, m := range matches {
+					gotOrder = append(gotOrder, m[1])
+				}
+				if strings.Join(gotOrder, ",") != "8,3,1" {
+					cleanup()
+					t.Fatalf("extracted page identities/order = %v, want [8 3 1]", gotOrder)
+				}
+			}
 			prepDir := filepath.Dir(path)
 			cleanup()
 			if _, err := os.Stat(prepDir); !os.IsNotExist(err) {
@@ -204,13 +224,82 @@ func TestPrepareSourcePDFForPrint_RunnerFailuresAndCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled_context", func(t *testing.T) {
+	t.Run("cancelled_during_extraction_cleans_temp_dir", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		_, cleanup, err := prepareSourcePDFForPrintWithRunner(ctx, src, cmd, nil)
+		var createdTmpDir string
+		runner := func(rCtx context.Context, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "--show-npages" {
+				return []byte("8\n"), nil
+			}
+			createdTmpDir = filepath.Dir(args[len(args)-1])
+			cancel()
+			<-rCtx.Done()
+			return nil, rCtx.Err()
+		}
+		_, cleanup, err := prepareSourcePDFForPrintWithRunner(ctx, src, cmd, runner)
 		cleanup()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
+		if createdTmpDir == "" {
+			t.Fatal("expected temp dir to be created before cancellation")
+		}
+		if _, statErr := os.Stat(createdTmpDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected temp dir %q to be cleaned up on cancellation, statErr=%v", createdTmpDir, statErr)
+		}
 	})
+}
+
+func TestCleanupAbandonedPrepWorkspace_SafeBounds(t *testing.T) {
+	jobDir := t.TempDir()
+	durablePDF := filepath.Join(jobDir, "job-durable.pdf")
+	stateDB := filepath.Join(jobDir, "state.db")
+	unrelatedDir := filepath.Join(jobDir, "unrelated")
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "keep.txt")
+
+	if err := os.WriteFile(durablePDF, []byte("%PDF-1.4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateDB, []byte("sqlite"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(unrelatedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFile, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	prepRoot := filepath.Join(jobDir, PrepWorkspaceDirName)
+	abandonedJob := filepath.Join(prepRoot, "job-abandoned-1")
+	if err := os.MkdirAll(abandonedJob, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abandonedJob, "selected.pdf"), []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside prepRoot must NOT be followed to delete outsideFile.
+	if err := os.Symlink(outsideDir, filepath.Join(prepRoot, "evil-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CleanupAbandonedPrepWorkspace(jobDir); err != nil {
+		t.Fatalf("CleanupAbandonedPrepWorkspace failed: %v", err)
+	}
+	if _, err := os.Stat(abandonedJob); !os.IsNotExist(err) {
+		t.Fatalf("expected abandoned prep dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("symlink target outside prep workspace must NOT be deleted: %v", err)
+	}
+	if _, err := os.Stat(durablePDF); err != nil {
+		t.Fatalf("durable source PDF must NOT be deleted: %v", err)
+	}
+	if _, err := os.Stat(stateDB); err != nil {
+		t.Fatalf("state.db must NOT be deleted: %v", err)
+	}
+	if _, err := os.Stat(unrelatedDir); err != nil {
+		t.Fatalf("unrelated dir must NOT be deleted: %v", err)
+	}
 }

@@ -322,7 +322,8 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	var printed []string
 	var mu sync.Mutex
 
-	client, err := NewClient(ClientConfig{
+	var client *Client
+	client, err = NewClient(ClientConfig{
 		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
 		KioskSecret:            "test-secret",
 		KioskID:                "kiosk-boot-adm",
@@ -338,9 +339,11 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 			printed = append(printed, cmd.JobID)
 			mu.Unlock()
 			if cmd.JobID == "job-mdoc-0" {
-				// Flip to NOT_ACCEPTING while doc 0 is printing so docs 1 & 2 wait
+				// Flip to NOT_ACCEPTING while doc 0 is printing and refresh snapshot deterministically so docs 1 & 2 wait
 				adm.Store(0)
-				time.Sleep(30 * time.Millisecond)
+				if client != nil {
+					_ = client.CheckPrinterHealth(ctx)
+				}
 			}
 			if onPage != nil {
 				onPage(cmd.TotalSheets)

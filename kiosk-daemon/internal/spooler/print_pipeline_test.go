@@ -170,3 +170,117 @@ func TestProcessJob_PreparationFailure_DoesNotInvokeLP_AndFailsOrder(t *testing.
 		t.Fatalf("expected sibling cmd1 to fail-closed as FAILED_REFUNDABLE, got %s", j1.Status)
 	}
 }
+
+func TestRecordPhysicalSheetProgress_CopyAware(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "copy_prog.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 50); err != nil {
+		t.Fatalf("ResetPaperTray: %v", err)
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-prog", StateStore: st,
+		DownloadDir: filepath.Join(tmpDir, "jobs"), IdleQRContent: "https://xeroxgo.test/idle",
+		CUPSQueue: "MockQueue", ScreenSink: func(*image.RGBA) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 3 content sides, 2 duplex copies => 4 total sheets (2 sheets/copy).
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-prog-1", OrderID: "ord-prog-1", KioskID: "kiosk-prog",
+		SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+		ColorMode: "BW", Duplex: contracts.DuplexLongEdge, Copies: 2,
+		TotalPages: 3, TotalSheets: 4, StartFromPage: 1,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	pages, sheets := 0, 0
+	// Sheet 1 (copy 1 sheet 1) => pages=2, sheets=1
+	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 1, &pages, &sheets) {
+		t.Fatal("recordPhysicalSheetProgress(1) failed")
+	}
+	if pages != 2 || sheets != 1 {
+		t.Fatalf("after sheet 1: got pages=%d sheets=%d, want 2, 1", pages, sheets)
+	}
+	// Sheet 2 (copy 1 complete) => pages=3, sheets=2
+	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 2, &pages, &sheets) {
+		t.Fatal("recordPhysicalSheetProgress(2) failed")
+	}
+	if pages != 3 || sheets != 2 {
+		t.Fatalf("after sheet 2: got pages=%d sheets=%d, want 3, 2", pages, sheets)
+	}
+	// Sheet 3 (copy 2 sheet 1) => pages stays 3 (monotonic), sheets=3
+	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 3, &pages, &sheets) {
+		t.Fatal("recordPhysicalSheetProgress(3) failed")
+	}
+	if pages != 3 || sheets != 3 {
+		t.Fatalf("after sheet 3: got pages=%d sheets=%d, want 3, 3", pages, sheets)
+	}
+	// Sheet 4 (copy 2 complete) => pages=3, sheets=4
+	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 4, &pages, &sheets) {
+		t.Fatal("recordPhysicalSheetProgress(4) failed")
+	}
+	if pages != 3 || sheets != 4 {
+		t.Fatalf("after sheet 4: got pages=%d sheets=%d, want 3, 4", pages, sheets)
+	}
+}
+
+func TestProcessJob_BlocksFreshSubmissionWhenPriorProgressOrStartFromPageGT1(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "guard_fresh.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 50); err != nil {
+		t.Fatalf("ResetPaperTray: %v", err)
+	}
+
+	var cupsCalled atomic.Bool
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-guard", StateStore: st,
+		DownloadDir: filepath.Join(tmpDir, "jobs"), IdleQRContent: "https://xeroxgo.test/idle",
+		CUPSQueue:  "MockQueue",
+		ScreenSink: func(*image.RGBA) error { return nil },
+		MockCUPSPrint: func(context.Context, string, contracts.PrintJobCommand, string, func(int)) error {
+			cupsCalled.Store(true)
+			return nil
+		},
+		MockHealth: func(c context.Context, sheets int) contracts.PrinterHealth {
+			return testHealthyMockHealth(c, sheets)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	cmd := contracts.PrintJobCommand{
+		JobID: "job-guard-start2", OrderID: "ord-guard-start2", KioskID: "kiosk-guard",
+		DownloadURL:     "/api/k/kiosk-guard/orders/ord-guard-start2/jobs/job-guard-start2/pdf",
+		SHA256Checksum:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+		ColorMode: "BW", Duplex: contracts.DuplexSimplex, Copies: 1,
+		TotalPages: 3, TotalSheets: 3, StartFromPage: 2,
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	client.processJob(ctx, cmd)
+	if cupsCalled.Load() {
+		t.Fatal("fresh submission must NOT call CUPS when StartFromPage > 1")
+	}
+	got, _ := st.GetJob(ctx, cmd.JobID)
+	if got == nil || got.Status != contracts.JobStatusFailedRefundable {
+		t.Fatalf("expected FAILED_REFUNDABLE for StartFromPage > 1, got %+v", got)
+	}
+}

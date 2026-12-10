@@ -317,6 +317,13 @@ func TestPhase2C_StoreTransferValidationRollbackHorizonAndConcurrency(t *testing
 	if art1, _ := s.GetArtifact(ctx, key1C); art1 == nil || art1.State != ArtifactStateAvailable {
 		t.Fatalf("original PDF must remain AVAILABLE before cleanup horizon, got %+v", art1)
 	}
+	// MarkArtifactDeleted must NOT finalize a transferred attempt while the artifact is still AVAILABLE.
+	if err := s.MarkArtifactDeleted(ctx, key1C, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("MarkArtifactDeleted while AVAILABLE: %v", err)
+	}
+	if attStillTransferred, _ := s.GetDraftAttemptByObjectKey(ctx, key1C); attStillTransferred == nil || attStillTransferred.State != DraftAttemptStateTransferred || !attStillTransferred.ObjectDeletedAt.IsZero() {
+		t.Fatalf("transferred attempt must remain TRANSFERRED while artifact is AVAILABLE, got %+v", attStillTransferred)
+	}
 
 	afterHorizon := now.Add(25 * time.Hour)
 	dueAfter, _, err := s.AuthorizeOrderArtifactDeletion(ctx, ordC.OrderID, afterHorizon)

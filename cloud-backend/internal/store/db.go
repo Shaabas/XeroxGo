@@ -155,39 +155,27 @@ type OrderDocument struct {
 	UpdatedAt        time.Time            `json:"updated_at"`
 }
 
-// Command converts an OrderDocument to a contracts.PrintJobCommand.
+// Command converts an OrderDocument to a contracts.PrintJobCommand without silent defaults.
 func (d OrderDocument) Command(kioskID, displayCode string, totalDocs int) contracts.PrintJobCommand {
-	orient := strings.ToUpper(strings.TrimSpace(d.Orientation))
-	if orient == "" {
-		orient = "AUTO"
-	}
-	pps := d.PagesPerSheet
-	if pps <= 0 {
-		pps = 1
-	}
-	srcPages := d.SourcePageCount
-	if srcPages <= 0 {
-		srcPages = d.TotalPages
-	}
 	return contracts.PrintJobCommand{
 		JobID:            d.JobID,
 		OrderID:          d.OrderID,
 		DocumentIndex:    d.DocumentIndex,
 		TotalDocuments:   totalDocs,
 		OriginalFilename: d.OriginalFilename,
-		ColorMode:        d.ColorMode,
+		ColorMode:        strings.ToUpper(strings.TrimSpace(d.ColorMode)),
 		KioskID:          kioskID,
 		DisplayCode:      displayCode,
 		DownloadURL:      d.DownloadURL,
 		SHA256Checksum:   d.SHA256Checksum,
-		SourcePageCount:  srcPages,
+		SourcePageCount:  d.SourcePageCount,
 		TotalPages:       d.TotalPages,
 		TotalSheets:      d.TotalSheets,
 		Copies:           d.Copies,
 		Duplex:           d.Duplex,
 		PageRange:        d.PageRange,
-		Orientation:      orient,
-		PagesPerSheet:    pps,
+		Orientation:      strings.ToUpper(strings.TrimSpace(d.Orientation)),
+		PagesPerSheet:    d.PagesPerSheet,
 		StartFromPage:    1,
 	}
 }
@@ -2087,26 +2075,7 @@ WHERE o.order_id = ?;
 	}
 
 	result := &Order{
-		OrderID: resOrderID,
-		Command: contracts.PrintJobCommand{
-			JobID:           jobID,
-			OrderID:         resOrderID,
-			DocumentIndex:   0,
-			TotalDocuments:  1,
-			KioskID:         kioskID,
-			DisplayCode:     displayCode,
-			DownloadURL:     downloadURL,
-			SHA256Checksum:  sha256Check,
-			SourcePageCount: totalPages,
-			TotalPages:      totalPages,
-			TotalSheets:     totalSheets,
-			Copies:          copies,
-			Duplex:          contracts.DuplexMode(duplexStr),
-			Orientation:     "AUTO",
-			PagesPerSheet:   1,
-			StartFromPage:   startFromPage,
-			ColorMode:       colorMode,
-		},
+		OrderID:      resOrderID,
 		Status:       contracts.JobStatus(statusStr),
 		PricePaise:   pricePaise,
 		ColorMode:    colorMode,
@@ -2118,7 +2087,7 @@ WHERE o.order_id = ?;
 		ClaimToken:   claimToken,
 	}
 
-	// Fetch child documents from order_documents
+	// Fetch child documents from order_documents; commands must originate from persisted document metadata.
 	docs, err := s.GetOrderDocuments(ctx, orderID)
 	if err != nil {
 		return nil, fmt.Errorf("get order: child documents for %s: %w", orderID, err)

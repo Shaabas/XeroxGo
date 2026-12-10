@@ -15,7 +15,10 @@ import (
 	"xeroxgo/pkg/contracts/printplan"
 )
 
-const qpdfCommandTimeout = 2 * time.Minute
+const (
+	qpdfCommandTimeout   = 2 * time.Minute
+	PrepWorkspaceDirName = ".xeroxgo-qpdf-prep"
+)
 
 type qpdfRunner func(ctx context.Context, args ...string) ([]byte, error)
 
@@ -82,7 +85,11 @@ func prepareSourcePDFForPrintWithRunner(ctx context.Context, sourcePath string, 
 	if strings.TrimSpace(parentDir) == "" || parentDir == "." {
 		parentDir = os.TempDir()
 	}
-	tmpDir, err := os.MkdirTemp(parentDir, "xeroxgo-qpdf-*")
+	prepRoot, err := ensureSafePrepWorkspace(parentDir)
+	if err != nil {
+		return "", noop, err
+	}
+	tmpDir, err := os.MkdirTemp(prepRoot, "job-*")
 	if err != nil {
 		return "", noop, fmt.Errorf("create temp preparation dir: %w", err)
 	}
@@ -128,4 +135,69 @@ func formatQPDFPageList(pages []int) string {
 		parts[i] = strconv.Itoa(p)
 	}
 	return strings.Join(parts, ",")
+}
+
+func ensureSafePrepWorkspace(jobDir string) (string, error) {
+	prepRoot := filepath.Join(jobDir, PrepWorkspaceDirName)
+	if info, err := os.Lstat(prepRoot); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing symlinked preparation workspace %q", prepRoot)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("preparation workspace path %q is not a directory", prepRoot)
+		}
+		return prepRoot, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("stat preparation workspace %q: %w", prepRoot, err)
+	}
+	if err := os.MkdirAll(prepRoot, 0700); err != nil {
+		return "", fmt.Errorf("create preparation workspace %q: %w", prepRoot, err)
+	}
+	return prepRoot, nil
+}
+
+// CleanupAbandonedPrepWorkspace removes leftover qpdf preparation subdirectories beneath
+// downloadDir/.xeroxgo-qpdf-prep at daemon startup before workers begin, without following symlinks
+// or touching durable source PDFs, SQLite state, or unrelated files.
+func CleanupAbandonedPrepWorkspace(downloadDir string) error {
+	if strings.TrimSpace(downloadDir) == "" {
+		return nil
+	}
+	prepRoot := filepath.Join(downloadDir, PrepWorkspaceDirName)
+	info, err := os.Lstat(prepRoot)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat preparation workspace %q: %w", prepRoot, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to clean symlinked preparation workspace %q", prepRoot)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("preparation workspace %q is not a directory", prepRoot)
+	}
+
+	entries, err := os.ReadDir(prepRoot)
+	if err != nil {
+		return fmt.Errorf("read preparation workspace %q: %w", prepRoot, err)
+	}
+	for _, entry := range entries {
+		entryPath := filepath.Join(prepRoot, entry.Name())
+		eInfo, lerr := os.Lstat(entryPath)
+		if lerr != nil {
+			continue
+		}
+		// Never follow symlinks; remove only the symlink entry itself if present.
+		if eInfo.Mode()&os.ModeSymlink != 0 {
+			if rerr := os.Remove(entryPath); rerr != nil {
+				return fmt.Errorf("remove symlink %q in preparation workspace: %w", entryPath, rerr)
+			}
+			continue
+		}
+		if rerr := os.RemoveAll(entryPath); rerr != nil {
+			return fmt.Errorf("remove abandoned preparation entry %q: %w", entryPath, rerr)
+		}
+	}
+	return nil
 }

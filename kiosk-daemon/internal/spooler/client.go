@@ -726,6 +726,11 @@ func (c *Client) Run(ctx context.Context) error {
 		defer c.pinController.Stop()
 	}
 
+	// 0. Clean any abandoned qpdf preparation workspace before startup recovery or workers begin.
+	if err := printer.CleanupAbandonedPrepWorkspace(c.cfg.DownloadDir); err != nil {
+		log.Printf("[SPOOLER] Failed to clean abandoned PDF preparation workspace: %v", err)
+	}
+
 	// 1. Read-only startup diagnostics and durable startup recovery BEFORE advertising readiness.
 	c.DiscoverStartupCapabilities(ctx)
 	c.DiscoverStartupPrinterState(ctx)
@@ -1800,8 +1805,8 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid hexadecimal SHA256 checksum", cmd.JobID)
 			return false
 		}
-		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage < 1 || cmd.StartFromPage > cmd.TotalPages {
-			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid page/sheet/copy bounds", cmd.JobID)
+		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage != 1 {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid page/sheet/copy/start bounds", cmd.JobID)
 			return false
 		}
 		switch cmd.Duplex {
@@ -2790,6 +2795,20 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		return
 	}
 
+	// 2b. Fail closed against fresh physical submission if the job has prior progress,
+	// ambiguous submission state, an existing CUPS job ID, or StartFromPage != 1.
+	if savedJob.CUPSJobID != "" && strings.TrimSpace(c.cfg.CUPSQueue) != "" {
+		c.resumeCUPSMonitoring(ctx, savedJob)
+		return
+	}
+	if savedJob.SubmittedToPrinter || savedJob.CUPSJobID != "" || savedJob.BaselineCounterSet ||
+		savedJob.PagesPrinted > 0 || savedJob.SheetsPrinted > 0 || cmd.StartFromPage != 1 {
+		reason := fmt.Sprintf("fresh physical submission blocked (submitted=%v, cups_id=%q, baseline=%v, pages=%d, sheets=%d, start_from_page=%d); manual reconciliation required",
+			savedJob.SubmittedToPrinter, savedJob.CUPSJobID, savedJob.BaselineCounterSet, savedJob.PagesPrinted, savedJob.SheetsPrinted, cmd.StartFromPage)
+		c.handleJobError(ctx, cmd, savedJob.PagesPrinted, savedJob.SheetsPrinted, reason)
+		return
+	}
+
 	// 3. Download & verify PDF
 	finalPath := jobPDFPath(c.cfg.DownloadDir, cmd.JobID)
 
@@ -3437,10 +3456,39 @@ func (c *Client) recordPhysicalSheetProgress(
 	}
 
 	nextPages := *pagesPrinted
-	if cmd.Duplex == contracts.DuplexSimplex {
-		nextPages = (startPage - 1) + streamSheetsCompleted/cmd.Copies
-	} else {
-		nextPages = (startPage - 1) + (streamSheetsCompleted*2)/cmd.Copies
+	if targetSheets > 0 && cmd.TotalPages > 0 {
+		copies := cmd.Copies
+		if copies < 1 {
+			copies = 1
+		}
+		sheetsPerCopy := cmd.TotalPages
+		if cmd.Duplex != contracts.DuplexSimplex {
+			sheetsPerCopy = (cmd.TotalPages-1)/2 + 1
+		}
+		var copyPages int
+		if copies == 1 || sheetsPerCopy <= 0 {
+			if cmd.Duplex == contracts.DuplexSimplex {
+				copyPages = targetSheets
+			} else {
+				copyPages = targetSheets * 2
+			}
+		} else {
+			remSheets := targetSheets % sheetsPerCopy
+			if remSheets == 0 {
+				copyPages = cmd.TotalPages
+			} else if cmd.Duplex == contracts.DuplexSimplex {
+				copyPages = remSheets
+			} else {
+				copyPages = remSheets * 2
+			}
+		}
+		if copyPages > cmd.TotalPages {
+			copyPages = cmd.TotalPages
+		}
+		if startPage > 1 {
+			copyPages += startPage - 1
+		}
+		nextPages = copyPages
 	}
 	if nextPages > cmd.TotalPages {
 		nextPages = cmd.TotalPages

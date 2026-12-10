@@ -58,8 +58,6 @@ func setupRoutingRegressionServer(t *testing.T) (*appServer, *httptest.Server, *
 	mux.HandleFunc("/api/k/", func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		switch {
-		case strings.HasSuffix(path, "/upload"):
-			app.handleUpload(w, r)
 		case strings.HasSuffix(path, "/orders/lookup"), strings.HasSuffix(path, "/pin/lookup"):
 			app.handlePINLookup(w, r)
 		case strings.HasSuffix(path, "/claim"), strings.HasSuffix(path, "/confirm"):

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
@@ -22,6 +23,7 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 	fake := objectstore.NewFakeStore()
 	app, db, _ := setupD21AppServer(t, testViewingStore{fake})
 	app.cfg.independentUploadsEnabled = true
+	app.cfg.devMode = false
 	app.cfg.devMode = false
 
 	pdfBytes := []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
@@ -126,6 +128,11 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 		Key: convPDFKey, Size: int64(len(convBytes)), SHA: convSHA, Pages: 3,
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// Capture pre-transfer snapshot of the original PDF upload attempt (VERIFIED_SOURCE) for delayed stale-cleanup testing.
+	attOrigBeforeTransfer, err := db.GetDraftAttemptByObjectKey(ctx, origPDFKey)
+	if err != nil || attOrigBeforeTransfer == nil || attOrigBeforeTransfer.State != store.DraftDocStateVerifiedSource {
+		t.Fatalf("expected pre-transfer VERIFIED_SOURCE attempt, got %+v %v", attOrigBeforeTransfer, err)
 	}
 
 	// Verify zero storage Get/Put/Delete calls during metadata-only order acceptance
@@ -236,8 +243,9 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 			t.Fatalf("transferred original PDF attempt must never appear in ListDraftAttemptsDueForCleanup")
 		}
 	}
-	// Stale candidate safety: even if deletePendingDraftAttempts is handed a stale candidate for origPDFKey, it must NOT delete it
-	app.deletePendingDraftAttempts(ctx, ctx, fake, []store.DraftUploadAttempt{*attOrigAfter})
+	// Stale candidate safety: using the pre-transfer snapshot (captured when state was VERIFIED_SOURCE),
+	// delayed cleanup after ownership transfer must NOT delete the promoted object.
+	app.deletePendingDraftAttempts(ctx, ctx, fake, []store.DraftUploadAttempt{*attOrigBeforeTransfer})
 	if _, _, err := fake.Get(ctx, origPDFKey); err != nil {
 		t.Fatalf("stale cleanup candidate deleted transferred object %s: %v", origPDFKey, err)
 	}
@@ -332,5 +340,96 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 	attOrigFinal, _ := db.GetDraftAttemptByObjectKey(ctx, origPDFKey)
 	if attOrigFinal.State != store.DraftDocStateDeleted || attOrigFinal.ObjectDeletedAt.IsZero() {
 		t.Fatalf("expected transferred attempt to be marked DELETED after order cleanup, got %+v", attOrigFinal)
+	}
+}
+
+func TestPhase2C_AvailabilityChangeBetweenFeasibilityAndAcceptance(t *testing.T) {
+	ctx := context.Background()
+	fake := objectstore.NewFakeStore()
+	app, db, _ := setupD21AppServer(t, testViewingStore{fake})
+	app.cfg.independentUploadsEnabled = true
+	app.cfg.devMode = false
+	h := app.routes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" {
+			app.hub.ServeHTTP(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	kioskConn, cancelKiosk := connectKioskWithHealth(t, srv.URL, "kiosk-avail-race", contracts.PrinterHealth{
+		Online:                 true,
+		State:                  "IDLE",
+		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+		PaperTrayStatus:        "OK",
+		EstimatedSheets:        50,
+		ConfiguredTrayCapacity: 250,
+		InventoryCalibrated:    true,
+		ExecutionSafe:          true,
+		UpdatedAt:              time.Now().UTC(),
+	})
+	defer cancelKiosk()
+
+	const origin = "https://xeroxgo.example"
+	root := doDraftReq(t, h, http.MethodPost, "/api/drafts", nil, nil, origin)
+	if root.Code != http.StatusCreated {
+		t.Fatalf("create draft failed: %d %s", root.Code, root.Body.String())
+	}
+	cookies := root.Result().Cookies()
+
+	pdfBytes := buildValidSizedPDF(t, 1024)
+	docID, objKey := addTestDirectDocument(t, h, cookies, "race.pdf", pdfBytes)
+	app.processNextDraftVerification(ctx)
+
+	// Deterministically disconnect kiosk after early feasibility passes and before final availability/acceptance.
+	hookTriggered := false
+	app.beforeFinalAvailabilityFn = func() {
+		hookTriggered = true
+		_ = kioskConn.Close(websocket.StatusNormalClosure, "kiosk disconnected")
+		cancelKiosk()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, condErr := app.checkPrinterCondition("kiosk-avail-race"); condErr != nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	subReq := httptest.NewRequest(http.MethodPost, origin+"/api/drafts/submissions", strings.NewReader(`{"kiosk_id":"kiosk-avail-race","documents":[{"document_id":"`+docID+`"}]}`))
+	subReq.Header.Set("Origin", origin)
+	subReq.Header.Set("Idempotency-Key", "idem-avail-race")
+	for _, ck := range cookies {
+		subReq.AddCookie(ck)
+	}
+	subRec := httptest.NewRecorder()
+	h.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusAccepted {
+		t.Fatalf("submit failed: %d %s", subRec.Code, subRec.Body.String())
+	}
+	loc := subRec.Header().Get("Location")
+	app.processOneDraftSubmission(ctx)
+
+	if !hookTriggered {
+		t.Fatal("expected beforeReserveCommitFn to trigger between early feasibility and final acceptance")
+	}
+
+	pollRec := doDraftReq(t, h, http.MethodGet, loc, nil, cookies, origin)
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("poll failed: %d %s", pollRec.Code, pollRec.Body.String())
+	}
+	var subStatus map[string]interface{}
+	_ = json.Unmarshal(pollRec.Body.Bytes(), &subStatus)
+	if subStatus["state"] != "FAILED" {
+		t.Fatalf("expected FAILED submission after kiosk disconnect before acceptance, got %+v", subStatus)
+	}
+	// Source attempt must remain VERIFIED_SOURCE (not TRANSFERRED) and no order created.
+	att, err := db.GetDraftAttemptByObjectKey(ctx, objKey)
+	if err != nil || att == nil || att.State != store.DraftDocStateVerifiedSource {
+		t.Fatalf("expected source attempt to remain VERIFIED_SOURCE, got %+v %v", att, err)
 	}
 }

@@ -875,19 +875,34 @@ func (s *Store) MarkArtifactDeleted(ctx context.Context, objectKey string, now t
 	defer func() { _ = tx.Rollback() }()
 
 	nowNS := now.UTC().UnixNano()
-	if _, err := tx.ExecContext(ctx, s.rebind(`
+	res, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE document_artifacts
 SET state = ?, updated_at_ns = ?, next_retry_at_ns = 0
 WHERE object_key = ? AND state = ?;
-`), ArtifactStateDeleted, nowNS, objectKey, ArtifactStateDeletePending); err != nil {
+`), ArtifactStateDeleted, nowNS, objectKey, ArtifactStateDeletePending)
+	if err != nil {
 		return fmt.Errorf("mark artifact deleted %q: %w", objectKey, err)
 	}
-	if _, attErr := tx.ExecContext(ctx, s.rebind(`
+	transitioned := false
+	if affected, affErr := res.RowsAffected(); affErr == nil && affected > 0 {
+		transitioned = true
+	}
+	if !transitioned {
+		var curState string
+		if qErr := tx.QueryRowContext(ctx, s.rebind(`SELECT state FROM document_artifacts WHERE object_key = ?;`), objectKey).Scan(&curState); qErr == nil && curState == ArtifactStateDeleted {
+			transitioned = true
+		} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("mark artifact deleted %q: verify state: %w", objectKey, qErr)
+		}
+	}
+	if transitioned {
+		if _, attErr := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, object_deleted_at_ns = ?, updated_at_ns = ?
 WHERE object_key = ? AND state = ? AND object_deleted_at_ns = 0;
 `), DraftDocStateDeleted, nowNS, nowNS, objectKey, DraftAttemptStateTransferred); attErr != nil {
-		return fmt.Errorf("mark transferred attempt deleted %q: %w", objectKey, attErr)
+			return fmt.Errorf("mark transferred attempt deleted %q: %w", objectKey, attErr)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("mark artifact deleted %q: commit: %w", objectKey, err)

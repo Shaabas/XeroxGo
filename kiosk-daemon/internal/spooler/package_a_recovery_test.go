@@ -642,6 +642,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		_ = st.MarkJobSubmittingWithBaseline(ctx, cmd0.JobID, true, 100, "1.1", 7, time.Now().UTC().Add(-time.Second))
 		_ = st.RecordJobSubmission(ctx, cmd0.JobID, "HPTank-91")
 
+		var client *Client
 		var polls atomic.Int32
 		runner := withEmptyNativeIPPEvidence(func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if name == "lpstat" {
@@ -655,6 +656,18 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		})
 		poller := func(context.Context) printer.HardwareTelemetry {
 			n := polls.Add(1)
+			// Deterministically inject transient UNVERIFIED shared health once settling is active (n==2..4),
+			// then restore HEALTHY at n==5 before IDLE quiescence at n>=10.
+			if client != nil {
+				if n == 2 {
+					client.snapshotMu.Lock()
+					client.latestSnap.Health.EvaluatedHealth = contracts.EvaluatedHealthUnverified
+					client.latestSnap.Health.Online = false
+					client.snapshotMu.Unlock()
+				} else if n == 5 {
+					setHealthySnapshot(client, time.Now().UTC())
+				}
+			}
 			stState := "PRINTING"
 			if n >= 10 {
 				stState = "IDLE"
@@ -665,7 +678,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			}
 		}
 
-		client, err := NewClient(ClientConfig{
+		client, err = NewClient(ClientConfig{
 			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pa", StateStore: st,
 			CUPSQueue: "HPTank", NativeIPPURI: "ipp://192.168.1.50:631/ipp/print",
 			CUPSRunner: runner, SNMPPoller: poller, DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr",
@@ -674,17 +687,7 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewClient: %v", err)
 		}
-		// Start with healthy snapshot, then inject temporary UNVERIFIED snapshot during settling!
 		setHealthySnapshot(client, time.Now().UTC())
-		go func() {
-			time.Sleep(40 * time.Millisecond)
-			client.snapshotMu.Lock()
-			client.latestSnap.Health.EvaluatedHealth = contracts.EvaluatedHealthUnverified
-			client.latestSnap.Health.Online = false
-			client.snapshotMu.Unlock()
-			time.Sleep(60 * time.Millisecond)
-			setHealthySnapshot(client, time.Now().UTC())
-		}()
 
 		stored0, _ := st.GetJob(ctx, cmd0.JobID)
 		client.resumeCUPSMonitoring(ctx, stored0)

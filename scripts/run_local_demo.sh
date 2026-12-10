@@ -92,7 +92,7 @@ KIOSK_BIN="${TEMP_DIR}/xeroxgo-kiosk"
 (cd "${REPO_ROOT}" && CGO_ENABLED=0 go build -o "${KIOSK_BIN}" ./kiosk-daemon/cmd/daemon)
 
 # Start Cloud Server
-"${CLOUD_BIN}" > "${CLOUD_LOG}" 2>&1 &
+XEROXGO_INDEPENDENT_UPLOADS_ENABLED=true "${CLOUD_BIN}" > "${CLOUD_LOG}" 2>&1 &
 CLOUD_PID=$!
 
 # Wait for cloud server healthz
@@ -193,41 +193,66 @@ if res.returncode != 0:
 with open(pdf_path, "rb") as f:
     pdf_bytes = f.read()
 
-# 2. Upload PDF with 2 copies, DUPLEX_LONG_EDGE
-boundary = "----WebKitFormBoundaryXeroxGoSmokeTest7MA4YWxkTrZu0gW"
-body = bytearray()
+# 2. Submit PDF via draft-reference flow with 2 copies, DUPLEX_LONG_EDGE
+import http.cookiejar, uuid
 
-# file field
-body.extend(f"--{boundary}\r\n".encode())
-body.extend(b'Content-Disposition: form-data; name="file"; filename="test_doc.pdf"\r\n')
-body.extend(b"Content-Type: application/pdf\r\n\r\n")
-body.extend(pdf_bytes)
-body.extend(b"\r\n")
+cj = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
 
-# copies field
-body.extend(f"--{boundary}\r\n".encode())
-body.extend(b'Content-Disposition: form-data; name="copies"\r\n\r\n')
-body.extend(b"2\r\n")
+def api_json(method, url, payload=None, headers=None):
+    hdrs = {"Origin": base_url}
+    if headers:
+        hdrs.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with opener.open(req, timeout=10) as resp:
+        raw = resp.read().decode("utf-8")
+        return resp.status, (json.loads(raw) if raw else {}), resp.headers
 
-# duplex field
-body.extend(f"--{boundary}\r\n".encode())
-body.extend(b'Content-Disposition: form-data; name="duplex"\r\n\r\n')
-body.extend(b"DUPLEX_LONG_EDGE\r\n")
-body.extend(f"--{boundary}--\r\n".encode())
-
-upload_url = f"{base_url}/api/k/{kiosk_id}/upload"
-req = urllib.request.Request(
-    upload_url,
-    data=bytes(body),
-    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    method="POST"
-)
-
-with urllib.request.urlopen(req, timeout=10) as resp:
-    if resp.status != 200:
-        print(f"Upload failed with status {resp.status}", file=sys.stderr)
+_, draft_resp, _ = api_json("POST", f"{base_url}/api/drafts")
+doc_id = "doc_" + uuid.uuid4().hex
+_, doc_resp, _ = api_json("POST", f"{base_url}/api/drafts/documents", {
+    "document_id": doc_id,
+    "filename": "test_doc.pdf",
+    "expected_size_bytes": len(pdf_bytes),
+})
+put_url = f"{base_url}/api/document-upload"
+put_headers = {"Content-Type": "application/pdf"}
+if doc_resp.get("upload_token"):
+    put_headers["Authorization"] = f"Bearer {doc_resp['upload_token']}"
+put_req = urllib.request.Request(put_url, data=pdf_bytes, headers=put_headers, method="POST")
+with opener.open(put_req, timeout=10) as put_r:
+    if put_r.status not in (200, 201, 202):
+        print(f"Direct upload failed with status {put_r.status}", file=sys.stderr)
         sys.exit(1)
-    upload_data = json.loads(resp.read().decode())
+
+for _ in range(50):
+    _, doc_status, _ = api_json("GET", f"{base_url}/api/drafts/documents/{doc_id}")
+    if doc_status.get("state") == "VERIFIED_SOURCE":
+        break
+    time.sleep(0.1)
+
+_, _, sub_headers = api_json("POST", f"{base_url}/api/drafts/submissions", {
+    "kiosk_id": kiosk_id,
+    "documents": [{"document_id": doc_id, "options": {"copies": 2, "duplex": "DUPLEX_LONG_EDGE"}}],
+}, headers={"Idempotency-Key": str(uuid.uuid4())})
+sub_loc = sub_headers.get("Location")
+if sub_loc.startswith("/"):
+    sub_loc = base_url + sub_loc
+
+upload_data = {}
+for _ in range(100):
+    _, upload_data, _ = api_json("GET", sub_loc)
+    if upload_data.get("state") in ("ACCEPTED", "FAILED"):
+        break
+    time.sleep(0.1)
+
+if upload_data.get("state") != "ACCEPTED":
+    print(f"Draft submission failed: {upload_data}", file=sys.stderr)
+    sys.exit(1)
 
 order_id = upload_data.get("order_id")
 total_pages = upload_data.get("total_pages")

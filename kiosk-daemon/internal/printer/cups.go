@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/url"
 	"os/exec"
@@ -610,34 +611,76 @@ func (e *AttributionCompromisedError) Error() string {
 }
 
 // ExpectedCounterDelta returns the expected hardware counter delta for the job given its unit.
-// For RFC 3805 unit 7 (impressions) on simplex, 1 impression equals 1 sheet.
+// For RFC 3805 unit 7 (impressions), each imposed content side is 1 impression, so expected
+// impressions across copies is TotalPages * Copies (unused duplex backs are not assumed to
+// increment hardware impression counters).
 // For unit 8 (sheets) or uncalibrated mock unit 0, expected delta equals TotalSheets.
 func ExpectedCounterDelta(cmd contracts.PrintJobCommand, unit int64) int {
-	if cmd.Duplex == contracts.DuplexSimplex {
-		return cmd.TotalSheets
-	}
-	if unit == 7 && cmd.TotalPages > 0 && cmd.Copies > 0 {
-		return cmd.TotalPages * cmd.Copies
-	}
-	return cmd.TotalSheets
-}
-
-// ImpressionsToSheets converts attributable hardware counter delta into physical sheets.
-func ImpressionsToSheets(cmd contracts.PrintJobCommand, unit int64, delta int64) int {
-	if delta <= 0 {
+	if cmd.TotalSheets <= 0 {
 		return 0
 	}
 	if cmd.Duplex == contracts.DuplexSimplex || unit != 7 {
-		if int(delta) > cmd.TotalSheets {
+		return cmd.TotalSheets
+	}
+	if cmd.TotalPages <= 0 || cmd.Copies <= 0 {
+		return 0
+	}
+	p := int64(cmd.TotalPages)
+	c := int64(cmd.Copies)
+	if p > math.MaxInt64/c {
+		return 0
+	}
+	expected := p * c
+	if expected > int64(math.MaxInt) {
+		return 0
+	}
+	return int(expected)
+}
+
+// ImpressionsToSheets converts attributable hardware counter delta into cumulative physical sheets.
+// For unit 7 (impressions) on duplex jobs, each collated copy starts on a new sheet:
+//
+//	completeCopies = D / P, remainingImpressions = D % P
+//	sheets = completeCopies * S + ceil(remainingImpressions / 2)
+//
+// where P = TotalPages (content sides per copy) and S = ceil(P / 2) (sheets per copy).
+func ImpressionsToSheets(cmd contracts.PrintJobCommand, unit int64, delta int64) int {
+	if delta <= 0 || cmd.TotalSheets <= 0 {
+		return 0
+	}
+	if cmd.Duplex == contracts.DuplexSimplex || unit != 7 {
+		if delta >= int64(cmd.TotalSheets) {
 			return cmd.TotalSheets
 		}
 		return int(delta)
 	}
-	sheets := int((delta + 1) / 2)
-	if sheets > cmd.TotalSheets {
+	p := int64(cmd.TotalPages)
+	c := int64(cmd.Copies)
+	if p <= 0 || c <= 0 {
+		return 0
+	}
+	if p > math.MaxInt64/c {
+		return 0
+	}
+	expected := p * c
+	d := delta
+	if d > expected {
+		d = expected
+	}
+	sheetsPerCopy := (p-1)/2 + 1
+	completeCopies := d / p
+	remImpressions := d % p
+	if completeCopies > math.MaxInt64/sheetsPerCopy {
 		return cmd.TotalSheets
 	}
-	return sheets
+	sheets := completeCopies * sheetsPerCopy
+	if remImpressions > 0 {
+		sheets += (remImpressions-1)/2 + 1
+	}
+	if sheets > int64(cmd.TotalSheets) {
+		return cmd.TotalSheets
+	}
+	return int(sheets)
 }
 
 func isValidPageCounterReading(telem HardwareTelemetry) error {
@@ -1199,6 +1242,9 @@ func (t *counterAttributionTracker) validateAndTrackCounter(telem HardwareTeleme
 	delta := telem.LifeCount - t.baseline.Value
 	if delta < int64(t.baseline.PersistedSheets) {
 		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: counter delta %d is inconsistent with persisted progress %d sheets", delta, t.baseline.PersistedSheets))
+	}
+	if t.expectedDelta <= 0 {
+		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: invalid expected counter delta %d", t.expectedDelta))
 	}
 	if delta > int64(t.expectedDelta) {
 		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: unexpected counter increase %d exceeds expected %d", delta, t.expectedDelta))

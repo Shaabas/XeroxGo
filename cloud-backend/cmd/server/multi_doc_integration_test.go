@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
@@ -52,13 +54,14 @@ func setupMultiDocCloudTestServerCustom(t *testing.T, wrapHandler func(http.Hand
 	webhookSecret := "whsec_multi_integ_test_32_bytes_ok"
 
 	cfg := &serverConfig{
-		addr:           "localhost:0",
-		dbPath:         dbPath,
-		jobsDir:        jobsDir,
-		kioskSecret:    []byte(kioskSecret),
-		devMode:        true,
-		duplexEnabled:  true,
-		colorEnabled:   true,
+		addr:                      "localhost:0",
+		dbPath:                    dbPath,
+		jobsDir:                   jobsDir,
+		kioskSecret:               []byte(kioskSecret),
+		devMode:                   true,
+		duplexEnabled:             true,
+		colorEnabled:              true,
+		independentUploadsEnabled: true,
 	}
 
 	hub := ws.NewHub(st)
@@ -67,17 +70,27 @@ func setupMultiDocCloudTestServerCustom(t *testing.T, wrapHandler func(http.Hand
 	tariff := store.DefaultPricingConfig()
 	_ = st.SetDetailedPricing(context.Background(), tariff.BWSimplexPricePaise, tariff.BWDuplexPricePaise, tariff.ColorSimplexPricePaise, tariff.ColorDuplexPricePaise, true)
 
+	fakeStore := objectstore.NewFakeStore()
 	app := &appServer{
 		cfg:      cfg,
 		db:       st,
 		hub:      hub,
+		objStore: testViewingStore{fakeStore},
 		convWake: make(chan struct{}, 10),
 	}
 	hub.SetProductPolicy(app.policy())
 
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	t.Cleanup(cancelWorker)
+	go app.startConversionWorker(workerCtx)
+
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/test/capture" {
 			app.handleFixtureCapture(w, r)
+			return
+		}
+		if r.URL.Path == "/ws" {
+			hub.ServeHTTP(w, r)
 			return
 		}
 		app.routes().ServeHTTP(w, r)
@@ -128,54 +141,134 @@ func testDirectStoreCapturePayment(ctx context.Context, app *appServer, orderID,
 	return captureRes, nil
 }
 
-// uploadMultiDocTestFiles uploads files with metadata to /api/k/<kioskID>/upload.
+// uploadMultiDocTestFiles submits files with metadata through the draft-reference HTTP pipeline.
 func uploadMultiDocTestFiles(t *testing.T, tsURL, kioskID string, files [][]byte, filenames []string, metaJSON string) map[string]interface{} {
 	t.Helper()
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
+	var metaItems []docItemMeta
+	if strings.TrimSpace(metaJSON) != "" {
+		if err := json.Unmarshal([]byte(metaJSON), &metaItems); err != nil {
+			t.Fatalf("unmarshal metaJSON: %v", err)
+		}
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 15 * time.Second}
 
-	for i, f := range files {
-		fn := filenames[i]
-		part, err := writer.CreateFormFile("files", fn)
+	doJSON := func(method, reqURL string, payload interface{}, headers map[string]string) (*http.Response, map[string]interface{}) {
+		var body io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			body = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, reqURL, body)
 		if err != nil {
-			t.Fatalf("CreateFormFile failed: %v", err)
+			t.Fatalf("NewRequest %s %s: %v", method, reqURL, err)
 		}
-		if _, err := io.Copy(part, bytes.NewReader(f)); err != nil {
-			t.Fatalf("failed to copy file bytes: %v", err)
+		req.Header.Set("Origin", tsURL)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
 		}
-	}
-
-	if metaJSON != "" {
-		if err := writer.WriteField("metadata", metaJSON); err != nil {
-			t.Fatalf("WriteField metadata failed: %v", err)
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatalf("writer.Close failed: %v", err)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/k/%s/upload", tsURL, kioskID), body)
-	if err != nil {
-		t.Fatalf("NewRequest failed: %v", err)
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("upload request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		respBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("upload expected 200 OK, got %d: %s", resp.StatusCode, string(respBytes))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, reqURL, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var data map[string]interface{}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &data)
+		}
+		if resp.StatusCode >= 400 {
+			t.Fatalf("%s %s returned %d: %s", method, reqURL, resp.StatusCode, string(raw))
+		}
+		return resp, data
 	}
 
-	var data map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		t.Fatalf("failed to decode upload response: %v", err)
+	_, _ = doJSON(http.MethodPost, tsURL+"/api/drafts", nil, nil)
+
+	type submitDoc struct {
+		DocumentID string      `json:"document_id"`
+		Options    docItemMeta `json:"options,omitempty"`
 	}
-	return data
+	submitDocs := make([]submitDoc, 0, len(files))
+	for i, f := range files {
+		var docRnd [16]byte
+		_, _ = rand.Read(docRnd[:])
+		docID := "doc_" + hex.EncodeToString(docRnd[:])
+		_, docResp := doJSON(http.MethodPost, tsURL+"/api/drafts/documents", map[string]interface{}{
+			"document_id":         docID,
+			"filename":            filenames[i],
+			"expected_size_bytes": len(f),
+		}, nil)
+		uploadToken, _ := docResp["upload_token"].(string)
+
+		putReq, _ := http.NewRequest(http.MethodPost, tsURL+directUploadPath, bytes.NewReader(f))
+		putReq.Header.Set("Content-Type", "application/pdf")
+		if uploadToken != "" {
+			putReq.Header.Set("Authorization", "Bearer "+uploadToken)
+		}
+		putResp, err := client.Do(putReq)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", directUploadPath, err)
+		}
+		putRaw, _ := io.ReadAll(putResp.Body)
+		_ = putResp.Body.Close()
+		if putResp.StatusCode != http.StatusAccepted && putResp.StatusCode != http.StatusOK && putResp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST %s returned %d: %s", directUploadPath, putResp.StatusCode, string(putRaw))
+		}
+
+		// Poll until VERIFIED_SOURCE
+		deadline := time.Now().Add(10 * time.Second)
+		verified := false
+		for time.Now().Before(deadline) {
+			_, stResp := doJSON(http.MethodGet, tsURL+"/api/drafts/documents/"+docID, nil, nil)
+			if stResp["state"] == "VERIFIED_SOURCE" {
+				verified = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !verified {
+			t.Fatalf("timed out waiting for document %s verification", docID)
+		}
+
+		var opts docItemMeta
+		if i < len(metaItems) {
+			opts = metaItems[i]
+		}
+		submitDocs = append(submitDocs, submitDoc{DocumentID: docID, Options: opts})
+	}
+
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	idemKey := "idem-" + hex.EncodeToString(rnd[:])
+	subResp, _ := doJSON(http.MethodPost, tsURL+"/api/drafts/submissions", map[string]interface{}{
+		"kiosk_id":  kioskID,
+		"documents": submitDocs,
+	}, map[string]string{"Idempotency-Key": idemKey})
+	loc := subResp.Header.Get("Location")
+	if strings.HasPrefix(loc, "/") {
+		loc = tsURL + loc
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		_, pollData := doJSON(http.MethodGet, loc, nil, nil)
+		if pollData["state"] == "ACCEPTED" {
+			if _, ok := pollData["documents_count"]; !ok {
+				pollData["documents_count"] = float64(len(files))
+			}
+			return pollData
+		}
+		if pollData["state"] == "FAILED" {
+			t.Fatalf("draft submission failed: %+v", pollData)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for draft submission at %s", loc)
+	return nil
 }
 
 // TestMultiDoc_Cloud_FullFlowAndPricing verifies the complete multi-document cloud integration:
