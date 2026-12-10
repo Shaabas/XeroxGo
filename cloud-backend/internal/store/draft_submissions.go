@@ -189,6 +189,20 @@ type transferDocRecord struct {
 	srcSHA       string
 }
 
+func isValidHexSHA256(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) FinalizeDraftSubmission(ctx context.Context, sub *DraftSubmission, order Order, stock int, operation string, keys map[string]string, pinValidity time.Duration) error {
 	if strings.TrimSpace(operation) == "" {
 		return errors.New("operationID is required")
@@ -226,15 +240,16 @@ func (s *Store) FinalizeDraftSubmission(ctx context.Context, sub *DraftSubmissio
 					}
 				}
 			}
-			var docState, currentAttID, docObjKey, srcKey, srcSHA string
-			var srcSize int64
+			var docState, currentAttID, docObjKey, docActualSHA, srcKey, srcSHA string
+			var docActualSize, srcSize int64
 			var srcPages int
 			err := tx.QueryRowContext(ctx, s.rebind(`
-SELECT d.state, d.current_attempt_id, d.object_key, p.object_key, p.size_bytes, p.sha256, p.page_count
+SELECT d.state, d.current_attempt_id, d.object_key, d.actual_size_bytes, d.actual_sha256,
+       p.object_key, p.size_bytes, p.sha256, p.page_count
 FROM draft_documents d
 JOIN draft_source_pdfs p ON p.document_id = d.id
 WHERE d.draft_id = ? AND d.id = ?`+s.forUpdateClause()+`;
-`), sub.DraftID, docID).Scan(&docState, &currentAttID, &docObjKey, &srcKey, &srcSize, &srcSHA, &srcPages)
+`), sub.DraftID, docID).Scan(&docState, &currentAttID, &docObjKey, &docActualSize, &docActualSHA, &srcKey, &srcSize, &srcSHA, &srcPages)
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && docState != DraftDocStateVerifiedSource) {
 				return ErrDraftSubmissionConflict
 			}
@@ -242,13 +257,35 @@ WHERE d.draft_id = ? AND d.id = ?`+s.forUpdateClause()+`;
 				return err
 			}
 			srcKey = strings.TrimSpace(srcKey)
-			if currentAttID == "" || srcKey == "" || srcSize <= 0 || srcSize > 50_000_000 || srcPages <= 0 {
+			docObjKey = strings.TrimSpace(docObjKey)
+			srcSHA = strings.TrimSpace(srcSHA)
+			if currentAttID == "" || srcKey == "" || srcSize <= 0 || srcSize > 50_000_000 || srcPages <= 0 || !isValidHexSHA256(srcSHA) {
 				return ErrDraftSubmissionConflict
 			}
 			if srcKey != strings.TrimSpace(ordDoc.ObjectKey) ||
-				!strings.EqualFold(strings.TrimSpace(srcSHA), strings.TrimSpace(ordDoc.SHA256Checksum)) ||
+				!strings.EqualFold(srcSHA, strings.TrimSpace(ordDoc.SHA256Checksum)) ||
 				srcPages != ordDoc.SourcePageCount {
 				return ErrDraftSubmissionConflict
+			}
+			if srcKey == docObjKey {
+				if docActualSize != srcSize || !isValidHexSHA256(docActualSHA) || !strings.EqualFold(strings.TrimSpace(docActualSHA), srcSHA) {
+					return ErrDraftSubmissionConflict
+				}
+				var attState string
+				var attDeletedNS int64
+				if err := tx.QueryRowContext(ctx, s.rebind(`
+SELECT state, object_deleted_at_ns
+FROM draft_upload_attempts
+WHERE attempt_id = ? AND document_id = ? AND draft_id = ? AND object_key = ?`+s.forUpdateClause()+`;
+`), currentAttID, docID, sub.DraftID, srcKey).Scan(&attState, &attDeletedNS); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return ErrDraftSubmissionConflict
+					}
+					return err
+				}
+				if attState != DraftDocStateVerifiedSource || attDeletedNS != 0 {
+					return ErrDraftSubmissionConflict
+				}
 			}
 			if seenKeys[srcKey] {
 				return ErrDraftSubmissionConflict
@@ -281,14 +318,13 @@ WHERE d.draft_id = ? AND d.id = ?`+s.forUpdateClause()+`;
 		nowNS := s.AuthoritativeNow().UTC().UnixNano()
 		for _, tr := range transfers {
 			if tr.srcKey == tr.docObjectKey {
-				// Original uploaded PDF: transfer attempt out of draft cleanup and register order artifact.
+				// Original uploaded PDF: transfer VERIFIED_SOURCE attempt out of draft cleanup and register order artifact.
 				resAtt, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
 WHERE attempt_id = ? AND document_id = ? AND draft_id = ? AND object_key = ?
-  AND object_deleted_at_ns = 0 AND state NOT IN (?, ?, ?, ?, ?);
-`), DraftAttemptStateTransferred, nowNS, tr.attemptID, tr.docID, sub.DraftID, tr.srcKey,
-					DraftAttemptStateTransferred, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired, DraftDocStateFailed)
+  AND object_deleted_at_ns = 0 AND state = ?;
+`), DraftAttemptStateTransferred, nowNS, tr.attemptID, tr.docID, sub.DraftID, tr.srcKey, DraftDocStateVerifiedSource)
 				if err != nil {
 					return fmt.Errorf("transfer draft attempt %q: %w", tr.attemptID, err)
 				}

@@ -469,12 +469,19 @@ func (s *Store) AuthorizeOrderArtifactDeletion(ctx context.Context, orderID stri
 		return nil, decision, nil
 	}
 
-	// Mark all non-deleted ORDER_JOB_PDF artifacts for this order as DELETE_PENDING atomically.
+	// Mark all non-deleted ORDER_JOB_PDF artifacts for this order as DELETE_PENDING atomically,
+	// preserving any transferred original upload until its upload cleanup horizon has elapsed.
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE document_artifacts
 SET state = ?, updated_at_ns = ?, next_retry_at_ns = ?
-WHERE owner_id = ? AND kind = ? AND state IN (?, ?);
-`), ArtifactStateDeletePending, nowNS, nowNS, orderID, ArtifactKindOrderJobPDF, ArtifactStateAvailable, ArtifactStateStaging); err != nil {
+WHERE owner_id = ? AND kind = ? AND state IN (?, ?)
+  AND NOT EXISTS (
+    SELECT 1 FROM draft_upload_attempts a
+    WHERE a.object_key = document_artifacts.object_key
+      AND a.state = ?
+      AND a.cleanup_horizon_at_ns > ?
+  );
+`), ArtifactStateDeletePending, nowNS, nowNS, orderID, ArtifactKindOrderJobPDF, ArtifactStateAvailable, ArtifactStateStaging, DraftAttemptStateTransferred, nowNS); err != nil {
 		return nil, OrderRetentionDecision{Retain: true, Reason: "update_error"}, err
 	}
 
@@ -675,6 +682,12 @@ SELECT DISTINCT o.order_id
 FROM orders o
 JOIN document_artifacts da ON da.owner_id = o.order_id AND da.kind = ?
 WHERE da.state IN (?, ?)
+  AND NOT EXISTS (
+    SELECT 1 FROM draft_upload_attempts a
+    WHERE a.object_key = da.object_key
+      AND a.state = ?
+      AND a.cleanup_horizon_at_ns > ?
+  )
   AND (
     o.status IN (?, ?)
     OR (
@@ -697,6 +710,7 @@ LIMIT ?;
 	rows, err := s.db.QueryContext(ctx, q,
 		ArtifactKindOrderJobPDF,
 		ArtifactStateAvailable, ArtifactStateStaging,
+		DraftAttemptStateTransferred, nowNS,
 		string(contracts.JobStatusCompleted), string(contracts.JobStatusFailedRefundable),
 		string(contracts.JobStatusPendingPayment), nowNS, nowNS,
 		limit,
@@ -745,9 +759,15 @@ SELECT object_key, kind, owner_id, state, size_bytes, sha256_checksum,
        operation_id, lease_expires_at_ns, created_at_ns, updated_at_ns, next_retry_at_ns
 FROM document_artifacts
 WHERE state = ? AND next_retry_at_ns <= ?`+kindClause+`
+  AND NOT EXISTS (
+    SELECT 1 FROM draft_upload_attempts a
+    WHERE a.object_key = document_artifacts.object_key
+      AND a.state = ?
+      AND a.cleanup_horizon_at_ns > ?
+  )
 ORDER BY next_retry_at_ns ASC
 LIMIT ?;
-`), ArtifactStateDeletePending, nowNS, limit)
+`), ArtifactStateDeletePending, nowNS, DraftAttemptStateTransferred, nowNS, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list artifacts due for deletion: %w", err)
 	}
@@ -848,21 +868,29 @@ func (s *Store) MarkArtifactDeleted(ctx context.Context, objectKey string, now t
 	if s == nil || s.db == nil {
 		return errors.New("store not initialized")
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark artifact deleted %q: begin tx: %w", objectKey, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	nowNS := now.UTC().UnixNano()
-	_, err := s.db.ExecContext(ctx, s.rebind(`
+	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE document_artifacts
 SET state = ?, updated_at_ns = ?, next_retry_at_ns = 0
 WHERE object_key = ? AND state = ?;
-`), ArtifactStateDeleted, nowNS, objectKey, ArtifactStateDeletePending)
-	if err != nil {
+`), ArtifactStateDeleted, nowNS, objectKey, ArtifactStateDeletePending); err != nil {
 		return fmt.Errorf("mark artifact deleted %q: %w", objectKey, err)
 	}
-	if _, attErr := s.db.ExecContext(ctx, s.rebind(`
+	if _, attErr := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, object_deleted_at_ns = ?, updated_at_ns = ?
 WHERE object_key = ? AND state = ? AND object_deleted_at_ns = 0;
 `), DraftDocStateDeleted, nowNS, nowNS, objectKey, DraftAttemptStateTransferred); attErr != nil {
 		return fmt.Errorf("mark transferred attempt deleted %q: %w", objectKey, attErr)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("mark artifact deleted %q: commit: %w", objectKey, err)
 	}
 	return nil
 }

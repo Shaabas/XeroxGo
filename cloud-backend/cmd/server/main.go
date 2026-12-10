@@ -345,18 +345,22 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 		return nil, &orderProcessingError{status: http.StatusServiceUnavailable, message: "document storage unavailable"}
 	}
 
-	tmpRoot := s.cfg.jobsDir
-	if strings.TrimSpace(tmpRoot) == "" {
-		tmpRoot = os.TempDir()
+	var tmpWorkDir string
+	if submission == nil {
+		tmpRoot := s.cfg.jobsDir
+		if strings.TrimSpace(tmpRoot) == "" {
+			tmpRoot = os.TempDir()
+		}
+		if err := os.MkdirAll(tmpRoot, 0700); err != nil {
+			return nil, &orderProcessingError{status: http.StatusInternalServerError, message: "failed to prepare workspace"}
+		}
+		var err error
+		tmpWorkDir, err = os.MkdirTemp(tmpRoot, "upload_work_*")
+		if err != nil {
+			return nil, &orderProcessingError{status: http.StatusInternalServerError, message: "failed to create isolated workspace"}
+		}
+		defer os.RemoveAll(tmpWorkDir)
 	}
-	if err := os.MkdirAll(tmpRoot, 0700); err != nil {
-		return nil, &orderProcessingError{status: http.StatusInternalServerError, message: "failed to prepare workspace"}
-	}
-	tmpWorkDir, err := os.MkdirTemp(tmpRoot, "upload_work_*")
-	if err != nil {
-		return nil, &orderProcessingError{status: http.StatusInternalServerError, message: "failed to create isolated workspace"}
-	}
-	defer os.RemoveAll(tmpWorkDir)
 
 	type preparedUploadJob struct {
 		jobID     string
@@ -430,6 +434,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 		doc       *store.DraftDocument
 		sourcePDF *store.DraftSourcePDF
 		opts      docPrintOptions
+		plan      printplan.Plan
 	}
 	var preloadedDocs []preloadedDraftDoc
 	if submission != nil {
@@ -483,7 +488,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 				return nil, &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: "total sheet count overflow", stage: "early_feasibility", docIndex: idx}
 			}
 			estimatedTotalSheets += docSheets
-			preloadedDocs[idx] = preloadedDraftDoc{doc: doc, sourcePDF: sourcePDF, opts: docOpts}
+			preloadedDocs[idx] = preloadedDraftDoc{doc: doc, sourcePDF: sourcePDF, opts: docOpts, plan: plan}
 		}
 
 		availableStock, condErr, verErr := s.checkPrinterConditionContext(ctx, kioskID)
@@ -519,23 +524,12 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 				doc := preloaded.doc
 				sourcePDF := preloaded.sourcePDF
 				docOpts = preloaded.opts
+				plan := preloaded.plan
 				originalFilename = doc.OriginalFilename
 
 				totalActualUploadedBytes += sourcePDF.Size
 				if totalActualUploadedBytes > maxDocumentSizeBytes {
 					return &orderProcessingError{status: http.StatusRequestEntityTooLarge, code: "DOCUMENT_TOO_LARGE", message: "combined order documents exceed 50 MB limit", stage: "early_feasibility", docIndex: idx}
-				}
-
-				plan, planErr := printplan.Build(sourcePDF.Pages, printplan.Options{
-					Copies:        docOpts.Copies,
-					Duplex:        docOpts.Duplex,
-					ColorMode:     docOpts.ColorMode,
-					PageRange:     docOpts.PageRange,
-					Orientation:   docOpts.Orientation,
-					PagesPerSheet: docOpts.PagesPerSheet,
-				})
-				if planErr != nil {
-					return &orderProcessingError{status: http.StatusBadRequest, code: "INVALID_DOCUMENT_SETTINGS", message: planErr.Error(), stage: "early_feasibility", docIndex: idx}
 				}
 
 				docPrice, priceErr := calculatePlanPricePaise(pricing, plan)

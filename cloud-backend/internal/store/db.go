@@ -340,9 +340,7 @@ CREATE TABLE IF NOT EXISTS print_configs (
     order_id TEXT PRIMARY KEY
         REFERENCES orders(order_id) ON DELETE CASCADE,
     download_url TEXT NOT NULL,
-    object_key TEXT NOT NULL DEFAULT '',
     sha256_checksum TEXT NOT NULL,
-    source_page_count INTEGER NOT NULL DEFAULT 0,
     total_pages INTEGER NOT NULL CHECK (total_pages > 0),
     total_sheets INTEGER NOT NULL CHECK (total_sheets > 0),
     copies INTEGER NOT NULL CHECK (copies > 0),
@@ -888,9 +886,7 @@ CREATE TABLE IF NOT EXISTS print_configs (
     order_id TEXT PRIMARY KEY
         REFERENCES orders(order_id) ON DELETE CASCADE,
     download_url TEXT NOT NULL,
-    object_key TEXT NOT NULL DEFAULT '',
     sha256_checksum TEXT NOT NULL,
-    source_page_count INTEGER NOT NULL DEFAULT 0,
     total_pages INTEGER NOT NULL CHECK (total_pages > 0),
     total_sheets INTEGER NOT NULL CHECK (total_sheets > 0),
     copies INTEGER NOT NULL CHECK (copies > 0),

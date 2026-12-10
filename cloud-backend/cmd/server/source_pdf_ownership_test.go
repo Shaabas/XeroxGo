@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +80,7 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 	if err := db.CreateDraftDocumentAndAttempt(ctx, store.DraftDocument{
 		ID: docPDF, DraftID: draftResp.ID, OriginalFilename: "orig.pdf", ContentType: "application/pdf",
 		ExpectedSizeBytes: int64(len(pdfBytes)), ExpectedSHA256: pdfSHA, CurrentAttemptID: "att_orig_1",
-		ObjectKey: origPDFKey, CleanupHorizonAt: now.Add(-time.Minute), // Horizon elapsed to test cleanup safety!
+		ObjectKey: origPDFKey, CleanupHorizonAt: now.Add(24 * time.Hour),
 	}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +291,8 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 		}
 	}
 
-	// Complete order & verify order retention eventually deletes both transferred PDFs
+	// Complete order at now+5h (BEFORE the 24h original upload cleanup horizon):
+	// converted PDF may be deleted, but original PDF under drafts/ must NOT be deleted before its 24h horizon!
 	for _, d := range ord.Documents {
 		if err := db.UpdateJobProgress(ctx, contracts.JobProgressEvent{
 			JobID: d.JobID, KioskID: "kiosk-demo", Status: contracts.JobStatusCompleted,
@@ -302,24 +301,36 @@ func TestPhase2C_SourceOwnershipTransferCleanupAndDownloadAuth(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	retentionTime := now.Add(24 * time.Hour)
+	beforeHorizon := now.Add(5 * time.Hour)
+	dueBefore, decBefore, err := db.AuthorizeOrderArtifactDeletion(ctx, accepted.OrderID, beforeHorizon)
+	if err != nil || decBefore.Retain {
+		t.Fatalf("AuthorizeOrderArtifactDeletion(beforeHorizon): decision=%+v err=%v", decBefore, err)
+	}
+	if len(dueBefore) != 1 || dueBefore[0].ObjectKey != convPDFKey {
+		t.Fatalf("expected only converted PDF due before upload horizon, got %+v", dueBefore)
+	}
+	app.deletePendingArtifactsInBucket(ctx, ctx, fake, dueBefore, objectstore.IsDocumentKey)
+	if _, _, err := fake.Get(ctx, origPDFKey); err != nil {
+		t.Fatalf("original PDF deleted before its 24h upload cleanup horizon: %v", err)
+	}
+	if _, _, err := fake.Get(ctx, convPDFKey); err == nil {
+		t.Fatalf("expected converted PDF %s to be deleted after order completion", convPDFKey)
+	}
+
+	// After the 24h upload cleanup horizon, original PDF becomes eligible and is deleted cleanly
+	retentionTime := now.Add(25 * time.Hour)
+	db.SetNowFunc(func() time.Time { return retentionTime })
+	defer db.SetNowFunc(nil)
 	dueArts, decision, err := db.AuthorizeOrderArtifactDeletion(ctx, accepted.OrderID, retentionTime)
 	if err != nil || decision.Retain {
 		t.Fatalf("AuthorizeOrderArtifactDeletion: decision=%+v err=%v", decision, err)
 	}
 	app.deletePendingArtifactsInBucket(ctx, ctx, fake, dueArts, objectstore.IsDocumentKey)
 	if _, _, err := fake.Get(ctx, origPDFKey); err == nil {
-		t.Fatalf("expected order retention cleanup to delete %s", origPDFKey)
-	}
-	if _, _, err := fake.Get(ctx, convPDFKey); err == nil {
-		t.Fatalf("expected order retention cleanup to delete %s", convPDFKey)
+		t.Fatalf("expected order retention cleanup to delete %s after horizon", origPDFKey)
 	}
 	attOrigFinal, _ := db.GetDraftAttemptByObjectKey(ctx, origPDFKey)
 	if attOrigFinal.State != store.DraftDocStateDeleted || attOrigFinal.ObjectDeletedAt.IsZero() {
 		t.Fatalf("expected transferred attempt to be marked DELETED after order cleanup, got %+v", attOrigFinal)
 	}
 }
-
-// Keep unused imports guard clean if needed
-var _ = os.DevNull
-var _ = filepath.Join

@@ -502,6 +502,11 @@ func (s *appServer) deletePendingArtifactsInBucket(parentCtx, cycleCtx context.C
 		if !keyAllowed(art.ObjectKey) {
 			continue
 		}
+		if strings.HasPrefix(art.ObjectKey, "drafts/") {
+			if att, attErr := s.db.GetDraftAttemptByObjectKey(cycleCtx, art.ObjectKey); attErr != nil || (att != nil && att.State == store.DraftAttemptStateTransferred && s.nowUTC().Before(att.CleanupHorizonAt)) {
+				continue
+			}
+		}
 		delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
 		delErr := targetStore.Delete(delCtx, art.ObjectKey)
 		cancel()
@@ -581,7 +586,10 @@ func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore object
 					}
 					continue
 				}
-				// Transferred (or unindexed) objects under drafts/ fall through to document_artifacts governance.
+				if att != nil && att.State == store.DraftAttemptStateTransferred && now.Before(att.CleanupHorizonAt) {
+					continue
+				}
+				// Transferred (after horizon) or unindexed objects under drafts/ fall through to document_artifacts governance.
 			}
 			art, err := s.db.GetArtifact(ctx, entry.Key)
 			if err != nil {
