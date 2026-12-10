@@ -159,6 +159,11 @@ func TestPackage5C_DisconnectWhileHealthy_AndRecoveryTransitions(t *testing.T) {
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-exec-rec", OrderID: "ord-exec-rec", KioskID: "kiosk-5c-pi-rec",
 		TotalPages: 1, TotalSheets: 1, Copies: 1, StartFromPage: 1, Duplex: contracts.DuplexSimplex,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = client.CheckPrinterHealth(ctx)

@@ -29,6 +29,15 @@ This directory contains the systemd units, environment templates, and safe mode-
 
 ## Staged Installation Sequence on Raspberry Pi
 
+### Prerequisites (System Packages)
+
+The kiosk daemon requires `qpdf` for source PDF page-count verification and custom page extraction, alongside CUPS and IPP/Avahi utilities:
+```bash
+sudo apt-get update
+sudo apt-get install -y qpdf cups-filters cups-ipp-utils
+```
+Verify `qpdf --version` succeeds before starting `xeroxgo-kiosk.service`.
+
 Execute each stage in order. **STOP immediately** if any command fails or any check does not match its expected state.
 
 ### Stage 1: Pre-Stop Check of Both SQLite Databases & CUPS Queues

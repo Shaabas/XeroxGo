@@ -127,7 +127,7 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 	}
 	defer st.Close()
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	checksum := hex.EncodeToString(sum[:])
 
@@ -168,18 +168,22 @@ func TestPackage5B_PiEnforcesCapabilitiesBeforeSubmission(t *testing.T) {
 
 	ctx := context.Background()
 	colorCmd := contracts.PrintJobCommand{
-		JobID:          "job-5b-color",
-		OrderID:        "ord-5b-color",
-		KioskID:        "kiosk-5b-cap",
-		DisplayCode:    "1111",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-5b-cap", "ord-5b-color", "job-5b-color"),
-		SHA256Checksum: checksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "COLOR",
-		StartFromPage:  1,
+		JobID:           "job-5b-color",
+		OrderID:         "ord-5b-color",
+		KioskID:         "kiosk-5b-cap",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-5b-cap", "ord-5b-color", "job-5b-color"),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "COLOR",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 	client.processJob(ctx, colorCmd)
 
@@ -209,7 +213,7 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 		t.Fatalf("expected uncalibrated 0 sheets, got sheets=%d calib=%v err=%v", sheets, calib, err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	checksum := hex.EncodeToString(sum[:])
 
@@ -250,18 +254,22 @@ func TestPackage5B_UncalibratedInventoryPreventsPhysicalSubmission(t *testing.T)
 
 	ctx := context.Background()
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-uncalibrated",
-		OrderID:        "ord-uncalibrated",
-		KioskID:        "kiosk-5b-uncalib",
-		DisplayCode:    "2222",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-5b-uncalib", "ord-uncalibrated", "job-uncalibrated"),
-		SHA256Checksum: checksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "BW",
-		StartFromPage:  1,
+		JobID:           "job-uncalibrated",
+		OrderID:         "ord-uncalibrated",
+		KioskID:         "kiosk-5b-uncalib",
+		DisplayCode:     "2222",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-5b-uncalib", "ord-uncalibrated", "job-uncalibrated"),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 	client.processJob(ctx, cmd)
 
@@ -288,15 +296,19 @@ func TestPackage5B_SimulationCannotBypassProductionCalibration(t *testing.T) {
 
 	// Insert an active PRINTING job
 	cmd := contracts.PrintJobCommand{
-		JobID:         "job-active-print",
-		OrderID:       "ord-active",
-		KioskID:       "kiosk-sim-bypass",
-		TotalPages:    1,
-		TotalSheets:   1,
-		Copies:        1,
-		StartFromPage: 1,
-		Duplex:        contracts.DuplexSimplex,
-		ColorMode:     "BW",
+		JobID:           "job-active-print",
+		OrderID:         "ord-active",
+		KioskID:         "kiosk-sim-bypass",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		StartFromPage:   1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)
@@ -442,7 +454,7 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 		t.Fatalf("initial calibration failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(30)
 	sum := sha256.Sum256(pdfBytes)
 	checksum := hex.EncodeToString(sum[:])
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -521,18 +533,22 @@ func TestPackage5B_EffectiveInventoryBoundsOnPiAndPhysicalSubmission(t *testing.
 
 	// Job requiring 30 sheets (> effective 25) must be rejected before physical submission even though SQLite has 100.
 	client.processJob(ctx, contracts.PrintJobCommand{
-		JobID:          "job-exceeds-physical-cap",
-		OrderID:        "ord-exceeds-physical-cap",
-		KioskID:        "kiosk-5b-bounds",
-		DisplayCode:    "3333",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-5b-bounds", "ord-exceeds-physical-cap", "job-exceeds-physical-cap"),
-		SHA256Checksum: checksum,
-		TotalPages:     30,
-		TotalSheets:    30,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "BW",
-		StartFromPage:  1,
+		JobID:           "job-exceeds-physical-cap",
+		OrderID:         "ord-exceeds-physical-cap",
+		KioskID:         "kiosk-5b-bounds",
+		DisplayCode:     "3333",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-5b-bounds", "ord-exceeds-physical-cap", "job-exceeds-physical-cap"),
+		SHA256Checksum:  checksum,
+		TotalPages:      30,
+		TotalSheets:     30,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		StartFromPage:   1,
+		SourcePageCount: 30,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	})
 	if submitted != 0 {
 		t.Fatalf("expected 0 physical submissions when 30 sheets > verified physical capacity 25, got %d", submitted)

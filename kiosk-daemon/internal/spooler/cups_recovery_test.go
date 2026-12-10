@@ -30,7 +30,7 @@ func TestCUPS_SuccessfulSubmissionAndIdempotentTracking(t *testing.T) {
 	}
 	defer store.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -101,17 +101,22 @@ func TestCUPS_SuccessfulSubmissionAndIdempotentTracking(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-cups-success",
-		OrderID:        "ord-cups-success",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "8888",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-cups", "ord-cups-success", "job-cups-success"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-cups-success",
+		OrderID:         "ord-cups-success",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "8888",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups", "ord-cups-success", "job-cups-success"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	_ = store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched)
@@ -152,16 +157,21 @@ func TestCUPS_AmbiguousSubmissionCrashedDuringLP(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-ambig-01",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "1111",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-ambig-01/jobs/job-ambig-01/pdf",
-		SHA256Checksum: strings.Repeat("0", 64),
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-ambig-01",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "1111",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-ambig-01/jobs/job-ambig-01/pdf",
+		SHA256Checksum:  strings.Repeat("0", 64),
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// 1. Save job in spooling
@@ -243,16 +253,21 @@ func TestCUPS_RestartReconcilesActiveJobInQueue(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-active-rec",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "2222",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-active-rec/jobs/job-active-rec/pdf",
-		SHA256Checksum: strings.Repeat("a", 64),
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-active-rec",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "2222",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-active-rec/jobs/job-active-rec/pdf",
+		SHA256Checksum:  strings.Repeat("a", 64),
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusPrinting); err != nil {
@@ -372,16 +387,21 @@ func TestCUPS_RestartReconcilesAlreadyCompletedJob(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-already-done",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "3333",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-already-done/jobs/job-already-done/pdf",
-		SHA256Checksum: strings.Repeat("b", 64),
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-already-done",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "3333",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-already-done/jobs/job-already-done/pdf",
+		SHA256Checksum:  strings.Repeat("b", 64),
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusPrinting); err != nil {
@@ -482,16 +502,21 @@ func TestCUPS_DuplicateCommandsIgnored(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-dup-01",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "5555",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-dup-01/jobs/job-dup-01/pdf",
-		SHA256Checksum: strings.Repeat("c", 64),
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-dup-01",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "5555",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-dup-01/jobs/job-dup-01/pdf",
+		SHA256Checksum:  strings.Repeat("c", 64),
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Pre-populate as completed
@@ -548,16 +573,21 @@ func TestCUPS_RetriedDispatch_NeverDuplicatesSubmission(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-cups-dup-test",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "9999",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-cups-dup-test/jobs/job-cups-dup-test/pdf",
-		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		TotalPages:     2,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-cups-dup-test",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "9999",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-cups-dup-test/jobs/job-cups-dup-test/pdf",
+		SHA256Checksum:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		TotalPages:      2,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Pre-seed the state store as having already submitted this job to CUPS
@@ -628,16 +658,21 @@ func TestCUPS_RestartWithCompletedJob_ReconcilesRemainingSheets(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-rec-sheets-01",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "4444",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-rec-sheets-01/jobs/job-rec-sheets-01/pdf",
-		SHA256Checksum: strings.Repeat("c", 64),
-		TotalPages:     10,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-rec-sheets-01",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "4444",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-rec-sheets-01/jobs/job-rec-sheets-01/pdf",
+		SHA256Checksum:  strings.Repeat("c", 64),
+		TotalPages:      10,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// 1. Job was saved in PRINTING with 2 sheets already printed and deducted before crash
@@ -761,16 +796,21 @@ func TestCUPS_RestartWithCompletedJob_PrinterHardwareError_PausesForReconciliati
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-rec-err-01",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "5555",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-rec-err-01/jobs/job-rec-err-01/pdf",
-		SHA256Checksum: strings.Repeat("d", 64),
-		TotalPages:     10,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-rec-err-01",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "5555",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-rec-err-01/jobs/job-rec-err-01/pdf",
+		SHA256Checksum:  strings.Repeat("d", 64),
+		TotalPages:      10,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
@@ -879,16 +919,21 @@ func TestCUPS_RestartWithCompletedJob_InsufficientStock_PausesForReconciliation(
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-rec-nostock-01",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "6666",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-rec-nostock-01/jobs/job-rec-nostock-01/pdf",
-		SHA256Checksum: strings.Repeat("e", 64),
-		TotalPages:     10,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-rec-nostock-01",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "6666",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-rec-nostock-01/jobs/job-rec-nostock-01/pdf",
+		SHA256Checksum:  strings.Repeat("e", 64),
+		TotalPages:      10,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
@@ -984,7 +1029,7 @@ func TestSpooler_PrePrintInventoryCheck_HonorsCloudTotalSheets(t *testing.T) {
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(4)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -996,17 +1041,22 @@ func TestSpooler_PrePrintInventoryCheck_HonorsCloudTotalSheets(t *testing.T) {
 
 	// N-Up duplex job: 4 document pages imposed onto 2 physical sheets
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-nup-duplex",
-		OrderID:        "ord-nup-duplex",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "7777",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-cups", "ord-nup-duplex", "job-nup-duplex"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     4,
-		TotalSheets:    2, // Authoritative cloud sheets
-		Copies:         1,
-		Duplex:         contracts.DuplexLongEdge,
-		StartFromPage:  1,
+		JobID:           "job-nup-duplex",
+		OrderID:         "ord-nup-duplex",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "7777",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups", "ord-nup-duplex", "job-nup-duplex"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      4,
+		TotalSheets:     2, // Authoritative cloud sheets
+		Copies:          1,
+		Duplex:          contracts.DuplexLongEdge,
+		StartFromPage:   1,
+		SourcePageCount: 4,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	var lpCalled atomic.Int32
@@ -1113,16 +1163,21 @@ func TestSpooler_DuplicateCompletion_NeverDoubleDeducts(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-dup-comp-01",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "8888",
-		DownloadURL: "/api/k/kiosk-cups/orders/job-dup-comp-01/jobs/job-dup-comp-01/pdf",
-		SHA256Checksum: strings.Repeat("0", 64),
-		TotalPages:     4,
-		TotalSheets:    4,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-dup-comp-01",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "8888",
+		DownloadURL:     "/api/k/kiosk-cups/orders/job-dup-comp-01/jobs/job-dup-comp-01/pdf",
+		SHA256Checksum:  strings.Repeat("0", 64),
+		TotalPages:      4,
+		TotalSheets:     4,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 4,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {

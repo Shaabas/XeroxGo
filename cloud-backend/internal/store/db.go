@@ -157,6 +157,18 @@ type OrderDocument struct {
 
 // Command converts an OrderDocument to a contracts.PrintJobCommand.
 func (d OrderDocument) Command(kioskID, displayCode string, totalDocs int) contracts.PrintJobCommand {
+	orient := strings.ToUpper(strings.TrimSpace(d.Orientation))
+	if orient == "" {
+		orient = "AUTO"
+	}
+	pps := d.PagesPerSheet
+	if pps <= 0 {
+		pps = 1
+	}
+	srcPages := d.SourcePageCount
+	if srcPages <= 0 {
+		srcPages = d.TotalPages
+	}
 	return contracts.PrintJobCommand{
 		JobID:            d.JobID,
 		OrderID:          d.OrderID,
@@ -168,10 +180,14 @@ func (d OrderDocument) Command(kioskID, displayCode string, totalDocs int) contr
 		DisplayCode:      displayCode,
 		DownloadURL:      d.DownloadURL,
 		SHA256Checksum:   d.SHA256Checksum,
+		SourcePageCount:  srcPages,
 		TotalPages:       d.TotalPages,
 		TotalSheets:      d.TotalSheets,
 		Copies:           d.Copies,
 		Duplex:           d.Duplex,
+		PageRange:        d.PageRange,
+		Orientation:      orient,
+		PagesPerSheet:    pps,
 		StartFromPage:    1,
 	}
 }
@@ -2073,20 +2089,23 @@ WHERE o.order_id = ?;
 	result := &Order{
 		OrderID: resOrderID,
 		Command: contracts.PrintJobCommand{
-			JobID:          jobID,
-			OrderID:        resOrderID,
-			DocumentIndex:  0,
-			TotalDocuments: 1,
-			KioskID:        kioskID,
-			DisplayCode:    displayCode,
-			DownloadURL:    downloadURL,
-			SHA256Checksum: sha256Check,
-			TotalPages:     totalPages,
-			TotalSheets:    totalSheets,
-			Copies:         copies,
-			Duplex:         contracts.DuplexMode(duplexStr),
-			StartFromPage:  startFromPage,
-			ColorMode:      colorMode,
+			JobID:           jobID,
+			OrderID:         resOrderID,
+			DocumentIndex:   0,
+			TotalDocuments:  1,
+			KioskID:         kioskID,
+			DisplayCode:     displayCode,
+			DownloadURL:     downloadURL,
+			SHA256Checksum:  sha256Check,
+			SourcePageCount: totalPages,
+			TotalPages:      totalPages,
+			TotalSheets:     totalSheets,
+			Copies:          copies,
+			Duplex:          contracts.DuplexMode(duplexStr),
+			Orientation:     "AUTO",
+			PagesPerSheet:   1,
+			StartFromPage:   startFromPage,
+			ColorMode:       colorMode,
 		},
 		Status:       contracts.JobStatus(statusStr),
 		PricePaise:   pricePaise,
@@ -2106,18 +2125,7 @@ WHERE o.order_id = ?;
 	}
 	result.Documents = docs
 	if len(docs) > 0 {
-		result.Command.JobID = docs[0].JobID
-		result.Command.OrderID = resOrderID
-		result.Command.DocumentIndex = 0
-		result.Command.TotalDocuments = len(docs)
-		result.Command.OriginalFilename = docs[0].OriginalFilename
-		result.Command.DownloadURL = docs[0].DownloadURL
-		result.Command.SHA256Checksum = docs[0].SHA256Checksum
-		result.Command.TotalPages = docs[0].TotalPages
-		result.Command.TotalSheets = docs[0].TotalSheets
-		result.Command.Copies = docs[0].Copies
-		result.Command.Duplex = docs[0].Duplex
-		result.Command.ColorMode = docs[0].ColorMode
+		result.Command = docs[0].Command(kioskID, displayCode, len(docs))
 	}
 
 	return result, nil

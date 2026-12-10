@@ -30,6 +30,7 @@ import (
 	"xeroxgo/kiosk-daemon/internal/state"
 	"xeroxgo/kiosk-daemon/internal/ui_ipc"
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 type wireMessage struct {
@@ -1419,10 +1420,14 @@ func (c *Client) sendJobAck(ctx context.Context, event contracts.JobProgressEven
 func isConflictingDuplicate(stored, incoming contracts.PrintJobCommand) bool {
 	if incoming.JobID != stored.JobID ||
 		incoming.KioskID != stored.KioskID ||
+		incoming.SourcePageCount != stored.SourcePageCount ||
 		incoming.TotalPages != stored.TotalPages ||
 		incoming.TotalSheets != stored.TotalSheets ||
 		incoming.Copies != stored.Copies ||
 		incoming.Duplex != stored.Duplex ||
+		strings.TrimSpace(incoming.PageRange) != strings.TrimSpace(stored.PageRange) ||
+		incoming.PagesPerSheet != stored.PagesPerSheet ||
+		!strings.EqualFold(strings.TrimSpace(incoming.Orientation), strings.TrimSpace(stored.Orientation)) ||
 		incoming.StartFromPage != stored.StartFromPage ||
 		!strings.EqualFold(incoming.SHA256Checksum, stored.SHA256Checksum) ||
 		incoming.DownloadURL != stored.DownloadURL ||
@@ -1803,6 +1808,10 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 		case contracts.DuplexSimplex, contracts.DuplexLongEdge, contracts.DuplexShortEdge:
 		default:
 			log.Printf("[SPOOLER] Rejecting incoming job %s: unsupported duplex mode %q", cmd.JobID, cmd.Duplex)
+			return false
+		}
+		if _, err := printplan.ValidateCommand(cmd); err != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid print plan: %v", cmd.JobID, err)
 			return false
 		}
 		cmd.OrderID = orderID
@@ -2862,6 +2871,13 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		}
 	}
 
+	preparedPath, prepCleanup, prepErr := printer.PrepareSourcePDFForPrint(ctx, finalPath, cmd)
+	if prepErr != nil {
+		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("failed to prepare source PDF for print: %v", prepErr))
+		return
+	}
+	defer prepCleanup()
+
 	// 5b. Acquire or refresh canonical health snapshot before acquiring calibrationMu
 	// so CheckPrinterHealth never runs while calibrationMu is held.
 	_ = c.ensureOrCurrentHealthSnapshot(ctx)
@@ -2919,8 +2935,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		return
 	}
 
-	// 6. Imposed print artifact (zero Pi-side slicing or transformation)
-	printPath := finalPath
+	// 6. Prepared print artifact (verified source PDF or qpdf-extracted page selection)
+	printPath := preparedPath
 	streamCmd := cmd
 
 	// 7. Register genuine live physical monitoring (PRINTING state is recorded only once pre-submission persistence succeeds)

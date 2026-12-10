@@ -402,6 +402,11 @@ func TestPackageB_ProgressOutcomeReplayAndAck_AttachAuthoritativeInventoryWithou
 		KioskID: "kiosk-pb-prog", DisplayCode: "7001", DownloadURL: "/api/k/kiosk-pb-prog/orders/ord-pb-1/jobs/job-pb-1/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -509,6 +514,11 @@ func TestPackageB_ProgressFailsClosedOnInventoryReadFailure(t *testing.T) {
 		KioskID: "kiosk-pb-fc", DisplayCode: "7002", DownloadURL: "/api/k/kiosk-pb-fc/orders/ord-pb-fc/jobs/job-pb-fc/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -561,6 +571,11 @@ func TestPackageB_CurrentHealthSnapshot_ConsistentInventoryTriple(t *testing.T) 
 		KioskID: "kiosk-pb-triple", DisplayCode: "7003", DownloadURL: "/api/k/kiosk-pb-triple/orders/ord-pb-triple/jobs/job-pb-triple/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -709,6 +724,11 @@ func TestPackageB_DepletionConcurrentWithConsumption_StillInvalidates(t *testing
 		KioskID: "kiosk-pb-conc", DisplayCode: "7004", DownloadURL: "/api/k/kiosk-pb-conc/orders/ord-pb-conc/jobs/job-pb-conc/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)

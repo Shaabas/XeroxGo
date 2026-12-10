@@ -58,7 +58,7 @@ func TestMultiDoc_OutOfOrderArrivalAndSequencing(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -82,7 +82,7 @@ func TestMultiDoc_OutOfOrderArrivalAndSequencing(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-multi-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -99,19 +99,24 @@ func TestMultiDoc_OutOfOrderArrivalAndSequencing(t *testing.T) {
 	orderID := "ord_out_of_order_123"
 	makeCmd := func(idx int, jobID string) contracts.PrintJobCommand {
 		return contracts.PrintJobCommand{
-			JobID:          jobID,
-			OrderID:        orderID,
-			DocumentIndex:  idx,
-			TotalDocuments: 3,
-			KioskID:        "kiosk-multi-1",
-			DisplayCode:    "8888",
-			DownloadURL: canonicalTestDownloadURL("kiosk-multi-1", orderID, jobID),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           jobID,
+			OrderID:         orderID,
+			DocumentIndex:   idx,
+			TotalDocuments:  3,
+			KioskID:         "kiosk-multi-1",
+			DisplayCode:     "8888",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-multi-1", orderID, jobID),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 	}
 
@@ -168,7 +173,7 @@ func TestMultiDoc_SiblingConsistencyValidation(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://127.0.0.1:9090/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-multi-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -182,19 +187,24 @@ func TestMultiDoc_SiblingConsistencyValidation(t *testing.T) {
 
 	validChecksum := strings.Repeat("a", 64)
 	baseCmd := contracts.PrintJobCommand{
-		JobID:          "job_sib_0",
-		OrderID:        "ord_sibling_test",
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-multi-test",
-		DisplayCode:    "5555",
-		DownloadURL: canonicalTestDownloadURL("kiosk-multi-test", "ord_sibling_test", "job_sib_0"),
-		SHA256Checksum: validChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_sib_0",
+		OrderID:         "ord_sibling_test",
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-multi-test",
+		DisplayCode:     "5555",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-multi-test", "ord_sibling_test", "job_sib_0"),
+		SHA256Checksum:  validChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Persist doc 0
@@ -247,7 +257,7 @@ func TestMultiDoc_DeduplicationWithoutReprint(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://127.0.0.1:9090/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-multi-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -261,19 +271,24 @@ func TestMultiDoc_DeduplicationWithoutReprint(t *testing.T) {
 
 	validChecksum := strings.Repeat("b", 64)
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job_dedup_01",
-		OrderID:        "ord_dedup_test",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-multi-test",
-		DisplayCode:    "1234",
-		DownloadURL: canonicalTestDownloadURL("kiosk-multi-test", "ord_dedup_test", "job_dedup_01"),
-		SHA256Checksum: validChecksum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_dedup_01",
+		OrderID:         "ord_dedup_test",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-multi-test",
+		DisplayCode:     "1234",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-multi-test", "ord_dedup_test", "job_dedup_01"),
+		SHA256Checksum:  validChecksum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Initial delivery
@@ -312,7 +327,7 @@ func TestMultiDoc_SingleCopyReplicationViaCUPS(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(2)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -333,7 +348,7 @@ func TestMultiDoc_SingleCopyReplicationViaCUPS(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-copies-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -348,19 +363,24 @@ func TestMultiDoc_SingleCopyReplicationViaCUPS(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job_copies_01",
-		OrderID:        "ord_copies_test",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-copies-test",
-		DisplayCode:    "7777",
-		DownloadURL: canonicalTestDownloadURL("kiosk-copies-test", "ord_copies_test", "job_copies_01"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     2,
-		TotalSheets:    6, // 2 pages * 3 copies = 6 sheets
-		Copies:         3,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_copies_01",
+		OrderID:         "ord_copies_test",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-copies-test",
+		DisplayCode:     "7777",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-copies-test", "ord_copies_test", "job_copies_01"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      2,
+		TotalSheets:     6, // 2 pages * 3 copies = 6 sheets
+		Copies:          3,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
@@ -385,7 +405,7 @@ func TestMultiDoc_HardwareFaultPausesOrder(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -412,7 +432,7 @@ func TestMultiDoc_HardwareFaultPausesOrder(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-fault-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -428,34 +448,44 @@ func TestMultiDoc_HardwareFaultPausesOrder(t *testing.T) {
 
 	orderID := "ord_fault_123"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_fault_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-fault-test",
-		DisplayCode:    "3333",
-		DownloadURL: canonicalTestDownloadURL("kiosk-fault-test", orderID, "job_fault_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_fault_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-fault-test",
+		DisplayCode:     "3333",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-fault-test", orderID, "job_fault_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_fault_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-fault-test",
-		DisplayCode:    "3333",
-		DownloadURL: canonicalTestDownloadURL("kiosk-fault-test", orderID, "job_fault_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_fault_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-fault-test",
+		DisplayCode:     "3333",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-fault-test", orderID, "job_fault_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Deliver both documents so order is admitted
@@ -502,7 +532,7 @@ func TestMultiDoc_OrderLevelPaperCheck(t *testing.T) {
 	// Set paper tray supply to 3 sheets
 	_ = store.ResetPaperTray(ctx, 3)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(2)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -520,7 +550,7 @@ func TestMultiDoc_OrderLevelPaperCheck(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-paper-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -537,34 +567,44 @@ func TestMultiDoc_OrderLevelPaperCheck(t *testing.T) {
 	orderID := "ord_paper_shortage"
 	// Order needs: doc 0 (2 sheets) + doc 1 (2 sheets) = 4 sheets. Tray only has 3 sheets.
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_paper_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-paper-test",
-		DisplayCode:    "4444",
-		DownloadURL: canonicalTestDownloadURL("kiosk-paper-test", orderID, "job_paper_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_paper_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-paper-test",
+		DisplayCode:     "4444",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-paper-test", orderID, "job_paper_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_paper_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-paper-test",
-		DisplayCode:    "4444",
-		DownloadURL: canonicalTestDownloadURL("kiosk-paper-test", orderID, "job_paper_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_paper_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-paper-test",
+		DisplayCode:     "4444",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-paper-test", orderID, "job_paper_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	client.handleIncomingJob(cmd0)
@@ -600,7 +640,7 @@ func TestMultiDoc_StartupRecoveryUnsubmitted(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -624,34 +664,44 @@ func TestMultiDoc_StartupRecoveryUnsubmitted(t *testing.T) {
 
 	orderID := "ord_recov_001"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_recov_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-recov-test",
-		DisplayCode:    "1111",
-		DownloadURL: canonicalTestDownloadURL("kiosk-recov-test", orderID, "job_recov_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_recov_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-recov-test",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-recov-test", orderID, "job_recov_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_recov_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-recov-test",
-		DisplayCode:    "1111",
-		DownloadURL: canonicalTestDownloadURL("kiosk-recov-test", orderID, "job_recov_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_recov_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-recov-test",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-recov-test", orderID, "job_recov_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Persist both as unsubmitted SPOOLING jobs
@@ -665,7 +715,7 @@ func TestMultiDoc_StartupRecoveryUnsubmitted(t *testing.T) {
 	// Start a fresh client
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-recov-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -722,7 +772,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -743,7 +793,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:                 strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:              "test-secret",
 		KioskID:                  "kiosk-comp-test",
 		StateStore:               store,
 		DownloadDir:              tmpDir,
@@ -761,34 +811,44 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 
 	orderID := "ord_comp_semantics"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_comp_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-comp-test",
-		DisplayCode:    "2222",
-		DownloadURL: canonicalTestDownloadURL("kiosk-comp-test", orderID, "job_comp_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_comp_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-comp-test",
+		DisplayCode:     "2222",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-comp-test", orderID, "job_comp_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_comp_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-comp-test",
-		DisplayCode:    "2222",
-		DownloadURL: canonicalTestDownloadURL("kiosk-comp-test", orderID, "job_comp_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_comp_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-comp-test",
+		DisplayCode:     "2222",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-comp-test", orderID, "job_comp_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	client.handleIncomingJob(cmd0)
@@ -837,7 +897,7 @@ func TestMultiDoc_DuplicateDispatchAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -849,34 +909,44 @@ func TestMultiDoc_DuplicateDispatchAfterRestart(t *testing.T) {
 
 	orderID := "ord_restart_dup_001"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_dup_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-dup-restart",
-		DisplayCode:    "1111",
-		DownloadURL: canonicalTestDownloadURL("kiosk-dup-restart", orderID, "job_dup_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_dup_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-dup-restart",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-dup-restart", orderID, "job_dup_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_dup_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-dup-restart",
-		DisplayCode:    "1111",
-		DownloadURL: canonicalTestDownloadURL("kiosk-dup-restart", orderID, "job_dup_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_dup_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-dup-restart",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-dup-restart", orderID, "job_dup_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Doc 0 was completed before daemon stopped/restarted
@@ -911,7 +981,7 @@ func TestMultiDoc_DuplicateDispatchAfterRestart(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-dup-restart",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -974,7 +1044,7 @@ func TestMultiDoc_DuplicateDispatchOnReconnection(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -998,7 +1068,7 @@ func TestMultiDoc_DuplicateDispatchOnReconnection(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-reconnect-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1014,34 +1084,44 @@ func TestMultiDoc_DuplicateDispatchOnReconnection(t *testing.T) {
 
 	orderID := "ord_reconnect_001"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_recon_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-reconnect-test",
-		DisplayCode:    "3333",
-		DownloadURL: canonicalTestDownloadURL("kiosk-reconnect-test", orderID, "job_recon_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_recon_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-reconnect-test",
+		DisplayCode:     "3333",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-reconnect-test", orderID, "job_recon_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_recon_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-reconnect-test",
-		DisplayCode:    "3333",
-		DownloadURL: canonicalTestDownloadURL("kiosk-reconnect-test", orderID, "job_recon_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_recon_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-reconnect-test",
+		DisplayCode:     "3333",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-reconnect-test", orderID, "job_recon_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -1096,7 +1176,7 @@ func TestMultiDoc_PartialCompletionAndRepeatedAdmission(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1115,7 +1195,7 @@ func TestMultiDoc_PartialCompletionAndRepeatedAdmission(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-repeat-admit",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1131,34 +1211,44 @@ func TestMultiDoc_PartialCompletionAndRepeatedAdmission(t *testing.T) {
 
 	orderID := "ord_repeat_admit"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_repeat_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-repeat-admit",
-		DisplayCode:    "4444",
-		DownloadURL: canonicalTestDownloadURL("kiosk-repeat-admit", orderID, "job_repeat_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_repeat_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-repeat-admit",
+		DisplayCode:     "4444",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-repeat-admit", orderID, "job_repeat_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_repeat_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-repeat-admit",
-		DisplayCode:    "4444",
-		DownloadURL: canonicalTestDownloadURL("kiosk-repeat-admit", orderID, "job_repeat_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_repeat_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-repeat-admit",
+		DisplayCode:     "4444",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-repeat-admit", orderID, "job_repeat_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	client.handleIncomingJob(cmd0)
@@ -1212,7 +1302,7 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1230,7 +1320,7 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-uncertain",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1246,34 +1336,44 @@ func TestMultiDoc_PreSubmissionSafety_UncertainSubmission(t *testing.T) {
 
 	orderID := "ord_uncertain_sub"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_uncert_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-uncertain",
-		DisplayCode:    "5555",
-		DownloadURL: canonicalTestDownloadURL("kiosk-uncertain", orderID, "job_uncert_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_uncert_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-uncertain",
+		DisplayCode:     "5555",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-uncertain", orderID, "job_uncert_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_uncert_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-uncertain",
-		DisplayCode:    "5555",
-		DownloadURL: canonicalTestDownloadURL("kiosk-uncertain", orderID, "job_uncert_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_uncert_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-uncertain",
+		DisplayCode:     "5555",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-uncertain", orderID, "job_uncert_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	_ = store.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
@@ -1325,7 +1425,7 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1354,7 +1454,7 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:       strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:    "test-secret",
 		KioskID:        "kiosk-existing-cups",
 		StateStore:     store,
 		DownloadDir:    tmpDir,
@@ -1373,19 +1473,24 @@ func TestMultiDoc_PreSubmissionSafety_ExistingCUPSJob(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job_existing_cups",
-		OrderID:        "ord_existing_cups",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-existing-cups",
-		DisplayCode:    "6666",
-		DownloadURL: canonicalTestDownloadURL("kiosk-existing-cups", "ord_existing_cups", "job_existing_cups"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_existing_cups",
+		OrderID:         "ord_existing_cups",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-existing-cups",
+		DisplayCode:     "6666",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-existing-cups", "ord_existing_cups", "job_existing_cups"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Save job and record existing CUPS job submission
@@ -1420,7 +1525,7 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1438,7 +1543,7 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-color-caps",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1461,20 +1566,24 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 	client.capsMu.Unlock()
 
 	colorCmd := contracts.PrintJobCommand{
-		JobID:          "job_color_unsupported",
-		OrderID:        "ord_color_caps",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-color-caps",
-		DisplayCode:    "7777",
-		DownloadURL: canonicalTestDownloadURL("kiosk-color-caps", "ord_color_caps", "job_color_unsupported"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "COLOR",
-		StartFromPage:  1,
+		JobID:           "job_color_unsupported",
+		OrderID:         "ord_color_caps",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-color-caps",
+		DisplayCode:     "7777",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-color-caps", "ord_color_caps", "job_color_unsupported"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "COLOR",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 
 	_ = store.SaveJob(ctx, colorCmd, contracts.JobStatusDispatched)
@@ -1500,20 +1609,24 @@ func TestMultiDoc_ColorCapabilitiesEnforcement(t *testing.T) {
 	client.capsMu.Unlock()
 
 	monoCmd := contracts.PrintJobCommand{
-		JobID:          "job_mono_unsupported",
-		OrderID:        "ord_mono_caps",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-color-caps",
-		DisplayCode:    "8888",
-		DownloadURL: canonicalTestDownloadURL("kiosk-color-caps", "ord_mono_caps", "job_mono_unsupported"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "BW",
-		StartFromPage:  1,
+		JobID:           "job_mono_unsupported",
+		OrderID:         "ord_mono_caps",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-color-caps",
+		DisplayCode:     "8888",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-color-caps", "ord_mono_caps", "job_mono_unsupported"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 
 	mockCalled = false
@@ -1544,7 +1657,7 @@ func TestMultiDoc_FailClosedOnStoreErrorsAndInconsistency(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1562,7 +1675,7 @@ func TestMultiDoc_FailClosedOnStoreErrorsAndInconsistency(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-fail-closed",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1579,34 +1692,44 @@ func TestMultiDoc_FailClosedOnStoreErrorsAndInconsistency(t *testing.T) {
 	orderID := "ord_inconsistent_seq"
 	// Create inconsistent order state: doc 1 is completed, but doc 0 is NOT completed
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_inconsist_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-fail-closed",
-		DisplayCode:    "9999",
-		DownloadURL: canonicalTestDownloadURL("kiosk-fail-closed", orderID, "job_inconsist_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_inconsist_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-fail-closed",
+		DisplayCode:     "9999",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-fail-closed", orderID, "job_inconsist_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_inconsist_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-fail-closed",
-		DisplayCode:    "9999",
-		DownloadURL: canonicalTestDownloadURL("kiosk-fail-closed", orderID, "job_inconsist_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_inconsist_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-fail-closed",
+		DisplayCode:     "9999",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-fail-closed", orderID, "job_inconsist_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	_ = store.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
@@ -1639,7 +1762,7 @@ func TestMultiDoc_QueueSaturation_FIFOOrder(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1658,7 +1781,7 @@ func TestMultiDoc_QueueSaturation_FIFOOrder(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-sat-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1680,19 +1803,24 @@ func TestMultiDoc_QueueSaturation_FIFOOrder(t *testing.T) {
 	var cmds []contracts.PrintJobCommand
 	for i := 0; i < totalDocs; i++ {
 		cmd := contracts.PrintJobCommand{
-			JobID:          fmt.Sprintf("job_sat_%d", i),
-			OrderID:        orderID,
-			DocumentIndex:  i,
-			TotalDocuments: totalDocs,
-			KioskID:        "kiosk-sat-1",
-			DisplayCode:    "5555",
-			DownloadURL: canonicalTestDownloadURL("kiosk-sat-1", orderID, fmt.Sprintf("job_sat_%d", i)),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           fmt.Sprintf("job_sat_%d", i),
+			OrderID:         orderID,
+			DocumentIndex:   i,
+			TotalDocuments:  totalDocs,
+			KioskID:         "kiosk-sat-1",
+			DisplayCode:     "5555",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-sat-1", orderID, fmt.Sprintf("job_sat_%d", i)),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = store.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 		cmds = append(cmds, cmd)
@@ -1736,7 +1864,7 @@ func TestMultiDoc_DeferredOrder_Sequencing(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1748,7 +1876,7 @@ func TestMultiDoc_DeferredOrder_Sequencing(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-def-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1771,19 +1899,24 @@ func TestMultiDoc_DeferredOrder_Sequencing(t *testing.T) {
 	orderA := "ord_deferred_A"
 	for i := 0; i < 3; i++ {
 		cmd := contracts.PrintJobCommand{
-			JobID:          fmt.Sprintf("job_A_%d", i),
-			OrderID:        orderA,
-			DocumentIndex:  i,
-			TotalDocuments: 3,
-			KioskID:        "kiosk-def-1",
-			DisplayCode:    "1111",
-			DownloadURL: canonicalTestDownloadURL("kiosk-def-1", orderA, fmt.Sprintf("job_A_%d", i)),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           fmt.Sprintf("job_A_%d", i),
+			OrderID:         orderA,
+			DocumentIndex:   i,
+			TotalDocuments:  3,
+			KioskID:         "kiosk-def-1",
+			DisplayCode:     "1111",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-def-1", orderA, fmt.Sprintf("job_A_%d", i)),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = store.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	}
@@ -1835,7 +1968,7 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1849,19 +1982,24 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 	totalDocs := 4
 	for i := 0; i < totalDocs; i++ {
 		cmd := contracts.PrintJobCommand{
-			JobID:          fmt.Sprintf("job_startup_%d", i),
-			OrderID:        orderID,
-			DocumentIndex:  i,
-			TotalDocuments: totalDocs,
-			KioskID:        "kiosk-startup-1",
-			DisplayCode:    "3333",
-			DownloadURL: canonicalTestDownloadURL("kiosk-startup-1", orderID, fmt.Sprintf("job_startup_%d", i)),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           fmt.Sprintf("job_startup_%d", i),
+			OrderID:         orderID,
+			DocumentIndex:   i,
+			TotalDocuments:  totalDocs,
+			KioskID:         "kiosk-startup-1",
+			DisplayCode:     "3333",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-startup-1", orderID, fmt.Sprintf("job_startup_%d", i)),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		// Save doc 0 as COMPLETED, and docs 1, 2, 3 as unsubmitted SPOOLING
 		status := contracts.JobStatusDispatched
@@ -1888,7 +2026,7 @@ func TestMultiDoc_StartupRecovery_FIFOOrder(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-startup-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1958,7 +2096,7 @@ func (s *failureInjectedStore) GetJobsByOrderID(ctx context.Context, orderID str
 // submissions occur, and jobs are transitioned to PAUSED_ERROR reporting the database inconsistency.
 func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 	ctx := context.Background()
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1990,34 +2128,44 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 
 		orderID := "ord_inj_err_1"
 		cmd0 := contracts.PrintJobCommand{
-			JobID:          "job_inj_0",
-			OrderID:        orderID,
-			DocumentIndex:  0,
-			TotalDocuments: 2,
-			KioskID:        "kiosk-inj-1",
-			DisplayCode:    "7777",
-			DownloadURL: canonicalTestDownloadURL("kiosk-inj-1", orderID, "job_inj_0"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job_inj_0",
+			OrderID:         orderID,
+			DocumentIndex:   0,
+			TotalDocuments:  2,
+			KioskID:         "kiosk-inj-1",
+			DisplayCode:     "7777",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-inj-1", orderID, "job_inj_0"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		cmd1 := contracts.PrintJobCommand{
-			JobID:          "job_inj_1",
-			OrderID:        orderID,
-			DocumentIndex:  1,
-			TotalDocuments: 2,
-			KioskID:        "kiosk-inj-1",
-			DisplayCode:    "7777",
-			DownloadURL: canonicalTestDownloadURL("kiosk-inj-1", orderID, "job_inj_1"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job_inj_1",
+			OrderID:         orderID,
+			DocumentIndex:   1,
+			TotalDocuments:  2,
+			KioskID:         "kiosk-inj-1",
+			DisplayCode:     "7777",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-inj-1", orderID, "job_inj_1"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = store.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
 		_ = store.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
@@ -2029,7 +2177,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-inj-1",
 			StateStore:    fStore,
 			DownloadDir:   tmpDir,
@@ -2101,19 +2249,24 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 
 		orderID := "ord_inj_empty_2"
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job_inj_empty_0",
-			OrderID:        orderID,
-			DocumentIndex:  0,
-			TotalDocuments: 1,
-			KioskID:        "kiosk-inj-2",
-			DisplayCode:    "7778",
-			DownloadURL: canonicalTestDownloadURL("kiosk-inj-2", orderID, "job_inj_empty_0"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job_inj_empty_0",
+			OrderID:         orderID,
+			DocumentIndex:   0,
+			TotalDocuments:  1,
+			KioskID:         "kiosk-inj-2",
+			DisplayCode:     "7778",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-inj-2", orderID, "job_inj_empty_0"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = store.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 
@@ -2124,7 +2277,7 @@ func TestMultiDoc_StartupRecovery_InjectedSQLiteFailure(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-inj-2",
 			StateStore:    fStore,
 			DownloadDir:   tmpDir,
@@ -2189,7 +2342,7 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2216,7 +2369,7 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-large-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -2247,19 +2400,24 @@ func TestMultiDoc_OrdersLargerThanQueueCapacity(t *testing.T) {
 	// Deliver all 5 documents. Each must be admitted and persisted regardless of in-memory queue capacity.
 	for i := 0; i < totalDocs; i++ {
 		cmd := contracts.PrintJobCommand{
-			JobID:          fmt.Sprintf("job_large_%d", i),
-			OrderID:        orderID,
-			DocumentIndex:  i,
-			TotalDocuments: totalDocs,
-			KioskID:        "kiosk-large-1",
-			DisplayCode:    "8888",
-			DownloadURL: canonicalTestDownloadURL("kiosk-large-1", orderID, fmt.Sprintf("job_large_%d", i)),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           fmt.Sprintf("job_large_%d", i),
+			OrderID:         orderID,
+			DocumentIndex:   i,
+			TotalDocuments:  totalDocs,
+			KioskID:         "kiosk-large-1",
+			DisplayCode:     "8888",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-large-1", orderID, fmt.Sprintf("job_large_%d", i)),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		client.handleIncomingJob(cmd)
 	}
@@ -2306,7 +2464,7 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2333,7 +2491,7 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-final-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -2355,49 +2513,64 @@ func TestMultiDoc_QueueFullArrivalOfFinalDocument(t *testing.T) {
 
 	orderID := "ord_final_doc_full"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_final_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 3,
-		KioskID:        "kiosk-final-1",
-		DisplayCode:    "9991",
-		DownloadURL: canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_final_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  3,
+		KioskID:         "kiosk-final-1",
+		DisplayCode:     "9991",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_final_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 3,
-		KioskID:        "kiosk-final-1",
-		DisplayCode:    "9991",
-		DownloadURL: canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_final_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  3,
+		KioskID:         "kiosk-final-1",
+		DisplayCode:     "9991",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd2 := contracts.PrintJobCommand{
-		JobID:          "job_final_2",
-		OrderID:        orderID,
-		DocumentIndex:  2,
-		TotalDocuments: 3,
-		KioskID:        "kiosk-final-1",
-		DisplayCode:    "9991",
-		DownloadURL: canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_2"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_final_2",
+		OrderID:         orderID,
+		DocumentIndex:   2,
+		TotalDocuments:  3,
+		KioskID:         "kiosk-final-1",
+		DisplayCode:     "9991",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-final-1", orderID, "job_final_2"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// 1. Deliver doc 0 and doc 1
@@ -2470,7 +2643,7 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2499,19 +2672,24 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 	totalDocs := 4
 	makeCmd := func(idx int) contracts.PrintJobCommand {
 		return contracts.PrintJobCommand{
-			JobID:          fmt.Sprintf("job_rec_lg_%d", idx),
-			OrderID:        orderID,
-			DocumentIndex:  idx,
-			TotalDocuments: totalDocs,
-			KioskID:        "kiosk-rec-lg-1",
-			DisplayCode:    "4444",
-			DownloadURL: canonicalTestDownloadURL("kiosk-rec-lg-1", orderID, fmt.Sprintf("job_rec_lg_%d", idx)),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           fmt.Sprintf("job_rec_lg_%d", idx),
+			OrderID:         orderID,
+			DocumentIndex:   idx,
+			TotalDocuments:  totalDocs,
+			KioskID:         "kiosk-rec-lg-1",
+			DisplayCode:     "4444",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-rec-lg-1", orderID, fmt.Sprintf("job_rec_lg_%d", idx)),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 	}
 
@@ -2530,7 +2708,7 @@ func TestMultiDoc_LargerThanQueueCapacity_RestartReconnect(t *testing.T) {
 	// Start client with constrained queue capacity = 2
 	client, err := NewClient(ClientConfig{
 		CloudURL:      strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-rec-lg-1",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -2606,7 +2784,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 	ctx := context.Background()
 	_ = store.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2688,7 +2866,7 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:         strings.Replace(fileServer.URL, "http://", "ws://", 1) + "/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:      "test-secret",
 		KioskID:          "kiosk-cups-opts",
 		StateStore:       store,
 		DownloadDir:      tmpDir,
@@ -2728,36 +2906,44 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 	// Part 1: Order with 2 documents having distinct options (copies, duplex, color)
 	orderID := "ord_cups_opts_001"
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job_opts_0",
-		OrderID:        orderID,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-cups-opts",
-		DisplayCode:    "1111",
-		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderID, "job_opts_0"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    2,
-		Copies:         2,
-		Duplex:         contracts.DuplexLongEdge,
-		ColorMode:      "COLOR",
-		StartFromPage:  1,
+		JobID:           "job_opts_0",
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-cups-opts",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups-opts", orderID, "job_opts_0"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     2,
+		Copies:          2,
+		Duplex:          contracts.DuplexLongEdge,
+		ColorMode:       "COLOR",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job_opts_1",
-		OrderID:        orderID,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-cups-opts",
-		DisplayCode:    "1111",
-		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderID, "job_opts_1"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "BW",
-		StartFromPage:  1,
+		JobID:           "job_opts_1",
+		OrderID:         orderID,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-cups-opts",
+		DisplayCode:     "1111",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups-opts", orderID, "job_opts_1"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 
 	client.handleIncomingJob(cmd0)
@@ -2810,36 +2996,44 @@ func TestMultiDoc_CUPS_OptionMapping_And_TamperedChecksum(t *testing.T) {
 	// Part 2: Order with 2 documents where doc 0 has tampered checksum
 	orderTamper := "ord_tamper_002"
 	cmdTamper0 := contracts.PrintJobCommand{
-		JobID:          "job_tamper_0",
-		OrderID:        orderTamper,
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-cups-opts",
-		DisplayCode:    "2222",
-		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderTamper, "job_tamper_0"),
-		SHA256Checksum: "0000000000000000000000000000000000000000000000000000000000000000", // Tampered
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "BW",
-		StartFromPage:  1,
+		JobID:           "job_tamper_0",
+		OrderID:         orderTamper,
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-cups-opts",
+		DisplayCode:     "2222",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups-opts", orderTamper, "job_tamper_0"),
+		SHA256Checksum:  "0000000000000000000000000000000000000000000000000000000000000000", // Tampered
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 	cmdTamper1 := contracts.PrintJobCommand{
-		JobID:          "job_tamper_1",
-		OrderID:        orderTamper,
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-cups-opts",
-		DisplayCode:    "2222",
-		DownloadURL: canonicalTestDownloadURL("kiosk-cups-opts", orderTamper, "job_tamper_1"),
-		SHA256Checksum: pdfChecksum, // Valid
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		ColorMode:      "BW",
-		StartFromPage:  1,
+		JobID:           "job_tamper_1",
+		OrderID:         orderTamper,
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-cups-opts",
+		DisplayCode:     "2222",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups-opts", orderTamper, "job_tamper_1"),
+		SHA256Checksum:  pdfChecksum, // Valid
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 
 	lpCallsMu.Lock()

@@ -194,6 +194,11 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 		KioskID: "kiosk-pa", DisplayCode: "1111", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-sticky/jobs/job-pa-sticky/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -275,6 +280,11 @@ func TestPackageA_DurableEvidence_StickyAcrossRestartAndPersistenceFailureFailCl
 		KioskID: "kiosk-pa", DisplayCode: "2222", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-pfail/jobs/job-pa-pfail/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st2.SaveJob(ctx, cmd2, contracts.JobStatusDispatched)
 	_ = st2.MarkJobSubmittingWithBaseline(ctx, cmd2.JobID, true, 600, "1.1", 7, time.Now().UTC().Add(-time.Second))
@@ -333,6 +343,11 @@ func TestPackageA_CanceledJob_NativeQueueOccupiedVsEmpty(t *testing.T) {
 		KioskID: "kiosk-pa", DisplayCode: "3333", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-cancel/jobs/job-pa-cancel/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "1.1", 7, time.Now().UTC().Add(-time.Second))
@@ -422,6 +437,11 @@ func TestPackageA_VerifiedProgressNeverDoubleDeductedAcrossResume(t *testing.T) 
 		KioskID: "kiosk-pa", DisplayCode: "4444", DownloadURL: "/api/k/kiosk-pa/orders/ord-pa-nodeduct/jobs/job-pa-nodeduct/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 3, TotalSheets: 3, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 3,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 1000, "1.1", 7, time.Now().UTC().Add(-time.Second))
@@ -520,12 +540,22 @@ func TestPackageA_MultiDocCompletionDelay_SettlesAndPrintsNextDocument(t *testin
 		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "/api/k/kiosk-pa/orders/ord-mdoc-delay/jobs/job-mdoc-delay-0/pdf",
 		SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-mdoc-delay-1", OrderID: "ord-mdoc-delay", DocumentIndex: 1, TotalDocuments: 2,
 		KioskID: "kiosk-pa", DisplayCode: "5555", DownloadURL: "/api/k/kiosk-pa/orders/ord-mdoc-delay/jobs/job-mdoc-delay-1/pdf",
 		SHA256Checksum: strings.Repeat("f", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
 	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
@@ -590,12 +620,22 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "/api/k/kiosk-pa/orders/ord-gt6/jobs/job-gt6-0/pdf",
 			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		cmd1 := contracts.PrintJobCommand{
 			JobID: "job-gt6-1", OrderID: "ord-gt6", DocumentIndex: 1, TotalDocuments: 2,
 			KioskID: "kiosk-pa", DisplayCode: "6001", DownloadURL: "/api/k/kiosk-pa/orders/ord-gt6/jobs/job-gt6-1/pdf",
 			SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
 		_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
@@ -673,6 +713,11 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6002", DownloadURL: "/api/k/kiosk-pa/orders/ord-attr-pfail/jobs/job-attr-pfail/pdf",
 			SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 		_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 300, "1.1", 7, time.Now().UTC().Add(-time.Second))
@@ -733,6 +778,11 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6003", DownloadURL: "/api/k/kiosk-pa/orders/ord-no-ev/jobs/job-no-ev/pdf",
 			SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = st.SaveJob(ctx, cmdNoEv, contracts.JobStatusDispatched)
 		_ = st.MarkJobSubmitting(ctx, cmdNoEv.JobID)
@@ -811,6 +861,11 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6004", DownloadURL: "/api/k/kiosk-pa/orders/ord-attr-barrier/jobs/job-attr-barrier/pdf",
 			SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 		_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 300, "1.1", 7, time.Now().UTC())
@@ -887,6 +942,11 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6005", DownloadURL: "/api/k/kiosk-pa/orders/ord-guard-restart/jobs/job-guard-restart/pdf",
 			SHA256Checksum: strings.Repeat("f", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := st.SaveJob(ctx, cmdGuard, contracts.JobStatusDispatched); err != nil {
 			t.Fatalf("SaveJob cmdGuard: %v", err)
@@ -965,6 +1025,11 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6006", DownloadURL: "/api/k/kiosk-pa/orders/ord-settle-only/jobs/job-settle-only/pdf",
 			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 			t.Fatalf("SaveJob: %v", err)
@@ -1048,12 +1113,22 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "/api/k/kiosk-pa/orders/ord-fh/jobs/job-fh-0/pdf",
 			SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		cmd1 := contracts.PrintJobCommand{
 			JobID: "job-fh-1", OrderID: "ord-fh", DocumentIndex: 1, TotalDocuments: 2,
 			KioskID: "kiosk-pa", DisplayCode: "6007", DownloadURL: "/api/k/kiosk-pa/orders/ord-fh/jobs/job-fh-1/pdf",
 			SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched); err != nil {
 			t.Fatalf("SaveJob cmd0: %v", err)
@@ -1141,12 +1216,22 @@ func TestPackageA_PR52_Corrections(t *testing.T) {
 			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "/api/k/kiosk-pa/orders/ord-psh/jobs/job-psh-0/pdf",
 			SHA256Checksum: strings.Repeat("d", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		cmd1 := contracts.PrintJobCommand{
 			JobID: "job-psh-1", OrderID: "ord-psh", DocumentIndex: 1, TotalDocuments: 2,
 			KioskID: "kiosk-pa", DisplayCode: "6008", DownloadURL: "/api/k/kiosk-pa/orders/ord-psh/jobs/job-psh-1/pdf",
 			SHA256Checksum: strings.Repeat("e", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched); err != nil {
 			t.Fatalf("SaveJob cmd0: %v", err)

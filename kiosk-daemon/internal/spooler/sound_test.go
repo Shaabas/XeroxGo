@@ -2,6 +2,8 @@ package spooler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"image"
 	"net/http"
 	"net/http/httptest"
@@ -39,10 +41,14 @@ func TestSpooler_CompletionSoundTriggeredExactlyOnce(t *testing.T) {
 
 	soundTracker := &mockSoundTracker{}
 
+	pdfBytes := buildValidTestPDFBytes(2)
+	sum := sha256.Sum256(pdfBytes)
+	expectedSHA := hex.EncodeToString(sum[:])
+
 	// Setup mock PDF download server
 	pdfServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
-		_, _ = w.Write([]byte("%PDF-1.4 mock content"))
+		_, _ = w.Write(pdfBytes)
 	}))
 	defer pdfServer.Close()
 
@@ -75,20 +81,23 @@ func TestSpooler_CompletionSoundTriggeredExactlyOnce(t *testing.T) {
 	ctx := context.Background()
 	_ = st.ResetPaperTray(ctx, 100)
 
-	// Compute SHA256 of mock PDF
-	const expectedSHA = "3f9666887369214a92e99be147261d97ef1c579093143e502e6ee62229b35482"
-
+	// Persist as DISPATCHED before processJob
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job_sound_001",
-		OrderID:        "ord_sound_001",
-		KioskID:        "kiosk-sound-test",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-sound-test", "ord_sound_001", "job_sound_001"),
-		SHA256Checksum: expectedSHA,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		TotalPages:     2,
-		TotalSheets:    2,
-		StartFromPage:  1,
+		JobID:           "job_sound_001",
+		OrderID:         "ord_sound_001",
+		KioskID:         "kiosk-sound-test",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-sound-test", "ord_sound_001", "job_sound_001"),
+		SHA256Checksum:  expectedSHA,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		TotalPages:      2,
+		TotalSheets:     2,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Persist as DISPATCHED before processJob
@@ -107,16 +116,21 @@ func TestSpooler_CompletionSoundTriggeredExactlyOnce(t *testing.T) {
 
 	// 2. Run a failed job (wrong sha256) and verify PlayCompletion is NOT called again
 	failedCmd := contracts.PrintJobCommand{
-		JobID:          "job_sound_fail",
-		OrderID:        "ord_sound_fail",
-		KioskID:        "kiosk-sound-test",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-sound-test", "ord_sound_fail", "job_sound_fail"),
-		SHA256Checksum: "0000000000000000000000000000000000000000000000000000000000000000",
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		TotalPages:     1,
-		TotalSheets:    1,
-		StartFromPage:  1,
+		JobID:           "job_sound_fail",
+		OrderID:         "ord_sound_fail",
+		KioskID:         "kiosk-sound-test",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-sound-test", "ord_sound_fail", "job_sound_fail"),
+		SHA256Checksum:  "0000000000000000000000000000000000000000000000000000000000000000",
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		TotalPages:      1,
+		TotalSheets:     1,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	client.processJob(ctx, failedCmd)

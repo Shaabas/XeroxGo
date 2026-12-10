@@ -122,7 +122,7 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 
 	// 1. Upload 3 distinct documents with heterogeneous print settings
 	docTmpDir := t.TempDir()
-	d0 := createTestPDFWithPages(t, docTmpDir, 3)
+	d0 := createTestPDFWithPages(t, docTmpDir, 4)
 	d1 := createTestPDFWithPages(t, docTmpDir, 2)
 	d2 := createTestPDFWithPages(t, docTmpDir, 2)
 

@@ -95,16 +95,21 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 		defer conn.Close(websocket.StatusNormalClosure, "")
 
 		jobCmd := contracts.PrintJobCommand{
-			JobID:          "job-jam-override",
-			OrderID:        "job-jam-override",
-			KioskID:        "kiosk-jam",
-			DownloadURL: "/api/k/kiosk-jam/orders/job-jam-override/jobs/job-jam-override/pdf",
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     3,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-jam-override",
+			OrderID:         "job-jam-override",
+			KioskID:         "kiosk-jam",
+			DownloadURL:     "/api/k/kiosk-jam/orders/job-jam-override/jobs/job-jam-override/pdf",
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = wsjson.Write(r.Context(), conn, map[string]interface{}{
 			"type": "job",
@@ -273,7 +278,7 @@ func TestHealthScreen_FaultPersistence_DoesNotResetToReadyToPrint(t *testing.T) 
 	}
 
 	// Manually simulate a hardware fault error trigger
-	cmd := contracts.PrintJobCommand{JobID: "job-persist", KioskID: "kiosk-persist", TotalPages: 2}
+	cmd := contracts.PrintJobCommand{JobID: "job-persist", KioskID: "kiosk-persist", TotalPages: 2, SourcePageCount: 2, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO", ColorMode: "BW", Duplex: contracts.DuplexSimplex, Copies: 1}
 	client.setHardwareFault(true, "paper feed jam detected in printer", "A paper feed issue occurred with the printer.")
 	client.handleJobError(ctx, cmd, 1, 1, "paper feed jam detected in printer")
 
@@ -422,15 +427,20 @@ func TestHealthScreen_Recovery_RefreshesScreenWithoutReprintingOrCompleting(t *t
 
 	// Interrupted job in store
 	interruptedCmd := contracts.PrintJobCommand{
-		JobID:          "job-interrupted-01",
-		KioskID:        "kiosk-rec",
-		TotalPages:     5,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("a", 64),
+		JobID:           "job-interrupted-01",
+		KioskID:         "kiosk-rec",
+		TotalPages:      5,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("a", 64),
+		SourcePageCount: 5,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, interruptedCmd, contracts.JobStatusPausedError)
 	_ = store.RecordSheetProgress(ctx, contracts.JobProgressEvent{
@@ -690,16 +700,21 @@ func TestHealthScreen_SimultaneousProgressAndFault_RaceFree(t *testing.T) {
 		defer conn.Close(websocket.StatusNormalClosure, "")
 
 		jobCmd := contracts.PrintJobCommand{
-			JobID:          "job-race-simul",
-			OrderID:        "job-race-simul",
-			KioskID:        "kiosk-race",
-			DownloadURL: "/api/k/kiosk-race/orders/job-race-simul/jobs/job-race-simul/pdf",
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     3,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-race-simul",
+			OrderID:         "job-race-simul",
+			KioskID:         "kiosk-race",
+			DownloadURL:     "/api/k/kiosk-race/orders/job-race-simul/jobs/job-race-simul/pdf",
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = wsjson.Write(r.Context(), conn, map[string]interface{}{
 			"type": "job",
@@ -822,16 +837,21 @@ func TestHealthScreen_DuplicateErrorHandling_ExactlyOnce(t *testing.T) {
 		defer conn.Close(websocket.StatusNormalClosure, "")
 
 		jobCmd := contracts.PrintJobCommand{
-			JobID:          "job-dup-error",
-			OrderID:        "job-dup-error",
-			KioskID:        "kiosk-dup",
-			DownloadURL: "/api/k/kiosk-dup/orders/job-dup-error/jobs/job-dup-error/pdf",
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     3,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-dup-error",
+			OrderID:         "job-dup-error",
+			KioskID:         "kiosk-dup",
+			DownloadURL:     "/api/k/kiosk-dup/orders/job-dup-error/jobs/job-dup-error/pdf",
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = wsjson.Write(r.Context(), conn, map[string]interface{}{
 			"type": "job",
@@ -1016,16 +1036,21 @@ func TestHealthScreen_JamDuringCUPS_PreservesCUPSJobWithoutCancel(t *testing.T) 
 		defer conn.Close(websocket.StatusNormalClosure, "")
 
 		jobCmd := contracts.PrintJobCommand{
-			JobID:          "job-preserve-cups",
-			OrderID:        "job-preserve-cups",
-			KioskID:        "kiosk-pres",
-			DownloadURL: "/api/k/kiosk-pres/orders/job-preserve-cups/jobs/job-preserve-cups/pdf",
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     3,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-preserve-cups",
+			OrderID:         "job-preserve-cups",
+			KioskID:         "kiosk-pres",
+			DownloadURL:     "/api/k/kiosk-pres/orders/job-preserve-cups/jobs/job-preserve-cups/pdf",
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = wsjson.Write(r.Context(), conn, map[string]interface{}{
 			"type": "job",
@@ -1311,16 +1336,21 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 		defer conn.Close(websocket.StatusNormalClosure, "")
 
 		jobCmd := contracts.PrintJobCommand{
-			JobID:          "ord_coord_456",
-			OrderID:        "ord_coord_456",
-			KioskID:        "kiosk-coord",
-			DownloadURL: "/api/k/kiosk-coord/orders/ord_coord_456/jobs/ord_coord_456/pdf",
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     3,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "ord_coord_456",
+			OrderID:         "ord_coord_456",
+			KioskID:         "kiosk-coord",
+			DownloadURL:     "/api/k/kiosk-coord/orders/ord_coord_456/jobs/ord_coord_456/pdf",
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = wsjson.Write(r.Context(), conn, map[string]interface{}{
 			"type": "job",
@@ -1428,15 +1458,20 @@ func TestHealthScreen_IndependentCUPSRecovery_ReconcilesSheetsWithoutAutoComplet
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_recov_001",
-		KioskID:        "kiosk-recov",
-		TotalPages:     4,
-		TotalSheets:    4,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("b", 64),
+		JobID:           "ord_recov_001",
+		KioskID:         "kiosk-recov",
+		TotalPages:      4,
+		TotalSheets:     4,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("b", 64),
+		SourcePageCount: 4,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-999")
@@ -1560,15 +1595,20 @@ func TestHealthScreen_IndependentCUPSResume_HoldsActiveJob(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_resume_hold_002",
-		KioskID:        "kiosk-hold",
-		TotalPages:     4,
-		TotalSheets:    4,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("c", 64),
+		JobID:           "ord_resume_hold_002",
+		KioskID:         "kiosk-hold",
+		TotalPages:      4,
+		TotalSheets:     4,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("c", 64),
+		SourcePageCount: 4,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-888")
@@ -1856,15 +1896,20 @@ func TestHealthScreen_HoldCommandFailure_PreservesPausedErrorAndReportsRisk(t *t
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_hold_fail_01",
-		KioskID:        "kiosk-fail",
-		TotalPages:     5,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("d", 64),
+		JobID:           "ord_hold_fail_01",
+		KioskID:         "kiosk-fail",
+		TotalPages:      5,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("d", 64),
+		SourcePageCount: 5,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-fail-77")
@@ -1975,15 +2020,20 @@ func TestHealthScreen_JobRemainingProcessingAfterHold_PreservesPausedError(t *te
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_still_proc_02",
-		KioskID:        "kiosk-proc",
-		TotalPages:     6,
-		TotalSheets:    6,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("e", 64),
+		JobID:           "ord_still_proc_02",
+		KioskID:         "kiosk-proc",
+		TotalPages:      6,
+		TotalSheets:     6,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("e", 64),
+		SourcePageCount: 6,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-proc-88")
@@ -2096,15 +2146,20 @@ func TestHealthScreen_UncertainHeldState_PreservesPausedError(t *testing.T) {
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_ambig_03",
-		KioskID:        "kiosk-ambig",
-		TotalPages:     5,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("f", 64),
+		JobID:           "ord_ambig_03",
+		KioskID:         "kiosk-ambig",
+		TotalPages:      5,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("f", 64),
+		SourcePageCount: 5,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-ambig-99")
@@ -2204,15 +2259,20 @@ func TestHealthScreen_CompletedCUPSWithoutPhysicalProof_NeverSynthesizesTotalShe
 	defer store.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_no_proof_04",
-		KioskID:        "kiosk-noproof",
-		TotalPages:     10,
-		TotalSheets:    10,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("0", 64),
+		JobID:           "ord_no_proof_04",
+		KioskID:         "kiosk-noproof",
+		TotalPages:      10,
+		TotalSheets:     10,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("0", 64),
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-noproof-10")
@@ -2325,15 +2385,20 @@ func TestHealthScreen_StartupRecovery_ReconcilesWithoutAutoCompletingOrSynthesiz
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_startup_safety_05",
-		KioskID:        "kiosk-startup",
-		TotalPages:     8,
-		TotalSheets:    8,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("1", 64),
+		JobID:           "ord_startup_safety_05",
+		KioskID:         "kiosk-startup",
+		TotalPages:      8,
+		TotalSheets:     8,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("1", 64),
+		SourcePageCount: 8,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	// Seed job in PAUSED_ERROR status (interrupted by fault, daemon restarted)
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
@@ -2457,15 +2522,20 @@ func TestHealthScreen_UnverifiedCUPSCounters_CannotDecrementInventoryOrFabricate
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "ord_inv_safety_07",
-		KioskID:        "kiosk-inv",
-		TotalPages:     10,
-		TotalSheets:    10,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
-		DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("7", 64),
+		JobID:           "ord_inv_safety_07",
+		KioskID:         "kiosk-inv",
+		TotalPages:      10,
+		TotalSheets:     10,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		DownloadURL:     "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("7", 64),
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = store.SaveJob(ctx, cmd, contracts.JobStatusPausedError)
 	_ = store.RecordJobSubmission(ctx, cmd.JobID, "HPTank-inv-77")
@@ -2600,7 +2670,7 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(8)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2611,16 +2681,21 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 	defer pdfServer.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-partial-odo-01",
-		KioskID:        "kiosk-odo",
-		DisplayCode:    "1234",
-		DownloadURL: "/api/k/kiosk-odo/orders/job-partial-odo-01/jobs/job-partial-odo-01/pdf",
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     8,
-		TotalSheets:    4,
-		Copies:         1,
-		Duplex:         contracts.DuplexLongEdge,
-		StartFromPage:  1,
+		JobID:           "job-partial-odo-01",
+		KioskID:         "kiosk-odo",
+		DisplayCode:     "1234",
+		DownloadURL:     "/api/k/kiosk-odo/orders/job-partial-odo-01/jobs/job-partial-odo-01/pdf",
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      8,
+		TotalSheets:     4,
+		Copies:          1,
+		Duplex:          contracts.DuplexLongEdge,
+		StartFromPage:   1,
+		SourcePageCount: 8,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -2662,8 +2737,8 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 	}
 
 	cfg := ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfServer.URL),
-		KioskSecret: "test-secret",
+		CloudURL:         wsURLFromHTTP(pdfServer.URL),
+		KioskSecret:      "test-secret",
 		KioskID:          "kiosk-odo",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
@@ -2741,7 +2816,7 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(6)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2752,16 +2827,21 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 	defer pdfServer.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-missing-odo-01",
-		KioskID:        "kiosk-noodo",
-		DisplayCode:    "5678",
-		DownloadURL: "/api/k/kiosk-noodo/orders/job-missing-odo-01/jobs/job-missing-odo-01/pdf",
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     6,
-		TotalSheets:    3,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-missing-odo-01",
+		KioskID:         "kiosk-noodo",
+		DisplayCode:     "5678",
+		DownloadURL:     "/api/k/kiosk-noodo/orders/job-missing-odo-01/jobs/job-missing-odo-01/pdf",
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      6,
+		TotalSheets:     3,
+		Copies:          1,
+		Duplex:          contracts.DuplexLongEdge,
+		StartFromPage:   1,
+		SourcePageCount: 6,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -2787,8 +2867,8 @@ func TestCompletionAccounting_CUPSCompleted_MissingOdometer_PreservesPausedError
 
 	// No SNMP poller configured: odometer is missing
 	cfg := ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfServer.URL),
-		KioskSecret: "test-secret",
+		CloudURL:         wsURLFromHTTP(pdfServer.URL),
+		KioskSecret:      "test-secret",
 		KioskID:          "kiosk-noodo",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",
@@ -2856,16 +2936,21 @@ func TestCompletionAccounting_RestartRecovery_WithoutPhysicalProof_PreservesPaus
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-rec-noproof-01",
-		KioskID:        "kiosk-rec",
-		DisplayCode:    "9999",
-		DownloadURL: "/api/k/kiosk-rec/orders/job-rec-noproof-01/jobs/job-rec-noproof-01/pdf",
-		SHA256Checksum: strings.Repeat("f", 64),
-		TotalPages:     10,
-		TotalSheets:    5,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-rec-noproof-01",
+		KioskID:         "kiosk-rec",
+		DisplayCode:     "9999",
+		DownloadURL:     "/api/k/kiosk-rec/orders/job-rec-noproof-01/jobs/job-rec-noproof-01/pdf",
+		SHA256Checksum:  strings.Repeat("f", 64),
+		TotalPages:      10,
+		TotalSheets:     5,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// Seed job before daemon crash: in PRINTING, 1 sheet verified physically
@@ -2991,7 +3076,7 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(8)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -3002,16 +3087,21 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 	defer pdfServer.Close()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-full-odo-01",
-		KioskID:        "kiosk-full",
-		DisplayCode:    "4321",
-		DownloadURL: "/api/k/kiosk-full/orders/job-full-odo-01/jobs/job-full-odo-01/pdf",
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     8,
-		TotalSheets:    4,
-		Copies:         1,
-		Duplex:         contracts.DuplexLongEdge,
-		StartFromPage:  1,
+		JobID:           "job-full-odo-01",
+		KioskID:         "kiosk-full",
+		DisplayCode:     "4321",
+		DownloadURL:     "/api/k/kiosk-full/orders/job-full-odo-01/jobs/job-full-odo-01/pdf",
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      8,
+		TotalSheets:     4,
+		Copies:          1,
+		Duplex:          contracts.DuplexLongEdge,
+		StartFromPage:   1,
+		SourcePageCount: 8,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -3053,8 +3143,8 @@ func TestCompletionAccounting_CUPSCompleted_FullOdometerProof_CompletesAndDeduct
 	}
 
 	cfg := ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfServer.URL),
-		KioskSecret: "test-secret",
+		CloudURL:         wsURLFromHTTP(pdfServer.URL),
+		KioskSecret:      "test-secret",
 		KioskID:          "kiosk-full",
 		StateStore:       store,
 		CUPSQueue:        "HPTank",

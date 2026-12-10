@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 // CommandRunner executes a command with context and returns combined output or stdout.
@@ -823,6 +824,64 @@ func PrintPDFWithCUPSCustom(
 	return PrintPDFWithCUPSHooksCustom(ctx, runner, queue, cmd, pdfPath, onPage, pollInterval, nil)
 }
 
+// BuildCUPSPrintArgs validates the print command and constructs the canonical lp arguments.
+func BuildCUPSPrintArgs(queue string, cmd contracts.PrintJobCommand, pdfPath string) ([]string, error) {
+	if strings.TrimSpace(queue) == "" {
+		return nil, errors.New("queue name cannot be empty")
+	}
+	if strings.TrimSpace(pdfPath) == "" {
+		return nil, errors.New("pdf path cannot be empty")
+	}
+	if strings.TrimSpace(cmd.JobID) == "" {
+		return nil, errors.New("job_id cannot be empty")
+	}
+
+	plan, err := printplan.ValidateCommand(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("invalid print command: %w", err)
+	}
+	if plan.Copies > 999 {
+		return nil, fmt.Errorf("copies must be between 1 and 999, got %d", plan.Copies)
+	}
+
+	lpArgs := []string{
+		"-d", queue,
+		"-n", strconv.Itoa(plan.Copies),
+		"-t", cmd.JobID,
+		"-o", "media=A4",
+		"-o", "print-scaling=fit",
+		"-o", "number-up=" + strconv.Itoa(plan.PagesPerSheet),
+		"-o", "number-up-layout=lrtb",
+		"-o", "collate=true",
+		"-o", "multiple-document-handling=separate-documents-collated-copies",
+	}
+
+	switch plan.Duplex {
+	case contracts.DuplexLongEdge:
+		lpArgs = append(lpArgs, "-o", "sides=two-sided-long-edge")
+	case contracts.DuplexShortEdge:
+		lpArgs = append(lpArgs, "-o", "sides=two-sided-short-edge")
+	default:
+		lpArgs = append(lpArgs, "-o", "sides=one-sided")
+	}
+
+	if plan.ColorMode == "COLOR" {
+		lpArgs = append(lpArgs, "-o", "print-color-mode=color")
+	} else {
+		lpArgs = append(lpArgs, "-o", "print-color-mode=monochrome")
+	}
+
+	switch plan.Orientation {
+	case "PORTRAIT":
+		lpArgs = append(lpArgs, "-o", "orientation-requested=3")
+	case "LANDSCAPE":
+		lpArgs = append(lpArgs, "-o", "orientation-requested=4")
+	}
+
+	lpArgs = append(lpArgs, pdfPath)
+	return lpArgs, nil
+}
+
 // PrintPDFWithCUPSHooksCustom executes submission with optional pre- and post-submission hooks.
 func PrintPDFWithCUPSHooksCustom(
 	ctx context.Context,
@@ -859,31 +918,11 @@ func PrintPDFWithCUPSHooksCustom(
 		runner = defaultCommandRunner
 	}
 
-	// 1. Build lp command arguments
-	lpArgs := []string{
-		"-d", queue,
-		"-n", strconv.Itoa(cmd.Copies),
-		"-t", cmd.JobID,
+	// 1. Build canonical lp command arguments
+	lpArgs, err := BuildCUPSPrintArgs(queue, cmd, pdfPath)
+	if err != nil {
+		return err
 	}
-
-	switch cmd.Duplex {
-	case contracts.DuplexLongEdge:
-		lpArgs = append(lpArgs, "-o", "sides=two-sided-long-edge")
-	case contracts.DuplexShortEdge:
-		lpArgs = append(lpArgs, "-o", "sides=two-sided-short-edge")
-	default:
-		lpArgs = append(lpArgs, "-o", "sides=one-sided")
-	}
-
-	colorMode := strings.ToUpper(strings.TrimSpace(cmd.ColorMode))
-	if colorMode == "COLOR" {
-		lpArgs = append(lpArgs, "-o", "print-color-mode=color")
-	} else {
-		lpArgs = append(lpArgs, "-o", "print-color-mode=monochrome")
-	}
-	lpArgs = append(lpArgs, "-o", "media=A4")
-
-	lpArgs = append(lpArgs, pdfPath)
 
 	var snmpCfg *SNMPConfig
 	var telemPoller func(context.Context) HardwareTelemetry

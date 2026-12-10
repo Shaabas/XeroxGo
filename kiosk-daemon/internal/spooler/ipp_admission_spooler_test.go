@@ -32,7 +32,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
@@ -40,7 +40,9 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	var flipDuringDownload atomic.Bool
 	var client *Client
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pdf") { downloadHits.Add(1) }
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			downloadHits.Add(1)
+		}
 		if flipDuringDownload.CompareAndSwap(true, false) && client != nil {
 			adm.Store(0)
 			client.refreshPrinterHealthTelemetry(context.Background())
@@ -65,8 +67,8 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	var printedOrder []string
 	var printedMu sync.Mutex
 	client, err = NewClient(ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfSrv.URL),
-		KioskSecret: "test-secret",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret:            "test-secret",
 		KioskID:                "kiosk-adm-gate",
 		StateStore:             st,
 		DownloadDir:            tmpDir,
@@ -112,17 +114,22 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	adm.Store(0)
 	client.CheckPrinterHealth(ctx)
 	cmdUntouched := contracts.PrintJobCommand{
-		JobID:          "job-untouched-notacc",
-		OrderID:        "ord-untouched-notacc",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-adm-gate",
-		DownloadURL: "/api/k/kiosk-adm-gate/orders/ord-untouched-notacc/jobs/job-untouched-notacc/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-untouched-notacc",
+		OrderID:         "ord-untouched-notacc",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-adm-gate",
+		DownloadURL:     "/api/k/kiosk-adm-gate/orders/ord-untouched-notacc/jobs/job-untouched-notacc/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmdUntouched, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob cmdUntouched failed: %v", err)
@@ -144,17 +151,22 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	client.CheckPrinterHealth(ctx)
 	flipDuringDownload.Store(true)
 	cmdSpooling := contracts.PrintJobCommand{
-		JobID:          "job-spooling-notacc",
-		OrderID:        "ord-spooling-notacc",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-adm-gate",
-		DownloadURL: "/api/k/kiosk-adm-gate/orders/ord-spooling-notacc/jobs/job-spooling-notacc/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-spooling-notacc",
+		OrderID:         "ord-spooling-notacc",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-adm-gate",
+		DownloadURL:     "/api/k/kiosk-adm-gate/orders/ord-spooling-notacc/jobs/job-spooling-notacc/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmdSpooling, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob cmdSpooling failed: %v", err)
@@ -196,17 +208,22 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	}()
 
 	cmdDef := contracts.PrintJobCommand{
-		JobID:          "job-def-idle-screen",
-		OrderID:        "ord-def-idle-screen",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-adm-gate",
-		DownloadURL: "/api/k/kiosk-adm-gate/orders/ord-def-idle-screen/jobs/job-def-idle-screen/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-def-idle-screen",
+		OrderID:         "ord-def-idle-screen",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-adm-gate",
+		DownloadURL:     "/api/k/kiosk-adm-gate/orders/ord-def-idle-screen/jobs/job-def-idle-screen/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmdDef, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob cmdDef failed: %v", err)
@@ -263,12 +280,14 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pdf") { downloadHits.Add(1) }
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			downloadHits.Add(1)
+		}
 		_, _ = w.Write(pdfBytes)
 	}))
 	defer pdfSrv.Close()
@@ -276,18 +295,23 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	// Seed untouched queued multi-doc order before startup recovery
 	for i, jid := range []string{"job-boot-0", "job-boot-1"} {
 		cmd := contracts.PrintJobCommand{
-			JobID:          jid,
-			OrderID:        "ord-boot",
-			DocumentIndex:  i,
-			TotalDocuments: 2,
-			KioskID:        "kiosk-boot-adm",
-			DownloadURL:    canonicalTestDownloadURL("kiosk-boot-adm", "ord-boot", jid),
-			SHA256Checksum: pdfSum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           jid,
+			OrderID:         "ord-boot",
+			DocumentIndex:   i,
+			TotalDocuments:  2,
+			KioskID:         "kiosk-boot-adm",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-boot-adm", "ord-boot", jid),
+			SHA256Checksum:  pdfSum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 			t.Fatalf("SaveJob %s failed: %v", jid, err)
@@ -299,8 +323,8 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	var mu sync.Mutex
 
 	client, err := NewClient(ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfSrv.URL),
-		KioskSecret: "test-secret",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret:            "test-secret",
 		KioskID:                "kiosk-boot-adm",
 		StateStore:             st,
 		DownloadDir:            tmpDir,
@@ -316,8 +340,7 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 			if cmd.JobID == "job-mdoc-0" {
 				// Flip to NOT_ACCEPTING while doc 0 is printing so docs 1 & 2 wait
 				adm.Store(0)
-				clientCheck := onPage
-				_ = clientCheck
+				time.Sleep(30 * time.Millisecond)
 			}
 			if onPage != nil {
 				onPage(cmd.TotalSheets)
@@ -382,18 +405,23 @@ func TestSpooler_NativeIPPAdmission_StartupRecoveryAndMultiDocOrder(t *testing.T
 	// Multi-document order: doc 0 prints while ACCEPTING, MockCUPSPrint flips adm->0, docs 1 & 2 must wait in DISPATCHED
 	for i := 0; i < 3; i++ {
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-mdoc-" + string(rune('0'+i)),
-			OrderID:        "ord-mdoc",
-			DocumentIndex:  i,
-			TotalDocuments: 3,
-			KioskID:        "kiosk-boot-adm",
-			DownloadURL:    canonicalTestDownloadURL("kiosk-boot-adm", "ord-mdoc", "job-mdoc-"+string(rune('0'+i))),
-			SHA256Checksum: pdfSum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-mdoc-" + string(rune('0'+i)),
+			OrderID:         "ord-mdoc",
+			DocumentIndex:   i,
+			TotalDocuments:  3,
+			KioskID:         "kiosk-boot-adm",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-boot-adm", "ord-mdoc", "job-mdoc-"+string(rune('0'+i))),
+			SHA256Checksum:  pdfSum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 			t.Fatalf("SaveJob %s failed: %v", cmd.JobID, err)
@@ -453,7 +481,7 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -503,8 +531,8 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 	}
 
 	client, err = NewClient(ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfSrv.URL),
-		KioskSecret: "test-secret",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret:            "test-secret",
 		KioskID:                "kiosk-cups-presub-flip",
 		StateStore:             st,
 		CUPSQueue:              "HPTank",
@@ -551,17 +579,22 @@ func TestSpoolerCanonical_RealCUPSPreSubmitFlip_AndExpiredAdmission(t *testing.T
 	adm.Store(2) // next SNMPPoller call inside PrintPDFWithCUPSHooksCustom flips 2 -> 0
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-cups-presub-flip",
-		OrderID:        "ord-cups-presub-flip",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-cups-presub-flip",
-		DownloadURL: "/api/k/kiosk-cups-presub-flip/orders/ord-cups-presub-flip/jobs/job-cups-presub-flip/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-cups-presub-flip",
+		OrderID:         "ord-cups-presub-flip",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-cups-presub-flip",
+		DownloadURL:     "/api/k/kiosk-cups-presub-flip/orders/ord-cups-presub-flip/jobs/job-cups-presub-flip/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)
@@ -620,7 +653,7 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -812,17 +845,22 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 	}()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-active-notacc-01",
-		OrderID:        "ord-active-notacc-01",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-active-notacc",
-		DownloadURL: "/api/k/kiosk-active-notacc/orders/ord-active-notacc-01/jobs/job-active-notacc-01/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-active-notacc-01",
+		OrderID:         "ord-active-notacc-01",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-active-notacc",
+		DownloadURL:     "/api/k/kiosk-active-notacc/orders/ord-active-notacc-01/jobs/job-active-notacc-01/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd)
@@ -850,17 +888,22 @@ func TestSpoolerCanonical_ActivePrint_NativeIPPNotAccepting_DoesNotInterrupt(t *
 		phase.Store(4)
 	}()
 	cmdResumed := contracts.PrintJobCommand{
-		JobID:          "job-resumed-notacc-02",
-		OrderID:        "ord-resumed-notacc-02",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-active-notacc",
-		DownloadURL: "/api/k/kiosk-active-notacc/orders/ord-resumed-notacc-02/jobs/job-resumed-notacc-02/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-resumed-notacc-02",
+		OrderID:         "ord-resumed-notacc-02",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-active-notacc",
+		DownloadURL:     "/api/k/kiosk-active-notacc/orders/ord-resumed-notacc-02/jobs/job-resumed-notacc-02/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmdResumed, contracts.JobStatusDispatched)
 	_ = st.BeginJobSpooling(ctx, cmdResumed.JobID)
@@ -892,7 +935,7 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -903,8 +946,8 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 	var mu sync.Mutex
 	subCounts := make(map[string]int)
 	client, err := NewClient(ClientConfig{
-		CloudURL: wsURLFromHTTP(pdfSrv.URL),
-		KioskSecret: "test-secret",
+		CloudURL:               wsURLFromHTTP(pdfSrv.URL),
+		KioskSecret:            "test-secret",
 		KioskID:                "kiosk-conc-adm",
 		StateStore:             st,
 		DownloadDir:            tmpDir,
@@ -929,30 +972,40 @@ func TestSpooler_ConcurrentOrderAdmission_AndDeferredDrain_NoDeadlockOrDuplicate
 	}
 
 	cmdDef := contracts.PrintJobCommand{
-		JobID:          "job-conc-def",
-		OrderID:        "ord-conc-def",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-conc-adm",
-		DownloadURL: "/api/k/kiosk-conc-adm/orders/ord-conc-def/jobs/job-conc-def/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-conc-def",
+		OrderID:         "ord-conc-def",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-conc-adm",
+		DownloadURL:     "/api/k/kiosk-conc-adm/orders/ord-conc-def/jobs/job-conc-def/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmdIn := contracts.PrintJobCommand{
-		JobID:          "job-conc-in",
-		OrderID:        "ord-conc-in",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-conc-adm",
-		DownloadURL: "/api/k/kiosk-conc-adm/orders/ord-conc-in/jobs/job-conc-in/pdf",
-		SHA256Checksum: pdfSum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-conc-in",
+		OrderID:         "ord-conc-in",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-conc-adm",
+		DownloadURL:     "/api/k/kiosk-conc-adm/orders/ord-conc-in/jobs/job-conc-in/pdf",
+		SHA256Checksum:  pdfSum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmdDef, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob cmdDef failed: %v", err)

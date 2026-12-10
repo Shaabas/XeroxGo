@@ -307,15 +307,20 @@ func TestSpoolerCanonical_PhysicalHP_Minus3_RecoveryBarrier_AndPausedJobReconcil
 		t.Fatal("expected fresh store to start uncalibrated")
 	}
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-hp-minus3-paused",
-		OrderID:        "ord-hp-minus3-paused",
-		TotalDocuments: 1,
-		KioskID:        "kiosk-hp-minus3",
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-hp-minus3-paused",
+		OrderID:         "ord-hp-minus3-paused",
+		TotalDocuments:  1,
+		KioskID:         "kiosk-hp-minus3",
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)
@@ -575,28 +580,38 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 
 	// Seed a 2-document order: doc 0 is PAUSED_ERROR with CUPS ID HPTankTest-217; sibling doc 1 is QUEUED.
 	cmd0 := contracts.PrintJobCommand{
-		JobID:          "job-jam-217-doc0",
-		OrderID:        "ord-jam-217",
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-hp-jam",
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         "SIMPLEX",
-		StartFromPage:  1,
+		JobID:           "job-jam-217-doc0",
+		OrderID:         "ord-jam-217",
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-hp-jam",
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          "SIMPLEX",
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
-		JobID:          "job-jam-217-doc1",
-		OrderID:        "ord-jam-217",
-		DocumentIndex:  1,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-hp-jam",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         "SIMPLEX",
-		StartFromPage:  1,
+		JobID:           "job-jam-217-doc1",
+		OrderID:         "ord-jam-217",
+		DocumentIndex:   1,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-hp-jam",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          "SIMPLEX",
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd0, contracts.JobStatusPrinting); err != nil {
 		t.Fatalf("SaveJob(doc0) failed: %v", err)
@@ -858,7 +873,7 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 	}
 
 	// Step 13: Actual mocked customer print lifecycle completes cleanly without retained-jam interruption.
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 595 842]/Parent 2 0 R>>endobj\n4 0 obj<</Type/Page/MediaBox[0 0 595 842]/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
@@ -869,18 +884,23 @@ func TestSpoolerCanonical_RetainedCUPSJam_RecoveryAndOrderWideReconciliation(t *
 	client.cfg.CloudURL = wsURLFromHTTP(srv.URL)
 	client.cfg.KioskSecret = "test-secret"
 	newCmd := contracts.PrintJobCommand{
-		JobID:          "job-post-recovery-1",
-		OrderID:        "ord-post-recovery-1",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-hp-jam",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-hp-jam", "ord-post-recovery-1", "job-post-recovery-1"),
-		SHA256Checksum: hex.EncodeToString(sum[:]),
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         "SIMPLEX",
-		StartFromPage:  1,
+		JobID:           "job-post-recovery-1",
+		OrderID:         "ord-post-recovery-1",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-hp-jam",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-hp-jam", "ord-post-recovery-1", "job-post-recovery-1"),
+		SHA256Checksum:  hex.EncodeToString(sum[:]),
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          "SIMPLEX",
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, newCmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob(post-recovery) failed: %v", err)
@@ -982,6 +1002,11 @@ func TestSpoolerCanonical_RetainedCUPSJam_NegativeAndRestartCases(t *testing.T) 
 		cmd := contracts.PrintJobCommand{
 			JobID: "job-restart-jam", OrderID: "ord-restart-jam", TotalDocuments: 1,
 			KioskID: "kiosk-restart", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: "SIMPLEX", StartFromPage: 1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = st1.SaveJob(ctx, cmd, contracts.JobStatusPrinting)
 		_ = st1.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "SNMP", 0, time.Now().UTC())

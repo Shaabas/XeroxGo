@@ -131,6 +131,11 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 		JobID: "job-blocked-c2", KioskID: "kiosk-c2-pi", DisplayCode: "5555",
 		DownloadURL: "/api/k/kiosk-c2-pi/orders/job-blocked-c2/jobs/job-blocked-c2/pdf", SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	})
 	if j, _ := st.GetJob(ctx, "job-blocked-c2"); j != nil {
 		t.Fatalf("expected job admission blocked during maintenance, got %+v", j)
@@ -260,7 +265,6 @@ func TestPackageC2_PiMaintenanceInterlock_RestartRefillAndEndGuards(t *testing.T
 	}
 }
 
-
 func TestPackageC2_PiMaintenance_UnboundRefillQueueEvidenceAndNoRefundableFabrication(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -379,6 +383,11 @@ func TestPackageC2_PiMaintenance_UnboundRefillQueueEvidenceAndNoRefundableFabric
 		JobID: "job-no-fab", OrderID: "ord-no-fab", KioskID: "kiosk-c2-guards", DisplayCode: "1234",
 		DownloadURL: "/api/k/kiosk-c2-guards/orders/ord-no-fab/jobs/job-no-fab/pdf", SHA256Checksum: strings.Repeat("a", 64),
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -389,7 +398,6 @@ func TestPackageC2_PiMaintenance_UnboundRefillQueueEvidenceAndNoRefundableFabric
 		t.Fatalf("expected job to remain DISPATCHED (never FAILED_REFUNDABLE) when blocked by maintenance, got %+v err=%v", j, err)
 	}
 }
-
 
 func TestPackageC2_PiInvalidatedReleasePrepReturnsToActiveAndRejectsOldReleaseSeq(t *testing.T) {
 	ctx := context.Background()

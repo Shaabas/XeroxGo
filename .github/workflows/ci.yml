@@ -170,7 +170,7 @@ jobs:
       - name: Install & Start Live CUPS/IPP/Avahi Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cups-filters cups-ipp-utils avahi-daemon dbus
+          sudo apt-get install -y qpdf cups-filters cups-ipp-utils avahi-daemon dbus
           sudo mkdir -p /run/dbus
           if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
             sudo systemctl enable --now dbus avahi-daemon

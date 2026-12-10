@@ -84,39 +84,39 @@ type HealthEvidenceFreshness struct {
 }
 
 type PrinterHealth struct {
-	Online                 bool                     `json:"online"`
-	State                  string                   `json:"state"`                              // Operational state: "IDLE", "PRINTING", "WARMING_UP", "ERROR", "OFFLINE", "UNKNOWN"
-	EvaluatedHealth        EvaluatedHealthStatus    `json:"evaluated_health"`                   // Canonical readiness: "HEALTHY", "FAULT", "UNVERIFIED"
-	NativeIPPAdmission     AcceptingJobsStatus      `json:"native_ipp_admission,omitempty"`     // Native IPP printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
-	LocalCUPSAdmission     AcceptingJobsStatus      `json:"local_cups_admission,omitempty"`     // Local CUPS queue printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
-	PaperTrayStatus        string                   `json:"paper_tray_status"`                  // "OK", "LOW", "EMPTY", "UNKNOWN"
-	EstimatedSheets        int                      `json:"estimated_sheets"`                   // Tracked remaining sheets in tray
-	ConfiguredTrayCapacity int                      `json:"configured_tray_capacity,omitempty"` // Configured physical tray capacity on the kiosk
-	InventoryCalibrated    bool                     `json:"inventory_calibrated"`               // Existing SQLite inventory calibration validity
-	InventorySeq           uint64                   `json:"inventory_seq,omitempty"`            // Monotonic calibration sequence from kiosk
-	MaintenanceActive               bool                     `json:"maintenance_active,omitempty"`                  // True when preventative maintenance interlock is active or uncertain
-	MaintenanceSessionID            string                   `json:"maintenance_session_id,omitempty"`              // Active durable maintenance session ID
-	MaintenanceState                string                   `json:"maintenance_state,omitempty"`                   // Durable maintenance lifecycle state
-	LastCompletedMaintenanceSession string                   `json:"last_completed_maintenance_session,omitempty"`  // Most recently completed maintenance session ID on kiosk
-	LastCompletedMaintenanceInvSeq  uint64                   `json:"last_completed_maintenance_inv_seq,omitempty"`  // Final calibrated inventory sequence at maintenance completion
-	ExecutionSafe          bool                     `json:"execution_safe"`                     // Local durable execution-safety readiness
-	ExecutionSafetyReason  string                   `json:"execution_safety_reason,omitempty"`
-	TonerLevelPercent      int                      `json:"toner_level_percent"` // 0 - 100 when TonerLevelKnown is true; -1 when unknown
-	TonerLevelKnown        bool                     `json:"toner_level_known"`
-	DrumLifePercent        int                      `json:"drum_life_percent"` // 0 - 100 when DrumLifeKnown is true; -1 when unknown
-	DrumLifeKnown          bool                     `json:"drum_life_known"`
-	InputTrayLevel         int                      `json:"input_tray_level"` // Measured tray level when InputTrayLevelKnown is true; -1 when unknown
-	InputTrayLevelKnown    bool                     `json:"input_tray_level_known"`
-	InputTrayCapacity      int                      `json:"input_tray_capacity"` // Tray capacity when InputTrayCapacityKnown is true; -1 when unknown
-	InputTrayCapacityKnown bool                     `json:"input_tray_capacity_known"`
-	CoverOpen              bool                     `json:"cover_open"`
-	PaperJam               bool                     `json:"paper_jam"`
-	OutputBinFull          bool                     `json:"output_bin_full"`
-	BlockingReasons        []HealthReason           `json:"blocking_reasons,omitempty"`
-	Warnings               []HealthReason           `json:"warnings,omitempty"`
-	EvidenceFreshness      *HealthEvidenceFreshness `json:"evidence_freshness,omitempty"`
-	ErrorMessage           string                   `json:"error_message,omitempty"`
-	UpdatedAt              time.Time                `json:"updated_at"`
+	Online                          bool                     `json:"online"`
+	State                           string                   `json:"state"`                                        // Operational state: "IDLE", "PRINTING", "WARMING_UP", "ERROR", "OFFLINE", "UNKNOWN"
+	EvaluatedHealth                 EvaluatedHealthStatus    `json:"evaluated_health"`                             // Canonical readiness: "HEALTHY", "FAULT", "UNVERIFIED"
+	NativeIPPAdmission              AcceptingJobsStatus      `json:"native_ipp_admission,omitempty"`               // Native IPP printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
+	LocalCUPSAdmission              AcceptingJobsStatus      `json:"local_cups_admission,omitempty"`               // Local CUPS queue printer-is-accepting-jobs state ("ACCEPTING", "NOT_ACCEPTING", "UNKNOWN")
+	PaperTrayStatus                 string                   `json:"paper_tray_status"`                            // "OK", "LOW", "EMPTY", "UNKNOWN"
+	EstimatedSheets                 int                      `json:"estimated_sheets"`                             // Tracked remaining sheets in tray
+	ConfiguredTrayCapacity          int                      `json:"configured_tray_capacity,omitempty"`           // Configured physical tray capacity on the kiosk
+	InventoryCalibrated             bool                     `json:"inventory_calibrated"`                         // Existing SQLite inventory calibration validity
+	InventorySeq                    uint64                   `json:"inventory_seq,omitempty"`                      // Monotonic calibration sequence from kiosk
+	MaintenanceActive               bool                     `json:"maintenance_active,omitempty"`                 // True when preventative maintenance interlock is active or uncertain
+	MaintenanceSessionID            string                   `json:"maintenance_session_id,omitempty"`             // Active durable maintenance session ID
+	MaintenanceState                string                   `json:"maintenance_state,omitempty"`                  // Durable maintenance lifecycle state
+	LastCompletedMaintenanceSession string                   `json:"last_completed_maintenance_session,omitempty"` // Most recently completed maintenance session ID on kiosk
+	LastCompletedMaintenanceInvSeq  uint64                   `json:"last_completed_maintenance_inv_seq,omitempty"` // Final calibrated inventory sequence at maintenance completion
+	ExecutionSafe                   bool                     `json:"execution_safe"`                               // Local durable execution-safety readiness
+	ExecutionSafetyReason           string                   `json:"execution_safety_reason,omitempty"`
+	TonerLevelPercent               int                      `json:"toner_level_percent"` // 0 - 100 when TonerLevelKnown is true; -1 when unknown
+	TonerLevelKnown                 bool                     `json:"toner_level_known"`
+	DrumLifePercent                 int                      `json:"drum_life_percent"` // 0 - 100 when DrumLifeKnown is true; -1 when unknown
+	DrumLifeKnown                   bool                     `json:"drum_life_known"`
+	InputTrayLevel                  int                      `json:"input_tray_level"` // Measured tray level when InputTrayLevelKnown is true; -1 when unknown
+	InputTrayLevelKnown             bool                     `json:"input_tray_level_known"`
+	InputTrayCapacity               int                      `json:"input_tray_capacity"` // Tray capacity when InputTrayCapacityKnown is true; -1 when unknown
+	InputTrayCapacityKnown          bool                     `json:"input_tray_capacity_known"`
+	CoverOpen                       bool                     `json:"cover_open"`
+	PaperJam                        bool                     `json:"paper_jam"`
+	OutputBinFull                   bool                     `json:"output_bin_full"`
+	BlockingReasons                 []HealthReason           `json:"blocking_reasons,omitempty"`
+	Warnings                        []HealthReason           `json:"warnings,omitempty"`
+	EvidenceFreshness               *HealthEvidenceFreshness `json:"evidence_freshness,omitempty"`
+	ErrorMessage                    string                   `json:"error_message,omitempty"`
+	UpdatedAt                       time.Time                `json:"updated_at"`
 }
 
 func normalizeAcceptingJobsStatus(s AcceptingJobsStatus) AcceptingJobsStatus {
@@ -149,12 +149,16 @@ type PrintJobCommand struct {
 	ColorMode        string     `json:"color_mode,omitempty"`        // "BW" or "COLOR"
 	KioskID          string     `json:"kiosk_id"`
 	DisplayCode      string     `json:"display_code"`    // 4-char code shown on HDMI screen (e.g. "A74X")
-	DownloadURL      string     `json:"download_url"`    // Canonical relative endpoint to download normalized PDF
-	SHA256Checksum   string     `json:"sha256_checksum"` // Verified by Pi before printing
-	TotalPages       int        `json:"total_pages"`     // Logical PDF pages per copy after normalization
-	TotalSheets      int        `json:"total_sheets"`    // Physical A4 sheets required (sheetsPerCopy * copies)
+	DownloadURL      string     `json:"download_url"`    // Canonical relative endpoint to download verified source PDF
+	SHA256Checksum   string     `json:"sha256_checksum"` // Verified by Pi against source PDF before printing
+	SourcePageCount  int        `json:"source_page_count"`
+	TotalPages       int        `json:"total_pages"`  // Imposed content sides per copy, excluding unused duplex backs
+	TotalSheets      int        `json:"total_sheets"` // Total physical A4 sheets across all copies
 	Copies           int        `json:"copies"`
 	Duplex           DuplexMode `json:"duplex"`
+	PageRange        string     `json:"page_range,omitempty"`
+	Orientation      string     `json:"orientation,omitempty"`
+	PagesPerSheet    int        `json:"pages_per_sheet"`
 	StartFromPage    int        `json:"start_from_page"` // 1 normally; >1 when resuming after crash/paper out
 }
 

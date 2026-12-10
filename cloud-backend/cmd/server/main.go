@@ -709,23 +709,7 @@ func (s *appServer) processOrder(ctx context.Context, r *http.Request, kioskID s
 		return nil, &orderProcessingError{status: http.StatusInternalServerError, message: "failed to generate recovery credential"}
 	}
 
-	cmd := contracts.PrintJobCommand{
-		JobID:            docs[0].JobID,
-		OrderID:          orderID,
-		DocumentIndex:    0,
-		TotalDocuments:   len(docs),
-		OriginalFilename: docs[0].OriginalFilename,
-		ColorMode:        docs[0].ColorMode,
-		KioskID:          kioskID,
-		DisplayCode:      "",
-		DownloadURL:      docs[0].DownloadURL,
-		SHA256Checksum:   docs[0].SHA256Checksum,
-		TotalPages:       totalOrderPages,
-		TotalSheets:      totalOrderSheets,
-		Copies:           docs[0].Copies,
-		Duplex:           docs[0].Duplex,
-		StartFromPage:    1,
-	}
+	cmd := docs[0].Command(kioskID, "", len(docs))
 
 	order := store.Order{
 		OrderID:     orderID,

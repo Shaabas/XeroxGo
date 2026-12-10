@@ -66,16 +66,21 @@ func TestD22_KioskDownload_BearerAuthRedirectRejectionAndDeduplication(t *testin
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-d22-1",
-		OrderID:        "ord-d22-1",
-		KioskID:        "kiosk-d22",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-d22", "ord-d22-1", "job-d22-1"),
-		SHA256Checksum: pdfSHA,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-d22-1",
+		OrderID:         "ord-d22-1",
+		KioskID:         "kiosk-d22",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-d22", "ord-d22-1", "job-d22-1"),
+		SHA256Checksum:  pdfSHA,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	// 1. Authenticated download succeeds with Bearer header.
@@ -133,16 +138,21 @@ func TestD22_HandleIncomingJob_AdmissionSafeguardsAndExplicitOrderID(t *testing.
 
 	validSHA := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	baseCmd := contracts.PrintJobCommand{
-		JobID:          "job-bad-1",
-		OrderID:        "ord-bad-1",
-		KioskID:        "kiosk-d22",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-d22", "ord-bad-1", "job-bad-1"),
-		SHA256Checksum: validSHA,
-		TotalPages:     4,
-		TotalSheets:    4,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-bad-1",
+		OrderID:         "ord-bad-1",
+		KioskID:         "kiosk-d22",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-d22", "ord-bad-1", "job-bad-1"),
+		SHA256Checksum:  validSHA,
+		TotalPages:      4,
+		TotalSheets:     4,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 4,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	cases := []struct {

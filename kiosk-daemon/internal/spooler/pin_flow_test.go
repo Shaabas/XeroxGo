@@ -568,15 +568,20 @@ func TestPINFlow_OrderConfirmAndUnrelatedJobProtection(t *testing.T) {
 
 	// 3. Inject an unrelated incoming print job into the job queue
 	unrelatedCmd := contracts.PrintJobCommand{
-		JobID:          "job_unrelated_888",
-		KioskID:        "kiosk-prot",
-		DownloadURL:    "https://storage.test/dummy.pdf",
-		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_unrelated_888",
+		KioskID:         "kiosk-prot",
+		DownloadURL:     "https://storage.test/dummy.pdf",
+		SHA256Checksum:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	select {
 	case client.jobQueue <- unrelatedCmd:
@@ -838,7 +843,7 @@ func TestSpooler_UnrelatedJobBeforeActive_NoDeadlock(t *testing.T) {
 	defer st.Close()
 
 	// 1. Create a dummy test PDF
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	h := sha256.Sum256(pdfBytes)
 	checksum := hex.EncodeToString(h[:])
 
@@ -961,16 +966,21 @@ func TestSpooler_UnrelatedJobBeforeActive_NoDeadlock(t *testing.T) {
 
 	// 5. Unrelated job arrives FIRST while customer is looking at QR payment screen
 	unrelatedCmd := contracts.PrintJobCommand{
-		JobID:          "job_unrelated_first",
-		OrderID:        "ord_unrelated_other",
-		KioskID:        "kiosk-deadlock-test",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-deadlock-test", "ord_unrelated_other", "job_unrelated_first"),
-		SHA256Checksum: checksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_unrelated_first",
+		OrderID:         "ord_unrelated_other",
+		KioskID:         "kiosk-deadlock-test",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-deadlock-test", "ord_unrelated_other", "job_unrelated_first"),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	client.handleIncomingJob(unrelatedCmd)
 
@@ -985,16 +995,21 @@ func TestSpooler_UnrelatedJobBeforeActive_NoDeadlock(t *testing.T) {
 
 	// 6. Active customer's job arrives SECOND
 	activeCmd := contracts.PrintJobCommand{
-		JobID:          "job_active_customer",
-		OrderID:        "ord_active_deadlock",
-		KioskID:        "kiosk-deadlock-test",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-deadlock-test", "ord_active_deadlock", "job_active_customer"),
-		SHA256Checksum: checksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_active_customer",
+		OrderID:         "ord_active_deadlock",
+		KioskID:         "kiosk-deadlock-test",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-deadlock-test", "ord_active_deadlock", "job_active_customer"),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	client.handleIncomingJob(activeCmd)
 
