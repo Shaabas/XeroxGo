@@ -381,6 +381,7 @@ test('Frontend Availability — Structured contract, body-stall AbortSignal time
     readiness: 'READY',
     code: 'READY',
     inFlight: false,
+    portalTesting: false,
     isReady: true
   });
 
@@ -391,6 +392,7 @@ test('Frontend Availability — Structured contract, body-stall AbortSignal time
     readiness: 'NOT_READY',
     code: 'PAPER_UNKNOWN',
     inFlight: false,
+    portalTesting: false,
     isReady: false
   });
 
@@ -401,6 +403,7 @@ test('Frontend Availability — Structured contract, body-stall AbortSignal time
     readiness: 'UNKNOWN',
     code: 'SERVICE_UNAVAILABLE',
     inFlight: false,
+    portalTesting: false,
     isReady: false
   });
 
@@ -411,6 +414,7 @@ test('Frontend Availability — Structured contract, body-stall AbortSignal time
     readiness: 'UNKNOWN',
     code: 'TIMEOUT',
     inFlight: false,
+    portalTesting: false,
     isReady: false
   });
   ctrl.destroy();

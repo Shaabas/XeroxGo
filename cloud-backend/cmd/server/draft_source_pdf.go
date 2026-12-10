@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"log"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +65,10 @@ func (s *appServer) prepareDraftSourcePDF(ctx context.Context, doc *store.DraftD
 			return
 		}
 	}
+	if err := pdf.ValidateUnencryptedPDF(ctx, path); err != nil {
+		fail("invalid or encrypted PDF")
+		return
+	}
 	cmd := exec.CommandContext(ctx, "qpdf", "--warning-exit-0", "--show-npages", path)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -96,25 +98,4 @@ func (s *appServer) prepareDraftSourcePDF(ctx context.Context, doc *store.DraftD
 	if err = s.db.PublishVerifiedDraftSource(ctx, doc.DraftID, doc.ID, doc.CurrentAttemptID, lease, doc.ExpectedSizeBytes, doc.ExpectedSHA256, time.Time{}, source); err != nil && !errors.Is(err, store.ErrDraftVerificationFenced) {
 		log.Printf("[DRAFT_VERIFY] publish source PDF: %v", err)
 	}
-}
-
-func (s *appServer) handleDraftSourcePDF(w http.ResponseWriter, r *http.Request, docID string) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	draft, ok := s.authenticateDraft(w, r)
-	if !ok {
-		return
-	}
-	source, err := s.db.GetDraftSourcePDF(r.Context(), draft.ID, docID)
-	if errors.Is(err, sql.ErrNoRows) {
-		http.NotFound(w, r)
-		return
-	}
-	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "source PDF unavailable")
-		return
-	}
-	s.serveVerifiedArtifact(w, r, source.Key, source.Size, source.SHA, "inline")
 }

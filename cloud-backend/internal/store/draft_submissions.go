@@ -72,15 +72,25 @@ func (s *Store) GetDraftSubmission(ctx context.Context, draftID, id string) (*Dr
 	return scanSubmission(s.db.QueryRowContext(ctx, s.rebind("SELECT "+submissionColumns+" FROM draft_submissions WHERE draft_id=? AND id=?"), draftID, id))
 }
 
+var ErrDraftSubmissionTooLarge = errors.New("combined order documents exceed 50 MB")
+
 func (s *Store) checkSubmissionSources(ctx context.Context, tx *sql.Tx, draftID string, docs []string) error {
+	var total int64
 	for _, id := range docs {
 		var state string
-		err := tx.QueryRowContext(ctx, s.rebind("SELECT state FROM draft_documents WHERE draft_id=? AND id=?"+s.forUpdateClause()), draftID, id).Scan(&state)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && state != DraftDocStateVerifiedSource) {
+		var bytes int64
+		err := tx.QueryRowContext(ctx, s.rebind(`SELECT state,
+COALESCE((SELECT size_bytes FROM draft_source_pdfs WHERE document_id=draft_documents.id), 0)
+FROM draft_documents WHERE draft_id=? AND id=?`+s.forUpdateClause()), draftID, id).Scan(&state, &bytes)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != DraftDocStateVerifiedSource || bytes <= 0)) {
 			return ErrDraftSubmissionConflict
 		}
 		if err != nil {
 			return err
+		}
+		total += bytes
+		if total > 50_000_000 {
+			return ErrDraftSubmissionTooLarge
 		}
 	}
 	return nil

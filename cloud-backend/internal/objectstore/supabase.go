@@ -90,6 +90,7 @@ func (s *SupabaseStore) Put(ctx context.Context, key string, r io.Reader, size i
 	}
 	s.applyAuth(req)
 	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("x-upsert", "false")
 	req.ContentLength = size
 
 	resp, err := s.client.Do(req)

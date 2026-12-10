@@ -4,11 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"io/fs"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,7 +25,7 @@ import (
 func TestDraftSubmissionLifecycle(t *testing.T) {
 	ctx := context.Background()
 	fake := objectstore.NewFakeStore()
-	app, db, jobsDir := setupD21AppServer(t, fake)
+	app, db, jobsDir := setupD21AppServer(t, testViewingStore{fake})
 	app.cfg.independentUploadsEnabled = true
 	h := app.routes()
 	const origin = "https://xeroxgo.example"
@@ -45,19 +43,8 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	docKeys := map[string]string{}
 	add := func(filename string, data []byte, pages int) string {
 		t.Helper()
-		hash := sha256.Sum256(data)
-		r := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{"filename": filename, "expected_size_bytes": len(data), "expected_sha256": hex.EncodeToString(hash[:]), "content_type": "application/pdf"}, cookies, origin)
-		var fields map[string]any
-		if r.Code != 201 || json.Unmarshal(r.Body.Bytes(), &fields) != nil {
-			t.Fatalf("admit: %d %s", r.Code, r.Body)
-		}
-		id, key := fields["document_id"].(string), fields["object_key"].(string)
+		id, key := addTestDirectDocument(t, h, cookies, filename, data)
 		docKeys[id] = key
-		fake.PutDirect(key, data, "application/pdf")
-		r = doDraftReq(t, h, "POST", "/api/drafts/documents/"+id+"/complete", map[string]string{"attempt_id": fields["attempt_id"].(string)}, cookies, origin)
-		if r.Code != 202 {
-			t.Fatalf("complete: %d %s", r.Code, r.Body)
-		}
 		app.processNextDraftVerification(ctx)
 		metadata := doDraftReq(t, h, "GET", "/api/drafts/documents/"+id, nil, cookies, "")
 		var status struct {
@@ -67,16 +54,15 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 		if metadata.Code != 200 || json.Unmarshal(metadata.Body.Bytes(), &status) != nil || status.PageCount != pages {
 			t.Fatalf("source metadata: %d %s", metadata.Code, metadata.Body)
 		}
-		preview := doDraftReq(t, h, "GET", status.URL, nil, cookies, "")
-		if preview.Code != 200 || !bytes.HasPrefix(preview.Body.Bytes(), []byte("%PDF")) {
-			t.Fatalf("source preview: %d", preview.Code)
+		if !strings.HasPrefix(status.URL, "https://storage.example/storage/v1/object/sign/") {
+			t.Fatalf("unexpected signed source URL")
 		}
-		if anonymous := doDraftReq(t, h, "GET", status.URL, nil, nil, ""); anonymous.Code != 401 {
+		if anonymous := doDraftReq(t, h, "GET", "/api/drafts/documents/"+id, nil, nil, ""); anonymous.Code != 401 {
 			t.Fatalf("source access without owner: %d", anonymous.Code)
 		}
 		return id
 	}
-	one := add("first.pdf", buildValidSizedPDF(t, 49_999_999), 1)
+	one := add("first.pdf", buildValidSizedPDF(t, 40_000_000), 1)
 	data := createTestPDFBytes(t, t.TempDir(), 2)
 	two := add("second.pdf", data, 2)
 	image := add("photo.png", encodeTestPNG(60, 40), 1)
@@ -267,7 +253,7 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	if err = db.RevokeCustomerDraft(ctx, draft.ID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if preview := doDraftReq(t, h, "GET", "/api/drafts/documents/"+image+"/source.pdf", nil, cookies, ""); preview.Code != 401 {
+	if preview := doDraftReq(t, h, "GET", "/api/drafts/documents/"+image, nil, cookies, ""); preview.Code != 401 {
 		t.Fatalf("revoked preview: %d", preview.Code)
 	}
 	if err = db.AuthorizeDraftSourcePDFCleanup(ctx, time.Now()); err != nil {
@@ -285,7 +271,7 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing.T) {
 	ctx := context.Background()
 	fake := objectstore.NewFakeStore()
-	app, db, _ := setupD21AppServer(t, fake)
+	app, db, _ := setupD21AppServer(t, testViewingStore{fake})
 	app.cfg.independentUploadsEnabled = true
 	app.cfg.devMode = false
 	h := app.routes()
@@ -304,32 +290,10 @@ func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing
 	}
 
 	pdfBytes := createTestPDFBytes(t, t.TempDir(), 1)
-	pdfHash := sha256.Sum256(pdfBytes)
-	pdfHex := hex.EncodeToString(pdfHash[:])
 	var docIDs []string
 	copiesPerDoc := []int{12, 12, 12, 12, 11} // 59 total sheets across 5 documents
 	for i := 0; i < 5; i++ {
-		admit := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{
-			"filename":            "doc.pdf",
-			"expected_size_bytes": len(pdfBytes),
-			"expected_sha256":     pdfHex,
-			"content_type":        "application/pdf",
-		}, cookies, origin)
-		if admit.Code != 201 {
-			t.Fatalf("admit %d: %d %s", i, admit.Code, admit.Body.String())
-		}
-		var ab map[string]any
-		_ = json.Unmarshal(admit.Body.Bytes(), &ab)
-		docID := ab["document_id"].(string)
-		attID := ab["attempt_id"].(string)
-		objKey := ab["object_key"].(string)
-		if err := fake.Put(ctx, objKey, bytes.NewReader(pdfBytes), int64(len(pdfBytes)), "application/pdf"); err != nil {
-			t.Fatal(err)
-		}
-		comp := doDraftReq(t, h, "POST", "/api/drafts/documents/"+docID+"/complete", map[string]any{"attempt_id": attID}, cookies, origin)
-		if comp.Code != 202 {
-			t.Fatalf("complete %d: %d", i, comp.Code)
-		}
+		docID, _ := addTestDirectDocument(t, h, cookies, "doc.pdf", pdfBytes)
 		app.processNextDraftVerification(ctx)
 		docIDs = append(docIDs, docID)
 	}
@@ -399,7 +363,7 @@ func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing
 			DrumLifeKnown:          true,
 			DrumLifePercent:        95,
 			EvidenceFreshness:      contracts.BuildUniformEvidenceFreshness(now, contracts.DefaultTelemetryMaxAge),
-			UpdatedAt: now,
+			UpdatedAt:              now,
 		}
 	}
 
@@ -479,7 +443,7 @@ func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing
 func TestDraftSubmission_SixUpAndStorageTimeoutFailures(t *testing.T) {
 	ctx := context.Background()
 	fake := objectstore.NewFakeStore()
-	app, db, _ := setupD21AppServer(t, fake)
+	app, db, _ := setupD21AppServer(t, testViewingStore{fake})
 	app.cfg.independentUploadsEnabled = true
 	app.cfg.devMode = false
 	h := app.routes()
@@ -519,26 +483,7 @@ func TestDraftSubmission_SixUpAndStorageTimeoutFailures(t *testing.T) {
 	cookies := root.Result().Cookies()
 
 	sixPagePDF := createTestPDFBytes(t, t.TempDir(), 6)
-	hash := sha256.Sum256(sixPagePDF)
-	admit := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{
-		"filename":            "six.pdf",
-		"expected_size_bytes": len(sixPagePDF),
-		"expected_sha256":     hex.EncodeToString(hash[:]),
-		"content_type":        "application/pdf",
-	}, cookies, origin)
-	if admit.Code != 201 {
-		t.Fatalf("admit: %d %s", admit.Code, admit.Body.String())
-	}
-	var ab map[string]any
-	_ = json.Unmarshal(admit.Body.Bytes(), &ab)
-	docID := ab["document_id"].(string)
-	if err := fake.Put(ctx, ab["object_key"].(string), bytes.NewReader(sixPagePDF), int64(len(sixPagePDF)), "application/pdf"); err != nil {
-		t.Fatal(err)
-	}
-	comp := doDraftReq(t, h, "POST", "/api/drafts/documents/"+docID+"/complete", map[string]any{"attempt_id": ab["attempt_id"].(string)}, cookies, origin)
-	if comp.Code != 202 {
-		t.Fatalf("complete: %d", comp.Code)
-	}
+	docID, _ := addTestDirectDocument(t, h, cookies, "six.pdf", sixPagePDF)
 	app.processNextDraftVerification(ctx)
 
 	subBody := map[string]any{
