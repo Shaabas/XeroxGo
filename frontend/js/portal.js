@@ -1383,9 +1383,10 @@
     return item.pdfRefresh;
   }
 
-  async function uploadDocItem(item, current, signal, deadline) {
+  async function uploadDocItem(item, current, signal) {
     const path = draftDocumentPath(item);
     const releaseSlot = await acquireUploadSlot(signal);
+    const deadline = Date.now() + 15 * 60 * 1000;
     try {
       let uploadAttempts = 0;
       while (current() && Date.now() < deadline) {
@@ -1397,7 +1398,7 @@
           data = null;
         }
         if (data?.state === 'VERIFIED_SOURCE' || data?.state === 'VERIFYING') {
-          return data;
+          return { data, deadline };
         }
         if (data && data.state !== 'UPLOADING') {
           throw new Error(data.failure_reason || 'Document processing failed. Remove it and select another file.');
@@ -1451,7 +1452,7 @@
         updateCardDOM(item.id);
         await abortableDelay(1000, signal);
       }
-      return null;
+      return current() ? { data: null, deadline } : null;
     } finally {
       releaseSlot();
     }
@@ -1513,10 +1514,9 @@
     try {
       await ensureDraft();
       if (!current()) return;
-      const deadline = Date.now() + 15 * 60 * 1000;
-      const data = await uploadDocItem(item, current, signal, deadline);
-      if (!current()) return;
-      await prepareDocItem(item, data, current, signal, deadline);
+      const uploadResult = await uploadDocItem(item, current, signal);
+      if (!current() || !uploadResult) return;
+      await prepareDocItem(item, uploadResult.data, current, signal, uploadResult.deadline);
     } catch (err) {
       if (!current()) return;
       console.error('File processing error for', item.name, err);

@@ -293,6 +293,7 @@ test('2 & 3. Third document uploads while earlier document is preparing PDF, and
       startedUploads.push(file.name);
       const d = createDeferred();
       uploadBarriers.set(file.name, { d, id, file });
+      options.signal?.addEventListener('abort', () => d.reject(new DOMException('Aborted', 'AbortError')), { once: true });
       await d.promise;
       // doc1 enters VERIFYING (slow backend conversion); doc2/doc3 go to VERIFIED_SOURCE (slow PDF.js)
       if (file.name === 'doc1.docx') {
@@ -655,6 +656,7 @@ test('10. Place Order remains disabled until every remaining document is ready',
       const file = options.body;
       const d = createDeferred();
       uploadBarriers.set(file.name, { d, id, file });
+      options.signal?.addEventListener('abort', () => d.reject(new DOMException('Aborted', 'AbortError')), { once: true });
       await d.promise;
       admitted.set(id, {
         state: 'VERIFIED_SOURCE',
@@ -695,4 +697,96 @@ test('10. Place Order remains disabled until every remaining document is ready',
   uploadBarriers.get('c.pdf').d.resolve();
   await portal.getCartItems()[1].ingestion;
   assert.equal(btnPlaceOrder.disabled, false);
+});
+
+test('11. Queued document does not exhaust 15-minute processing allowance while waiting for an upload slot', async () => {
+  const origDateNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+
+  try {
+    const admitted = new Map();
+    const uploadBarriers = new Map();
+
+    global.fetch = async (url, options = {}) => {
+      if (url === '/api/drafts') return reply({ draft_id: 'draft-11' }, 201);
+      if (url === '/api/drafts/documents') {
+        const data = JSON.parse(options.body);
+        admitted.set(data.document_id, { state: 'UPLOADING', upload_active: false });
+        return reply({ upload_token: data.document_id }, 201);
+      }
+      if (url === 'https://uploads.example/api/document-upload') {
+        const id = options.headers.Authorization.slice(7);
+        const file = options.body;
+        const d = createDeferred();
+        uploadBarriers.set(file.name, { d, id, file });
+        await d.promise;
+        if (file.name === 'q3.pdf') {
+          admitted.set(id, { state: 'VERIFYING' });
+        } else {
+          admitted.set(id, {
+            state: 'VERIFIED_SOURCE',
+            page_count: file.pages,
+            source_size_bytes: file.size,
+            source_pdf_url: 'https://storage.example/signed?pages=' + file.pages,
+            source_pdf_expires_at: new Date(now + 900000).toISOString()
+          });
+        }
+        return reply({}, 202);
+      }
+      const docId = /^\/api\/drafts\/documents\/(doc_[a-f0-9]+)$/.exec(url)?.[1];
+      if (docId) {
+        if (options.method === 'DELETE') { admitted.delete(docId); return reply({}); }
+        return admitted.has(docId) ? reply(admitted.get(docId)) : reply({}, 404);
+      }
+      return reply({}, 404);
+    };
+
+    await portal.handleFiles([
+      makeFakeFile('q1.pdf'),
+      makeFakeFile('q2.pdf'),
+      makeFakeFile('q3.pdf')
+    ]);
+    await flushMicrotasks();
+
+    assert.ok(uploadBarriers.has('q1.pdf'));
+    assert.ok(uploadBarriers.has('q2.pdf'));
+    assert.equal(uploadBarriers.has('q3.pdf'), false);
+
+    // Simulate 16 minutes spent waiting in the FIFO queue before q3 acquires a slot
+    now += 16 * 60 * 1000;
+
+    // Release q1 so q3 acquires an upload slot
+    uploadBarriers.get('q1.pdf').d.resolve();
+    await flushMicrotasks();
+    assert.ok(uploadBarriers.has('q3.pdf'));
+
+    // Advance 14 minutes into q3's own 15-minute allowance (still within 15m of slot acquisition,
+    // even though 30m have elapsed since handleFiles) and finish q3 upload into VERIFYING
+    now += 14 * 60 * 1000;
+    uploadBarriers.get('q3.pdf').d.resolve();
+    await flushMicrotasks();
+    assert.equal(portal.getCartItems()[2].statusText, 'Preparing PDF…');
+
+    // Transition q3 to VERIFIED_SOURCE during Stage B polling
+    const q3Id = uploadBarriers.get('q3.pdf').id;
+    admitted.set(q3Id, {
+      state: 'VERIFIED_SOURCE',
+      page_count: 2,
+      source_size_bytes: 1024,
+      source_pdf_url: 'https://storage.example/signed?pages=2',
+      source_pdf_expires_at: new Date(now + 900000).toISOString()
+    });
+
+    uploadBarriers.get('q2.pdf').d.resolve();
+    await Promise.all(portal.getCartItems().map(it => it.ingestion));
+
+    const q3Item = portal.getCartItems().find(it => it.name === 'q3.pdf');
+    assert.equal(q3Item.status, 'ready');
+    // q1 and q2 each spent > 15m after acquiring their own slots, so they timed out
+    assert.equal(portal.getCartItems()[0].status, 'error');
+    assert.equal(portal.getCartItems()[1].status, 'error');
+  } finally {
+    Date.now = origDateNow;
+  }
 });
