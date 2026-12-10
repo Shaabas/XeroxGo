@@ -362,6 +362,9 @@ func (s *appServer) startConversionWorker(ctx context.Context) {
 		case <-s.convWake:
 			s.processQueuedDocumentWork(ctx)
 		case <-pollTicker.C:
+			if s.cfg.independentUploadsEnabled {
+				s.reconcileInterruptedDirectUploads(ctx)
+			}
 			s.processQueuedDocumentWork(ctx)
 		}
 	}

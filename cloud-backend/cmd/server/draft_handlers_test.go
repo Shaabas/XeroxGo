@@ -6,11 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"image"
+	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,7 +38,7 @@ func newTestDraftApp(t *testing.T, devMode bool) (*appServer, *objectstore.FakeS
 			independentUploadsEnabled: true,
 		},
 		db:       s,
-		objStore: fake,
+		objStore: testViewingStore{fake},
 		convWake: make(chan struct{}, 10),
 	}
 	return app, fake, s
@@ -112,45 +116,16 @@ func TestDraftAPI_CreationCookiesCSRFBoundariesAndCrossDraft(t *testing.T) {
 	cookies2 := rec2.Result().Cookies()
 
 	// 4. Exact per-file size boundaries: 50,000,001 rejected (413); 50,000,000 accepted (201).
-	sha := strings.Repeat("a", 64)
+	id := func() string { v, _ := randomHex(16); return "doc_" + v }
 	recOver := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
-		"filename":            "over.pdf",
-		"content_type":        "application/pdf",
-		"expected_size_bytes": 50_000_001,
-		"expected_sha256":     sha,
+		"document_id": id(), "filename": "over.pdf", "expected_size_bytes": 50_000_001,
 	}, cookies1, "https://xeroxgo.example")
 	if recOver.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for 50,000,001 bytes, got %d", recOver.Code)
 	}
-
-	recExact := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
-		"filename":            "exact.pdf",
-		"content_type":        "application/pdf",
-		"expected_size_bytes": 50_000_000,
-		"expected_sha256":     sha,
-	}, cookies1, "https://xeroxgo.example")
-	if recExact.Code != http.StatusCreated {
-		t.Fatalf("expected 201 for 50,000,000 bytes, got %d: %s", recExact.Code, recExact.Body.String())
-	}
-
-	// 5. Multiple documents exceeding 50 MB combined in the same draft (40 MB + 50 MB = 90 MB).
-	recMulti := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
-		"filename":            "second-40m.pdf",
-		"content_type":        "application/pdf",
-		"expected_size_bytes": 40_000_000,
-		"expected_sha256":     sha,
-	}, cookies1, "https://xeroxgo.example")
-	if recMulti.Code != http.StatusCreated {
-		t.Fatalf("expected 201 for second 40 MB doc in same draft, got %d: %s", recMulti.Code, recMulti.Body.String())
-	}
-
-	var doc1Body map[string]any
-	_ = json.Unmarshal(recExact.Body.Bytes(), &doc1Body)
-	doc1ID := doc1Body["document_id"].(string)
-	objKey1 := doc1Body["object_key"].(string)
-	if !strings.HasPrefix(objKey1, "drafts/") || !strings.HasSuffix(objKey1, "/source") {
-		t.Fatalf("unexpected object_key format: %q", objKey1)
-	}
+	doc1ID := id()
+	authorizeTestUpload(t, h, cookies1, doc1ID, "exact.pdf", 50_000_000)
+	authorizeTestUpload(t, h, cookies1, id(), "second-40m.pdf", 40_000_000)
 
 	// 6. Cross-draft access denial: draft 2 cannot read, complete, or delete draft 1's document.
 	if rec := doDraftReq(t, h, http.MethodGet, "/api/drafts/documents/"+doc1ID, nil, cookies2, ""); rec.Code != http.StatusNotFound {
@@ -164,150 +139,386 @@ func TestDraftAPI_CreationCookiesCSRFBoundariesAndCrossDraft(t *testing.T) {
 	}
 }
 
-func TestDraftAPI_VerificationConcurrencyMismatchesAndCleanup(t *testing.T) {
-	app, fake, s := newTestDraftApp(t, true)
-	h := app.routes()
-	ctx := context.Background()
+type testViewingStore struct{ *objectstore.FakeStore }
 
-	recDraft := doDraftReq(t, h, http.MethodPost, "/api/drafts", nil, nil, "https://xeroxgo.example")
-	if recDraft.Code != http.StatusCreated {
-		t.Fatalf("create draft: %d", recDraft.Code)
-	}
-	cookies := recDraft.Result().Cookies()
+func (s testViewingStore) SignPDFView(_ context.Context, key string, _ time.Duration) (string, error) {
+	return "https://storage.example/storage/v1/object/sign/documents/" + key + "?token=fixture", nil
+}
 
-	payload := createTestPDFBytes(t, t.TempDir(), 1)
-	sum := sha256.Sum256(payload)
-	sha := hex.EncodeToString(sum[:])
-
-	// 1. Valid upload + concurrent/duplicate completion -> verified once.
-	recAdmit := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
-		"filename":            "valid.pdf",
-		"content_type":        "application/pdf",
-		"expected_size_bytes": len(payload),
-		"expected_sha256":     sha,
+func authorizeTestUpload(t *testing.T, h http.Handler, cookies []*http.Cookie, id, filename string, size int) string {
+	t.Helper()
+	rec := doDraftReq(t, h, "POST", "/api/drafts/documents", map[string]any{
+		"document_id": id, "filename": filename, "expected_size_bytes": size,
 	}, cookies, "https://xeroxgo.example")
-	if recAdmit.Code != http.StatusCreated {
-		t.Fatalf("admit valid: %d", recAdmit.Code)
+	var result struct {
+		Token string `json:"upload_token"`
 	}
-	var admitBody map[string]any
-	_ = json.Unmarshal(recAdmit.Body.Bytes(), &admitBody)
-	docID := admitBody["document_id"].(string)
-	attID := admitBody["attempt_id"].(string)
-	objKey := admitBody["object_key"].(string)
+	if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Token == "" {
+		t.Fatalf("authorize upload: %d %s", rec.Code, rec.Body)
+	}
+	return result.Token
+}
 
-	if err := fake.Put(ctx, objKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {
-		t.Fatalf("fake.Put: %v", err)
+func sendTestUpload(h http.Handler, token string, reader io.Reader, size int64) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", directUploadPath, reader)
+	req.ContentLength = size
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func addTestDirectDocument(t *testing.T, h http.Handler, cookies []*http.Cookie, filename string, payload []byte) (string, string) {
+	t.Helper()
+	id, _ := randomHex(16)
+	id = "doc_" + id
+	token := authorizeTestUpload(t, h, cookies, id, filename, len(payload))
+	if rec := sendTestUpload(h, token, bytes.NewReader(payload), int64(len(payload))); rec.Code != 202 {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body)
+	}
+	var draftID string
+	current := doDraftReq(t, h, "GET", "/api/drafts/current", nil, cookies, "")
+	var fields struct {
+		DraftID string `json:"draft_id"`
+	}
+	if err := json.Unmarshal(current.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	draftID = fields.DraftID
+	key, err := objectstore.DraftSourceObjectKey(draftID, id, "att_direct_"+hashDraftOwnerToken(token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, key
+}
+
+func TestDraftDirectUploadClaimRetryAndRecovery(t *testing.T) {
+	app, fake, db := newTestDraftApp(t, true)
+	h := createIngressHandler(app.routes(), "test-proxy-secret", false)
+	ctx := context.Background()
+	root := doDraftReq(t, app.routes(), "POST", "/api/drafts", nil, nil, "https://xeroxgo.example")
+	cookies := root.Result().Cookies()
+	payload := createTestPDFBytes(t, t.TempDir(), 1)
+	id := "doc_" + strings.Repeat("1", 32)
+	token := authorizeTestUpload(t, app.routes(), cookies, id, "source.pdf", len(payload))
+	body, writer := io.Pipe()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- sendTestUpload(h, token, body, int64(len(payload))) }()
+	if _, err := writer.Write(payload[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := sendTestUpload(h, token, bytes.NewReader(payload), int64(len(payload))); got.Code != 409 {
+		t.Fatalf("duplicate claim: %d", got.Code)
+	}
+	_ = writer.Close()
+	if got := <-done; got.Code != 400 {
+		t.Fatalf("interrupted upload: %d", got.Code)
+	}
+	newToken := authorizeTestUpload(t, app.routes(), cookies, id, "source.pdf", len(payload))
+	if got := sendTestUpload(h, token, bytes.NewReader(payload), int64(len(payload))); got.Code != 409 {
+		t.Fatalf("superseded grant: %d", got.Code)
+	}
+	if got := sendTestUpload(h, newToken, bytes.NewReader(payload), int64(len(payload))); got.Code != 202 {
+		t.Fatalf("retry: %d %s", got.Code, got.Body)
+	}
+	app.processNextDraftVerification(ctx)
+	state := doDraftReq(t, app.routes(), "GET", "/api/drafts/documents/"+id, nil, cookies, "")
+	if state.Code != 200 || !strings.Contains(state.Body.String(), "VERIFIED_SOURCE") {
+		t.Fatalf("verified upload: %d %s", state.Code, state.Body)
+	}
+	if got := sendTestUpload(h, newToken, bytes.NewReader(payload), int64(len(payload))); got.Code != 409 {
+		t.Fatalf("consumed grant: %d", got.Code)
+	}
+	if got := sendTestUpload(h, strings.Repeat("a", 64), bytes.NewReader(payload), int64(len(payload))); got.Code != 401 {
+		t.Fatalf("invalid grant: %d", got.Code)
+	}
+	req := httptest.NewRequest("POST", "/api/drafts/documents", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("authorization bypass: %d", rec.Code)
 	}
 
-	var wg sync.WaitGroup
-	codes := make([]int, 4)
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			r := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents/"+docID+"/complete", map[string]any{"attempt_id": attID}, cookies, "https://xeroxgo.example")
-			codes[idx] = r.Code
-		}(i)
+	now := time.Now().UTC()
+	db.SetNowFunc(func() time.Time { return now })
+	other := "doc_" + strings.Repeat("2", 32)
+	grant := authorizeTestUpload(t, app.routes(), cookies, other, "crash.pdf", len(payload))
+	doc, err := db.ClaimDirectUpload(ctx, "att_direct_"+hashDraftOwnerToken(grant))
+	if err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	for i, c := range codes {
-		if c != http.StatusAccepted && c != http.StatusOK {
-			t.Fatalf("concurrent complete[%d] unexpected status %d", i, c)
+	hash := sha256.Sum256(payload)
+	if err := db.StageDirectUpload(ctx, doc, hex.EncodeToString(hash[:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := fake.Put(ctx, doc.ObjectKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {
+		t.Fatal(err)
+	}
+	now = doc.LeaseExpiresAt
+	restarted := &appServer{db: db, objStore: app.objStore, cfg: app.cfg}
+	restarted.reconcileInterruptedDirectUploads(ctx)
+	db.SetNowFunc(nil)
+	restarted.processNextDraftVerification(ctx)
+	state = doDraftReq(t, app.routes(), "GET", "/api/drafts/documents/"+other, nil, cookies, "")
+	if state.Code != 200 || !strings.Contains(state.Body.String(), "VERIFIED_SOURCE") {
+		t.Fatalf("recovered upload: %d %s", state.Code, state.Body)
+	}
+}
+
+type throttledUploadReader struct{ io.Reader }
+
+func (r throttledUploadReader) Read(b []byte) (int, error) {
+	if len(b) > 32*1024 {
+		b = b[:32*1024]
+	}
+	n, err := r.Reader.Read(b)
+	if n > 0 {
+		time.Sleep(3 * time.Millisecond)
+	}
+	return n, err
+}
+
+func TestDraftDirectUploadAtFullSizeOverHTTP(t *testing.T) {
+	app, _, db := newTestDraftApp(t, true)
+	local, err := objectstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.objStore = local
+	h := app.routes()
+	srv := httptest.NewServer(createIngressHandler(h, "test-proxy-secret", false))
+	defer srv.Close()
+	root := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example")
+	id := "doc_" + strings.Repeat("3", 32)
+	payload := buildValidSizedPDF(t, 50_000_000)
+	token := authorizeTestUpload(t, h, root.Result().Cookies(), id, "large.pdf", len(payload))
+	req, err := http.NewRequest("POST", srv.URL+directUploadPath, throttledUploadReader{bytes.NewReader(payload)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(payload))
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 202 {
+		t.Fatalf("full-size upload returned %d", resp.StatusCode)
+	}
+	var draft struct {
+		ID string `json:"draft_id"`
+	}
+	if err := json.Unmarshal(root.Body.Bytes(), &draft); err != nil {
+		t.Fatal(err)
+	}
+	app.processNextDraftVerification(context.Background())
+	source, err := db.GetDraftSourcePDF(context.Background(), draft.ID, id)
+	if err != nil || source.Size != 50_000_000 {
+		t.Fatalf("full-size PDF verification failed: %+v %v", source, err)
+	}
+	expected, _ := objectstore.DraftSourceObjectKey(draft.ID, id, "att_direct_"+hashDraftOwnerToken(token))
+	if source.Key != expected {
+		t.Fatal("PDF was copied or reconverted")
+	}
+}
+
+func TestDraftDirectUploadExpiryRevocationAndCORS(t *testing.T) {
+	app, _, db := newTestDraftApp(t, true)
+	h := app.routes()
+	ingress := createIngressHandler(h, "test-proxy-secret", false)
+	now := time.Now().UTC()
+	db.SetNowFunc(func() time.Time { return now })
+	cookies := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example").Result().Cookies()
+	id := "doc_" + strings.Repeat("4", 32)
+	token := authorizeTestUpload(t, h, cookies, id, "file.pdf", 3)
+	now = now.Add(directUploadGrantTTL)
+	if rec := sendTestUpload(ingress, token, strings.NewReader("abc"), 3); rec.Code != 409 {
+		t.Fatalf("expired grant: %d", rec.Code)
+	}
+	token = authorizeTestUpload(t, h, cookies, id, "file.pdf", 3)
+	if rec := sendTestUpload(ingress, token, strings.NewReader("ab"), 2); rec.Code != 400 {
+		t.Fatalf("wrong size: %d", rec.Code)
+	}
+	token = authorizeTestUpload(t, h, cookies, id, "file.pdf", 3)
+	if rec := doDraftReq(t, h, "DELETE", "/api/drafts/documents/"+id, nil, cookies, "https://xeroxgo.example"); rec.Code != 200 {
+		t.Fatalf("revoke: %d", rec.Code)
+	}
+	if rec := sendTestUpload(ingress, token, strings.NewReader("abc"), 3); rec.Code != 409 {
+		t.Fatalf("revoked grant: %d", rec.Code)
+	}
+	for _, origin := range []string{"https://xeroxgo.vercel.app", "https://xeroxgo-copy.vercel.app", "https://example.com"} {
+		req := httptest.NewRequest("OPTIONS", directUploadPath, nil)
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		ingress.ServeHTTP(rec, req)
+		if origin == "https://xeroxgo.vercel.app" {
+			if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Origin") != origin {
+				t.Fatalf("allowed preflight: %d", rec.Code)
+			}
+		} else if rec.Code != 403 || rec.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("unapproved preflight: %d", rec.Code)
 		}
 	}
-
-	app.processNextDraftVerification(ctx)
-
-	recGet := doDraftReq(t, h, http.MethodGet, "/api/drafts/documents/"+docID, nil, cookies, "")
-	var getBody map[string]any
-	_ = json.Unmarshal(recGet.Body.Bytes(), &getBody)
-	if getBody["state"] != store.DraftDocStateVerifiedSource || int(getBody["actual_size_bytes"].(float64)) != len(payload) {
-		t.Fatalf("expected VERIFIED_SOURCE, got %+v", getBody)
+}
+func TestDraftDirectUploadPostgres(t *testing.T) {
+	dsn := os.Getenv("XEROXGO_TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("disposable PostgreSQL database unavailable")
 	}
-
-	// Duplicate completion after VERIFIED_SOURCE returns 200 idempotently.
-	recDup := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents/"+docID+"/complete", map[string]any{"attempt_id": attID}, cookies, "https://xeroxgo.example")
-	if recDup.Code != http.StatusOK {
-		t.Fatalf("expected 200 for duplicate completion, got %d", recDup.Code)
+	db, err := store.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// 2. Checksum mismatch fails verification.
-	recBad := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
-		"filename":            "mismatch.pdf",
-		"content_type":        "application/pdf",
-		"expected_size_bytes": len(payload),
-		"expected_sha256":     strings.Repeat("f", 64),
-	}, cookies, "https://xeroxgo.example")
-	var badBody map[string]any
-	_ = json.Unmarshal(recBad.Body.Bytes(), &badBody)
-	badDocID := badBody["document_id"].(string)
-	badAttID := badBody["attempt_id"].(string)
-	badKey := badBody["object_key"].(string)
-	_ = fake.Put(ctx, badKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf")
-	_ = doDraftReq(t, h, http.MethodPost, "/api/drafts/documents/"+badDocID+"/complete", map[string]any{"attempt_id": badAttID}, cookies, "https://xeroxgo.example")
-	app.processNextDraftVerification(ctx)
-
-	recBadGet := doDraftReq(t, h, http.MethodGet, "/api/drafts/documents/"+badDocID, nil, cookies, "")
-	var badGetBody map[string]any
-	_ = json.Unmarshal(recBadGet.Body.Bytes(), &badGetBody)
-	if badGetBody["state"] != store.DraftDocStateFailed {
-		t.Fatalf("expected FAILED on checksum mismatch, got %+v", badGetBody)
+	defer db.Close()
+	app := &appServer{cfg: &serverConfig{devMode: true, independentUploadsEnabled: true, jobsDir: t.TempDir()}, db: db, objStore: testViewingStore{objectstore.NewFakeStore()}}
+	h := app.routes()
+	draft := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example")
+	if draft.Code != 201 {
+		t.Fatalf("draft: %d %s", draft.Code, draft.Body)
 	}
+	id, _ := addTestDirectDocument(t, h, draft.Result().Cookies(), "postgres.pdf", createTestPDFBytes(t, t.TempDir(), 1))
+	app.processNextDraftVerification(context.Background())
+	rec := doDraftReq(t, h, "GET", "/api/drafts/documents/"+id, nil, draft.Result().Cookies(), "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "VERIFIED_SOURCE") {
+		t.Fatalf("Postgres persistence: %d %s", rec.Code, rec.Body)
+	}
+}
 
-	// 3. Persisted authorization lifecycle: revocation, absent-object cleanup, restart, late arrival, and repeated reconciliation.
-	recLate := doDraftReq(t, h, http.MethodPost, "/api/drafts/documents", map[string]any{
-		"filename":            "late-arrival.pdf",
-		"content_type":        "application/pdf",
-		"expected_size_bytes": len(payload),
-		"expected_sha256":     sha,
-	}, cookies, "https://xeroxgo.example")
-	if recLate.Code != http.StatusCreated {
-		t.Fatalf("admit late-arrival: %d", recLate.Code)
+func TestDraftDirectUploadRejectsCorruptAndEncryptedPDF(t *testing.T) {
+	app, _, _ := newTestDraftApp(t, true)
+	h := app.routes()
+	root := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example")
+	dir := t.TempDir()
+	source := filepath.Join(dir, "original.pdf")
+	encrypted := filepath.Join(dir, "encrypted.pdf")
+	if err := os.WriteFile(source, createTestPDFBytes(t, dir, 1), 0600); err != nil {
+		t.Fatal(err)
 	}
-	var lateBody map[string]any
-	_ = json.Unmarshal(recLate.Body.Bytes(), &lateBody)
-	lateDocID := lateBody["document_id"].(string)
-	lateKey := lateBody["object_key"].(string)
+	if out, err := exec.Command("qpdf", "--encrypt", "", "owner", "256", "--", source, encrypted).CombinedOutput(); err != nil {
+		t.Fatalf("encrypt fixture: %v %s", err, out)
+	}
+	cipher, err := os.ReadFile(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{"malformed.pdf": []byte("%PDF-1.7\ncorrupt"), "encrypted.pdf": cipher} {
+		id, _ := addTestDirectDocument(t, h, root.Result().Cookies(), name, data)
+		app.processNextDraftVerification(context.Background())
+		status := doDraftReq(t, h, "GET", "/api/drafts/documents/"+id, nil, root.Result().Cookies(), "")
+		if status.Code != 200 || !strings.Contains(status.Body.String(), "FAILED") || strings.Contains(status.Body.String(), "source_pdf_url") {
+			t.Fatalf("%s should fail preparation: %d %s", name, status.Code, status.Body)
+		}
+	}
+}
+func TestDraftDirectUploadOfficeAndJPEG(t *testing.T) {
+	app, _, db := newTestDraftApp(t, true)
+	h := app.routes()
+	root := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example")
+	var draft struct {
+		ID string `json:"draft_id"`
+	}
+	if err := json.Unmarshal(root.Body.Bytes(), &draft); err != nil {
+		t.Fatal(err)
+	}
+	cookies := root.Result().Cookies()
+	verify := func(name string, data []byte) {
+		t.Helper()
+		id, original := addTestDirectDocument(t, h, cookies, name, data)
+		app.processNextDraftVerification(context.Background())
+		source, err := db.GetDraftSourcePDF(context.Background(), draft.ID, id)
+		if err != nil || source.Pages < 1 || source.Key == original {
+			t.Fatalf("%s: prepared PDF %+v, %v", name, source, err)
+		}
+	}
+	var jpegFile bytes.Buffer
+	if err := jpeg.Encode(&jpegFile, image.NewRGBA(image.Rect(0, 0, 32, 32)), nil); err != nil {
+		t.Fatal(err)
+	}
+	verify("photo.jpg", jpegFile.Bytes())
 
-	// Revoke while object is still absent from storage.
-	recRev := doDraftReq(t, h, http.MethodDelete, "/api/drafts/documents/"+lateDocID, nil, cookies, "https://xeroxgo.example")
-	if recRev.Code != http.StatusOK {
-		t.Fatalf("revoke late doc: %d", recRev.Code)
+	for _, name := range []string{"fixture.xlsx", "fixture.pptx"} {
+		data, err := os.ReadFile(filepath.Join("testdata", "ingestion", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify(name, data)
 	}
+}
+func TestDraftDirectUploadRevokedDuringBody(t *testing.T) {
+	app, fake, _ := newTestDraftApp(t, true)
+	h := app.routes()
+	cookies := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example").Result().Cookies()
+	id := "doc_" + strings.Repeat("5", 32)
+	payload := createTestPDFBytes(t, t.TempDir(), 1)
+	token := authorizeTestUpload(t, h, cookies, id, "revoked.pdf", len(payload))
+	body, writer := io.Pipe()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- sendTestUpload(h, token, body, int64(len(payload))) }()
+	if _, err := writer.Write(payload[:1]); err != nil {
+		t.Fatal(err)
+	}
+	rec := doDraftReq(t, h, "DELETE", "/api/drafts/documents/"+id, nil, cookies, "https://xeroxgo.example")
+	if rec.Code != 200 {
+		t.Fatalf("revocation failed: %d", rec.Code)
+	}
+	_, err := writer.Write(payload[1:])
+	_ = writer.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := <-done; rec.Code != 409 {
+		t.Fatalf("revoked upload published: %d", rec.Code)
+	}
+	entries, err := fake.List(context.Background(), "drafts", 10, 0)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("revoked upload reached storage: %v %v", entries, err)
+	}
+}
 
-	// Before cleanup horizon elapses, attempt record must be preserved even though object is absent.
-	app.runDocumentCleanupPhase(ctx, ctx, fake)
-	attBefore, err := s.GetDraftAttemptByObjectKey(ctx, lateKey)
-	if err != nil || attBefore == nil || attBefore.State != store.DraftDocStateRevoked || !attBefore.ObjectDeletedAt.IsZero() {
-		t.Fatalf("expected REVOKED attempt preserved before cleanup horizon, got att=%+v err=%v", attBefore, err)
-	}
+type unreadUploadBody struct{ read bool }
 
-	// Simulate cleanup horizon elapsed while object is still absent, then process restart + late arrival.
-	pastHorizon := time.Now().UTC().Add(-1 * time.Minute)
-	if err := s.ForceDraftAttemptHorizonForTest(ctx, attBefore.AttemptID, pastHorizon); err != nil {
-		t.Fatalf("ForceDraftAttemptHorizonForTest: %v", err)
-	}
-	app.runDocumentCleanupPhase(ctx, ctx, fake)
+func (b *unreadUploadBody) Read([]byte) (int, error) { b.read = true; return 0, io.EOF }
 
-	// Simulate process restart with a fresh appServer sharing the same DB and object store.
-	restartedApp := &appServer{
-		cfg:      app.cfg,
-		db:       s,
-		objStore: fake,
-		convWake: make(chan struct{}, 10),
+func TestDraftDirectUploadCapacityDoesNotClaimGrantOrReadBody(t *testing.T) {
+	app, _, _ := newTestDraftApp(t, true)
+	h := app.routes()
+	cookies := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example").Result().Cookies()
+	payload := createTestPDFBytes(t, t.TempDir(), 1)
+	type transfer struct {
+		writer *io.PipeWriter
+		done   chan *httptest.ResponseRecorder
 	}
-	// Late-arriving object lands in storage after expiry/restart.
-	if err := fake.Put(ctx, lateKey, bytes.NewReader(payload), int64(len(payload)), "application/pdf"); err != nil {
-		t.Fatalf("late fake.Put: %v", err)
+	var running []transfer
+	for _, digit := range []string{"6", "7"} {
+		id := "doc_" + strings.Repeat(digit, 32)
+		token := authorizeTestUpload(t, h, cookies, id, "source.pdf", len(payload))
+		body, writer := io.Pipe()
+		defer writer.Close()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- sendTestUpload(h, token, body, int64(len(payload))) }()
+		if _, err := writer.Write(payload[:1]); err != nil {
+			t.Fatal(err)
+		}
+		running = append(running, transfer{writer, done})
 	}
-	restartedApp.runDocumentCleanupPhase(ctx, ctx, fake)
-	if _, err := fake.Head(ctx, lateKey); err == nil {
-		t.Fatal("expected late-arriving object for expired/revoked attempt to be deleted after restart reconciliation")
+	third := authorizeTestUpload(t, h, cookies, "doc_"+strings.Repeat("8", 32), "third.pdf", len(payload))
+	body := &unreadUploadBody{}
+	busy := sendTestUpload(h, third, body, int64(len(payload)))
+	if busy.Code != 429 || busy.Header().Get("Retry-After") == "" || body.read {
+		t.Fatalf("expected unread, retryable capacity rejection: status %d read %t", busy.Code, body.read)
 	}
-
-	// Active verified source in unexpired draft must remain protected across repeated cleanup cycles.
-	restartedApp.runDocumentCleanupPhase(ctx, ctx, fake)
-	if _, err := fake.Head(ctx, objKey); err != nil {
-		t.Fatalf("active verified draft source should be preserved, got %v", err)
+	for _, upload := range running {
+		if _, err := upload.writer.Write(payload[1:]); err != nil {
+			t.Fatal(err)
+		}
+		_ = upload.writer.Close()
+		if got := <-upload.done; got.Code != 202 {
+			t.Fatalf("active upload: %d %s", got.Code, got.Body)
+		}
+	}
+	if got := sendTestUpload(h, third, bytes.NewReader(payload), int64(len(payload))); got.Code != 202 {
+		t.Fatalf("capacity rejection consumed grant: %d %s", got.Code, got.Body)
 	}
 }

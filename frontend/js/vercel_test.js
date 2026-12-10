@@ -73,7 +73,7 @@ test('Vercel Config — routes preserve all rewrites, proxy secret transforms, a
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     'Content-Security-Policy':
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://xeroxgo-cloud.onrender.com wss://xeroxgo-cloud.onrender.com https://ftqtagndujzquonpjmfx.storage.supabase.co/storage/v1/upload/resumable/; frame-src 'none'; object-src 'none'; base-uri 'self';",
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://xeroxgo-cloud.onrender.com wss://xeroxgo-cloud.onrender.com https://ftqtagndujzquonpjmfx.supabase.co/storage/v1/object/sign/; frame-src 'none'; object-src 'none'; base-uri 'self';",
   });
 
   const expectedNoCacheSrcs = [

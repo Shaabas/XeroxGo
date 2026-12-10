@@ -73,6 +73,8 @@ func (s *appServer) handleDraftSubmission(w http.ResponseWriter, r *http.Request
 			http.NotFound(w, r)
 		case errors.Is(err, store.ErrDraftExpired):
 			writeJSONError(w, http.StatusGone, "draft expired")
+		case errors.Is(err, store.ErrDraftSubmissionTooLarge):
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "combined order documents exceed 50 MB")
 		case errors.Is(err, store.ErrDraftSubmissionConflict):
 			writeJSONError(w, http.StatusConflict, "submission conflicts with draft state, documents or idempotency key")
 		default:

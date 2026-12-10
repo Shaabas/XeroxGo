@@ -7,11 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -172,14 +169,6 @@ func (s *appServer) handleDraftRoutes(w http.ResponseWriter, r *http.Request) {
 			s.handleDraftDocumentItem(w, r, parts[0])
 			return
 		}
-		if len(parts) == 2 && isValidRouteSegment(parts[0]) && parts[1] == "source.pdf" {
-			s.handleDraftSourcePDF(w, r, parts[0])
-			return
-		}
-		if len(parts) == 2 && isValidRouteSegment(parts[0]) && parts[1] == "complete" {
-			s.handleDraftDocumentComplete(w, r, parts[0])
-			return
-		}
 		http.NotFound(w, r)
 	default:
 		http.NotFound(w, r)
@@ -200,7 +189,7 @@ func (s *appServer) handleDraftCurrent(w http.ResponseWriter, r *http.Request) {
 		}
 		docOut := make([]map[string]any, 0, len(docs))
 		for _, d := range docs {
-			docOut = append(docOut, formatDraftDocumentJSON(&d))
+			docOut = append(docOut, formatDraftDocumentJSON(&d, s.nowUTC()))
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -222,163 +211,6 @@ func (s *appServer) handleDraftCurrent(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *appServer) handleDraftDocumentsCollection(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	draft, ok := s.authenticateDraft(w, r)
-	if !ok {
-		return
-	}
-
-	var req struct {
-		Filename          string `json:"filename"`
-		ContentType       string `json:"content_type"`
-		ExpectedSizeBytes int64  `json:"expected_size_bytes"`
-		ExpectedSHA256    string `json:"expected_sha256"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json body")
-		return
-	}
-	filename := filepath.Base(strings.TrimSpace(req.Filename))
-	if filename == "" || filename == "." || filename == ".." {
-		writeJSONError(w, http.StatusBadRequest, "filename is required")
-		return
-	}
-	if req.ExpectedSizeBytes <= 0 {
-		writeJSONError(w, http.StatusBadRequest, "expected_size_bytes must be positive")
-		return
-	}
-	if req.ExpectedSizeBytes > objectstore.MaxObjectSizeBytes {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("expected_size_bytes exceeds %d byte limit", objectstore.MaxObjectSizeBytes))
-		return
-	}
-	shaHex := strings.ToLower(strings.TrimSpace(req.ExpectedSHA256))
-	if !isValidSHA256Hex(shaHex) {
-		writeJSONError(w, http.StatusBadRequest, "expected_sha256 must be a 64-character hex digest")
-		return
-	}
-	contentType := strings.TrimSpace(req.ContentType)
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-
-	objStore, err := s.getObjectStore()
-	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "document storage unavailable")
-		return
-	}
-	signer, ok := objStore.(objectstore.SignedUploadSigner)
-	if !ok {
-		writeJSONError(w, http.StatusServiceUnavailable, "signed direct upload not supported by active storage backend")
-		return
-	}
-
-	docHex, err := randomHex(12)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to generate document id")
-		return
-	}
-	attHex, err := randomHex(12)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to generate attempt id")
-		return
-	}
-	docID := "doc_" + docHex
-	attID := "att_" + attHex
-	objectKey, err := objectstore.DraftSourceObjectKey(draft.ID, docID, attID)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to construct object key")
-		return
-	}
-
-	now := s.nowUTC()
-	cleanupHorizon := now.Add(store.DraftConservativeCleanupHorizon)
-
-	// Persist authorization record with conservative cleanup horizon BEFORE issuing signed token.
-	if err := s.db.CreateDraftDocumentAndAttempt(r.Context(), store.DraftDocument{
-		ID:                docID,
-		DraftID:           draft.ID,
-		OriginalFilename:  filename,
-		ContentType:       contentType,
-		ExpectedSizeBytes: req.ExpectedSizeBytes,
-		ExpectedSHA256:    shaHex,
-		CurrentAttemptID:  attID,
-		ObjectKey:         objectKey,
-		CleanupHorizonAt:  cleanupHorizon,
-	}, time.Time{}); err != nil {
-		switch {
-		case errors.Is(err, store.ErrDraftExpired):
-			writeJSONError(w, http.StatusGone, "draft expired")
-		case errors.Is(err, store.ErrDraftRevoked):
-			writeJSONError(w, http.StatusUnauthorized, "draft revoked")
-		default:
-			writeJSONError(w, http.StatusInternalServerError, "failed to record document authorization")
-		}
-		return
-	}
-
-	signCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	grant, err := signer.CreateSignedUploadToken(signCtx, objectKey)
-	if err != nil {
-		// Revoke persisted authorization if token issuance fails; key is never reused.
-		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, time.Time{})
-		writeJSONError(w, http.StatusBadGateway, "failed to issue signed upload token")
-		return
-	}
-
-	if grant.TokenExpiresAt.IsZero() {
-		_ = s.db.RevokeDraftDocument(context.Background(), draft.ID, docID, time.Time{})
-		writeJSONError(w, http.StatusBadGateway, "signed upload token missing expiry")
-		return
-	}
-
-	finalHorizon, recErr := s.db.RecordIssuedDraftTokenExpiry(
-		r.Context(),
-		draft.ID,
-		docID,
-		attID,
-		grant.TokenExpiresAt,
-		grant.TokenExpiresAt.Add(15*time.Minute),
-		time.Time{},
-	)
-	if recErr != nil {
-		switch {
-		case errors.Is(recErr, store.ErrDraftExpired):
-			writeJSONError(w, http.StatusGone, "draft expired")
-		case errors.Is(recErr, store.ErrDraftRevoked):
-			writeJSONError(w, http.StatusUnauthorized, "draft revoked")
-		case errors.Is(recErr, store.ErrDraftDocumentConflict):
-			writeJSONError(w, http.StatusConflict, "document authorization revoked or superseded")
-		default:
-			writeJSONError(w, http.StatusInternalServerError, "failed to persist token expiry")
-		}
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"draft_id":            draft.ID,
-		"document_id":         docID,
-		"attempt_id":          attID,
-		"object_key":          objectKey,
-		"expected_size_bytes": req.ExpectedSizeBytes,
-		"expected_sha256":     shaHex,
-		"state":               store.DraftDocStateUploading,
-		"token_expires_at":    grant.TokenExpiresAt.Format(time.RFC3339),
-		"cleanup_horizon_at":  finalHorizon.Format(time.RFC3339),
-		"upload": map[string]string{
-			"bucket":   grant.Bucket,
-			"endpoint": grant.Endpoint,
-			"token":    grant.Token,
-		},
-	})
-}
-
 func (s *appServer) handleDraftDocumentItem(w http.ResponseWriter, r *http.Request, docID string) {
 	draft, ok := s.authenticateDraft(w, r)
 	if !ok {
@@ -396,15 +228,36 @@ func (s *appServer) handleDraftDocumentItem(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		response := formatDraftDocumentJSON(doc)
+		response := formatDraftDocumentJSON(doc, s.nowUTC())
 		if doc.State == store.DraftDocStateVerifiedSource {
 			source, sourceErr := s.db.GetDraftSourcePDF(r.Context(), draft.ID, doc.ID)
 			if sourceErr != nil {
 				writeJSONError(w, http.StatusServiceUnavailable, "document PDF metadata unavailable")
 				return
 			}
+			objects, err := s.getObjectStore()
+			signer, ok := objects.(objectstore.PDFViewerSigner)
+			if err != nil || !ok {
+				writeJSONError(w, http.StatusServiceUnavailable, "PDF viewing unavailable")
+				return
+			}
+			signAt := s.nowUTC()
+			ttl := min(15*time.Minute, draft.ExpiresAt.Sub(signAt)-5*time.Second)
+			if ttl < time.Second {
+				writeJSONError(w, http.StatusGone, "draft expired")
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			viewURL, err := signer.SignPDFView(ctx, source.Key, ttl)
+			if err != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "PDF viewing unavailable")
+				return
+			}
 			response["page_count"] = source.Pages
-			response["source_pdf_url"] = "/api/drafts/documents/" + doc.ID + "/source.pdf"
+			response["source_size_bytes"] = source.Size
+			response["source_pdf_url"] = viewURL
+			response["source_pdf_expires_at"] = signAt.Add(ttl.Truncate(time.Second)).Format(time.RFC3339Nano)
 		}
 		_ = json.NewEncoder(w).Encode(response)
 	case http.MethodDelete:
@@ -423,78 +276,15 @@ func (s *appServer) handleDraftDocumentItem(w http.ResponseWriter, r *http.Reque
 	}
 }
 
-func (s *appServer) handleDraftDocumentComplete(w http.ResponseWriter, r *http.Request, docID string) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	draft, ok := s.authenticateDraft(w, r)
-	if !ok {
-		return
-	}
-
-	var req struct {
-		AttemptID string `json:"attempt_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json body")
-		return
-	}
-	attemptID := strings.TrimSpace(req.AttemptID)
-	if attemptID == "" {
-		writeJSONError(w, http.StatusBadRequest, "attempt_id is required")
-		return
-	}
-
-	doc, err := s.db.EnqueueDraftDocumentVerification(r.Context(), draft.ID, docID, attemptID, time.Time{})
-	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrDraftDocumentNotFound):
-			writeJSONError(w, http.StatusNotFound, "document not found")
-		case errors.Is(err, store.ErrDraftExpired):
-			writeJSONError(w, http.StatusGone, "draft expired")
-		case errors.Is(err, store.ErrDraftRevoked):
-			writeJSONError(w, http.StatusUnauthorized, "draft revoked")
-		case errors.Is(err, store.ErrDraftDocumentConflict):
-			writeJSONError(w, http.StatusConflict, "document attempt conflict or revoked")
-		default:
-			writeJSONError(w, http.StatusInternalServerError, "failed to enqueue verification")
-		}
-		return
-	}
-
-	if doc.State == store.DraftDocStateVerifying {
-		s.wakeDraftWorker()
-	}
-
-	status := http.StatusAccepted
-	if doc.State == store.DraftDocStateVerifiedSource {
-		status = http.StatusOK
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(formatDraftDocumentJSON(doc))
-}
-
-func formatDraftDocumentJSON(d *store.DraftDocument) map[string]any {
-	tokenExp := ""
-	if !d.TokenExpiresAt.IsZero() {
-		tokenExp = d.TokenExpiresAt.Format(time.RFC3339)
-	}
+func formatDraftDocumentJSON(d *store.DraftDocument, now time.Time) map[string]any {
 	return map[string]any{
 		"document_id":         d.ID,
 		"draft_id":            d.DraftID,
 		"original_filename":   d.OriginalFilename,
-		"content_type":        d.ContentType,
 		"expected_size_bytes": d.ExpectedSizeBytes,
-		"expected_sha256":     d.ExpectedSHA256,
-		"attempt_id":          d.CurrentAttemptID,
-		"object_key":          d.ObjectKey,
 		"state":               d.State,
-		"token_expires_at":    tokenExp,
-		"cleanup_horizon_at":  d.CleanupHorizonAt.Format(time.RFC3339),
+		"upload_active":       d.State == store.DraftDocStateUploading && d.LeaseExpiresAt.After(now),
 		"actual_size_bytes":   d.ActualSizeBytes,
-		"actual_sha256":       d.ActualSHA256,
 		"failure_reason":      d.FailureReason,
 	}
 }

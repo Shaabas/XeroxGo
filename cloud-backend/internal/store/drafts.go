@@ -237,7 +237,7 @@ func (s *Store) CreateDraftDocumentAndAttempt(ctx context.Context, doc DraftDocu
 	if doc.ExpectedSizeBytes <= 0 || doc.ExpectedSizeBytes > 50_000_000 {
 		return errors.New("expected_size_bytes out of bounds")
 	}
-	if strings.TrimSpace(doc.ExpectedSHA256) == "" || strings.TrimSpace(doc.ObjectKey) == "" {
+	if (strings.TrimSpace(doc.ExpectedSHA256) == "" && !strings.HasPrefix(doc.CurrentAttemptID, "att_direct_")) || strings.TrimSpace(doc.ObjectKey) == "" {
 		return errors.New("expected_sha256 and object_key are required")
 	}
 
@@ -523,6 +523,15 @@ WHERE document_id = ? AND draft_id = ? AND state != ?;
 // EnqueueDraftDocumentVerification transitions an UPLOADING document to VERIFYING for the matching attempt.
 // Duplicate completion for an already VERIFYING or VERIFIED_SOURCE attempt succeeds idempotently.
 func (s *Store) EnqueueDraftDocumentVerification(ctx context.Context, draftID, docID, attemptID string, now time.Time) (*DraftDocument, error) {
+	return s.enqueueDraftVerification(ctx, draftID, docID, attemptID, now, false)
+}
+
+// PublishDirectUpload queues an uploaded object only while its original upload lease is current.
+func (s *Store) PublishDirectUpload(ctx context.Context, draftID, docID, attemptID string) (*DraftDocument, error) {
+	return s.enqueueDraftVerification(ctx, draftID, docID, attemptID, time.Time{}, true)
+}
+
+func (s *Store) enqueueDraftVerification(ctx context.Context, draftID, docID, attemptID string, now time.Time, requireUploadLease bool) (*DraftDocument, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("store not initialized")
 	}
@@ -565,6 +574,11 @@ WHERE id = ? AND draft_id = ?`+s.forUpdateClause()+`;
 		return nil, err
 	}
 	if doc.CurrentAttemptID != attemptID {
+		return nil, ErrDraftDocumentConflict
+	}
+
+	if requireUploadLease && doc.State == DraftDocStateUploading &&
+		(doc.WorkerLeaseID != attemptID || doc.LeaseExpiresAt.UnixNano() <= nowNS || doc.ExpectedSHA256 == "") {
 		return nil, ErrDraftDocumentConflict
 	}
 

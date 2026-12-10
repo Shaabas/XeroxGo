@@ -63,7 +63,7 @@ function createMockElement(id) {
     setAttribute: () => {},
     removeAttribute: () => {},
     children: [],
-    dataset: { devMode: 'true', kioskId: 'kiosk-test' },
+    dataset: { devMode: 'true', kioskId: 'kiosk-test', documentUploadOrigin: 'https://uploads.example' },
     style: {},
     innerHTML: '',
     textContent: '',
@@ -88,46 +88,15 @@ global.window = {
   addEventListener: () => {},
   document: global.document,
   pdfjsLib: {
-    getDocument: ({ data }) => ({
+    getDocument: ({ url }) => ({
       promise: Promise.resolve({
-        numPages: data && data._testNumPages ? data._testNumPages : 1,
+        numPages: Number(new URL(url).searchParams.get("pages")),
         getPage: async () => ({
           getViewport: () => ({ width: 595, height: 842 }),
           render: () => ({ promise: Promise.resolve(), cancel: () => {} })
         })
       })
     })
-  }
-};
-
-global.Blob = class MockBlob {
-  constructor(parts, opts) {
-    this.parts = parts;
-    this.type = opts ? opts.type : '';
-    this.size = parts.reduce((acc, p) => acc + (p.byteLength || p.length || 0), 0);
-  }
-};
-
-global.File = class MockFile {
-  constructor(parts, name, opts) {
-    this.name = name;
-    this.type = opts ? opts.type : '';
-    this.size = parts.reduce((acc, p) => acc + (p.byteLength || p.length || 0), 0);
-  }
-};
-
-global.FormData = class MockFormData {
-  constructor() {
-    this.entries = [];
-  }
-  append(k, v) {
-    this.entries.push([k, v]);
-  }
-  has(k) {
-    return this.entries.some(([key]) => key === k);
-  }
-  getAll(k) {
-    return this.entries.filter(([key]) => key === k).map(([, v]) => v);
   }
 };
 
@@ -141,12 +110,37 @@ global.sessionStorage = {
 global.localStorage = global.sessionStorage;
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
 let requests = [];
+const admitted = new Map();
+let uploadCount = 0;
 const defaultFetch = async (url, options = {}) => {
   requests.push([options.method || 'GET', url]);
+  if (url === '/api/drafts') return reply({ draft_id: 'draft' }, 201);
+  if (url === '/api/drafts/documents') {
+    const data = JSON.parse(options.body);
+    admitted.set(data.document_id, { state: 'UPLOADING', upload_active: false });
+    return reply({ upload_token: data.document_id }, 201);
+  }
+  if (url === 'https://uploads.example/api/document-upload') {
+    uploadCount++;
+    const id = options.headers.Authorization.slice(7);
+    const file = options.body;
+    admitted.set(id, file.name === 'bad.pdf' ? { state: 'FAILED', failure_reason: 'Invalid PDF' } : {
+      state: 'VERIFIED_SOURCE', page_count: file.pages, source_size_bytes: file.size,
+      source_pdf_url: 'https://storage.example/signed?pages=' + file.pages,
+      source_pdf_expires_at: new Date(Date.now() + 900000).toISOString(),
+    });
+    return reply({}, 202);
+  }
+  const documentId = /^\/api\/drafts\/documents\/(doc_[a-f0-9]+)$/.exec(url)?.[1];
+  if (documentId) {
+    if (options.method === 'DELETE') { admitted.delete(documentId); return reply({}); }
+    return admitted.has(documentId) ? reply(admitted.get(documentId)) : reply({}, 404);
+  }
   const id = /^\/api\/orders\/([^/]+)\/status$/.exec(url)?.[1];
   if (id) return reply({ order_id: id, status: 'COMPLETED' });
   return reply({}, 404);
 };
+global.crypto = require('node:crypto').webcrypto;
 global.fetch = defaultFetch;
 test.beforeEach(() => { global.fetch = defaultFetch; requests = []; });
 require('./portal.js');
@@ -174,13 +168,7 @@ function makeFakePdfFile(name, sizeBytes, numPages) {
     name,
     size: sizeBytes,
     type: 'application/pdf',
-    arrayBuffer: async () => {
-      const buf = new ArrayBuffer(Math.min(sizeBytes, 64));
-      return {
-        byteLength: sizeBytes,
-        slice: () => ({ _testNumPages: numPages, byteLength: sizeBytes })
-      };
-    }
+    pages: numPages,
   };
 }
 
@@ -199,7 +187,8 @@ test('1. Single-page document defaults to simplex', async () => {
   assert.equal(items[0].settings.sides, 'Single-sided');
   assert.equal(items[0].totalSheets, 1);
   assert.equal(items[0].pricePaise, 300);
-  assert.ok(!requests.some(([, url]) => url.startsWith('/api/drafts') || url.endsWith('/upload') || url.startsWith('/api/conversions')));
+  assert.ok(requests.some(([, url]) => url === 'https://uploads.example/api/document-upload'));
+  assert.ok(!requests.some(([, url]) => url.endsWith('/upload') || url.startsWith('/api/conversions')));
 });
 
 test('2. Multi-page document defaults to simplex', async () => {
@@ -266,7 +255,7 @@ test('4. Explicit duplex selection still works when supported and submits DUPLEX
 
   let capturedFormData = null;
   global.fetch = async (url, opts) => {
-    if (url === '/api/k/kiosk-test/upload') {
+    if (url === '/api/drafts/submissions') {
       capturedFormData = opts.body;
       return {
         ok: true,
@@ -284,9 +273,9 @@ test('4. Explicit duplex selection still works when supported and submits DUPLEX
 
   await portal.submitOrder();
   assert.ok(capturedFormData, 'Order upload request must be sent');
-  const payload = JSON.parse(capturedFormData.getAll('metadata')[0]);
-  assert.equal(payload[0].duplex, 'DUPLEX_LONG_EDGE');
-  assert.equal(capturedFormData.getAll('files').length, 1);
+  const payload = JSON.parse(capturedFormData);
+  assert.equal(payload.documents[0].options.duplex, 'DUPLEX_LONG_EDGE');
+  assert.equal(payload.documents.length, 1);
   await startNewOrderAfterStatus();
 });
 
@@ -374,64 +363,60 @@ test('Failed document prevents whole-cart submission; removing it restores readi
   assert.equal(good.status, 'ready');
   assert.equal(failed.status, 'error');
   await portal.submitOrder();
-  assert.ok(!requests.some(([, url]) => url.endsWith('/upload')));
+  assert.ok(!requests.some(([, url]) => url === '/api/drafts/submissions'));
   portal.removeDoc(failed.id);
   assert.equal(portal.getCartItems().length, 1);
 });
 
-test('Local image conversion and Office conversion use prepared PDF payloads without drafts', async () => {
+test('Mixed formats use the original upload path and reference-only submission', async () => {
   resetPricingWithDuplex(true);
   portal.setCartItems([]);
-  const prepared = { byteLength: 20, slice: () => ({ _testNumPages: 1, byteLength: 20 }) };
-  window.PDFLib = { PDFDocument: { create: async () => ({
-    addPage: () => ({ drawImage: () => {} }),
-    embedPng: async () => ({ scaleToFit: () => ({ width: 10, height: 10 }) }),
-    save: async () => prepared
-  }) } };
-  global.fetch = async (url, options = {}) => {
-    if (url === '/api/conversions') {
-      requests.push(['POST', url]);
-      return reply({ job_id: 'conv_test', token: 'test', status: 'completed' });
-    }
-    if (url.startsWith('/api/conversions/conv_test/pdf')) {
-      requests.push(['GET', url]);
-      return { ok: true, arrayBuffer: async () => prepared };
-    }
+  const uploads = [];
+  global.fetch = async (url, options) => {
+    if (url === 'https://uploads.example/api/document-upload') uploads.push(options.body.name);
     return defaultFetch(url, options);
   };
-  await portal.handleFiles([
-    { ...makeFakePdfFile('picture.png', 20, 1), type: 'image/png' },
-    { ...makeFakePdfFile('document.docx', 20, 1), type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
-  ]);
-  await new Promise(r => setTimeout(r, 20));
-  assert.deepEqual(portal.getCartItems().map(d => d.status), ['ready', 'ready']);
-  assert.equal(requests.filter(([, url]) => url === '/api/conversions').length, 1);
-  assert.ok(!requests.some(([, url]) => url.startsWith('/api/drafts')));
+  await portal.handleFiles([makeFakePdfFile('picture.png', 20, 1), makeFakePdfFile('document.docx', 20, 1)]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(uploads, ['picture.png', 'document.docx']);
+  assert.deepEqual(portal.getCartItems().map(doc => doc.status), ['ready','ready']);
   let payload;
-  global.fetch = async (url, opts) => {
-    if (url.endsWith('/upload')) {
-      payload = opts.body;
-      return reply({ order_id: 'converted_order', display_code: '4321', documents_count: 2, total_price_paise: 600, pin_expires_at: new Date(Date.now() + 600000).toISOString() });
+  global.fetch = async (url, options) => {
+    if (url === '/api/drafts/submissions') {
+      payload = JSON.parse(options.body);
+      return reply({ state: 'ACCEPTED', order_id: 'converted_order', display_code: '4321', total_price_paise: 600 });
     }
-    return defaultFetch(url, opts);
+    return defaultFetch(url,options);
   };
   await portal.submitOrder();
-  assert.deepEqual(payload.getAll('files').map(f => f.name), ['picture.pdf', 'document.pdf']);
+  assert.deepEqual(payload.documents.map(doc => doc.document_id), portal.getCartItems().map(doc => doc.id));
   await startNewOrderAfterStatus();
 });
 
-test('An interrupted multipart response is not automatically retried', async () => {
+test('Lost upload and submission responses use authoritative status and a stable key', async () => {
   resetPricingWithDuplex(true);
   portal.setCartItems([]);
-  await portal.handleFiles([makeFakePdfFile('one.pdf', 20, 1)]);
-  await new Promise(r => setTimeout(r, 20));
-  let submissions = 0;
-  global.fetch = async (url, opts) => {
-    if (url.endsWith('/upload')) { submissions++; throw new Error('network error'); }
-    return defaultFetch(url, opts);
+  const keys = [];
+  const before = uploadCount;
+  global.fetch = async (url, options) => {
+    if (url === 'https://uploads.example/api/document-upload') {
+      await defaultFetch(url,options);
+      throw new Error('response lost');
+    }
+    if (url === '/api/drafts/submissions') {
+      keys.push(options.headers['Idempotency-Key']);
+      if (keys.length === 1) throw new Error('response lost');
+      return reply({ state: 'ACCEPTED', order_id: 'lost_order', display_code: '1234', total_price_paise: 300 });
+    }
+    return defaultFetch(url, options);
   };
+  await portal.handleFiles([makeFakePdfFile('one.pdf', 20, 1)]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(portal.getCartItems()[0].status, 'ready');
+  assert.equal(uploadCount, before + 1);
   await Promise.all([portal.submitOrder(), portal.submitOrder()]);
-  assert.equal(submissions, 1);
-  assert.match(document.getElementById('cart-alert').textContent, /before retrying/);
-  assert.equal(portal.getCartItems().length, 1);
+  await portal.submitOrder();
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
+  await startNewOrderAfterStatus();
 });

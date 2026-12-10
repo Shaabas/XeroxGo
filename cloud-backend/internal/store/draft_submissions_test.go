@@ -38,7 +38,16 @@ func testDraftSubmissionFinalize(t *testing.T, s *Store) {
 	if err := s.CreateDraftDocumentAndAttempt(ctx, doc, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, s.rebind("UPDATE draft_documents SET state=? WHERE id=?"), DraftDocStateVerifiedSource, docID); err != nil {
+	if _, err := s.EnqueueDraftDocumentVerification(ctx, draftID, docID, attemptID, now); err != nil {
+		t.Fatal(err)
+	}
+	const worker = "submission-fixture-worker"
+	claimed, err := s.ClaimNextDraftVerification(ctx, worker, time.Minute, now)
+	if err != nil || claimed == nil || claimed.ID != docID {
+		t.Fatalf("claim source: %+v %v", claimed, err)
+	}
+	if err := s.PublishVerifiedDraftSource(ctx, draftID, docID, attemptID, worker, 1024, sum, now,
+		DraftSourcePDF{Key: doc.ObjectKey, Size: 1024, SHA: sum, Pages: 1}); err != nil {
 		t.Fatal(err)
 	}
 	type outcome struct {
@@ -60,7 +69,6 @@ func testDraftSubmissionFinalize(t *testing.T, s *Store) {
 		t.Fatalf("concurrent admission: %v, %v", winner.err, loser.err)
 	}
 	sub := winner.sub
-	var err error
 
 	if _, err = s.db.ExecContext(ctx, s.rebind("UPDATE draft_submissions SET lease=?,lease_until_ns=? WHERE id=?"), "current", now.Add(time.Hour).UnixNano(), sub.ID); err != nil {
 		t.Fatal(err)

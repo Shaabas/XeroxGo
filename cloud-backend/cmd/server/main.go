@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,7 @@ type appServer struct {
 	hub                   *ws.Hub
 	objStore              objectstore.Store
 	objStoreMu            sync.Mutex
+	directUploads         atomic.Int32
 	assetsStore           objectstore.Store
 	assetsStoreMu         sync.Mutex
 	reconcileMu           sync.Mutex
@@ -1332,6 +1334,7 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/conversions", app.handleCreateConversion)
 	mux.HandleFunc("/api/conversions/", app.handleConversionRoutes)
 	if app.cfg != nil && app.cfg.independentUploadsEnabled {
+		mux.HandleFunc(directUploadPath, app.handleDirectDocumentUpload)
 		mux.HandleFunc("/api/drafts", app.handleDraftRoot)
 		mux.HandleFunc("/api/drafts/", app.handleDraftRoutes)
 	}
@@ -1465,6 +1468,9 @@ func isValidRouteSegment(seg string) bool {
 
 // isDirectIngressExemptPath validates exact route shapes for endpoints reachable without Vercel's proxy secret.
 func isDirectIngressExemptPath(method, path string) bool {
+	if path == directUploadPath {
+		return method == http.MethodPost || method == http.MethodOptions
+	}
 	if path == "/healthz" || path == "/ws" {
 		return true
 	}
@@ -1519,6 +1525,27 @@ func createIngressHandler(mux http.Handler, proxySecret string, devMode bool) ht
 					return
 				}
 			}
+		}
+
+		if r.URL.Path == directUploadPath {
+			origin := r.Header.Get("Origin")
+			w.Header().Set("Vary", "Origin")
+			if origin != "" && !isAllowedDocumentUploadOrigin(origin, devMode) {
+				http.Error(w, "Forbidden origin", http.StatusForbidden)
+				return
+			}
+			if origin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+				w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			mux.ServeHTTP(w, r)
+			return
 		}
 
 		origin := r.Header.Get("Origin")
@@ -1577,4 +1604,16 @@ func isAllowedOrigin(origin string) bool {
 	}
 
 	return false
+}
+
+func isAllowedDocumentUploadOrigin(origin string, devMode bool) bool {
+	if origin == "https://xeroxgo.vercel.app" || origin == "https://campusprint.vercel.app" {
+		return true
+	}
+	for _, allowed := range strings.Split(os.Getenv("XEROXGO_ALLOWED_ORIGINS"), ",") {
+		if origin == strings.TrimSpace(allowed) {
+			return true
+		}
+	}
+	return devMode && isAllowedOrigin(origin)
 }
