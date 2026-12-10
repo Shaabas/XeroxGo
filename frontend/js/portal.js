@@ -1170,7 +1170,7 @@
       } catch (_) { }
     }
     if (item) {
-      item.pdfDoc?.destroy?.();
+      retirePDFView(item.pdfView);
       const draft = draftPromise;
       const removal = item.ingestion?.then(async () => {
         if (!draft) return;
@@ -1264,7 +1264,7 @@
 
   const draftDocumentPath = item => '/api/drafts/documents/' + encodeURIComponent(item.id);
 
-  async function loadDocumentPDF(item, data, signal) {
+  async function loadDocumentPDF(data, signal) {
     if (!data.source_pdf_url || !Number.isSafeInteger(data.page_count) || data.page_count < 1 ||
         !Number.isSafeInteger(data.source_size_bytes) || data.source_size_bytes < 1) {
       throw new Error('Verified PDF metadata is unavailable.');
@@ -1278,11 +1278,37 @@
         await pdf.destroy();
         throw new Error('Verified PDF could not be loaded.');
       }
-      item.viewExpiresAt = Date.parse(data.source_pdf_expires_at);
-      return pdf;
+      return { pdf, expiresAt: Date.parse(data.source_pdf_expires_at), users: 0, retired: false };
     } finally {
       signal.removeEventListener('abort', abort);
     }
+  }
+
+  function retirePDFView(view) {
+    if (!view || view.retired) return;
+    view.retired = true;
+    if (!view.users) void view.pdf.destroy?.();
+  }
+
+  function refreshPDFView(item) {
+    const previous = item.pdfView;
+    if (previous.expiresAt > Date.now()) return previous;
+    if (!item.pdfRefresh) {
+      const controller = item.abortController;
+      const { signal } = controller;
+      item.pdfRefresh = (async () => {
+        const source = await (await draftRequest(draftDocumentPath(item), { signal })).json();
+        const next = await loadDocumentPDF(source, signal);
+        if (signal.aborted || item.abortController !== controller || item.pdfView !== previous || !cartItems.includes(item)) {
+          retirePDFView(next);
+          throw new DOMException('Stale preview', 'AbortError');
+        }
+        item.pdfView = next;
+        retirePDFView(previous);
+        return next;
+      })().finally(() => { item.pdfRefresh = null; });
+    }
+    return item.pdfRefresh;
   }
 
   async function processDocItem(item) {
@@ -1327,16 +1353,27 @@
           uploadAttempts++;
           const uploadOrigin = container.dataset.documentUploadOrigin;
           if (!uploadOrigin) throw new Error('Document upload is unavailable.');
+          let response;
           try {
-            await fetch(uploadOrigin + '/api/document-upload', {
-              method: 'POST', signal, credentials: 'omit',
-              headers: { Authorization: 'Bearer ' + grant.upload_token, 'Content-Type': 'application/octet-stream' },
-              body: item.file,
-            });
+            for (let waitCount = 0; current(); waitCount++) {
+              response = await fetch(uploadOrigin + '/api/document-upload', {
+                method: 'POST', signal, credentials: 'omit',
+                headers: { Authorization: 'Bearer ' + grant.upload_token, 'Content-Type': 'application/octet-stream' },
+                body: item.file,
+              });
+              if (response.status !== 429) break;
+              if (waitCount >= 14) break;
+              item.statusText = 'Waiting for upload capacity…';
+              updateCardDOM(item.id);
+              const delay = Math.max(1, Math.min(10, Number(response.headers.get('Retry-After')) || 2));
+              await new Promise(resolve => setTimeout(resolve, delay * 1000));
+            }
           } catch (error) {
             if (signal.aborted) throw error;
             // Check the authoritative attempt before allowing any retransmission.
+            response = null;
           }
+          if (response?.status === 429) throw new Error('Upload is busy. Select Retry to try again.');
           continue;
         }
         if ((!data || (data.state === 'UPLOADING' && !data.upload_active)) && uploadAttempts >= 2) {
@@ -1348,14 +1385,14 @@
       }
       if (!current()) return;
       if (data?.state !== 'VERIFIED_SOURCE') throw new Error('Document is still processing. Select Retry to check again.');
-      const pdfDoc = await loadDocumentPDF(item, data, signal);
+      const view = await loadDocumentPDF(data, signal);
       if (!current()) {
-        await pdfDoc.destroy();
+        retirePDFView(view);
         return;
       }
       const totalPages = data.page_count;
       item.sourceSize = data.source_size_bytes;
-      item.pdfDoc = pdfDoc;
+      item.pdfView = view;
       item.totalPages = totalPages;
       item.settings = {
         pageSelection: 'All',
@@ -1420,7 +1457,7 @@
         statusText: 'Waiting to upload…',
         errorMessage: '',
         abortController: new AbortController(),
-        pdfDoc: null,
+        pdfView: null,
         totalPages: 0,
         isImage: isImage,
         isOffice: isOffice,
@@ -2067,7 +2104,7 @@
     activeRenderTask?.cancel?.();
     activeRenderTask = null;
     const doc = cartItems.find(d => d.id === (activeSettingsDocId || activePreviewDocId));
-    if (!doc || !doc.pdfDoc) return;
+    if (!doc?.pdfView) return;
 
     const isDuplex = draftSettings ? (draftSettings.sides === 'Double-sided') : (doc.settings.sides === 'Double-sided');
     const nup = draftSettings ? (parseInt(draftSettings.pagesPerSheet, 10) || 1) : 1;
@@ -2165,6 +2202,7 @@
     if (previewLoadingSpinner) previewLoadingSpinner.classList.add('hidden');
     if (previewErrorBox) previewErrorBox.classList.add('hidden');
 
+    let view;
     try {
       const canvas = previewCanvas;
       if (!canvas) return;
@@ -2191,15 +2229,11 @@
         return;
       }
 
-      if (doc.viewExpiresAt <= Date.now()) {
-        const signal = doc.abortController.signal;
-        const source = await (await draftRequest(draftDocumentPath(doc), { signal })).json();
-        const refreshed = await loadDocumentPDF(doc, source, signal);
-        const previous = doc.pdfDoc;
-        doc.pdfDoc = refreshed;
-        await previous.destroy();
-      }
-      const page = await doc.pdfDoc.getPage(pageNumToRender);
+      const currentView = await refreshPDFView(doc);
+      if (generation !== previewGeneration || currentView.retired || doc.abortController.signal.aborted) return;
+      view = currentView;
+      view.users++;
+      const page = await view.pdf.getPage(pageNumToRender);
       if (generation !== previewGeneration) return;
 
       // Determine orientation rotation
@@ -2269,6 +2303,7 @@
         if (previewErrorBox) previewErrorBox.classList.remove('hidden');
       }
     } finally {
+      if (view && --view.users === 0 && view.retired) void view.pdf.destroy?.();
       if (generation === previewGeneration && previewLoadingSpinner) previewLoadingSpinner.classList.add('hidden');
     }
   }
@@ -2568,7 +2603,7 @@
           try { it.abortController.abort(); } catch (_) { }
         }
       });
-      cartItems.forEach(it => it.pdfDoc?.destroy?.());
+      cartItems.forEach(it => retirePDFView(it.pdfView));
       cartItems = [];
       activeOrderId = null;
       activeDisplayCode = '';

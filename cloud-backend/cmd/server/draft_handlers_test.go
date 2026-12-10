@@ -476,3 +476,49 @@ func TestDraftDirectUploadRevokedDuringBody(t *testing.T) {
 		t.Fatalf("revoked upload reached storage: %v %v", entries, err)
 	}
 }
+
+type unreadUploadBody struct{ read bool }
+
+func (b *unreadUploadBody) Read([]byte) (int, error) { b.read = true; return 0, io.EOF }
+
+func TestDraftDirectUploadCapacityDoesNotClaimGrantOrReadBody(t *testing.T) {
+	app, _, _ := newTestDraftApp(t, true)
+	h := app.routes()
+	cookies := doDraftReq(t, h, "POST", "/api/drafts", nil, nil, "https://xeroxgo.example").Result().Cookies()
+	payload := createTestPDFBytes(t, t.TempDir(), 1)
+	type transfer struct {
+		writer *io.PipeWriter
+		done   chan *httptest.ResponseRecorder
+	}
+	var running []transfer
+	for _, digit := range []string{"6", "7"} {
+		id := "doc_" + strings.Repeat(digit, 32)
+		token := authorizeTestUpload(t, h, cookies, id, "source.pdf", len(payload))
+		body, writer := io.Pipe()
+		defer writer.Close()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- sendTestUpload(h, token, body, int64(len(payload))) }()
+		if _, err := writer.Write(payload[:1]); err != nil {
+			t.Fatal(err)
+		}
+		running = append(running, transfer{writer, done})
+	}
+	third := authorizeTestUpload(t, h, cookies, "doc_"+strings.Repeat("8", 32), "third.pdf", len(payload))
+	body := &unreadUploadBody{}
+	busy := sendTestUpload(h, third, body, int64(len(payload)))
+	if busy.Code != 429 || busy.Header().Get("Retry-After") == "" || body.read {
+		t.Fatalf("expected unread, retryable capacity rejection: status %d read %t", busy.Code, body.read)
+	}
+	for _, upload := range running {
+		if _, err := upload.writer.Write(payload[1:]); err != nil {
+			t.Fatal(err)
+		}
+		_ = upload.writer.Close()
+		if got := <-upload.done; got.Code != 202 {
+			t.Fatalf("active upload: %d %s", got.Code, got.Body)
+		}
+	}
+	if got := sendTestUpload(h, third, bytes.NewReader(payload), int64(len(payload))); got.Code != 202 {
+		t.Fatalf("capacity rejection consumed grant: %d %s", got.Code, got.Body)
+	}
+}

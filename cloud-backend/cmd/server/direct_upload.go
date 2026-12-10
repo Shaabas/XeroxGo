@@ -142,6 +142,13 @@ func (s *appServer) handleDirectDocumentUpload(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, 413, "document exceeds 50 MB")
 		return
 	}
+	if s.directUploads.Add(1) > 2 {
+		s.directUploads.Add(-1)
+		w.Header().Set("Retry-After", "2")
+		writeJSONError(w, http.StatusTooManyRequests, "upload capacity busy")
+		return
+	}
+	defer s.directUploads.Add(-1)
 	objects, err := s.getObjectStore()
 	if err != nil {
 		writeJSONError(w, 503, "document storage unavailable")

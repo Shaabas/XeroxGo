@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,7 @@ type appServer struct {
 	hub                   *ws.Hub
 	objStore              objectstore.Store
 	objStoreMu            sync.Mutex
+	directUploads         atomic.Int32
 	assetsStore           objectstore.Store
 	assetsStoreMu         sync.Mutex
 	reconcileMu           sync.Mutex
@@ -1536,6 +1538,7 @@ func createIngressHandler(mux http.Handler, proxySecret string, devMode bool) ht
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+				w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 			}
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)

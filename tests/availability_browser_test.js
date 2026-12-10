@@ -146,9 +146,10 @@ async function startTestStorage() {
 function createMinimalValidPDFBuffer() {
   const objects = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n',
     '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n',
     '4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n',
+    '5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n',
   ];
   let pdf = '%PDF-1.4\n';
   const offsets = [0];
@@ -644,9 +645,12 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
 
     // Lose the successful direct response after the backend has persisted the original.
     let directUploads = 0;
+    const grantHeaders = [];
     await page.route('**/api/document-upload', async route => {
       if (route.request().method() !== 'POST') return route.continue();
       directUploads++;
+      grantHeaders.push(route.request().headers().authorization);
+      if (directUploads === 1) return route.fulfill({ status: 429, headers: { 'Retry-After': '1' } });
       const response = await route.fetch({ maxRetries: 0 });
       assert.equal(response.status(), 202);
       await route.abort();
@@ -662,7 +666,8 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
       return btn && !btn.disabled;
     }, undefined, { timeout: 10000 });
 
-    assert.equal(directUploads, 1, 'a lost response must not retransmit the persisted original');
+    assert.equal(directUploads, 2, 'one capacity retry and one accepted upload');
+    assert.equal(grantHeaders[0], grantHeaders[1], 'capacity retry must reuse the grant');
     const grantResponse = await viewGrant;
     const grant = await grantResponse.json();
     const rangeStatus = url => page.evaluate(async url => {
@@ -672,12 +677,49 @@ test('Customer Availability Lifecycle Browser Integration (Real Go Backend + WS 
     assert.equal(await rangeStatus(grant.source_pdf_url), 206);
     storage.expireViews();
     assert.equal(await rangeStatus(grant.source_pdf_url), 403);
-    const renewed = await page.evaluate(async url => (await fetch(url)).json(), grantResponse.url());
-    assert.equal(await rangeStatus(renewed.source_pdf_url), 206);
-
-    // Open Settings/Preview and trigger network failure during active settings
-    await page.click('.doc-card .btn-doc-edit');
-    await page.waitForSelector('#view-settings.active-view', { timeout: 5000 });
+    let renewalRequests = 0;
+    let releaseRenewal;
+    let renewalStarted;
+    const renewing = new Promise(resolve => { renewalStarted = resolve; });
+    const release = new Promise(resolve => { releaseRenewal = resolve; });
+    const statusURL = grantResponse.url();
+    const renewalRoute = async route => {
+      renewalRequests++;
+      renewalStarted();
+      await release;
+      await route.continue();
+    };
+    await page.route(statusURL, renewalRoute);
+    await page.evaluate(expiresAt => {
+      const dateNow = Date.now;
+      Date.now = () => expiresAt + 1000;
+      window.restorePreviewClock = () => { Date.now = dateNow; };
+    }, Date.parse(grant.source_pdf_expires_at));
+    const newView = page.waitForResponse(response =>
+      response.url().startsWith(storage.origin + '/storage/v1/object/sign/') && response.status() === 200);
+    try {
+      await page.click('.doc-card .btn-doc-edit');
+      await page.waitForSelector('#view-settings.active-view', { timeout: 5000 });
+      await renewing;
+      await page.evaluate(() => {
+        document.querySelector('#btn-sheet-right').click();
+        document.querySelector('#btn-orient-portrait').click();
+        document.querySelector('#btn-sheet-left').click();
+        document.querySelector('#btn-orient-landscape').click();
+        document.querySelector('#btn-sheet-right').click();
+      });
+    } finally {
+      await page.evaluate(() => window.restorePreviewClock());
+      releaseRenewal();
+    }
+    await newView;
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector('#preview-canvas');
+      return canvas.title === 'Single-sided sheet' && canvas.width > canvas.height &&
+        document.querySelector('#preview-sheet-indicator').textContent === 'Sheet 2 of 2';
+    });
+    assert.equal(renewalRequests, 1, 'rapid navigation must share one portal-initiated renewal');
+    await page.unroute(statusURL, renewalRoute);
     availMode = 'network_error';
     await page.click('#btn-copies-plus');
     const copiesText = await page.locator('#copies-count-display').textContent();
