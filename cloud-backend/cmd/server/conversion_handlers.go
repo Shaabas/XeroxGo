@@ -45,7 +45,7 @@ func (s *appServer) handleCreateConversion(w http.ResponseWriter, r *http.Reques
 		kioskID = strings.TrimSpace(r.Header.Get("X-Kiosk-ID"))
 	}
 	if kioskID != "" || !s.cfg.devMode {
-		if _, condErr := s.checkPrinterCondition(kioskID); condErr != nil {
+		if condErr := s.checkPreparationPrinterCondition(r.Context(), kioskID); condErr != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]string{

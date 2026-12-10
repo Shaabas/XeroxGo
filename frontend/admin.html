@@ -59,6 +59,17 @@
 
       <!-- 1. OVERVIEW VIEW -->
       <section id="view-overview" class="admin-view">
+        <div class="panel-card" style="margin-bottom:1rem;">
+          <div class="panel-header">
+            <h2 class="panel-title">Development Mode</h2>
+            <label class="switch">
+              <input type="checkbox" id="portal-testing-toggle" aria-label="Customer portal development mode" disabled />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <p>Allow all visitors to prepare documents without a ready printer. Ordering and payments still require normal readiness.</p>
+          <p id="portal-testing-status" role="status">Checking setting...</p>
+        </div>
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-title">Gross Revenue</div>

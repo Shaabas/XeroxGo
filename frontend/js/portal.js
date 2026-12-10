@@ -57,6 +57,7 @@
     let connectivity = 'CHECKING';
     let readiness = 'UNKNOWN';
     let code = 'CHECKING';
+    let portalTesting = false;
     let inFlight = false;
     let seq = 0;
     let consecutiveNonReady = 0;
@@ -82,6 +83,7 @@
         readiness,
         code,
         inFlight,
+        portalTesting,
         isReady: connectivity === 'REACHABLE' && readiness === 'READY'
       };
     }
@@ -136,6 +138,7 @@
         return getState();
       }
       if (!fetchFn) {
+        portalTesting = false;
         connectivity = 'UNREACHABLE';
         readiness = 'UNKNOWN';
         code = 'UNREACHABLE';
@@ -166,6 +169,7 @@
           return getState();
         }
         if (!resp || resp.status !== 200) {
+          portalTesting = false;
           connectivity = 'UNREACHABLE';
           readiness = 'UNKNOWN';
           code = 'SERVICE_UNAVAILABLE';
@@ -178,6 +182,7 @@
           return getState();
         }
         if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.available !== 'boolean' || typeof data.code !== 'string') {
+          portalTesting = false;
           connectivity = 'REACHABLE';
           readiness = 'UNKNOWN';
           code = 'INVALID_RESPONSE';
@@ -202,9 +207,11 @@
           code = 'INVALID_RESPONSE';
           recordNonReady();
         }
+        portalTesting = data.portal_testing === true && readiness !== 'UNKNOWN';
         shouldNotify = true;
       } catch (_) {
         if (!destroyed && mySeq === seq) {
+          portalTesting = false;
           connectivity = 'UNREACHABLE';
           readiness = 'UNKNOWN';
           code = timedOut ? 'TIMEOUT' : 'UNREACHABLE';
@@ -3169,7 +3176,7 @@
       }
       const snap = availabilityCtrl.getSnapshot();
       const workActive = hasCustomerWork();
-      const showBarrier = !workActive && !snap.isReady;
+      const showBarrier = !snap.portalTesting && !workActive && !snap.isReady;
       const msg = getAvailabilityMessage(snap);
 
       for (const el of portalSections) {
@@ -3203,9 +3210,11 @@
         }
       }
       if (availabilityStatusBanner) {
-        const showBanner = workActive && !snap.isReady && !activeOrderId;
+        const showBanner = (workActive || snap.portalTesting) && !snap.isReady && !activeOrderId;
         availabilityStatusBanner.classList.toggle('hidden', !showBanner);
-        availabilityStatusBanner.textContent = showBanner ? msg.banner : '';
+        availabilityStatusBanner.textContent = showBanner
+          ? (snap.portalTesting ? 'Development mode: prepare documents now; ordering requires a ready kiosk.' : msg.banner)
+          : '';
       }
     }
 

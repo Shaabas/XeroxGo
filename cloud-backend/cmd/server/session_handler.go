@@ -1054,8 +1054,9 @@ func (s *appServer) executeKioskRefill(w http.ResponseWriter, r *http.Request, k
 }
 
 type availabilityResponse struct {
-	Available bool   `json:"available"`
-	Code      string `json:"code"`
+	Available     bool   `json:"available"`
+	Code          string `json:"code"`
+	PortalTesting bool   `json:"portal_testing,omitempty"`
 }
 
 const availabilityVerificationTimeout = 2 * time.Second
@@ -1096,15 +1097,17 @@ func (s *appServer) handleKioskAvailability(w http.ResponseWriter, r *http.Reque
 		}
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(availabilityResponse{
-			Available: false,
-			Code:      code,
+			Available:     false,
+			Code:          code,
+			PortalTesting: s.portalTestingEnabled(verifyCtx),
 		})
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(availabilityResponse{
-		Available: true,
-		Code:      "READY",
+		Available:     true,
+		Code:          "READY",
+		PortalTesting: s.portalTestingEnabled(verifyCtx),
 	})
 }
