@@ -145,10 +145,13 @@ func ParsePageRange(rangeStr string, maxPages int) ([]int, error) {
 				return nil, fmt.Errorf("page %d in range exceeds document page count of %d", end, maxPages)
 			}
 
-			for p := start; p <= end; p++ {
+			for p := start; ; p++ {
 				if !seen[p] {
 					seen[p] = true
 					result = append(result, p)
+				}
+				if p == end {
+					break
 				}
 			}
 		} else {
@@ -204,24 +207,9 @@ func PhysicalSheetsPerCopy(imposedSides int, duplex contracts.DuplexMode) (int, 
 	}
 }
 
-// CalculatePhysicalSheets computes total physical paper sheets from imposedSides,
-// duplex mode, and copy count using canonical XeroxGo accounting rules.
-func CalculatePhysicalSheets(imposedSides int, duplex contracts.DuplexMode, copies int) (int, error) {
-	if copies <= 0 {
-		return 0, errors.New("imposed sides and copies must be positive")
-	}
-	sheetsPerCopy, err := PhysicalSheetsPerCopy(imposedSides, duplex)
-	if err != nil {
-		return 0, err
-	}
-	if sheetsPerCopy > math.MaxInt/copies {
-		return 0, errors.New("arithmetic overflow calculating total sheets")
-	}
-	return sheetsPerCopy * copies, nil
-}
-
 // Build validates sourcePageCount and print options and returns the canonical print plan.
-// For all-page selection ("" or "all"), AllPages is true and SelectedPages remains nil.
+// For all-page selection ("", "all", or an identity selection containing every source page in order),
+// AllPages is true and SelectedPages remains nil.
 func Build(sourcePageCount int, opts Options) (Plan, error) {
 	if sourcePageCount <= 0 {
 		return Plan{}, errors.New("source page count must be positive")
@@ -252,6 +240,19 @@ func Build(sourcePageCount int, opts Options) (Plan, error) {
 			return Plan{}, fmt.Errorf("invalid page range %q: %w", trimmedRange, err)
 		}
 		selectedCount = len(selectedPages)
+		if selectedCount == sourcePageCount {
+			isIdentity := true
+			for i, p := range selectedPages {
+				if p != i+1 {
+					isIdentity = false
+					break
+				}
+			}
+			if isIdentity {
+				allPages = true
+				selectedPages = nil
+			}
+		}
 	}
 
 	contentSidesPerCopy, err := ImposedSides(selectedCount, nup)

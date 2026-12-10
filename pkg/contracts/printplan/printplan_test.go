@@ -1,6 +1,7 @@
 package printplan
 
 import (
+	"fmt"
 	"math"
 	"reflect"
 	"testing"
@@ -23,6 +24,7 @@ func TestParsePageRange(t *testing.T) {
 		{"combined", "1-3,5,7-8", 8, []int{1, 2, 3, 5, 7, 8}, false},
 		{"explicit_order", "8,3,1", 8, []int{8, 3, 1}, false},
 		{"duplicate_and_overlapping", "3,1-3,2-4,2", 6, []int{3, 1, 2, 4}, false},
+		{"max_int_upper_endpoint", fmt.Sprintf("%d-%d", math.MaxInt-1, math.MaxInt), math.MaxInt, []int{math.MaxInt - 1, math.MaxInt}, false},
 		{"reversed_range", "5-2", 8, nil, true},
 		{"zero_page", "0", 8, nil, true},
 		{"out_of_bounds", "1-9", 8, nil, true},
@@ -75,12 +77,12 @@ func TestBuild_AllPagesDoesNotMaterializeSlice(t *testing.T) {
 
 func TestBuild_CustomRangesAndOrdering(t *testing.T) {
 	cases := []struct {
-		name              string
-		sourcePages       int
-		pageRange         string
-		nup               int
-		wantSelected      []int
-		wantSidesPerCopy  int
+		name             string
+		sourcePages      int
+		pageRange        string
+		nup              int
+		wantSelected     []int
+		wantSidesPerCopy int
 	}{
 		{"contiguous_3_6_1up", 8, "3-6", 1, []int{3, 4, 5, 6}, 4},
 		{"contiguous_3_6_2up", 8, "3-6", 2, []int{3, 4, 5, 6}, 2},
@@ -195,6 +197,45 @@ func TestBuild_InvalidSettingsAndOverflow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Build(tc.sourcePages, tc.opts); err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestBuild_IdentitySelections(t *testing.T) {
+	cases := []struct {
+		name              string
+		pageRange         string
+		wantAllPages      bool
+		wantSelected      []int
+		wantSelectedCount int
+	}{
+		{"all_keyword", "all", true, nil, 8},
+		{"full_range_1_to_8", "1-8", true, nil, 8},
+		{"explicit_list_1_to_8", "1,2,3,4,5,6,7,8", true, nil, 8},
+		{"reordered_8_then_1_to_7", "8,1-7", false, []int{8, 1, 2, 3, 4, 5, 6, 7}, 8},
+		{"subset_1_to_7", "1-7", false, []int{1, 2, 3, 4, 5, 6, 7}, 7},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := Build(8, Options{
+				Copies:        1,
+				Duplex:        contracts.DuplexSimplex,
+				PageRange:     tc.pageRange,
+				PagesPerSheet: 1,
+			})
+			if err != nil {
+				t.Fatalf("Build(%q) failed: %v", tc.pageRange, err)
+			}
+			if plan.AllPages != tc.wantAllPages {
+				t.Fatalf("Build(%q) AllPages = %v, want %v", tc.pageRange, plan.AllPages, tc.wantAllPages)
+			}
+			if !reflect.DeepEqual(plan.SelectedPages, tc.wantSelected) {
+				t.Fatalf("Build(%q) SelectedPages = %v, want %v", tc.pageRange, plan.SelectedPages, tc.wantSelected)
+			}
+			if plan.SelectedPageCount != tc.wantSelectedCount {
+				t.Fatalf("Build(%q) SelectedPageCount = %d, want %d", tc.pageRange, plan.SelectedPageCount, tc.wantSelectedCount)
 			}
 		})
 	}

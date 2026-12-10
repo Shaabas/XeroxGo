@@ -299,39 +299,24 @@ func NormalizeAndCountWithOptions(
 	}
 
 	workingInputPath := inputPath
-	contentPages := plan.SelectedPageCount
 
 	if !plan.AllPages {
-		// Check if extraction is needed (subset of pages or reordered)
-		needsExtraction := len(plan.SelectedPages) != rawTotalPages
-		if !needsExtraction {
-			for i, p := range plan.SelectedPages {
-				if p != i+1 {
-					needsExtraction = true
-					break
-				}
-			}
+		tmpExtracted, err := os.CreateTemp("", "xeroxgo_range_*.pdf")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp file for page extraction: %w", err)
 		}
+		tmpExtractedName := tmpExtracted.Name()
+		_ = tmpExtracted.Close()
+		defer os.Remove(tmpExtractedName)
 
-		if needsExtraction {
-			tmpExtracted, err := os.CreateTemp("", "xeroxgo_range_*.pdf")
-			if err != nil {
-				return nil, fmt.Errorf("failed to create temp file for page extraction: %w", err)
-			}
-			tmpExtractedName := tmpExtracted.Name()
-			_ = tmpExtracted.Close()
-			defer os.Remove(tmpExtractedName)
-
-			if err := ExtractPageRange(ctx, inputPath, tmpExtractedName, plan.SelectedPages); err != nil {
-				return nil, fmt.Errorf("failed to extract selected pages: %w", err)
-			}
-			workingInputPath = tmpExtractedName
+		if err := ExtractPageRange(ctx, inputPath, tmpExtractedName, plan.SelectedPages); err != nil {
+			return nil, fmt.Errorf("failed to extract selected pages: %w", err)
 		}
+		workingInputPath = tmpExtractedName
 	}
 
 	// Step 5: Apply N-Up imposition and explicit orientation if requested
-	imposedSides := contentPages
-	if nup > 1 || orientation != "AUTO" {
+	if plan.PagesPerSheet > 1 || plan.Orientation != printplan.OrientationAuto {
 		tmpImposed, err := os.CreateTemp("", "xeroxgo_imposed_*.pdf")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create temp file for imposition: %w", err)
@@ -340,7 +325,7 @@ func NormalizeAndCountWithOptions(
 		_ = tmpImposed.Close()
 		defer os.Remove(tmpImposedName)
 
-		if err := ImposePDF(ctx, workingInputPath, tmpImposedName, nup, orientation); err != nil {
+		if err := ImposePDF(ctx, workingInputPath, tmpImposedName, plan.PagesPerSheet, plan.Orientation); err != nil {
 			return nil, fmt.Errorf("imposition failed: %w", err)
 		}
 
@@ -359,22 +344,21 @@ func NormalizeAndCountWithOptions(
 		}
 
 		if actualImposedPages != plan.ContentSidesPerCopy {
-			return nil, fmt.Errorf("imposed page count mismatch: expected %d (from %d content pages / %d-up), got %d", plan.ContentSidesPerCopy, contentPages, nup, actualImposedPages)
+			return nil, fmt.Errorf("imposed page count mismatch: expected %d (from %d content pages / %d-up), got %d", plan.ContentSidesPerCopy, plan.SelectedPageCount, plan.PagesPerSheet, actualImposedPages)
 		}
 
 		workingInputPath = tmpImposedName
-		imposedSides = actualImposedPages
 	}
 
 	// Step 6: Determine duplex blank padding requirement
 	// In duplex mode, odd-page imposed sheets must end on an even boundary so that
 	// subsequent copies begin on a fresh physical sheet and the last sheet has a blank back.
-	needsDuplexPadding := (opts.Duplex != contracts.DuplexSimplex) && (imposedSides%2 != 0)
+	needsDuplexPadding := plan.ExpectedUnusedDuplexBacks > 0
 
 	// Step 7: Normalize the PDF with Ghostscript
 	colorStrategy := "-sColorConversionStrategy=Gray"
 	processModel := "-dProcessColorModel=/DeviceGray"
-	if strings.ToUpper(strings.TrimSpace(opts.ColorMode)) == "COLOR" {
+	if plan.ColorMode == printplan.ColorModeColor {
 		colorStrategy = "-sColorConversionStrategy=LeaveColorUnchanged"
 		processModel = "-dProcessColorModel=/DeviceRGB"
 	}
@@ -389,7 +373,7 @@ func NormalizeAndCountWithOptions(
 	}
 
 	isLandscape := false
-	if nup > 1 || orientation != "AUTO" {
+	if plan.PagesPerSheet > 1 || plan.Orientation != printplan.OrientationAuto {
 		if land, err := isPDFLandscape(ctx, workingInputPath); err == nil {
 			isLandscape = land
 		}
@@ -447,7 +431,7 @@ func NormalizeAndCountWithOptions(
 		return nil, fmt.Errorf("failed to parse normalized page count %q: %w", stdoutPages.String(), err)
 	}
 
-	expectedOutputPages := imposedSides
+	expectedOutputPages := plan.ContentSidesPerCopy
 	if needsDuplexPadding {
 		expectedOutputPages++
 	}
@@ -455,10 +439,7 @@ func NormalizeAndCountWithOptions(
 		return nil, fmt.Errorf("normalized page count mismatch: expected %d, got %d", expectedOutputPages, actualOutputPages)
 	}
 
-	// Step 9: Use canonical print-plan physical sheets
-	totalSheets := plan.ExpectedTotalPhysicalSheets
-
-	// Step 10: Compute the SHA-256 checksum of the normalized output file
+	// Step 9: Compute the SHA-256 checksum of the normalized output file
 	f, err := os.Open(outputPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open normalized output file for checksum: %w", err)
@@ -475,10 +456,10 @@ func NormalizeAndCountWithOptions(
 
 	checksum := hex.EncodeToString(h.Sum(nil))
 
-	// Step 11: Return the authoritative result
+	// Step 10: Return the authoritative result
 	return &NormalizedResult{
-		TotalPages:     imposedSides,
-		TotalSheets:    totalSheets,
+		TotalPages:     plan.ContentSidesPerCopy,
+		TotalSheets:    plan.ExpectedTotalPhysicalSheets,
 		PaddedPages:    actualOutputPages,
 		SHA256Checksum: checksum,
 	}, nil
