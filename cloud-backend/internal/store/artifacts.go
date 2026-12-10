@@ -264,7 +264,22 @@ func (s *Store) createOrderWithArtifacts(ctx context.Context, order Order, avail
 		return errors.New("operationID is required")
 	}
 
-	return s.createOrderWithHook(ctx, order, availableStock, beforeReserve, func(ctx context.Context, tx *sql.Tx, ord Order) error {
+	return s.createOrderWithHook(ctx, order, availableStock, func(ctx context.Context, tx *sql.Tx, ord *Order) error {
+		if len(ord.Documents) > 0 {
+			docsCopy := make([]OrderDocument, len(ord.Documents))
+			copy(docsCopy, ord.Documents)
+			for i := range docsCopy {
+				if strings.TrimSpace(docsCopy[i].ObjectKey) == "" && objectKeysByJobID != nil {
+					docsCopy[i].ObjectKey = strings.TrimSpace(objectKeysByJobID[docsCopy[i].JobID])
+				}
+			}
+			ord.Documents = docsCopy
+		}
+		if beforeReserve != nil {
+			return beforeReserve(ctx, tx, ord)
+		}
+		return nil
+	}, func(ctx context.Context, tx *sql.Tx, ord Order) error {
 		if len(ord.Documents) == 0 {
 			return errors.New("order must have at least one document")
 		}
@@ -306,7 +321,7 @@ WHERE object_key = ?
 // AVAILABLE artifact with valid size and checksum metadata.
 func (s *Store) requireOrderArtifactsAvailableTx(ctx context.Context, q queryable, orderID string) error {
 	docRows, err := q.QueryContext(ctx, s.rebind(`
-SELECT job_id, sha256_checksum
+SELECT job_id, object_key, sha256_checksum
 FROM order_documents
 WHERE order_id = ?;
 `), orderID)
@@ -315,12 +330,17 @@ WHERE order_id = ?;
 	}
 	expected := make(map[string]string)
 	for docRows.Next() {
-		var jobID, sha string
-		if err := docRows.Scan(&jobID, &sha); err != nil {
+		var jobID, objKey, sha string
+		if err := docRows.Scan(&jobID, &objKey, &sha); err != nil {
 			_ = docRows.Close()
 			return fmt.Errorf("scan order document for artifacts: %w", err)
 		}
-		expected[fmt.Sprintf("orders/%s/%s.pdf", orderID, jobID)] = strings.TrimSpace(sha)
+		objKey = strings.TrimSpace(objKey)
+		if objKey == "" {
+			_ = docRows.Close()
+			return fmt.Errorf("%w: order %s document %s missing object_key", ErrArtifactUnavailable, orderID, jobID)
+		}
+		expected[objKey] = strings.TrimSpace(sha)
 	}
 	if err := docRows.Err(); err != nil {
 		_ = docRows.Close()
@@ -500,15 +520,14 @@ WHERE owner_id = ? AND kind = ? AND state = ?;
 // AuthorizeKioskJobDownload verifies kiosk, order, document, dispatch-intent ownership,
 // verified payment, active execution status, D2.1 retention eligibility, and AVAILABLE artifact state
 // against authoritative database state without holding database locks during storage transfers.
-func (s *Store) AuthorizeKioskJobDownload(ctx context.Context, kioskID, orderID, jobID, objectKey string, now time.Time) (*OrderDocument, *DocumentArtifact, error) {
+func (s *Store) AuthorizeKioskJobDownload(ctx context.Context, kioskID, orderID, jobID string, now time.Time) (*OrderDocument, *DocumentArtifact, error) {
 	if s == nil || s.db == nil {
 		return nil, nil, errors.New("store not initialized")
 	}
 	kioskID = strings.TrimSpace(kioskID)
 	orderID = strings.TrimSpace(orderID)
 	jobID = strings.TrimSpace(jobID)
-	objectKey = strings.TrimSpace(objectKey)
-	if kioskID == "" || orderID == "" || jobID == "" || objectKey == "" {
+	if kioskID == "" || orderID == "" || jobID == "" {
 		return nil, nil, fmt.Errorf("%w: missing required download identifier", ErrDownloadForbidden)
 	}
 
@@ -618,6 +637,10 @@ WHERE session_id = ?;
 		return nil, nil, fmt.Errorf("%w: retention ended (%s)", ErrArtifactUnavailable, decision.Reason)
 	}
 
+	objectKey := strings.TrimSpace(doc.ObjectKey)
+	if objectKey == "" {
+		return nil, nil, fmt.Errorf("%w: document %s missing artifact object key", ErrArtifactUnavailable, jobID)
+	}
 	art, err := s.getArtifactWithQueryer(ctx, tx, objectKey)
 	if err != nil {
 		return nil, nil, err
@@ -625,8 +648,11 @@ WHERE session_id = ?;
 	if art == nil {
 		return nil, nil, ErrArtifactNotFound
 	}
-	if art.OwnerID != orderID || art.Kind != ArtifactKindOrderJobPDF || art.State != ArtifactStateAvailable || art.SizeBytes <= 0 {
+	if art.OwnerID != orderID || art.Kind != ArtifactKindOrderJobPDF || art.State != ArtifactStateAvailable || art.SizeBytes <= 0 || art.SizeBytes > 50_000_000 {
 		return nil, nil, fmt.Errorf("%w: artifact state is %s", ErrArtifactUnavailable, art.State)
+	}
+	if strings.TrimSpace(art.SHA256Checksum) == "" || !strings.EqualFold(strings.TrimSpace(art.SHA256Checksum), strings.TrimSpace(doc.SHA256Checksum)) {
+		return nil, nil, fmt.Errorf("%w: artifact checksum mismatch", ErrArtifactUnavailable)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, fmt.Errorf("authorize download: commit snapshot: %w", err)
@@ -830,6 +856,13 @@ WHERE object_key = ? AND state = ?;
 `), ArtifactStateDeleted, nowNS, objectKey, ArtifactStateDeletePending)
 	if err != nil {
 		return fmt.Errorf("mark artifact deleted %q: %w", objectKey, err)
+	}
+	if _, attErr := s.db.ExecContext(ctx, s.rebind(`
+UPDATE draft_upload_attempts
+SET state = ?, object_deleted_at_ns = ?, updated_at_ns = ?
+WHERE object_key = ? AND state = ? AND object_deleted_at_ns = 0;
+`), DraftDocStateDeleted, nowNS, nowNS, objectKey, DraftAttemptStateTransferred); attErr != nil {
+		return fmt.Errorf("mark transferred attempt deleted %q: %w", objectKey, attErr)
 	}
 	return nil
 }

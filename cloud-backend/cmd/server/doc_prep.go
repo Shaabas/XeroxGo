@@ -16,6 +16,7 @@ import (
 	"xeroxgo/cloud-backend/internal/pricing"
 	"xeroxgo/cloud-backend/internal/store"
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 // docItemMeta describes optional per-document settings in multi-file upload metadata JSON.
@@ -333,6 +334,12 @@ type normalizedDocResult struct {
 
 // executeNormalizationAndPricing executes canonical normalization on the prepared input PDF
 // and calculates authoritative total price in integer paise using the canonical pricing calculator.
+func calculatePlanPricePaise(pricingConfig store.PricingConfig, plan printplan.Plan) (int64, error) {
+	isDuplex := plan.Duplex == contracts.DuplexLongEdge || plan.Duplex == contracts.DuplexShortEdge
+	isColor := plan.ColorMode == printplan.ColorModeColor
+	return pricing.CalculateDocumentPricePaise(pricingConfig, plan.ContentSidesPerCopy, isColor, isDuplex, plan.Copies)
+}
+
 func (s *appServer) executeNormalizationAndPricing(
 	ctx context.Context,
 	inputPDFPath string,

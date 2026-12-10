@@ -75,13 +75,14 @@ func testDraftSubmissionFinalize(t *testing.T, s *Store) {
 	}
 	sub.Lease = "old"
 	orderID, jobID, kioskID := "ord_"+suffix, "job_"+suffix, "kiosk_"+suffix
-	key := "orders/" + orderID + "/" + jobID + ".pdf"
-	order := Order{OrderID: orderID, Status: contracts.JobStatusPendingPayment, PINExpiresAt: now.Add(10 * time.Minute), TotalPages: 1, TotalSheets: 1, ClaimToken: "claim_" + suffix,
-		Command:   contracts.PrintJobCommand{OrderID: orderID, JobID: jobID, KioskID: kioskID, DisplayCode: "1000", Copies: 1, StartFromPage: 1, TotalPages: 1, TotalSheets: 1, Duplex: contracts.DuplexSimplex},
-		Documents: []OrderDocument{{OrderID: orderID, JobID: jobID, OriginalFilename: "source.pdf", DownloadURL: "/print.pdf", SHA256Checksum: sum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex}}}
-	if err = s.StageArtifact(ctx, DocumentArtifact{ObjectKey: key, Kind: ArtifactKindOrderJobPDF, OwnerID: orderID, SizeBytes: 1024, SHA256Checksum: sum, OperationID: "op", LeaseExpiresAt: now.Add(time.Hour)}); err != nil {
+	src, err := s.GetDraftSourcePDF(ctx, draftID, docID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	key := src.Key
+	order := Order{OrderID: orderID, Status: contracts.JobStatusPendingPayment, PINExpiresAt: now.Add(10 * time.Minute), TotalPages: 1, TotalSheets: 1, ClaimToken: "claim_" + suffix,
+		Command:   contracts.PrintJobCommand{OrderID: orderID, JobID: jobID, KioskID: kioskID, DisplayCode: "1000", Copies: 1, StartFromPage: 1, TotalPages: 1, TotalSheets: 1, Duplex: contracts.DuplexSimplex},
+		Documents: []OrderDocument{{OrderID: orderID, JobID: jobID, OriginalFilename: "source.pdf", DownloadURL: "/print.pdf", ObjectKey: key, SHA256Checksum: sum, SourcePageCount: 1, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex}}}
 	keys := map[string]string{jobID: key}
 	assertRollback := func() {
 		t.Helper()
@@ -92,8 +93,12 @@ func testDraftSubmissionFinalize(t *testing.T, s *Store) {
 			}
 		}
 		artifact, err := s.GetArtifact(ctx, key)
-		if err != nil || artifact.State != ArtifactStateStaging {
-			t.Fatalf("artifact %+v: %v", artifact, err)
+		if err != nil || artifact != nil {
+			t.Fatalf("expected no order artifact after rollback, got %+v: %v", artifact, err)
+		}
+		att, err := s.GetDraftAttemptByObjectKey(ctx, key)
+		if err != nil || att == nil || att.State == DraftAttemptStateTransferred {
+			t.Fatalf("expected non-transferred attempt after rollback, got %+v: %v", att, err)
 		}
 	}
 	if err = s.FinalizeDraftSubmission(ctx, sub, order, 1, "op", keys, 10*time.Minute); !errors.Is(err, ErrDraftSubmissionConflict) {
@@ -105,8 +110,8 @@ func testDraftSubmissionFinalize(t *testing.T, s *Store) {
 		t.Fatalf("stock finalization: %v", err)
 	}
 	assertRollback()
-	if err = s.FinalizeDraftSubmission(ctx, sub, order, 1, "op", map[string]string{jobID: key + ".missing"}, 10*time.Minute); !errors.Is(err, ErrArtifactConflict) {
-		t.Fatalf("artifact finalization: %v", err)
+	if err = s.FinalizeDraftSubmission(ctx, sub, order, 1, "op", map[string]string{jobID: key + ".missing"}, 10*time.Minute); !errors.Is(err, ErrDraftSubmissionConflict) {
+		t.Fatalf("mismatched key finalization: %v", err)
 	}
 	assertRollback()
 	s.SetNowFunc(func() time.Time { return now.Add(time.Hour) })

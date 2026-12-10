@@ -25,7 +25,8 @@ const (
 	DraftDocStateExpired        = "EXPIRED"
 	DraftDocStateDeleted        = "DELETED"
 
-	DraftAttemptStateSigned = "SIGNED"
+	DraftAttemptStateSigned      = "SIGNED"
+	DraftAttemptStateTransferred = "TRANSFERRED"
 )
 
 var (
@@ -221,8 +222,8 @@ WHERE draft_id = ? AND state NOT IN (?, ?);
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE draft_id = ? AND state NOT IN (?, ?);
-`), DraftDocStateRevoked, nowNS, draftID, DraftDocStateDeleted, DraftDocStateRevoked); err != nil {
+WHERE draft_id = ? AND state NOT IN (?, ?, ?);
+`), DraftDocStateRevoked, nowNS, draftID, DraftDocStateDeleted, DraftDocStateRevoked, DraftAttemptStateTransferred); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -513,8 +514,8 @@ WHERE id = ? AND draft_id = ? AND state != ?;
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE document_id = ? AND draft_id = ? AND state != ?;
-`), DraftDocStateRevoked, nowNS, docID, draftID, DraftDocStateDeleted); err != nil {
+WHERE document_id = ? AND draft_id = ? AND state NOT IN (?, ?);
+`), DraftDocStateRevoked, nowNS, docID, draftID, DraftDocStateDeleted, DraftAttemptStateTransferred); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -951,8 +952,8 @@ WHERE draft_id = ? AND state NOT IN (?, ?, ?);
 			if _, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE draft_upload_attempts
 SET state = ?, updated_at_ns = ?
-WHERE draft_id = ? AND state NOT IN (?, ?, ?);
-`), DraftDocStateExpired, nowNS, draftID, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired); err != nil {
+WHERE draft_id = ? AND state NOT IN (?, ?, ?, ?);
+`), DraftDocStateExpired, nowNS, draftID, DraftDocStateDeleted, DraftDocStateRevoked, DraftDocStateExpired, DraftAttemptStateTransferred); err != nil {
 				_ = tx.Rollback()
 				return total, err
 			}
@@ -985,10 +986,11 @@ JOIN customer_drafts c ON c.id = a.draft_id
 WHERE a.object_deleted_at_ns = 0
   AND a.next_retry_at_ns <= ?
   AND a.cleanup_horizon_at_ns <= ?
+  AND a.state <> ?
   AND (a.state IN (?, ?, ?) OR c.state IN (?, ?))
 ORDER BY a.cleanup_horizon_at_ns ASC
 LIMIT ?;
-`), nowNS, nowNS,
+`), nowNS, nowNS, DraftAttemptStateTransferred,
 		DraftDocStateRevoked, DraftDocStateFailed, DraftDocStateExpired,
 		DraftStateExpired, DraftStateRevoked, limit)
 	if err != nil {
@@ -1082,7 +1084,7 @@ FROM draft_upload_attempts WHERE attempt_id = ? AND draft_id = ?`+s.forUpdateCla
 	}
 
 	// Revalidate cleanup eligibility after lock acquisition.
-	if nowNS < horizonNS {
+	if attState == DraftAttemptStateTransferred || nowNS < horizonNS {
 		return ErrDraftDocumentConflict
 	}
 	eligibleByState := attState == DraftDocStateRevoked || attState == DraftDocStateFailed || attState == DraftDocStateExpired ||
