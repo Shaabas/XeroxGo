@@ -689,6 +689,34 @@
       }, 3000);
     }
 
+    const portalTestingToggle = document.getElementById('portal-testing-toggle');
+    const portalTestingStatus = document.getElementById('portal-testing-status');
+
+    async function syncPortalTesting(method = 'GET') {
+      if (!portalTestingToggle || !portalTestingStatus) return;
+      portalTestingToggle.disabled = true;
+      try {
+        const options = method === 'PUT'
+          ? { method, body: { enabled: portalTestingToggle.checked } }
+          : { method, cache: 'no-store' };
+        const res = await apiRequest('/api/admin/portal-testing', options);
+        if (!res.ok) throw new Error('Setting unavailable');
+        const data = await res.json();
+        if (typeof data.enabled !== 'boolean') throw new Error('Invalid setting');
+        portalTestingToggle.checked = data.enabled;
+        portalTestingStatus.textContent = data.enabled ? 'Development mode enabled' : 'Development mode disabled';
+        portalTestingToggle.disabled = false;
+      } catch (_) {
+        portalTestingStatus.textContent = 'Setting could not be verified. Reload to retry.';
+        // A failed write may have committed; do not guess the persisted value.
+      }
+    }
+
+    if (portalTestingToggle) {
+      portalTestingToggle.addEventListener('change', () => syncPortalTesting('PUT'));
+      syncPortalTesting();
+    }
+
     // Sign out handler
     logoutBtn.addEventListener('click', async () => {
       logoutBtn.disabled = true;

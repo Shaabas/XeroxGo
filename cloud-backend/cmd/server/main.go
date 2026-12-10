@@ -877,7 +877,7 @@ func (s *appServer) handleDocumentPreview(w http.ResponseWriter, r *http.Request
 		kioskID = strings.TrimSpace(r.Header.Get("X-Kiosk-ID"))
 	}
 	if kioskID != "" || !s.cfg.devMode {
-		if _, condErr := s.checkPrinterCondition(kioskID); condErr != nil {
+		if condErr := s.checkPreparationPrinterCondition(r.Context(), kioskID); condErr != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -1450,6 +1450,7 @@ func (app *appServer) routes() *http.ServeMux {
 	mux.HandleFunc("/api/admin/ads", app.handleAdminAds)
 	mux.HandleFunc("/api/admin/ads/", app.handleAdminAds)
 	mux.HandleFunc("/api/admin/pricing", app.handleAdminPricing)
+	mux.HandleFunc("/api/admin/portal-testing", app.handleAdminPortalTesting)
 	mux.HandleFunc("/api/admin/analytics", app.handleAdminAnalytics)
 	mux.HandleFunc("/api/admin/orders", app.handleAdminOrders)
 	mux.HandleFunc("/api/admin/orders/export", app.handleAdminOrdersExport)

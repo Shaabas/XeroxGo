@@ -277,6 +277,11 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_kiosk_status ON payment_attempts
 
 
 
+CREATE TABLE IF NOT EXISTS portal_testing_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+);
+
 -- -----------------------------------------------------------------------------
 -- Security Hardening: Backend-Only Database Access (RLS + Privilege Revocation)
 -- -----------------------------------------------------------------------------
@@ -307,7 +312,8 @@ DECLARE
         'kiosk_sessions',
         'payments',
         'dispatch_intents',
-        'payment_attempts'
+        'payment_attempts',
+        'portal_testing_settings'
     ];
 BEGIN
     FOREACH v_tbl IN ARRAY v_tables LOOP

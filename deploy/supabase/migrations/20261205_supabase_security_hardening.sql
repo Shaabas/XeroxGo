@@ -55,7 +55,8 @@ DECLARE
         'draft_documents',
         'draft_upload_attempts',
         'draft_submissions',
-        'draft_source_pdfs'
+        'draft_source_pdfs',
+        'portal_testing_settings'
     ];
 BEGIN
     -- 1. Preflight assertions (fail closed)
