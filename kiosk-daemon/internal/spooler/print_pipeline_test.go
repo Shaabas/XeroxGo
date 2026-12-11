@@ -179,7 +179,7 @@ func TestRecordPhysicalSheetProgress_CopyAware(t *testing.T) {
 		t.Fatalf("openCalibratedTestStore: %v", err)
 	}
 	defer st.Close()
-	if err := st.ResetPaperTray(ctx, 50); err != nil {
+	if err := st.ResetPaperTray(ctx, 100); err != nil {
 		t.Fatalf("ResetPaperTray: %v", err)
 	}
 
@@ -192,46 +192,161 @@ func TestRecordPhysicalSheetProgress_CopyAware(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	// 3 content sides, 2 duplex copies => 4 total sheets (2 sheets/copy).
-	cmd := contracts.PrintJobCommand{
-		JobID: "job-prog-1", OrderID: "ord-prog-1", KioskID: "kiosk-prog",
-		SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
-		ColorMode: "BW", Duplex: contracts.DuplexLongEdge, Copies: 2,
-		TotalPages: 3, TotalSheets: 4, StartFromPage: 1,
-	}
-	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
-		t.Fatalf("SaveJob: %v", err)
-	}
+	t.Run("10_sides_3_duplex_copies_5_of_15_not_100_percent", func(t *testing.T) {
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-prog-10x3", OrderID: "ord-prog-10x3", KioskID: "kiosk-prog",
+			SourcePageCount: 10, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+			ColorMode: "BW", Duplex: contracts.DuplexLongEdge, Copies: 3,
+			TotalPages: 10, TotalSheets: 15, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
 
-	pages, sheets := 0, 0
-	// Sheet 1 (copy 1 sheet 1) => pages=2, sheets=1
-	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 1, &pages, &sheets) {
-		t.Fatal("recordPhysicalSheetProgress(1) failed")
-	}
-	if pages != 2 || sheets != 1 {
-		t.Fatalf("after sheet 1: got pages=%d sheets=%d, want 2, 1", pages, sheets)
-	}
-	// Sheet 2 (copy 1 complete) => pages=3, sheets=2
-	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 2, &pages, &sheets) {
-		t.Fatal("recordPhysicalSheetProgress(2) failed")
-	}
-	if pages != 3 || sheets != 2 {
-		t.Fatalf("after sheet 2: got pages=%d sheets=%d, want 3, 2", pages, sheets)
-	}
-	// Sheet 3 (copy 2 sheet 1) => pages stays 3 (monotonic), sheets=3
-	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 3, &pages, &sheets) {
-		t.Fatal("recordPhysicalSheetProgress(3) failed")
-	}
-	if pages != 3 || sheets != 3 {
-		t.Fatalf("after sheet 3: got pages=%d sheets=%d, want 3, 3", pages, sheets)
-	}
-	// Sheet 4 (copy 2 complete) => pages=3, sheets=4
-	if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 4, &pages, &sheets) {
-		t.Fatal("recordPhysicalSheetProgress(4) failed")
-	}
-	if pages != 3 || sheets != 4 {
-		t.Fatalf("after sheet 4: got pages=%d sheets=%d, want 3, 4", pages, sheets)
-	}
+		pages, sheets := 0, 0
+		for s := 1; s <= 15; s++ {
+			prevPages := pages
+			if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, s, &pages, &sheets) {
+				t.Fatalf("recordPhysicalSheetProgress(%d) failed", s)
+			}
+			if sheets != s {
+				t.Fatalf("sheet %d: got sheets=%d, want %d", s, sheets, s)
+			}
+			if pages < prevPages || pages > cmd.TotalPages {
+				t.Fatalf("sheet %d: non-monotonic or out-of-range pages=%d (prev=%d, total=%d)", s, pages, prevPages, cmd.TotalPages)
+			}
+			if s == 5 {
+				if pages >= cmd.TotalPages {
+					t.Fatalf("at 5 of 15 sheets (copy 1 end), pages=%d must be < TotalPages=%d", pages, cmd.TotalPages)
+				}
+				if pct := jobProgressPercent(sheets, cmd.TotalSheets); pct != 33 {
+					t.Fatalf("at 5 of 15 sheets, progress=%d%%, want 33%% (must not be 100%%)", pct)
+				}
+			}
+			if s == 10 && pages >= cmd.TotalPages {
+				t.Fatalf("at 10 of 15 sheets (copy 2 end), pages=%d must be < TotalPages=%d", pages, cmd.TotalPages)
+			}
+		}
+		if pages != cmd.TotalPages || sheets != cmd.TotalSheets {
+			t.Fatalf("final: got pages=%d sheets=%d, want %d, %d", pages, sheets, cmd.TotalPages, cmd.TotalSheets)
+		}
+		if pct := jobProgressPercent(sheets, cmd.TotalSheets); pct != 100 {
+			t.Fatalf("final progress=%d%%, want 100%%", pct)
+		}
+	})
+
+	t.Run("3_sides_2_duplex_copies_monotonic_normalized", func(t *testing.T) {
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-prog-3x2", OrderID: "ord-prog-3x2", KioskID: "kiosk-prog",
+			SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+			ColorMode: "BW", Duplex: contracts.DuplexLongEdge, Copies: 2,
+			TotalPages: 3, TotalSheets: 4, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+
+		wantPages := []int{0, 1, 2, 3}
+		wantPct := []int{25, 50, 75, 100}
+		pages, sheets := 0, 0
+		for i, s := range []int{1, 2, 3, 4} {
+			if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, s, &pages, &sheets) {
+				t.Fatalf("recordPhysicalSheetProgress(%d) failed", s)
+			}
+			if pages != wantPages[i] || sheets != s {
+				t.Fatalf("sheet %d: got pages=%d sheets=%d, want %d, %d", s, pages, sheets, wantPages[i], s)
+			}
+			if pct := jobProgressPercent(sheets, cmd.TotalSheets); pct != wantPct[i] {
+				t.Fatalf("sheet %d: got progress=%d%%, want %d%%", s, pct, wantPct[i])
+			}
+		}
+	})
+
+	t.Run("single_copy_simplex_and_duplex", func(t *testing.T) {
+		simplexCmd := contracts.PrintJobCommand{
+			JobID: "job-prog-1x-simplex", OrderID: "ord-prog-1x-simplex", KioskID: "kiosk-prog",
+			SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+			ColorMode: "BW", Duplex: contracts.DuplexSimplex, Copies: 1,
+			TotalPages: 3, TotalSheets: 3, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, simplexCmd, contracts.JobStatusPrinting); err != nil {
+			t.Fatalf("SaveJob simplex: %v", err)
+		}
+		pages, sheets := 0, 0
+		for s := 1; s <= 3; s++ {
+			if !client.recordPhysicalSheetProgress(ctx, simplexCmd, "Job", 1, 0, true, s, &pages, &sheets) {
+				t.Fatalf("simplex recordPhysicalSheetProgress(%d) failed", s)
+			}
+			if pages != s || sheets != s {
+				t.Fatalf("simplex sheet %d: got pages=%d sheets=%d, want %d, %d", s, pages, sheets, s, s)
+			}
+		}
+
+		duplexCmd := contracts.PrintJobCommand{
+			JobID: "job-prog-1x-duplex", OrderID: "ord-prog-1x-duplex", KioskID: "kiosk-prog",
+			SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+			ColorMode: "BW", Duplex: contracts.DuplexLongEdge, Copies: 1,
+			TotalPages: 3, TotalSheets: 2, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, duplexCmd, contracts.JobStatusPrinting); err != nil {
+			t.Fatalf("SaveJob duplex: %v", err)
+		}
+		pages, sheets = 0, 0
+		if !client.recordPhysicalSheetProgress(ctx, duplexCmd, "Job", 1, 0, true, 1, &pages, &sheets) {
+			t.Fatal("duplex sheet 1 failed")
+		}
+		if pages != 2 || sheets != 1 || jobProgressPercent(sheets, duplexCmd.TotalSheets) != 50 {
+			t.Fatalf("duplex sheet 1: got pages=%d sheets=%d pct=%d, want 2, 1, 50", pages, sheets, jobProgressPercent(sheets, duplexCmd.TotalSheets))
+		}
+		if !client.recordPhysicalSheetProgress(ctx, duplexCmd, "Job", 1, 0, true, 2, &pages, &sheets) {
+			t.Fatal("duplex sheet 2 failed")
+		}
+		if pages != 3 || sheets != 2 || jobProgressPercent(sheets, duplexCmd.TotalSheets) != 100 {
+			t.Fatalf("duplex sheet 2: got pages=%d sheets=%d pct=%d, want 3, 2, 100", pages, sheets, jobProgressPercent(sheets, duplexCmd.TotalSheets))
+		}
+	})
+
+	t.Run("recovery_with_persisted_progress", func(t *testing.T) {
+		cmd := contracts.PrintJobCommand{
+			JobID: "job-prog-rec", OrderID: "ord-prog-rec", KioskID: "kiosk-prog",
+			SourcePageCount: 10, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO",
+			ColorMode: "BW", Duplex: contracts.DuplexLongEdge, Copies: 3,
+			TotalPages: 10, TotalSheets: 15, StartFromPage: 1,
+		}
+		if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+		// Persist partial progress at sheet 5 (copy 1 end: 3 of 10 normalized pages, 5 of 15 sheets = 33%)
+		pages, sheets := 0, 0
+		if !client.recordPhysicalSheetProgress(ctx, cmd, "Job", 1, 0, true, 5, &pages, &sheets) {
+			t.Fatal("initial recordPhysicalSheetProgress(5) failed")
+		}
+		stored, err := st.GetJob(ctx, cmd.JobID)
+		if err != nil {
+			t.Fatalf("GetJob: %v", err)
+		}
+		if stored.PagesPrinted != 3 || stored.SheetsPrinted != 5 {
+			t.Fatalf("persisted progress: got pages=%d sheets=%d, want 3, 5", stored.PagesPrinted, stored.SheetsPrinted)
+		}
+		if pct := jobProgressPercent(stored.SheetsPrinted, stored.Command.TotalSheets); pct != 33 {
+			t.Fatalf("resumed progress percent=%d%%, want 33%%", pct)
+		}
+
+		// Resume from persisted progress and advance to sheets 8 and 15
+		resumedPages, resumedSheets := stored.PagesPrinted, stored.SheetsPrinted
+		if !client.recordPhysicalSheetProgress(ctx, stored.Command, "Job", stored.Command.StartFromPage, 0, true, 8, &resumedPages, &resumedSheets) {
+			t.Fatal("resumed recordPhysicalSheetProgress(8) failed")
+		}
+		if resumedPages != 5 || resumedSheets != 8 {
+			t.Fatalf("resumed sheet 8: got pages=%d sheets=%d, want 5, 8", resumedPages, resumedSheets)
+		}
+		if !client.recordPhysicalSheetProgress(ctx, stored.Command, "Job", stored.Command.StartFromPage, 0, true, 15, &resumedPages, &resumedSheets) {
+			t.Fatal("resumed recordPhysicalSheetProgress(15) failed")
+		}
+		if resumedPages != 10 || resumedSheets != 15 {
+			t.Fatalf("resumed sheet 15: got pages=%d sheets=%d, want 10, 15", resumedPages, resumedSheets)
+		}
+	})
 }
 
 func TestProcessJob_BlocksFreshSubmissionWhenPriorProgressOrStartFromPageGT1(t *testing.T) {

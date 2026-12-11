@@ -1981,7 +1981,7 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 		Mode:            ui_ipc.ModePrinting,
 		CurrentPage:     pagesPrinted,
 		TotalPages:      cmd.TotalPages,
-		ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+		ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 		Message:         "Resuming print monitoring...",
 		Detail:          "Job ID: " + cmd.JobID,
 	})
@@ -2077,7 +2077,7 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 				Mode:            ui_ipc.ModePrinting,
 				CurrentPage:     pagesPrinted,
 				TotalPages:      cmd.TotalPages,
-				ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+				ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 				Message:         "Printing document...",
 				Detail:          "Job ID: " + cmd.JobID,
 			})
@@ -2967,7 +2967,7 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		Mode:            ui_ipc.ModePrinting,
 		CurrentPage:     pagesPrinted,
 		TotalPages:      cmd.TotalPages,
-		ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+		ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 		Message:         "Printing document...",
 		Detail:          docDetail,
 	})
@@ -3086,7 +3086,7 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 					Mode:            ui_ipc.ModePrinting,
 					CurrentPage:     pagesPrinted,
 					TotalPages:      cmd.TotalPages,
-					ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+					ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 					Message:         "Printing document...",
 					Detail:          docDetail,
 				})
@@ -3431,6 +3431,23 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	}
 }
 
+func jobProgressPercent(sheetsPrinted, totalSheets int) int {
+	if totalSheets <= 0 || sheetsPrinted <= 0 {
+		return 0
+	}
+	if sheetsPrinted >= totalSheets {
+		return 100
+	}
+	pct := int((int64(sheetsPrinted) * 100) / int64(totalSheets))
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
 // recordPhysicalSheetProgress is the single shared accounting implementation used by both
 // initial execution and resumed monitoring to commit atomic SQLite progress and inventory updates.
 func (c *Client) recordPhysicalSheetProgress(
@@ -3461,34 +3478,36 @@ func (c *Client) recordPhysicalSheetProgress(
 		if copies < 1 {
 			copies = 1
 		}
-		sheetsPerCopy := cmd.TotalPages
-		if cmd.Duplex != contracts.DuplexSimplex {
-			sheetsPerCopy = (cmd.TotalPages-1)/2 + 1
-		}
-		var copyPages int
-		if copies == 1 || sheetsPerCopy <= 0 {
-			if cmd.Duplex == contracts.DuplexSimplex {
-				copyPages = targetSheets
-			} else {
+		if copies == 1 {
+			copyPages := targetSheets
+			if cmd.Duplex != contracts.DuplexSimplex {
 				copyPages = targetSheets * 2
 			}
+			if startPage > 1 {
+				copyPages += startPage - 1
+			}
+			nextPages = copyPages
 		} else {
-			remSheets := targetSheets % sheetsPerCopy
-			if remSheets == 0 {
-				copyPages = cmd.TotalPages
-			} else if cmd.Duplex == contracts.DuplexSimplex {
-				copyPages = remSheets
-			} else {
-				copyPages = remSheets * 2
+			totalSheets := cmd.TotalSheets
+			if totalSheets <= 0 {
+				sheetsPerCopy := cmd.TotalPages
+				if cmd.Duplex != contracts.DuplexSimplex {
+					sheetsPerCopy = (cmd.TotalPages-1)/2 + 1
+				}
+				totalSheets = sheetsPerCopy * copies
+			}
+			if totalSheets > 0 {
+				basePage := 0
+				if startPage > 1 {
+					basePage = startPage - 1
+				}
+				remainingPages := cmd.TotalPages - basePage
+				if remainingPages < 0 {
+					remainingPages = 0
+				}
+				nextPages = basePage + int((int64(targetSheets)*int64(remainingPages))/int64(totalSheets))
 			}
 		}
-		if copyPages > cmd.TotalPages {
-			copyPages = cmd.TotalPages
-		}
-		if startPage > 1 {
-			copyPages += startPage - 1
-		}
-		nextPages = copyPages
 	}
 	if nextPages > cmd.TotalPages {
 		nextPages = cmd.TotalPages

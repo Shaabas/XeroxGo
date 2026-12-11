@@ -3667,6 +3667,23 @@ func IsVerifiedCapturedStatus(status string) bool {
 	return s == "captured" || s == "paid"
 }
 
+func buildOrderDocumentCommands(order *Order, kioskID string) ([]contracts.PrintJobCommand, error) {
+	if order == nil {
+		return nil, ErrOrderNotFound
+	}
+	if len(order.Documents) == 0 {
+		return nil, fmt.Errorf("order %s has no persisted order documents", order.Command.OrderID)
+	}
+	if strings.TrimSpace(kioskID) == "" {
+		kioskID = order.Command.KioskID
+	}
+	cmds := make([]contracts.PrintJobCommand, len(order.Documents))
+	for i, doc := range order.Documents {
+		cmds[i] = doc.Command(kioskID, order.Command.DisplayCode, len(order.Documents))
+	}
+	return cmds, nil
+}
+
 // CapturePaymentAndCheckDispatch atomically records payment, transitions order status to PAID_WAITING,
 // and determines whether an active unexpired kiosk session authorizes physical print dispatch.
 // If an active session authorizes dispatch, the session is completed, order transitions to DISPATCHED,
@@ -3745,14 +3762,9 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 		if order == nil {
 			return nil, fmt.Errorf("capture payment: duplicate payment order %s not found: %w", p.OrderID, ErrOrderNotFound)
 		}
-		var cmds []contracts.PrintJobCommand
-		if len(order.Documents) > 0 {
-			cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-			for i, doc := range order.Documents {
-				cmds[i] = doc.Command(order.Command.KioskID, order.Command.DisplayCode, len(order.Documents))
-			}
-		} else {
-			cmds = []contracts.PrintJobCommand{order.Command}
+		cmds, cmdErr := buildOrderDocumentCommands(order, order.Command.KioskID)
+		if cmdErr != nil {
+			return nil, fmt.Errorf("capture payment: %w", cmdErr)
 		}
 		return &PaymentCaptureResult{
 			OrderStatus:      order.Status,
@@ -3876,14 +3888,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 					if order == nil {
 						return nil, fmt.Errorf("capture payment: conflict recovery order %s not found: %w", p.OrderID, ErrOrderNotFound)
 					}
-					var cmds []contracts.PrintJobCommand
-					if len(order.Documents) > 0 {
-						cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-						for i, doc := range order.Documents {
-							cmds[i] = doc.Command(orderKioskID, order.Command.DisplayCode, len(order.Documents))
-						}
-					} else {
-						cmds = []contracts.PrintJobCommand{order.Command}
+					cmds, cmdErr := buildOrderDocumentCommands(order, orderKioskID)
+					if cmdErr != nil {
+						return nil, fmt.Errorf("capture payment: %w", cmdErr)
 					}
 					return &PaymentCaptureResult{
 						OrderStatus:      order.Status,
@@ -3936,14 +3943,9 @@ WHERE order_id = ? AND status = 'CREATED';
 		if order == nil {
 			return nil, fmt.Errorf("capture payment: committed order %s not found: %w", p.OrderID, ErrOrderNotFound)
 		}
-		var cmds []contracts.PrintJobCommand
-		if len(order.Documents) > 0 {
-			cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-			for i, doc := range order.Documents {
-				cmds[i] = doc.Command(orderKioskID, order.Command.DisplayCode, len(order.Documents))
-			}
-		} else {
-			cmds = []contracts.PrintJobCommand{order.Command}
+		cmds, cmdErr := buildOrderDocumentCommands(order, orderKioskID)
+		if cmdErr != nil {
+			return nil, fmt.Errorf("capture payment: %w", cmdErr)
 		}
 		return &PaymentCaptureResult{
 			OrderStatus:      currentStatus,
@@ -4160,14 +4162,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 				if order == nil {
 					return nil, fmt.Errorf("capture payment: conflict recovery order %s not found: %w", p.OrderID, ErrOrderNotFound)
 				}
-				var cmds []contracts.PrintJobCommand
-				if len(order.Documents) > 0 {
-					cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-					for i, doc := range order.Documents {
-						cmds[i] = doc.Command(order.Command.KioskID, order.Command.DisplayCode, len(order.Documents))
-					}
-				} else {
-					cmds = []contracts.PrintJobCommand{order.Command}
+				cmds, cmdErr := buildOrderDocumentCommands(order, order.Command.KioskID)
+				if cmdErr != nil {
+					return nil, fmt.Errorf("capture payment: %w", cmdErr)
 				}
 				return &PaymentCaptureResult{
 					OrderStatus:      order.Status,
@@ -4224,15 +4221,12 @@ WHERE order_id = ? AND status = 'CREATED';
 	var cmd *contracts.PrintJobCommand
 	var cmds []contracts.PrintJobCommand
 	if dispatchEligible {
-		cmd = &order.Command
-		if len(order.Documents) > 0 {
-			cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-			for i, doc := range order.Documents {
-				cmds[i] = doc.Command(orderKioskID, order.Command.DisplayCode, len(order.Documents))
-			}
-		} else {
-			cmds = []contracts.PrintJobCommand{order.Command}
+		var cmdErr error
+		cmds, cmdErr = buildOrderDocumentCommands(order, orderKioskID)
+		if cmdErr != nil {
+			return nil, fmt.Errorf("capture payment: %w", cmdErr)
 		}
+		cmd = &cmds[0]
 	} else {
 		cmd = &order.Command
 	}
