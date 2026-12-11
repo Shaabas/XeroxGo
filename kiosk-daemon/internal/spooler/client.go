@@ -4708,6 +4708,10 @@ func (c *Client) CheckPrinterHealth(ctx context.Context) contracts.PrinterHealth
 
 	cycleStart := time.Now()
 	effectiveH, wasFault, isNowFault, rt := c.refreshPrinterHealthTelemetryTimed(ctx)
+	if ctx.Err() != nil {
+		c.maybeLogPiTelemetryTiming(time.Since(cycleStart), 0, rt)
+		return effectiveH
+	}
 	postStart := time.Now()
 
 	if wasFault && !isNowFault {
@@ -4947,12 +4951,8 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 	c.calibrationMu.Lock()
 	calWait2 := time.Since(calWait2Start)
 	persistStart := time.Now()
-	resolveCtx := ctx
-	var resolveCancel context.CancelFunc
-	if ctx.Err() != nil {
-		resolveCtx, resolveCancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer resolveCancel()
-	}
+	resolveCtx, resolveCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer resolveCancel()
 	curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(resolveCtx)
 	if supplyErr != nil {
 		est, _ := c.cfg.StateStore.GetEstimatedSheets(resolveCtx)
@@ -4970,8 +4970,10 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 			curSnap = invSnap
 		}
 	case ctx.Err() != nil && !freshOK:
-		// Shutdown canceled hardware acquisition before fresh evidence completed; leave guard pending.
+		// Shutdown canceled hardware acquisition before fresh evidence completed; leave guard pending
+		// and arm pending-invalidation protection so a subsequent cycle cannot silently clear it.
 		curSnap.Calibrated = false
+		c.setPendingInventoryInvalidation(true, "inventory observation interrupted by shutdown before fresh evidence completed")
 	default:
 		if endErr := c.cfg.StateStore.EndInventoryObservation(resolveCtx); endErr != nil {
 			curSnap.Calibrated = false
@@ -5160,7 +5162,11 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 
 	default:
 		acqStart := time.Now()
-		acqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		acqBaseCtx := ctx
+		if withInventoryGuard {
+			acqBaseCtx = context.WithoutCancel(ctx)
+		}
+		acqCtx, cancel := context.WithTimeout(acqBaseCtx, 5*time.Second)
 		defer cancel()
 
 		cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
