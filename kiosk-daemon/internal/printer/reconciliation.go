@@ -971,10 +971,29 @@ func (e *evaluatorState) analyzeSNMP() {
 		e.snmpFaults = append(e.snmpFaults, msg)
 		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultMarkerEmpty, label: "snmp", message: msg, source: SourceSNMP})
 	}
-	if strings.Contains(lowerErr, "service requested") {
-		msg := "hardware error: printer service requested"
+	if s.State == "ERROR" && len(e.snmpFaults) == 0 {
+		msg := firstNonEmpty(s.ErrorMessage, "SNMP reports printer error state")
+		if !strings.Contains(strings.ToLower(msg), "hardware error") {
+			msg = "hardware error: " + msg
+		}
 		e.snmpFaults = append(e.snmpFaults, msg)
 		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
+	}
+
+	for _, w := range append(append([]contracts.HealthReason(nil), e.in.SNMP.Warnings...), s.Warnings...) {
+		if w.Code != "snmp_service_requested" {
+			continue
+		}
+		src := firstNonEmpty(w.Source, "snmp")
+		msg := firstNonEmpty(w.Message, "SNMP reports noncritical service requested (warning)")
+		e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, msg)
+		e.snmpWarnings = appendUnique(e.snmpWarnings, msg)
+		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{
+			Code:    "snmp_service_requested",
+			Source:  src,
+			Message: msg,
+		})
+		e.addDiagnostic(CategoryWarning, "WARNING_SNMP_SERVICE_REQUESTED", msg, SourceSNMP, "", "NONBLOCKING")
 	}
 
 	if e.snmpPaperLow {
@@ -1150,6 +1169,7 @@ func (e *evaluatorState) detectContradictions(paperJam, coverOpen, outputFull, p
 		msg := fmt.Sprintf("contradiction: SNMP-reported tray capacity (%d) differs from configured tray capacity (%d)", e.snmpHealth.InputTrayCapacity, e.in.ConfiguredTrayCapacity)
 		record(ContradictionTrayCapacity, msg)
 		e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, msg)
+		e.snmpWarnings = appendUnique(e.snmpWarnings, msg)
 		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{Code: "tray_capacity_contradiction", Source: "reconciler", Message: msg})
 	}
 }
@@ -1219,7 +1239,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{Code: "paper_low", Source: "reconciler", Message: "paper tray low"})
 	}
 	for _, w := range append(append([]string(nil), e.cupsWarnings...), append(e.snmpWarnings, e.ippWarnings...)...) {
-		if !strings.Contains(w, "paper tray low") && !strings.Contains(w, "media-low") {
+		if !strings.Contains(w, "paper tray low") && !strings.Contains(w, "media-low") && !strings.Contains(strings.ToLower(w), "service requested") {
 			e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, w)
 			e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{Code: "warning", Source: "reconciler", Message: w})
 		}

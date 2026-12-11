@@ -937,3 +937,86 @@ func TestSpoolerCanonical_Correction3And5_StaggeredExpiryAndCachedIPPURI(t *test
 	}
 	_ = printer.CapabilitySourceNativeIPP
 }
+
+func TestSpooler_NoncriticalServiceRequested_DoesNotLatchFaultOrInvalidateCalibration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "svc_req_warn.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 20); err != nil {
+		t.Fatalf("ResetPaperTray: %v", err)
+	}
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+			return []byte("device for HPTankTest: ipp://169.254.83.201:631/ipp/print\n"), nil
+		}
+		if name == "ipptool" {
+			return []byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:       "ws://127.0.0.1:0/ws",
+		KioskID:        "kiosk-svc-warn",
+		KioskSecret:    "secret",
+		CUPSQueue:      "HPTankTest",
+		CUPSRunner:     runner,
+		PrinterModel:   "HP LaserJet Tank 1020w",
+		StateStore:     st,
+		DownloadDir:    tmpDir,
+		IdleQRContent:  "https://kiosk.test/svc",
+		ScreenSink:     func(*image.RGBA) error { return nil },
+		MockCUPSState:  testHealthyCUPSState,
+		MockSNMPHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
+			return printer.EvaluateSNMPProbe(&printer.SNMPProbeResult{
+				TargetHost:         "169.254.83.201",
+				AlertTableVerified: true,
+				Printers: []printer.SNMPPrinterDevice{{
+					Index:        "1",
+					DeviceStatus: 3,
+					Status:       3,
+					ErrorRaw:     []byte{0x01},
+					ErrorFlags:   printer.DecodeErrorBitmask([]byte{0x01}),
+				}},
+			}, sheets, time.Now().UTC()).Health
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	h := client.CheckPrinterHealth(ctx)
+	if h.EvaluatedHealth != contracts.EvaluatedHealthHealthy || !h.Online || h.State != "IDLE" {
+		t.Fatalf("expected HEALTHY/IDLE/online, got health=%s state=%s online=%v err=%s", h.EvaluatedHealth, h.State, h.Online, h.ErrorMessage)
+	}
+	if client.isHardwareFaultActive() {
+		t.Fatal("noncritical serviceRequested warning must not activate hardware fault latch")
+	}
+	if len(h.BlockingReasons) != 0 {
+		t.Fatalf("expected no blocking reasons, got %+v", h.BlockingReasons)
+	}
+	hasWarn := false
+	for _, w := range h.Warnings {
+		if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+			hasWarn = true
+		}
+	}
+	if !hasWarn {
+		t.Fatalf("expected snmp_service_requested warning, got %+v", h.Warnings)
+	}
+
+	sheets, err := st.GetEstimatedSheets(ctx)
+	if err != nil {
+		t.Fatalf("GetEstimatedSheets: %v", err)
+	}
+	if !h.InventoryCalibrated || sheets != 20 {
+		t.Fatalf("expected calibration preserved (calibrated=true, sheets=20), got calibrated=%v sheets=%d", h.InventoryCalibrated, sheets)
+	}
+}

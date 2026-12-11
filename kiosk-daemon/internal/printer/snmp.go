@@ -705,8 +705,18 @@ func EvaluateSNMPProbe(probe *SNMPProbeResult, estimatedSheets int, now time.Tim
 	if flags.Offline || prtStatus == 7 {
 		addFault("snmp_offline", "SNMP reports printer offline")
 	}
+	serviceReqUnverified := false
 	if flags.ServiceRequested {
-		addFault("snmp_service_requested", "SNMP reports service requested")
+		switch {
+		case devStatus == 5:
+			// Device status down(5) already triggers snmp_device_down; avoid redundant blocking reason.
+		case devStatus == 3 && (prtStatus == 3 || prtStatus == 4):
+			// RFC 3805 section 2.2.13.2: warning(3) + idle(3)/printing(4) is a nonblocking service warning.
+			addWarning("snmp_service_requested", "SNMP reports noncritical service requested (warning)")
+		default:
+			// Other, missing, invalid, or contradictory status combinations must not assume a harmless warning.
+			serviceReqUnverified = true
+		}
 	}
 	if flags.MarkerSupplyMissing {
 		addFault("marker_supply_missing", "SNMP reports marker supply missing")
@@ -810,6 +820,8 @@ func EvaluateSNMPProbe(probe *SNMPProbeResult, estimatedSheets int, now time.Tim
 		state = "OFFLINE"
 	} else if obs.HasBlockingFault {
 		state = "ERROR"
+	} else if serviceReqUnverified && state != "ERROR" {
+		state = "UNKNOWN"
 	}
 
 	trayStatus := "UNKNOWN"
