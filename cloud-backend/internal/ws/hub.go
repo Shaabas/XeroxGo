@@ -93,6 +93,20 @@ type kioskSession struct {
 	initialReconnectDone atomic.Bool
 	reconcileRetryNeeded atomic.Bool
 	inactive             atomic.Bool
+	lastTimingLogUnix    atomic.Int64
+}
+
+func (s *kioskSession) shouldLogTiming(now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	const minInterval = 5 * time.Second
+	nowNS := now.UnixNano()
+	prev := s.lastTimingLogUnix.Load()
+	if prev > 0 && nowNS-prev < int64(minInterval) {
+		return false
+	}
+	return s.lastTimingLogUnix.CompareAndSwap(prev, nowNS)
 }
 
 const maxInvalidationRetries = 20
@@ -359,6 +373,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
+		readCompletedAt := time.Now()
 
 		switch msg.Type {
 		case "heartbeat":
@@ -446,7 +461,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "health":
-			h.handleHealthMessage(ctx, kioskID, sess, msg.Health)
+			h.handleHealthMessageTimed(ctx, kioskID, sess, msg.Health, readCompletedAt)
 		case "refill_ack":
 			h.handleRefillAck(kioskID, sess, msg)
 		case "maintenance_start_ack", "maintenance_end_ack", "maintenance_release_ack":
@@ -456,39 +471,104 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			// Ignore unexpected message type
 		}
+		if msg.Type != "health" && msg.Type != "heartbeat" {
+			if procDur := time.Since(readCompletedAt); procDur > 250*time.Millisecond {
+				if sess.shouldLogTiming(time.Now()) {
+					log.Printf("[TELEMETRY_TIMING] side=cloud kiosk=%s msg_type=%s proc_ms=%d", kioskID, msg.Type, procDur.Milliseconds())
+				}
+			}
+		}
 	}
 }
 
-func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) {
-	accepted, wasReady, ready, maintState, _ := h.applyCanonicalHealthFrame(ctx, kioskID, sess, incoming, false)
+func classifyCloudHealthReason(accepted, ready bool, reason string) (rejected bool, category string) {
+	rejected = !accepted
 	if !accepted {
-		return
+		switch {
+		case strings.Contains(reason, "expired"):
+			return true, "freshness_expired"
+		case strings.Contains(reason, "lacks fresh required source evidence"), strings.Contains(reason, "freshness"), strings.Contains(reason, "evidence_freshness"):
+			return true, "freshness_invalid"
+		case strings.Contains(reason, "out-of-order"):
+			return true, "out_of_order"
+		case strings.Contains(reason, "equal-timestamp"):
+			return true, "equal_timestamp"
+		case strings.Contains(reason, "session inactive"):
+			return true, "session_inactive"
+		case strings.Contains(reason, "failed to reconcile"):
+			return true, "db_error"
+		case strings.Contains(reason, "malformed"):
+			return true, "malformed_health"
+		default:
+			return true, "rejected_other"
+		}
 	}
-	if maintState == contracts.MaintenanceReleasePending &&
+	if !ready {
+		return false, "not_ready"
+	}
+	return false, "ok"
+}
+
+func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) {
+	h.handleHealthMessageTimed(ctx, kioskID, sess, incoming, time.Now())
+}
+
+func (h *Hub) handleHealthMessageTimed(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth, readCompletedAt time.Time) {
+	var readAge time.Duration
+	var updatedAtStr string
+	if incoming != nil && !incoming.UpdatedAt.IsZero() {
+		readAge = readCompletedAt.UTC().Sub(incoming.UpdatedAt)
+		updatedAtStr = incoming.UpdatedAt.Format(time.RFC3339Nano)
+	}
+
+	accepted, wasReady, ready, maintState, reason, valAge, dbMaintDur := h.applyCanonicalHealthFrameTimed(ctx, kioskID, sess, incoming, false)
+	var reconcileDur time.Duration
+	if accepted && maintState == contracts.MaintenanceReleasePending &&
 		incoming != nil &&
 		incoming.MaintenanceState == contracts.MaintenanceReleasePending &&
 		incoming.MaintenanceSessionID != "" {
 		go h.sendMaintenanceReleaseAsync(kioskID, sess, incoming.MaintenanceSessionID)
-		return
+	} else if accepted && maintState == contracts.MaintenanceNone && ready && h.isActiveSession(kioskID, sess) {
+		recStart := time.Now()
+		h.reconcilePostHealthDispatches(ctx, kioskID, sess, wasReady, time.Now().UTC())
+		reconcileDur = time.Since(recStart)
 	}
-	if maintState != contracts.MaintenanceNone {
-		return
+
+	procDur := time.Since(readCompletedAt)
+	freshRejected, reasonCat := classifyCloudHealthReason(accepted, ready, reason)
+	if procDur > 500*time.Millisecond ||
+		dbMaintDur > 250*time.Millisecond ||
+		reconcileDur > 250*time.Millisecond ||
+		readAge > 4*time.Second ||
+		valAge > 4*time.Second ||
+		freshRejected {
+		if sess.shouldLogTiming(time.Now()) {
+			log.Printf("[TELEMETRY_TIMING] side=cloud kiosk=%s updated_at=%s read_age_ms=%d val_age_ms=%d db_maint_ms=%d reconcile_ms=%d proc_ms=%d rejected=%v reason=%s",
+				kioskID, updatedAtStr, readAge.Milliseconds(), valAge.Milliseconds(),
+				dbMaintDur.Milliseconds(), reconcileDur.Milliseconds(), procDur.Milliseconds(),
+				freshRejected, reasonCat,
+			)
+		}
 	}
-	if !ready || !h.isActiveSession(kioskID, sess) {
-		return
-	}
-	h.reconcilePostHealthDispatches(ctx, kioskID, sess, wasReady, time.Now().UTC())
 }
 
 func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth, fromMaintAck bool) (accepted bool, wasReady bool, ready bool, maintState string, reason string) {
+	accepted, wasReady, ready, maintState, reason, _, _ = h.applyCanonicalHealthFrameTimed(ctx, kioskID, sess, incoming, fromMaintAck)
+	return accepted, wasReady, ready, maintState, reason
+}
+
+func (h *Hub) applyCanonicalHealthFrameTimed(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth, fromMaintAck bool) (accepted bool, wasReady bool, ready bool, maintState string, reason string, valAge time.Duration, dbMaintDur time.Duration) {
 	if !h.isActiveSession(kioskID, sess) || incoming == nil {
-		return false, false, false, "", "session inactive or nil health"
+		return false, false, false, "", "session inactive or nil health", 0, 0
 	}
 
 	now := time.Now().UTC()
+	if !incoming.UpdatedAt.IsZero() {
+		valAge = now.Sub(incoming.UpdatedAt)
+	}
 	if err := validateHealthPayload(incoming, now); err != nil {
 		log.Printf("[HUB] Ignoring malformed health telemetry from kiosk %q: %v", kioskID, err)
-		return false, false, false, "", fmt.Sprintf("malformed health telemetry: %v", err)
+		return false, false, false, "", fmt.Sprintf("malformed health telemetry: %v", err), valAge, 0
 	}
 
 	snapshot := cloneHealth(*incoming)
@@ -496,7 +576,7 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 	sess.healthMu.Lock()
 	if sess.inactive.Load() {
 		sess.healthMu.Unlock()
-		return false, false, false, "", "session inactive"
+		return false, false, false, "", "session inactive", valAge, 0
 	}
 	recvAt := now
 	if sess.latestHealth != nil {
@@ -504,7 +584,7 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 		wasReady, _ = isHealthEntryReady(prev, now)
 		if snapshot.UpdatedAt.Before(prev.health.UpdatedAt) {
 			sess.healthMu.Unlock()
-			return false, wasReady, false, "", "out-of-order health timestamp"
+			return false, wasReady, false, "", "out-of-order health timestamp", valAge, 0
 		}
 		// Equal-timestamp frames may revoke readiness or eligibility immediately, but must NEVER
 		// extend freshness, restore previously revoked eligibility, or allow a downgrade in one
@@ -513,7 +593,7 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 			clamped, downgraded := clampEqualTimestampHealth(prev, snapshot, now)
 			if !fromMaintAck && !downgraded {
 				sess.healthMu.Unlock()
-				return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness"
+				return false, wasReady, false, "", "equal-timestamp health frame did not downgrade readiness", valAge, 0
 			}
 			// For correlated maintenance acknowledgments, retain conservative hardware clamping
 			// (never restoring revoked safety/faults/freshness/admission) and preserve prev.receivedAt,
@@ -553,22 +633,24 @@ func (h *Hub) applyCanonicalHealthFrame(ctx context.Context, kioskID string, ses
 
 	maintState = contracts.MaintenanceNone
 	if h.db != nil {
+		dbStart := time.Now()
 		m, recErr := h.db.ReconcileMaintenanceFromPi(
 			ctx, kioskID,
 			snapshot.MaintenanceState, snapshot.MaintenanceSessionID, snapshot.InventorySeq,
 			snapshot.InventoryCalibrated, snapshot.LastCompletedMaintenanceSession, snapshot.LastCompletedMaintenanceInvSeq,
 		)
+		dbMaintDur = time.Since(dbStart)
 		if recErr != nil {
 			h.setKioskMaintenanceMem(kioskID, contracts.MaintenanceStartUncertain)
 			log.Printf("[HUB] Failed reconciling maintenance state from Pi %s (failing closed): %v", kioskID, recErr)
-			return false, wasReady, false, contracts.MaintenanceStartUncertain, fmt.Sprintf("failed to reconcile maintenance state: %v", recErr)
+			return false, wasReady, false, contracts.MaintenanceStartUncertain, fmt.Sprintf("failed to reconcile maintenance state: %v", recErr), valAge, dbMaintDur
 		}
 		if m != nil {
 			maintState = m.State
 			h.setKioskMaintenanceMem(kioskID, m.State)
 		}
 	}
-	return true, wasReady, ready, maintState, ""
+	return true, wasReady, ready, maintState, "", valAge, dbMaintDur
 }
 
 func (h *Hub) reconcilePostHealthDispatches(ctx context.Context, kioskID string, sess *kioskSession, wasReady bool, now time.Time) {

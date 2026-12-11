@@ -171,11 +171,13 @@ type Client struct {
 	deferredMu   sync.Mutex
 	deferredJobs []contracts.PrintJobCommand
 
-	queueMu         sync.Mutex
-	pendingQueue    []contracts.PrintJobCommand
-	producerRunning bool
-	runCtx          context.Context
-	runCancel       context.CancelFunc
+	queueMu           sync.Mutex
+	pendingQueue      []contracts.PrintJobCommand
+	lastTimingLogUnix atomic.Int64
+	lastAcqTiming     telemetryAcqTiming
+	producerRunning   bool
+	runCtx            context.Context
+	runCancel         context.CancelFunc
 
 	idleMu    sync.Mutex
 	idleTimer *time.Timer
@@ -277,6 +279,14 @@ const (
 	// DefaultTelemetryMaxAge is the canonical maximum age (6s) before required telemetry expires.
 	DefaultTelemetryMaxAge = printer.DefaultMaxSourceAge
 )
+
+type telemetryAcqTiming struct {
+	guardDur time.Duration
+	acqDur   time.Duration
+	cupsDur  time.Duration
+	ippDur   time.Duration
+	snmpDur  time.Duration
+}
 
 type telemetrySnapshot struct {
 	HasSample     bool
@@ -1209,10 +1219,16 @@ func (c *Client) pingWatchdog(ctx context.Context, cancel context.CancelFunc, co
 }
 
 func (c *Client) sendWire(ctx context.Context, conn *websocket.Conn, msg wireMessage) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	_, _, _, _, err := c.sendWireTimed(ctx, conn, msg, time.Time{})
+	return err
+}
+
+func (c *Client) sendWireTimed(ctx context.Context, conn *websocket.Conn, msg wireMessage, updatedAt time.Time) (waitDur time.Duration, writeDur time.Duration, preWriteAge time.Duration, writeStatus string, err error) {
+	if err = ctx.Err(); err != nil {
+		return 0, 0, 0, "skipped", err
 	}
 
+	waitStart := time.Now()
 	if !c.sendMu.TryLock() {
 		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
@@ -1221,10 +1237,10 @@ func (c *Client) sendWire(ctx context.Context, conn *websocket.Conn, msg wireMes
 		for !acquired {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return time.Since(waitStart), 0, 0, "skipped", ctx.Err()
 			case <-ticker.C:
-				if err := ctx.Err(); err != nil {
-					return err
+				if err = ctx.Err(); err != nil {
+					return time.Since(waitStart), 0, 0, "skipped", err
 				}
 				if c.sendMu.TryLock() {
 					acquired = true
@@ -1232,10 +1248,11 @@ func (c *Client) sendWire(ctx context.Context, conn *websocket.Conn, msg wireMes
 			}
 		}
 	}
+	waitDur = time.Since(waitStart)
 
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		c.sendMu.Unlock()
-		return err
+		return waitDur, 0, 0, "skipped", err
 	}
 	defer c.sendMu.Unlock()
 
@@ -1244,10 +1261,19 @@ func (c *Client) sendWire(ctx context.Context, conn *websocket.Conn, msg wireMes
 	c.connMu.Unlock()
 
 	if activeConn == nil || activeConn != conn {
-		return errors.New("websocket connection not active")
+		return waitDur, 0, 0, "skipped", errors.New("websocket connection not active")
 	}
 
-	return wsjson.Write(ctx, activeConn, msg)
+	if !updatedAt.IsZero() {
+		preWriteAge = time.Since(updatedAt)
+	}
+	writeStart := time.Now()
+	err = wsjson.Write(ctx, activeConn, msg)
+	writeDur = time.Since(writeStart)
+	if err != nil {
+		return waitDur, writeDur, preWriteAge, "err", err
+	}
+	return waitDur, writeDur, preWriteAge, "ok", nil
 }
 
 func (c *Client) attachAuthoritativeInventory(ctx context.Context, event *contracts.JobProgressEvent) bool {
@@ -4648,12 +4674,41 @@ func firstNonEmptyString(vals ...string) string {
 // recovery barrier before committing the authoritative shared snapshot, publishes over WebSocket
 // in acquisition sequence order, reconciles interrupted jobs on healthy/recovery transitions,
 // and synchronizes the local screen display when idle.
+type telemetryRefreshTiming struct {
+	seq          uint64
+	updatedAt    time.Time
+	refreshDur   time.Duration
+	acqWait      time.Duration
+	calWait      time.Duration
+	acqT         telemetryAcqTiming
+	persistDur   time.Duration
+	sendWait     time.Duration
+	writeDur     time.Duration
+	preWriteAge  time.Duration
+	writeStatus  string
+	localExpired bool
+	freshInvalid bool
+	freshReason  string
+}
+
+func classifyFreshnessOutcome(ok bool, reason string) (expired bool, invalid bool, category string) {
+	if ok {
+		return false, false, "ok"
+	}
+	if strings.Contains(reason, "expired") {
+		return true, false, "expired"
+	}
+	return false, true, "invalid_evidence"
+}
+
 func (c *Client) CheckPrinterHealth(ctx context.Context) contracts.PrinterHealth {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	effectiveH, wasFault, isNowFault := c.refreshPrinterHealthTelemetry(ctx)
+	cycleStart := time.Now()
+	effectiveH, wasFault, isNowFault, rt := c.refreshPrinterHealthTelemetryTimed(ctx)
+	postStart := time.Now()
 
 	if wasFault && !isNowFault {
 		log.Printf("[SPOOLER] Printer hardware reliably recovered from fault (consecutive healthy cycles: %d). Refreshing screen cleanly.", c.requiredRecoveryCount)
@@ -4684,19 +4739,65 @@ func (c *Client) CheckPrinterHealth(ctx context.Context) contracts.PrinterHealth
 		c.drainDeferredJobsIfSafe(ctx)
 	}
 
+	postReconcileDur := time.Since(postStart)
+	cycleDur := time.Since(cycleStart)
+	c.maybeLogPiTelemetryTiming(cycleDur, postReconcileDur, rt)
+
 	return effectiveH
+}
+
+func (c *Client) maybeLogPiTelemetryTiming(cycleDur, postReconcileDur time.Duration, rt telemetryRefreshTiming) {
+	if cycleDur <= 500*time.Millisecond &&
+		rt.refreshDur <= 500*time.Millisecond &&
+		postReconcileDur <= 250*time.Millisecond &&
+		rt.acqWait <= 250*time.Millisecond &&
+		rt.calWait <= 250*time.Millisecond &&
+		rt.acqT.guardDur <= 250*time.Millisecond &&
+		rt.acqT.acqDur <= 250*time.Millisecond &&
+		rt.acqT.cupsDur <= 250*time.Millisecond &&
+		rt.acqT.ippDur <= 250*time.Millisecond &&
+		rt.acqT.snmpDur <= 250*time.Millisecond &&
+		rt.persistDur <= 250*time.Millisecond &&
+		rt.sendWait <= 250*time.Millisecond &&
+		rt.writeDur <= 250*time.Millisecond &&
+		rt.preWriteAge <= 4*time.Second &&
+		!rt.localExpired &&
+		!rt.freshInvalid {
+		return
+	}
+	if !c.shouldLogTelemetryTiming(time.Now()) {
+		return
+	}
+	log.Printf("[TELEMETRY_TIMING] side=pi kiosk=%s seq=%d updated_at=%s cycle_ms=%d refresh_ms=%d post_reconcile_ms=%d acq_wait_ms=%d cal_wait_ms=%d guard_ms=%d acq_ms=%d cups_ms=%d ipp_ms=%d snmp_ms=%d persist_ms=%d send_wait_ms=%d ws_write_ms=%d write_status=%s pre_write_age_ms=%d local_expired=%v fresh_invalid=%v fresh_reason=%s",
+		c.cfg.KioskID, rt.seq, rt.updatedAt.Format(time.RFC3339Nano),
+		cycleDur.Milliseconds(), rt.refreshDur.Milliseconds(), postReconcileDur.Milliseconds(),
+		rt.acqWait.Milliseconds(), rt.calWait.Milliseconds(),
+		rt.acqT.guardDur.Milliseconds(), rt.acqT.acqDur.Milliseconds(),
+		rt.acqT.cupsDur.Milliseconds(), rt.acqT.ippDur.Milliseconds(), rt.acqT.snmpDur.Milliseconds(),
+		rt.persistDur.Milliseconds(), rt.sendWait.Milliseconds(), rt.writeDur.Milliseconds(),
+		rt.writeStatus, rt.preWriteAge.Milliseconds(), rt.localExpired, rt.freshInvalid, rt.freshReason,
+	)
 }
 
 // refreshPrinterHealthTelemetry acquires fresh canonical telemetry and commits the authoritative
 // snapshot without triggering reconciliation side effects (safe to call from reconciliation).
 func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.PrinterHealth, bool, bool) {
+	h, wasFault, isNowFault, _ := c.refreshPrinterHealthTelemetryTimed(ctx)
+	return h, wasFault, isNowFault
+}
+
+func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contracts.PrinterHealth, bool, bool, telemetryRefreshTiming) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
+	refreshStart := time.Now()
 	c.acqMu.Lock()
+	acqWait := time.Since(refreshStart)
 	// Resolve any previous pending invalidation obligation BEFORE establishing a new observation guard.
+	calWait1Start := time.Now()
 	c.calibrationMu.Lock()
+	calWait1 := time.Since(calWait1Start)
 	if c.hasPendingInventoryInvalidation() {
 		_, _ = c.retryPendingInventoryInvalidationLocked(ctx)
 	}
@@ -4733,10 +4834,11 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 			ErrorMessage:           c.persistenceBlockReason(),
 			UpdatedAt:              now,
 		}
+		seq := c.acqSeq
 		c.snapshotMu.Lock()
 		c.latestSnap = telemetrySnapshot{
 			HasSample:     true,
-			Seq:           c.acqSeq,
+			Seq:           seq,
 			AcquiredAt:    now,
 			Health:        clonePrinterHealth(blockedH),
 			rawTrayStatus: "UNKNOWN",
@@ -4744,7 +4846,7 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 		c.snapshotMu.Unlock()
 		c.calibrationMu.Unlock()
 		c.acqMu.Unlock()
-		return blockedH, false, false
+		return blockedH, false, false, telemetryRefreshTiming{seq: seq, updatedAt: blockedH.UpdatedAt, refreshDur: time.Since(refreshStart), acqWait: acqWait, calWait: calWait1}
 	}
 
 	rawH, rec, rawTrayStatus, seq, acqTime, _, guardEstablished := c.acquireTelemetryCycleLocked(ctx, true)
@@ -4775,12 +4877,12 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 		c.snapshotMu.Unlock()
 		c.calibrationMu.Unlock()
 		c.acqMu.Unlock()
-		return blockedH, false, false
+		return blockedH, false, false, telemetryRefreshTiming{seq: seq, updatedAt: blockedH.UpdatedAt, refreshDur: time.Since(refreshStart), acqWait: acqWait, calWait: calWait1}
 	}
 
 	isRawFault, reason, custMsg := isBlockingHardwareFault(rawH)
 	evalNow := time.Now().UTC()
-	freshOK, _, _ := contracts.ValidateHealthEvidenceFreshness(rawH, evalNow, DefaultTelemetryMaxAge)
+	freshOK, _, freshReason := contracts.ValidateHealthEvidenceFreshness(rawH, evalNow, DefaultTelemetryMaxAge)
 	evaluatedHealthy := !isRawFault && rawH.EvaluatedHealth == contracts.EvaluatedHealthHealthy && freshOK
 
 	c.faultMu.Lock()
@@ -4841,7 +4943,10 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 		}
 	}
 
+	calWait2Start := time.Now()
 	c.calibrationMu.Lock()
+	calWait2 := time.Since(calWait2Start)
+	persistStart := time.Now()
 	curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
 	if supplyErr != nil {
 		est, _ := c.cfg.StateStore.GetEstimatedSheets(ctx)
@@ -4873,6 +4978,7 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to clear inventory observation guard: %v", endErr))
 		}
 	}
+	persistDur := time.Since(persistStart)
 	latestSheets := curSnap.EstimatedSheets
 	latestCalibrated := curSnap.Calibrated
 	trayCap := c.configuredTrayCapacity()
@@ -4903,18 +5009,43 @@ func (c *Client) refreshPrinterHealthTelemetry(ctx context.Context) (contracts.P
 	}
 	c.snapshotMu.Unlock()
 
-	c.publishHealthSnapshot(ctx, effectiveH)
+	sendWait, writeDur, preWriteAge, writeStatus := c.publishHealthSnapshotTimed(ctx, effectiveH)
+	acqT := c.lastAcqTiming
 	c.calibrationMu.Unlock()
 	c.acqMu.Unlock()
 
-	return effectiveH, wasFault, isNowFault
+	rawExpired, rawInvalid, freshCat := classifyFreshnessOutcome(freshOK, freshReason)
+	writeExpired := writeStatus == "ok" && preWriteAge > DefaultTelemetryMaxAge
+	rt := telemetryRefreshTiming{
+		seq:          seq,
+		updatedAt:    effectiveH.UpdatedAt,
+		refreshDur:   time.Since(refreshStart),
+		acqWait:      acqWait,
+		calWait:      calWait1 + calWait2,
+		acqT:         acqT,
+		persistDur:   persistDur,
+		sendWait:     sendWait,
+		writeDur:     writeDur,
+		preWriteAge:  preWriteAge,
+		writeStatus:  writeStatus,
+		localExpired: rawExpired || writeExpired,
+		freshInvalid: rawInvalid,
+		freshReason:  freshCat,
+	}
+
+	return effectiveH, wasFault, isNowFault, rt
 }
 
 func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryGuard bool) (contracts.PrinterHealth, printer.ReconciledHealthResult, string, uint64, time.Time, *printer.CanonicalHealthInput, bool) {
 	c.acqSeq++
 	seq := c.acqSeq
 	now := time.Now().UTC()
+	var acqTiming telemetryAcqTiming
+	defer func() {
+		c.lastAcqTiming = acqTiming
+	}()
 
+	guardStart := time.Now()
 	if withInventoryGuard && c.cfg.StateStore != nil {
 		if guardErr := c.cfg.StateStore.BeginInventoryObservation(ctx); guardErr != nil {
 			errMsg := fmt.Sprintf("failed to persist inventory observation guard: %v", guardErr)
@@ -4952,6 +5083,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 	sheets := preSnap.EstimatedSheets
 	calibrated := preSnap.Calibrated
 	execSafe, execReason := c.computeExecutionSafety(ctx, "")
+	acqTiming.guardDur = time.Since(guardStart)
 
 	var h contracts.PrinterHealth
 	var rec printer.ReconciledHealthResult
@@ -5027,6 +5159,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 		}
 
 	default:
+		acqStart := time.Now()
 		acqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
@@ -5045,6 +5178,8 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				t0 := time.Now()
+				defer func() { acqTiming.cupsDur = time.Since(t0) }()
 				if c.cfg.MockCUPSState != nil {
 					res, err := c.cfg.MockCUPSState(acqCtx, cupsQ)
 					if err != nil && res.Error == "" {
@@ -5065,6 +5200,8 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				t0 := time.Now()
+				defer func() { acqTiming.ippDur = time.Since(t0) }()
 				if c.cfg.MockIPPState != nil {
 					res, err := c.cfg.MockIPPState(acqCtx, cupsQ)
 					if err != nil && res.Error == "" {
@@ -5121,6 +5258,8 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				t0 := time.Now()
+				defer func() { acqTiming.snmpDur = time.Since(t0) }()
 				if c.cfg.MockSNMPHealth != nil {
 					s := c.cfg.MockSNMPHealth(acqCtx, sheets)
 					legacySNMP = &s
@@ -5177,6 +5316,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 			qCancel()
 			queueEvidence = &qe
 		}
+		acqTiming.acqDur = time.Since(acqStart)
 
 		var cupsStatePtr *printer.IPPPrinterStateResult
 		if cupsQueried {
@@ -5502,6 +5642,16 @@ func (c *Client) CurrentHealthSnapshot(ctx context.Context) contracts.PrinterHea
 	c.attachMaintenanceToHealth(ctx, &h)
 
 	if ok, _, freshReason := contracts.ValidateHealthEvidenceFreshness(h, now, DefaultTelemetryMaxAge); !ok {
+		expired, invalid, cat := classifyFreshnessOutcome(false, freshReason)
+		if c.shouldLogTelemetryTiming(time.Now()) {
+			ageMS := int64(0)
+			if !h.UpdatedAt.IsZero() {
+				ageMS = now.Sub(h.UpdatedAt).Milliseconds()
+			}
+			log.Printf("[TELEMETRY_TIMING] side=pi_snapshot kiosk=%s updated_at=%s age_ms=%d local_expired=%v fresh_invalid=%v reason=%s",
+				c.cfg.KioskID, h.UpdatedAt.Format(time.RFC3339Nano), ageMS, expired, invalid, cat,
+			)
+		}
 		// Preserve original timestamps so reading expired telemetry never extends age.
 		h.Online = false
 		h.NativeIPPAdmission = contracts.AcceptingJobsUnknown
@@ -5854,14 +6004,29 @@ func (c *Client) computeExecutionSafety(ctx context.Context, excludeJobID string
 	return true, ""
 }
 
+func (c *Client) shouldLogTelemetryTiming(now time.Time) bool {
+	const minInterval = 5 * time.Second
+	nowNS := now.UnixNano()
+	prev := c.lastTimingLogUnix.Load()
+	if prev > 0 && nowNS-prev < int64(minInterval) {
+		return false
+	}
+	return c.lastTimingLogUnix.CompareAndSwap(prev, nowNS)
+}
+
 func (c *Client) publishHealthSnapshot(ctx context.Context, h contracts.PrinterHealth) {
+	_, _, _, _ = c.publishHealthSnapshotTimed(ctx, h)
+}
+
+func (c *Client) publishHealthSnapshotTimed(ctx context.Context, h contracts.PrinterHealth) (waitDur time.Duration, writeDur time.Duration, preWriteAge time.Duration, writeStatus string) {
 	c.connMu.Lock()
 	conn := c.conn
 	c.connMu.Unlock()
 	if conn == nil {
-		return
+		return 0, 0, 0, "skipped"
 	}
-	_ = c.sendWire(ctx, conn, wireMessage{Type: "health", Health: &h})
+	waitDur, writeDur, preWriteAge, writeStatus, _ = c.sendWireTimed(ctx, conn, wireMessage{Type: "health", Health: &h}, h.UpdatedAt)
+	return waitDur, writeDur, preWriteAge, writeStatus
 }
 
 func clonePrinterHealth(h contracts.PrinterHealth) contracts.PrinterHealth {
