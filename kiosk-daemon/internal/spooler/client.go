@@ -4834,10 +4834,11 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 			ErrorMessage:           c.persistenceBlockReason(),
 			UpdatedAt:              now,
 		}
+		seq := c.acqSeq
 		c.snapshotMu.Lock()
 		c.latestSnap = telemetrySnapshot{
 			HasSample:     true,
-			Seq:           c.acqSeq,
+			Seq:           seq,
 			AcquiredAt:    now,
 			Health:        clonePrinterHealth(blockedH),
 			rawTrayStatus: "UNKNOWN",
@@ -4845,7 +4846,7 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 		c.snapshotMu.Unlock()
 		c.calibrationMu.Unlock()
 		c.acqMu.Unlock()
-		return blockedH, false, false, telemetryRefreshTiming{seq: c.acqSeq, updatedAt: blockedH.UpdatedAt, refreshDur: time.Since(refreshStart), acqWait: acqWait, calWait: calWait1}
+		return blockedH, false, false, telemetryRefreshTiming{seq: seq, updatedAt: blockedH.UpdatedAt, refreshDur: time.Since(refreshStart), acqWait: acqWait, calWait: calWait1}
 	}
 
 	rawH, rec, rawTrayStatus, seq, acqTime, _, guardEstablished := c.acquireTelemetryCycleLocked(ctx, true)

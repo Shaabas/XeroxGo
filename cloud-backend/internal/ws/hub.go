@@ -482,23 +482,25 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func classifyCloudHealthReason(accepted, ready bool, reason string) (rejected bool, category string) {
-	if strings.Contains(reason, "expired") || strings.Contains(reason, "freshness") {
-		return true, "freshness_expired"
-	}
+	rejected = !accepted
 	if !accepted {
 		switch {
+		case strings.Contains(reason, "expired"):
+			return true, "freshness_expired"
+		case strings.Contains(reason, "lacks fresh required source evidence"), strings.Contains(reason, "freshness"), strings.Contains(reason, "evidence_freshness"):
+			return true, "freshness_invalid"
 		case strings.Contains(reason, "out-of-order"):
-			return false, "out_of_order"
+			return true, "out_of_order"
 		case strings.Contains(reason, "equal-timestamp"):
-			return false, "equal_timestamp"
+			return true, "equal_timestamp"
 		case strings.Contains(reason, "session inactive"):
-			return false, "session_inactive"
+			return true, "session_inactive"
 		case strings.Contains(reason, "failed to reconcile"):
-			return false, "db_error"
+			return true, "db_error"
 		case strings.Contains(reason, "malformed"):
-			return false, "malformed_health"
+			return true, "malformed_health"
 		default:
-			return false, "rejected_other"
+			return true, "rejected_other"
 		}
 	}
 	if !ready {
