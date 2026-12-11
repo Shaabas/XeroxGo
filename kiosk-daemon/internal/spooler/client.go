@@ -5163,7 +5163,10 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 	default:
 		acqStart := time.Now()
 		acqBaseCtx := ctx
-		if withInventoryGuard {
+		hasCanonicalSources := strings.TrimSpace(c.cfg.CUPSQueue) != "" ||
+			c.cfg.MockCUPSState != nil ||
+			c.cfg.MockIPPState != nil
+		if withInventoryGuard && hasCanonicalSources {
 			acqBaseCtx = context.WithoutCancel(ctx)
 		}
 		acqCtx, cancel := context.WithTimeout(acqBaseCtx, 5*time.Second)
