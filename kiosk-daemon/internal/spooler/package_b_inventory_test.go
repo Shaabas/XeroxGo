@@ -1159,3 +1159,281 @@ func TestPackageB_EndInventoryObservationFailure_ArmsPersistenceUncertaintyAfter
 		t.Fatalf("expected guard to remain pending in SQLite after EndInventoryObservation failure, got pending=%v err=%v", pending, err)
 	}
 }
+
+func TestPackageB_InventoryObservationGuard_GracefulShutdown(t *testing.T) {
+	t.Run("healthy_observation_completes_and_clears_guard_on_shutdown", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "pkgb_shutdown_healthy.db")
+		st, err := openCalibratedTestStore(t, dbPath)
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		if err := st.ResetPaperTray(context.Background(), 10); err != nil {
+			t.Fatalf("ResetPaperTray: %v", err)
+		}
+		beforeSnap, err := st.GetPaperSupplySnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("GetPaperSupplySnapshot: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-shutdown-ok", StateStore: st, CUPSQueue: "HPTank",
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+			// Cancel context during cycle after hardware evidence is acquired.
+			cancel()
+			now := time.Now().UTC()
+			return contracts.PrinterHealth{
+				Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+				NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+				PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+				EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+			}
+		}
+
+		client.refreshPrinterHealthTelemetry(ctx)
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || pending {
+			t.Fatalf("expected inventory_observation_pending=false after healthy shutdown cycle, got pending=%v err=%v", pending, err)
+		}
+		afterSnap, err := st.GetPaperSupplySnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("GetPaperSupplySnapshot after: %v", err)
+		}
+		if !afterSnap.Calibrated || afterSnap.EstimatedSheets != beforeSnap.EstimatedSheets || afterSnap.InventorySeq != beforeSnap.InventorySeq {
+			t.Fatalf("expected preserved calibration/sheets/seq (%+v), got %+v", beforeSnap, afterSnap)
+		}
+		_ = st.Close()
+
+		// Reopen store to verify next startup preserves calibration.
+		st2, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatalf("state.Open reopen: %v", err)
+		}
+		defer st2.Close()
+		reopenSnap, err := st2.GetPaperSupplySnapshot(context.Background())
+		if err != nil || !reopenSnap.Calibrated || reopenSnap.EstimatedSheets != 10 {
+			t.Fatalf("expected preserved calibration on restart, got snap=%+v err=%v", reopenSnap, err)
+		}
+	})
+
+	t.Run("paper_empty_observation_invalidates_calibration_on_shutdown", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_shutdown_empty.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+		if err := st.ResetPaperTray(context.Background(), 10); err != nil {
+			t.Fatalf("ResetPaperTray: %v", err)
+		}
+		beforeSnap, _ := st.GetPaperSupplySnapshot(context.Background())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-shutdown-empty", StateStore: st, CUPSQueue: "HPTank",
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+			cancel()
+			now := time.Now().UTC()
+			return contracts.PrinterHealth{
+				Online: true, State: "ERROR", EvaluatedHealth: contracts.EvaluatedHealthFault,
+				NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+				PaperTrayStatus: "EMPTY", ConfiguredTrayCapacity: 150,
+				EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+			}
+		}
+
+		client.refreshPrinterHealthTelemetry(ctx)
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || pending {
+			t.Fatalf("expected guard resolved on paper-empty shutdown cycle, got pending=%v err=%v", pending, err)
+		}
+		afterSnap, _ := st.GetPaperSupplySnapshot(context.Background())
+		if afterSnap.Calibrated || afterSnap.InventorySeq != beforeSnap.InventorySeq+1 {
+			t.Fatalf("expected calibration invalidated and seq incremented, got %+v (before=%+v)", afterSnap, beforeSnap)
+		}
+	})
+
+	t.Run("incomplete_observation_keeps_guard_pending_on_shutdown", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_shutdown_incomplete.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+		if err := st.ResetPaperTray(context.Background(), 10); err != nil {
+			t.Fatalf("ResetPaperTray: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-shutdown-inc", StateStore: st, CUPSQueue: "HPTank",
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+			cancel()
+			return contracts.PrinterHealth{
+				Online: false, State: "UNKNOWN", EvaluatedHealth: contracts.EvaluatedHealthUnverified,
+				PaperTrayStatus: "UNKNOWN", ConfiguredTrayCapacity: 150,
+				ErrorMessage: "context canceled",
+			}
+		}
+
+		client.refreshPrinterHealthTelemetry(ctx)
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || !pending {
+			t.Fatalf("expected incomplete canceled observation to leave guard pending, got pending=%v err=%v", pending, err)
+		}
+		if !client.isPersistenceBlocked() {
+			t.Fatal("expected pending invalidation protection armed after incomplete canceled observation")
+		}
+
+		// Subsequent healthy observation must NOT silently clear the unresolved obligation or restore calibration.
+		client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+			now := time.Now().UTC()
+			return contracts.PrinterHealth{
+				Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+				NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+				PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+				EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+			}
+		}
+		hNext := client.CheckPrinterHealth(context.Background())
+		if hNext.InventoryCalibrated {
+			t.Fatal("subsequent observation must not preserve/restore calibration after unresolved cancellation")
+		}
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || pending {
+			t.Fatalf("expected pending invalidation retry to resolve guard, got pending=%v err=%v", pending, err)
+		}
+	})
+
+	t.Run("cancellation_during_hardware_acquisition_completes_safely", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_shutdown_hwacq.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+		if err := st.ResetPaperTray(context.Background(), 10); err != nil {
+			t.Fatalf("ResetPaperTray: %v", err)
+		}
+		beforeSnap, _ := st.GetPaperSupplySnapshot(context.Background())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-shutdown-hwacq", StateStore: st, CUPSQueue: "HPTank",
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+			MockCUPSState: func(acqCtx context.Context, q string) (printer.IPPPrinterStateResult, error) {
+				cancel()
+				return testHealthyCUPSState(acqCtx, q)
+			},
+			MockIPPState:   testHealthyIPPState,
+			MockSNMPHealth: testHealthySNMPHealth,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		h := client.CheckPrinterHealth(ctx)
+		if !h.InventoryCalibrated || h.EstimatedSheets != 10 {
+			t.Fatalf("expected preserved calibration and 10 sheets, got cal=%v sheets=%d", h.InventoryCalibrated, h.EstimatedSheets)
+		}
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || pending {
+			t.Fatalf("expected guard cleared after bounded acquisition completion, got pending=%v err=%v", pending, err)
+		}
+		afterSnap, _ := st.GetPaperSupplySnapshot(context.Background())
+		if !afterSnap.Calibrated || afterSnap.EstimatedSheets != beforeSnap.EstimatedSheets || afterSnap.InventorySeq != beforeSnap.InventorySeq {
+			t.Fatalf("expected unchanged supply snapshot (%+v), got %+v", beforeSnap, afterSnap)
+		}
+	})
+
+	t.Run("cancellation_during_persistence_clears_guard", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_shutdown_persist.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+		if err := st.ResetPaperTray(context.Background(), 10); err != nil {
+			t.Fatalf("ResetPaperTray: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		wrapped := &cancelOnEndGuardStore{Store: st, onEnd: cancel}
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-shutdown-persist", StateStore: wrapped, CUPSQueue: "HPTank",
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.healthPoller = func(context.Context, int) contracts.PrinterHealth {
+			now := time.Now().UTC()
+			return contracts.PrinterHealth{
+				Online: true, State: "IDLE", EvaluatedHealth: contracts.EvaluatedHealthHealthy,
+				NativeIPPAdmission: contracts.AcceptingJobsAccepting, LocalCUPSAdmission: contracts.AcceptingJobsAccepting,
+				PaperTrayStatus: "OK", ConfiguredTrayCapacity: 150,
+				EvidenceFreshness: contracts.BuildUniformEvidenceFreshness(now, 6*time.Second), UpdatedAt: now,
+			}
+		}
+
+		client.CheckPrinterHealth(ctx)
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || pending {
+			t.Fatalf("expected guard cleared when canceled during persistence, got pending=%v err=%v", pending, err)
+		}
+		snap, err := st.GetPaperSupplySnapshot(context.Background())
+		if err != nil || !snap.Calibrated || snap.EstimatedSheets != 10 {
+			t.Fatalf("expected preserved calibration/10 sheets, got snap=%+v err=%v", snap, err)
+		}
+	})
+
+	t.Run("pre_canceled_context_does_not_start_observation", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_shutdown_precanceled.db"))
+		if err != nil {
+			t.Fatalf("openCalibratedTestStore: %v", err)
+		}
+		defer st.Close()
+		if err := st.ResetPaperTray(context.Background(), 10); err != nil {
+			t.Fatalf("ResetPaperTray: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		client, err := NewClient(ClientConfig{
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-shutdown-pre", StateStore: st, CUPSQueue: "HPTank",
+			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		client.refreshPrinterHealthTelemetry(ctx)
+		if pending, err := st.HasPendingInventoryObservation(context.Background()); err != nil || pending {
+			t.Fatalf("expected pre-canceled context not to start observation, got pending=%v err=%v", pending, err)
+		}
+	})
+}
+
+type cancelOnEndGuardStore struct {
+	*state.Store
+	onEnd func()
+}
+
+func (s *cancelOnEndGuardStore) EndInventoryObservation(ctx context.Context) error {
+	if s.onEnd != nil {
+		s.onEnd()
+	}
+	return s.Store.EndInventoryObservation(ctx)
+}

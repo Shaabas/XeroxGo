@@ -4708,6 +4708,10 @@ func (c *Client) CheckPrinterHealth(ctx context.Context) contracts.PrinterHealth
 
 	cycleStart := time.Now()
 	effectiveH, wasFault, isNowFault, rt := c.refreshPrinterHealthTelemetryTimed(ctx)
+	if ctx.Err() != nil {
+		c.maybeLogPiTelemetryTiming(time.Since(cycleStart), 0, rt)
+		return effectiveH
+	}
 	postStart := time.Now()
 
 	if wasFault && !isNowFault {
@@ -4947,33 +4951,31 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 	c.calibrationMu.Lock()
 	calWait2 := time.Since(calWait2Start)
 	persistStart := time.Now()
-	curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+	resolveCtx, resolveCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer resolveCancel()
+	curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(resolveCtx)
 	if supplyErr != nil {
-		est, _ := c.cfg.StateStore.GetEstimatedSheets(ctx)
+		est, _ := c.cfg.StateStore.GetEstimatedSheets(resolveCtx)
 		curSnap = state.PaperSupplySnapshot{EstimatedSheets: est, Calibrated: false}
-		if freshOK && rawH.PaperTrayStatus == "EMPTY" {
-			if invSnap, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx); invErr != nil {
-				c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to persist paper depletion invalidation: %v", invErr))
-			} else {
-				c.setPendingInventoryInvalidation(false, "")
-				curSnap = invSnap
-			}
-		} else if endErr := c.cfg.StateStore.EndInventoryObservation(ctx); endErr != nil {
-			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to clear inventory observation guard: %v", endErr))
-		}
-	} else if freshOK && rawH.PaperTrayStatus == "EMPTY" {
+	}
+	switch {
+	case freshOK && rawH.PaperTrayStatus == "EMPTY":
 		// Fresh canonical evidence of actual physical paper depletion: durably invalidate calibration
 		// and resolve the observation guard atomically before advertising availability.
-		invSnap, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx)
-		if invErr != nil {
+		if invSnap, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(resolveCtx); invErr != nil {
 			curSnap.Calibrated = false
 			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to persist paper depletion invalidation: %v", invErr))
 		} else {
 			c.setPendingInventoryInvalidation(false, "")
 			curSnap = invSnap
 		}
-	} else {
-		if endErr := c.cfg.StateStore.EndInventoryObservation(ctx); endErr != nil {
+	case ctx.Err() != nil && !freshOK:
+		// Shutdown canceled hardware acquisition before fresh evidence completed; leave guard pending
+		// and arm pending-invalidation protection so a subsequent cycle cannot silently clear it.
+		curSnap.Calibrated = false
+		c.setPendingInventoryInvalidation(true, "inventory observation interrupted by shutdown before fresh evidence completed")
+	default:
+		if endErr := c.cfg.StateStore.EndInventoryObservation(resolveCtx); endErr != nil {
 			curSnap.Calibrated = false
 			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to clear inventory observation guard: %v", endErr))
 		}
@@ -5160,7 +5162,14 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 
 	default:
 		acqStart := time.Now()
-		acqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		acqBaseCtx := ctx
+		hasCanonicalSources := strings.TrimSpace(c.cfg.CUPSQueue) != "" ||
+			c.cfg.MockCUPSState != nil ||
+			c.cfg.MockIPPState != nil
+		if withInventoryGuard && hasCanonicalSources {
+			acqBaseCtx = context.WithoutCancel(ctx)
+		}
+		acqCtx, cancel := context.WithTimeout(acqBaseCtx, 5*time.Second)
 		defer cancel()
 
 		cupsQ := strings.TrimSpace(c.cfg.CUPSQueue)
