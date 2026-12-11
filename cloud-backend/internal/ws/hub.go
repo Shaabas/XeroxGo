@@ -373,6 +373,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
+		readCompletedAt := time.Now()
 
 		switch msg.Type {
 		case "heartbeat":
@@ -460,7 +461,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "health":
-			h.handleHealthMessageTimed(ctx, kioskID, sess, msg.Health, time.Now().UTC())
+			h.handleHealthMessageTimed(ctx, kioskID, sess, msg.Health, readCompletedAt)
 		case "refill_ack":
 			h.handleRefillAck(kioskID, sess, msg)
 		case "maintenance_start_ack", "maintenance_end_ack", "maintenance_release_ack":
@@ -470,18 +471,51 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			// Ignore unexpected message type
 		}
+		if msg.Type != "health" && msg.Type != "heartbeat" {
+			if procDur := time.Since(readCompletedAt); procDur > 250*time.Millisecond {
+				if sess.shouldLogTiming(time.Now()) {
+					log.Printf("[TELEMETRY_TIMING] side=cloud kiosk=%s msg_type=%s proc_ms=%d", kioskID, msg.Type, procDur.Milliseconds())
+				}
+			}
+		}
 	}
 }
 
+func classifyCloudHealthReason(accepted, ready bool, reason string) (rejected bool, category string) {
+	if strings.Contains(reason, "expired") || strings.Contains(reason, "freshness") {
+		return true, "freshness_expired"
+	}
+	if !accepted {
+		switch {
+		case strings.Contains(reason, "out-of-order"):
+			return false, "out_of_order"
+		case strings.Contains(reason, "equal-timestamp"):
+			return false, "equal_timestamp"
+		case strings.Contains(reason, "session inactive"):
+			return false, "session_inactive"
+		case strings.Contains(reason, "failed to reconcile"):
+			return false, "db_error"
+		case strings.Contains(reason, "malformed"):
+			return false, "malformed_health"
+		default:
+			return false, "rejected_other"
+		}
+	}
+	if !ready {
+		return false, "not_ready"
+	}
+	return false, "ok"
+}
+
 func (h *Hub) handleHealthMessage(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth) {
-	h.handleHealthMessageTimed(ctx, kioskID, sess, incoming, time.Now().UTC())
+	h.handleHealthMessageTimed(ctx, kioskID, sess, incoming, time.Now())
 }
 
 func (h *Hub) handleHealthMessageTimed(ctx context.Context, kioskID string, sess *kioskSession, incoming *contracts.PrinterHealth, readCompletedAt time.Time) {
 	var readAge time.Duration
 	var updatedAtStr string
 	if incoming != nil && !incoming.UpdatedAt.IsZero() {
-		readAge = readCompletedAt.Sub(incoming.UpdatedAt)
+		readAge = readCompletedAt.UTC().Sub(incoming.UpdatedAt)
 		updatedAtStr = incoming.UpdatedAt.Format(time.RFC3339Nano)
 	}
 
@@ -499,18 +533,18 @@ func (h *Hub) handleHealthMessageTimed(ctx context.Context, kioskID string, sess
 	}
 
 	procDur := time.Since(readCompletedAt)
-	rejected := !accepted || (accepted && !ready && strings.Contains(reason, "freshness"))
+	freshRejected, reasonCat := classifyCloudHealthReason(accepted, ready, reason)
 	if procDur > 500*time.Millisecond ||
 		dbMaintDur > 250*time.Millisecond ||
 		reconcileDur > 250*time.Millisecond ||
 		readAge > 4*time.Second ||
 		valAge > 4*time.Second ||
-		rejected {
+		freshRejected {
 		if sess.shouldLogTiming(time.Now()) {
-			log.Printf("[TELEMETRY_TIMING] side=cloud kiosk=%s updated_at=%s read_age_ms=%d val_age_ms=%d db_maint_ms=%d reconcile_ms=%d proc_ms=%d rejected=%v reason=%q",
+			log.Printf("[TELEMETRY_TIMING] side=cloud kiosk=%s updated_at=%s read_age_ms=%d val_age_ms=%d db_maint_ms=%d reconcile_ms=%d proc_ms=%d rejected=%v reason=%s",
 				kioskID, updatedAtStr, readAge.Milliseconds(), valAge.Milliseconds(),
 				dbMaintDur.Milliseconds(), reconcileDur.Milliseconds(), procDur.Milliseconds(),
-				rejected, reason,
+				freshRejected, reasonCat,
 			)
 		}
 	}
