@@ -980,14 +980,19 @@ func (e *evaluatorState) analyzeSNMP() {
 		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
 	}
 
-	for _, w := range append(append([]contracts.HealthReason(nil), e.in.SNMP.Warnings...), s.Warnings...) {
-		if w.Code != "snmp_service_requested" {
+	snmpWarningsInput := e.in.SNMP.Warnings
+	if len(snmpWarningsInput) == 0 {
+		snmpWarningsInput = s.Warnings
+	}
+	seenServiceWarn := false
+	for _, w := range snmpWarningsInput {
+		if w.Code != "snmp_service_requested" || seenServiceWarn {
 			continue
 		}
+		seenServiceWarn = true
 		src := firstNonEmpty(w.Source, "snmp")
 		msg := firstNonEmpty(w.Message, "SNMP reports noncritical service requested (warning)")
 		e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, msg)
-		e.snmpWarnings = appendUnique(e.snmpWarnings, msg)
 		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{
 			Code:    "snmp_service_requested",
 			Source:  src,
@@ -1169,7 +1174,6 @@ func (e *evaluatorState) detectContradictions(paperJam, coverOpen, outputFull, p
 		msg := fmt.Sprintf("contradiction: SNMP-reported tray capacity (%d) differs from configured tray capacity (%d)", e.snmpHealth.InputTrayCapacity, e.in.ConfiguredTrayCapacity)
 		record(ContradictionTrayCapacity, msg)
 		e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, msg)
-		e.snmpWarnings = appendUnique(e.snmpWarnings, msg)
 		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{Code: "tray_capacity_contradiction", Source: "reconciler", Message: msg})
 	}
 }
@@ -1239,7 +1243,7 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{Code: "paper_low", Source: "reconciler", Message: "paper tray low"})
 	}
 	for _, w := range append(append([]string(nil), e.cupsWarnings...), append(e.snmpWarnings, e.ippWarnings...)...) {
-		if !strings.Contains(w, "paper tray low") && !strings.Contains(w, "media-low") && !strings.Contains(strings.ToLower(w), "service requested") {
+		if !strings.Contains(w, "paper tray low") && !strings.Contains(w, "media-low") {
 			e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, w)
 			e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{Code: "warning", Source: "reconciler", Message: w})
 		}

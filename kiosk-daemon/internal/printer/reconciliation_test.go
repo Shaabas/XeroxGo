@@ -1914,14 +1914,23 @@ func TestReconcilePrinterHealth_ServiceRequestedSeverity(t *testing.T) {
 			t.Fatalf("expected no blocking faults/reasons, got faults=%v reasons=%+v", res.BlockingFaults, res.BlockingReasons)
 		}
 		h := res.ToContract(15, true, true, "")
-		found := false
+		svcWarnCount := 0
 		for _, w := range h.Warnings {
 			if w.Code == "snmp_service_requested" && w.Source == "snmp" {
-				found = true
+				svcWarnCount++
 			}
 		}
-		if !found {
-			t.Fatalf("expected structured snmp_service_requested warning in PrinterHealth.Warnings, got %+v", h.Warnings)
+		if svcWarnCount != 1 || len(h.Warnings) != 1 {
+			t.Fatalf("expected exactly 1 structured snmp_service_requested warning in PrinterHealth.Warnings, got %+v", h.Warnings)
+		}
+		diagCount := 0
+		for _, d := range res.DiagnosticDetails {
+			if d.Code == "WARNING_SNMP_SERVICE_REQUESTED" {
+				diagCount++
+			}
+		}
+		if diagCount != 1 {
+			t.Fatalf("expected exactly 1 WARNING_SNMP_SERVICE_REQUESTED diagnostic, got %d (%+v)", diagCount, res.DiagnosticDetails)
 		}
 	})
 
