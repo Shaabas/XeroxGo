@@ -115,7 +115,7 @@ func TestNewClientRejectsInvalidConfig(t *testing.T) {
 
 	validCfg := ClientConfig{
 		CloudURL:      "ws://127.0.0.1:8080/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-001",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9100",
@@ -180,7 +180,7 @@ func TestDownloadPDFVerifiesSHA256(t *testing.T) {
 	}
 	defer store.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	goodSHA := hex.EncodeToString(hasher[:])
 
@@ -361,7 +361,7 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 	}
 	defer store.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -407,17 +407,22 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 	jobDispatched := make(chan struct{})
 
 	jobCmd := contracts.PrintJobCommand{
-		JobID:          "job-e2e-001",
-		OrderID:        "job-e2e-001",
-		KioskID:        "kiosk-e2e",
-		DisplayCode:    "8844",
-		DownloadURL: canonicalTestDownloadURL("kiosk-e2e", "job-e2e-001", "job-e2e-001"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-e2e-001",
+		OrderID:         "job-e2e-001",
+		KioskID:         "kiosk-e2e",
+		DisplayCode:     "8844",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-e2e", "job-e2e-001", "job-e2e-001"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -469,7 +474,7 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 	// 5. Build Client
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-e2e",
 		StateStore:    store,
 		PrinterAddr:   ln.Addr().String(),
@@ -630,7 +635,7 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 	}
 	defer store.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -660,17 +665,22 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 	}()
 
 	jobCmd := contracts.PrintJobCommand{
-		JobID:          "job-disconnect-001",
-		OrderID:        "job-disconnect-001",
-		KioskID:        "kiosk-e",
-		DisplayCode:    "1122",
-		DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-disconnect-001", "job-disconnect-001"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-disconnect-001",
+		OrderID:         "job-disconnect-001",
+		KioskID:         "kiosk-e",
+		DisplayCode:     "1122",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-e", "job-disconnect-001", "job-disconnect-001"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -693,7 +703,7 @@ func TestClientPersistsStateWhenCloudDisconnects(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-e",
 		StateStore:    store,
 		PrinterAddr:   printerLn.Addr().String(),
@@ -777,7 +787,7 @@ func TestClientReconnectsWithBackoff(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-f",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -874,7 +884,7 @@ func TestClientHeartbeat(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-g",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -968,7 +978,7 @@ func TestClientRefill_OverWebSocket(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-refill-ws",
 		StateStore:    st,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -1057,16 +1067,21 @@ func TestClientRejectsWrongKioskJob(t *testing.T) {
 	defer pdfServer.Close()
 
 	jobWrong := contracts.PrintJobCommand{
-		JobID:          "job-wrong-kiosk",
-		KioskID:        "kiosk-wrong",
-		DisplayCode:    "9999",
-		DownloadURL: canonicalTestDownloadURL("kiosk-wrong", "job-wrong-kiosk", "job-wrong-kiosk"),
-		SHA256Checksum: strings.Repeat("0", 64),
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-wrong-kiosk",
+		KioskID:         "kiosk-wrong",
+		DisplayCode:     "9999",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-wrong", "job-wrong-kiosk", "job-wrong-kiosk"),
+		SHA256Checksum:  strings.Repeat("0", 64),
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1084,7 +1099,7 @@ func TestClientRejectsWrongKioskJob(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-right",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9999",
@@ -1125,7 +1140,7 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 	}
 	defer store.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1164,17 +1179,22 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 	}()
 
 	jobCmd := contracts.PrintJobCommand{
-		JobID:          "job-dup-001",
-		OrderID:        "job-dup-001",
-		KioskID:        "kiosk-i",
-		DisplayCode:    "5555",
-		DownloadURL: canonicalTestDownloadURL("kiosk-i", "job-dup-001", "job-dup-001"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-dup-001",
+		OrderID:         "job-dup-001",
+		KioskID:         "kiosk-i",
+		DisplayCode:     "5555",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-i", "job-dup-001", "job-dup-001"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	sendDup := make(chan struct{})
@@ -1210,7 +1230,7 @@ func TestClientDuplicateJobDoesNotPrintTwice(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-i",
 		StateStore:    store,
 		PrinterAddr:   printerLn.Addr().String(),
@@ -1295,20 +1315,25 @@ func TestClientStartupRecovery(t *testing.T) {
 			}
 			defer conn.Close()
 			_, _ = io.Copy(io.Discard, conn)
-			_, _ = conn.Write([]byte("@PJL USTATUS PAGE\r\n1\r\n@PJL USTATUS JOB\r\nEND\r\n"))
+			_, _ = conn.Write([]byte("@PJL USTATUS PAGE\r\n1\r\n@PJL USTATUS PAGE\r\n2\r\n@PJL USTATUS PAGE\r\n3\r\n@PJL USTATUS JOB\r\nEND\r\n"))
 		}()
 
 		job0 := contracts.PrintJobCommand{
-			JobID:          "job-rec-0",
-			KioskID:        "kiosk-j",
-			DisplayCode:    "0000",
-			DownloadURL: canonicalTestDownloadURL("kiosk-j", "job-rec-0", "job-rec-0"),
-			SHA256Checksum: pdfSum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-rec-0",
+			KioskID:         "kiosk-j",
+			DisplayCode:     "0000",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-j", "job-rec-0", "job-rec-0"),
+			SHA256Checksum:  pdfSum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		// Save incomplete job in store before starting client
@@ -1318,8 +1343,8 @@ func TestClientStartupRecovery(t *testing.T) {
 
 		completedCh := make(chan string, 1)
 		client, err := NewClient(ClientConfig{
-			CloudURL: wsURLFromHTTP(pdfServer.URL),
-			KioskSecret: "test-secret",
+			CloudURL:      wsURLFromHTTP(pdfServer.URL),
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-j",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -1397,16 +1422,21 @@ func TestClientStartupRecovery(t *testing.T) {
 		}()
 
 		jobSlice := contracts.PrintJobCommand{
-			JobID:          "job-rec-partial",
-			KioskID:        "kiosk-j",
-			DisplayCode:    "3333",
-			DownloadURL: canonicalTestDownloadURL("kiosk-j", "job-rec-partial", "job-rec-partial"),
-			SHA256Checksum: pdfSum,
-			TotalPages:     3,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-rec-partial",
+			KioskID:         "kiosk-j",
+			DisplayCode:     "3333",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-j", "job-rec-partial", "job-rec-partial"),
+			SHA256Checksum:  pdfSum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		if err := store.SaveJob(context.Background(), jobSlice, contracts.JobStatusPrinting); err != nil {
@@ -1428,7 +1458,7 @@ func TestClientStartupRecovery(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-j",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -1499,7 +1529,7 @@ func TestClientCancellationStopsOwnedGoroutines(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://127.0.0.1:8080/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-k",
 		StateStore:    store,
 		PrinterAddr:   "127.0.0.1:9100",
@@ -1546,7 +1576,7 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 	}
 	defer store.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	hasher := sha256.Sum256(pdfContent)
 	pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -1569,17 +1599,22 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 	}
 
 	jobCmd := contracts.PrintJobCommand{
-		JobID:          "job-cups-001",
-		OrderID:        "job-cups-001",
-		KioskID:        "kiosk-cups",
-		DisplayCode:    "5566",
-		DownloadURL: canonicalTestDownloadURL("kiosk-cups", "job-cups-001", "job-cups-001"),
-		SHA256Checksum: pdfChecksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-cups-001",
+		OrderID:         "job-cups-001",
+		KioskID:         "kiosk-cups",
+		DisplayCode:     "5566",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-cups", "job-cups-001", "job-cups-001"),
+		SHA256Checksum:  pdfChecksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 
 	var progressEvents []contracts.JobProgressEvent
@@ -1621,7 +1656,7 @@ func TestClientProcessesCUPSJob(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:      cloudWSURL,
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-cups",
 		StateStore:    store,
 		CUPSQueue:     "DCPT310",
@@ -1711,16 +1746,21 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 
 		// Send job command
 		jobCmd := contracts.PrintJobCommand{
-			JobID:          "job-idle-reset",
-			OrderID:        "job-idle-reset",
-			KioskID:        "kiosk-idle",
-			DownloadURL: canonicalTestDownloadURL("kiosk-idle", "job-idle-reset", "job-idle-reset"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-idle-reset",
+			OrderID:         "job-idle-reset",
+			KioskID:         "kiosk-idle",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-idle", "job-idle-reset", "job-idle-reset"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      3,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 3,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = wsjson.Write(r.Context(), conn, map[string]interface{}{
 			"type": "job",
@@ -1741,7 +1781,7 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 
 	cfg := ClientConfig{
 		CloudURL:                 wsURL,
-		KioskSecret: "test-secret",
+		KioskSecret:              "test-secret",
 		KioskID:                  "kiosk-idle",
 		StateStore:               store,
 		CUPSQueue:                "DCPT310",
@@ -1799,7 +1839,7 @@ func TestSpooler_SNMPTargetSelectionPolicy(t *testing.T) {
 
 	baseCfg := ClientConfig{
 		CloudURL:      "ws://127.0.0.1:8080/ws",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-target-test",
 		StateStore:    store,
 		DownloadDir:   tmpDir,
@@ -1940,13 +1980,18 @@ func TestJobPDFCleanup(t *testing.T) {
 
 		ctx := context.Background()
 		cmd := contracts.PrintJobCommand{
-			JobID:         "job-clean-A",
-			KioskID:       "kiosk-cleanup",
-			TotalPages:    2,
-			TotalSheets:   2,
-			Copies:        1,
-			StartFromPage: 1,
-			Duplex:        contracts.DuplexSimplex,
+			JobID:           "job-clean-A",
+			KioskID:         "kiosk-cleanup",
+			TotalPages:      2,
+			TotalSheets:     2,
+			Copies:          1,
+			StartFromPage:   1,
+			Duplex:          contracts.DuplexSimplex,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 			t.Fatalf("SaveJob failed: %v", err)
@@ -1958,13 +2003,18 @@ func TestJobPDFCleanup(t *testing.T) {
 		}
 
 		otherCmd := contracts.PrintJobCommand{
-			JobID:         "job-clean-other",
-			KioskID:       "kiosk-cleanup",
-			TotalPages:    1,
-			TotalSheets:   1,
-			Copies:        1,
-			StartFromPage: 1,
-			Duplex:        contracts.DuplexSimplex,
+			JobID:           "job-clean-other",
+			KioskID:         "kiosk-cleanup",
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			StartFromPage:   1,
+			Duplex:          contracts.DuplexSimplex,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		otherPDF := jobPDFPath(tmpDir, otherCmd.JobID)
 		if err := os.WriteFile(otherPDF, []byte("%PDF-1.4 other"), 0644); err != nil {
@@ -1974,7 +2024,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		var completedCalled bool
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2028,13 +2078,18 @@ func TestJobPDFCleanup(t *testing.T) {
 
 		ctx := context.Background()
 		cmd := contracts.PrintJobCommand{
-			JobID:         "job-clean-B",
-			KioskID:       "kiosk-cleanup",
-			TotalPages:    2,
-			TotalSheets:   2,
-			Copies:        1,
-			StartFromPage: 1,
-			Duplex:        contracts.DuplexSimplex,
+			JobID:           "job-clean-B",
+			KioskID:         "kiosk-cleanup",
+			TotalPages:      2,
+			TotalSheets:     2,
+			Copies:          1,
+			StartFromPage:   1,
+			Duplex:          contracts.DuplexSimplex,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 			t.Fatalf("SaveJob failed: %v", err)
@@ -2049,7 +2104,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		var callbackInvoked bool
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    wrappedStore,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2097,13 +2152,18 @@ func TestJobPDFCleanup(t *testing.T) {
 
 		ctx := context.Background()
 		cmd := contracts.PrintJobCommand{
-			JobID:         "job-clean-C",
-			KioskID:       "kiosk-cleanup",
-			TotalPages:    1,
-			TotalSheets:   1,
-			Copies:        1,
-			StartFromPage: 1,
-			Duplex:        contracts.DuplexSimplex,
+			JobID:           "job-clean-C",
+			KioskID:         "kiosk-cleanup",
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			StartFromPage:   1,
+			Duplex:          contracts.DuplexSimplex,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 			t.Fatalf("SaveJob failed: %v", err)
@@ -2116,7 +2176,7 @@ func TestJobPDFCleanup(t *testing.T) {
 		var callbackInvoked bool
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2197,13 +2257,18 @@ func TestJobPDFCleanup(t *testing.T) {
 
 		ctx := context.Background()
 		cmd := contracts.PrintJobCommand{
-			JobID:         "job-clean-E-interrupted",
-			KioskID:       "kiosk-cleanup",
-			TotalPages:    4,
-			TotalSheets:   2,
-			Copies:        1,
-			StartFromPage: 1,
-			Duplex:        contracts.DuplexSimplex,
+			JobID:           "job-clean-E-interrupted",
+			KioskID:         "kiosk-cleanup",
+			TotalPages:      4,
+			TotalSheets:     2,
+			Copies:          1,
+			StartFromPage:   1,
+			Duplex:          contracts.DuplexSimplex,
+			SourcePageCount: 4,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		if err := store.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 			t.Fatalf("SaveJob failed: %v", err)
@@ -2216,7 +2281,7 @@ func TestJobPDFCleanup(t *testing.T) {
 
 		client, err := NewClient(ClientConfig{
 			CloudURL:      "ws://127.0.0.1:8080/ws",
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-cleanup",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2272,17 +2337,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		}
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-a",
-			OrderID:        "job-scenario-a",
-			KioskID:        "kiosk-a",
-			DisplayCode:    "0001",
-			DownloadURL: canonicalTestDownloadURL("kiosk-a", "job-scenario-a", "job-scenario-a"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     2,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-a",
+			OrderID:         "job-scenario-a",
+			KioskID:         "kiosk-a",
+			DisplayCode:     "0001",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-a", "job-scenario-a", "job-scenario-a"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      2,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		var receivedMessages []wireMessage
@@ -2323,7 +2393,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-a",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2400,17 +2470,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-b",
-			OrderID:        "job-scenario-b",
-			KioskID:        "kiosk-b",
-			DisplayCode:    "0002",
-			DownloadURL: canonicalTestDownloadURL("kiosk-b", "job-scenario-b", "job-scenario-b"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     2,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-b",
+			OrderID:         "job-scenario-b",
+			KioskID:         "kiosk-b",
+			DisplayCode:     "0002",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-b", "job-scenario-b", "job-scenario-b"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      2,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexLongEdge,
+			StartFromPage:   1,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		receivedAck := make(chan wireMessage, 1)
@@ -2461,7 +2536,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-b",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2532,7 +2607,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		}
 		defer store.Close()
 
-		pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+		pdfContent := buildValidTestPDFBytes(1)
 		hasher := sha256.Sum256(pdfContent)
 		pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -2571,17 +2646,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		}()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-c",
-			OrderID:        "job-scenario-c",
-			KioskID:        "kiosk-c",
-			DisplayCode:    "0003",
-			DownloadURL: canonicalTestDownloadURL("kiosk-c", "job-scenario-c", "job-scenario-c"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-c",
+			OrderID:         "job-scenario-c",
+			KioskID:         "kiosk-c",
+			DisplayCode:     "0003",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-c", "job-scenario-c", "job-scenario-c"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		sendDup := make(chan struct{})
@@ -2589,11 +2669,11 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		var ackCount atomic.Int32
 		var dupSpoolingProgressCount atomic.Int32
 		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pdf") {
-			w.Header().Set("Content-Type", "application/pdf")
-			_, _ = w.Write(pdfContent)
-			return
-		}
+			if strings.HasSuffix(r.URL.Path, "/pdf") {
+				w.Header().Set("Content-Type", "application/pdf")
+				_, _ = w.Write(pdfContent)
+				return
+			}
 			c, err := websocket.Accept(w, r, nil)
 			if err != nil {
 				return
@@ -2634,7 +2714,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-c",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -2711,17 +2791,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-d",
-			OrderID:        "job-scenario-d",
-			KioskID:        "kiosk-d",
-			DisplayCode:    "0004",
-			DownloadURL: canonicalTestDownloadURL("kiosk-d", "job-scenario-d", "job-scenario-d"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     4,
-			TotalSheets:    2,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-d",
+			OrderID:         "job-scenario-d",
+			KioskID:         "kiosk-d",
+			DisplayCode:     "0004",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-d", "job-scenario-d", "job-scenario-d"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      4,
+			TotalSheets:     2,
+			Copies:          1,
+			Duplex:          contracts.DuplexLongEdge,
+			StartFromPage:   1,
+			SourcePageCount: 4,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		ctx := context.Background()
@@ -2772,7 +2857,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-d",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2843,17 +2928,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-e",
-			OrderID:        "job-scenario-e",
-			KioskID:        "kiosk-e",
-			DisplayCode:    "0005",
-			DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-scenario-e", "job-scenario-e"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     6,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-e",
+			OrderID:         "job-scenario-e",
+			KioskID:         "kiosk-e",
+			DisplayCode:     "0005",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-e", "job-scenario-e", "job-scenario-e"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      6,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexLongEdge,
+			StartFromPage:   1,
+			SourcePageCount: 6,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		ctx := context.Background()
@@ -2903,7 +2993,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-e",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -2974,17 +3064,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		defer store.Close()
 
 		originalCmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-f",
-			OrderID:        "job-scenario-f",
-			KioskID:        "kiosk-f",
-			DisplayCode:    "0006",
-			DownloadURL: canonicalTestDownloadURL("kiosk-f", "job-scenario-f", "job-scenario-f"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     5,
-			TotalSheets:    3,
-			Copies:         1,
-			Duplex:         contracts.DuplexLongEdge,
-			StartFromPage:  1,
+			JobID:           "job-scenario-f",
+			OrderID:         "job-scenario-f",
+			KioskID:         "kiosk-f",
+			DisplayCode:     "0006",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-f", "job-scenario-f", "job-scenario-f"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      5,
+			TotalSheets:     3,
+			Copies:          1,
+			Duplex:          contracts.DuplexLongEdge,
+			StartFromPage:   1,
+			SourcePageCount: 5,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		ctx := context.Background()
@@ -3029,7 +3124,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-f",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -3089,17 +3184,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-g",
-			OrderID:        "job-scenario-g",
-			KioskID:        "kiosk-g",
-			DisplayCode:    "0007",
-			DownloadURL: canonicalTestDownloadURL("kiosk-g", "job-scenario-g", "job-scenario-g"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     2,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-g",
+			OrderID:         "job-scenario-g",
+			KioskID:         "kiosk-g",
+			DisplayCode:     "0007",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-g", "job-scenario-g", "job-scenario-g"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      2,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexLongEdge,
+			StartFromPage:   1,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		var receivedMessages []wireMessage
@@ -3136,7 +3236,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-g",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -3220,7 +3320,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		}
 		defer store.Close()
 
-		pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+		pdfContent := buildValidTestPDFBytes(1)
 		hasher := sha256.Sum256(pdfContent)
 		pdfChecksum := hex.EncodeToString(hasher[:])
 
@@ -3254,28 +3354,33 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		}()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-h",
-			OrderID:        "job-scenario-h",
-			KioskID:        "kiosk-h",
-			DisplayCode:    "0008",
-			DownloadURL: canonicalTestDownloadURL("kiosk-h", "job-scenario-h", "job-scenario-h"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-h",
+			OrderID:         "job-scenario-h",
+			KioskID:         "kiosk-h",
+			DisplayCode:     "0008",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-h", "job-scenario-h", "job-scenario-h"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		var connectionCount atomic.Int32
 		reconnectedAck := make(chan wireMessage, 1)
 
 		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pdf") {
-			w.Header().Set("Content-Type", "application/pdf")
-			_, _ = w.Write(pdfContent)
-			return
-		}
+			if strings.HasSuffix(r.URL.Path, "/pdf") {
+				w.Header().Set("Content-Type", "application/pdf")
+				_, _ = w.Write(pdfContent)
+				return
+			}
 			connNum := connectionCount.Add(1)
 			c, err := websocket.Accept(w, r, nil)
 			if err != nil {
@@ -3320,7 +3425,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-h",
 			StateStore:    store,
 			PrinterAddr:   printerLn.Addr().String(),
@@ -3378,17 +3483,22 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-scenario-i",
-			OrderID:        "job-scenario-i",
-			KioskID:        "kiosk-i",
-			DisplayCode:    "0009",
-			DownloadURL: canonicalTestDownloadURL("kiosk-i", "job-scenario-i", "job-scenario-i"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     2,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-scenario-i",
+			OrderID:         "job-scenario-i",
+			KioskID:         "kiosk-i",
+			DisplayCode:     "0009",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-i", "job-scenario-i", "job-scenario-i"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      2,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexLongEdge,
+			StartFromPage:   1,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		var receivedMessages []wireMessage
@@ -3427,7 +3537,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-i",
 			StateStore:    store,
 			PrinterAddr:   "127.0.0.1:9100",
@@ -3521,7 +3631,7 @@ func TestDurableJobAcceptanceAndAck(t *testing.T) {
 
 func testPDFServer(t *testing.T) (string, string) {
 	t.Helper()
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
@@ -3550,16 +3660,21 @@ func TestCUPSSubmissionPersistence(t *testing.T) {
 		pdfURL, pdfChecksum := makePDFServer(t)
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-presub-fail",
-			KioskID:        "kiosk-a",
-			DisplayCode:    "1001",
-			DownloadURL: canonicalTestDownloadURL("kiosk-a", "job-presub-fail", "job-presub-fail"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-presub-fail",
+			KioskID:         "kiosk-a",
+			DisplayCode:     "1001",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-a", "job-presub-fail", "job-presub-fail"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
@@ -3587,8 +3702,8 @@ func TestCUPSSubmissionPersistence(t *testing.T) {
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL: pdfURL,
-			KioskSecret: "test-secret",
+			CloudURL:      pdfURL,
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-a",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -3633,16 +3748,21 @@ func TestCUPSSubmissionPersistence(t *testing.T) {
 		pdfURL, pdfChecksum := makePDFServer(t)
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-success-sub",
-			KioskID:        "kiosk-b",
-			DisplayCode:    "1002",
-			DownloadURL: canonicalTestDownloadURL("kiosk-b", "job-success-sub", "job-success-sub"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-success-sub",
+			KioskID:         "kiosk-b",
+			DisplayCode:     "1002",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-b", "job-success-sub", "job-success-sub"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
@@ -3715,8 +3835,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL: pdfURL,
-			KioskSecret: "test-secret",
+			CloudURL:      pdfURL,
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-b",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -3769,16 +3889,21 @@ job-media-sheets-completed (integer) = 1
 		pdfURL, pdfChecksum := makePDFServer(t)
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-postsub-fail",
-			KioskID:        "kiosk-c",
-			DisplayCode:    "1003",
-			DownloadURL: canonicalTestDownloadURL("kiosk-c", "job-postsub-fail", "job-postsub-fail"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-postsub-fail",
+			KioskID:         "kiosk-c",
+			DisplayCode:     "1003",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-c", "job-postsub-fail", "job-postsub-fail"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
@@ -3812,12 +3937,12 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL: pdfURL,
+			CloudURL:    pdfURL,
 			KioskSecret: "test-secret",
-			KioskID:    "kiosk-c",
-			StateStore: store,
-			CUPSQueue:  "DCPT310",
-			CUPSRunner: runner,
+			KioskID:     "kiosk-c",
+			StateStore:  store,
+			CUPSQueue:   "DCPT310",
+			CUPSRunner:  runner,
 			SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 				return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
 			},
@@ -3872,16 +3997,21 @@ job-media-sheets-completed (integer) = 1
 		pdfURL, pdfChecksum := makePDFServer(t)
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-lp-fail",
-			KioskID:        "kiosk-d",
-			DisplayCode:    "1004",
-			DownloadURL: canonicalTestDownloadURL("kiosk-d", "job-lp-fail", "job-lp-fail"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-lp-fail",
+			KioskID:         "kiosk-d",
+			DisplayCode:     "1004",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-d", "job-lp-fail", "job-lp-fail"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
@@ -3896,12 +4026,12 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL: pdfURL,
+			CloudURL:    pdfURL,
 			KioskSecret: "test-secret",
-			KioskID:    "kiosk-d",
-			StateStore: store,
-			CUPSQueue:  "DCPT310",
-			CUPSRunner: runner,
+			KioskID:     "kiosk-d",
+			StateStore:  store,
+			CUPSQueue:   "DCPT310",
+			CUPSRunner:  runner,
 			SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 				return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
 			},
@@ -3954,16 +4084,21 @@ job-media-sheets-completed (integer) = 1
 		pdfURL, pdfChecksum := makePDFServer(t)
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-unparseable-id",
-			KioskID:        "kiosk-e",
-			DisplayCode:    "1005",
-			DownloadURL: canonicalTestDownloadURL("kiosk-e", "job-unparseable-id", "job-unparseable-id"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-unparseable-id",
+			KioskID:         "kiosk-e",
+			DisplayCode:     "1005",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-e", "job-unparseable-id", "job-unparseable-id"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
@@ -3978,12 +4113,12 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL: pdfURL,
+			CloudURL:    pdfURL,
 			KioskSecret: "test-secret",
-			KioskID:    "kiosk-e",
-			StateStore: store,
-			CUPSQueue:  "DCPT310",
-			CUPSRunner: runner,
+			KioskID:     "kiosk-e",
+			StateStore:  store,
+			CUPSQueue:   "DCPT310",
+			CUPSRunner:  runner,
 			SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 				return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
 			},
@@ -4034,16 +4169,21 @@ job-media-sheets-completed (integer) = 1
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-crash-after-intent",
-			KioskID:        "kiosk-f",
-			DisplayCode:    "1006",
-			DownloadURL: canonicalTestDownloadURL("kiosk-f", "job-crash-after-intent", "job-crash-after-intent"),
-			SHA256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			TotalPages:     2,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-crash-after-intent",
+			KioskID:         "kiosk-f",
+			DisplayCode:     "1006",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-f", "job-crash-after-intent", "job-crash-after-intent"),
+			SHA256Checksum:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			TotalPages:      2,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		ctx := context.Background()
@@ -4081,7 +4221,7 @@ job-media-sheets-completed (integer) = 1
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http")
 		client, err := NewClient(ClientConfig{
 			CloudURL:      wsURL,
-			KioskSecret: "test-secret",
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-f",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -4141,11 +4281,16 @@ job-media-sheets-completed (integer) = 1
 		defer store.Close()
 
 		cmd := contracts.PrintJobCommand{
-			JobID:       "job-cancel-test",
-			Copies:      1,
-			TotalPages:  1,
-			TotalSheets: 1,
-			Duplex:      contracts.DuplexSimplex,
+			JobID:           "job-cancel-test",
+			Copies:          1,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Duplex:          contracts.DuplexSimplex,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 
 		var cancelInvoked atomic.Bool
@@ -4211,16 +4356,21 @@ job-media-sheets-completed (integer) = 1
 		pdfURL, pdfChecksum := makePDFServer(t)
 
 		cmd := contracts.PrintJobCommand{
-			JobID:          "job-mock-fail",
-			KioskID:        "kiosk-mock",
-			DisplayCode:    "1007",
-			DownloadURL: canonicalTestDownloadURL("kiosk-mock", "job-mock-fail", "job-mock-fail"),
-			SHA256Checksum: pdfChecksum,
-			TotalPages:     1,
-			TotalSheets:    1,
-			Copies:         1,
-			Duplex:         contracts.DuplexSimplex,
-			StartFromPage:  1,
+			JobID:           "job-mock-fail",
+			KioskID:         "kiosk-mock",
+			DisplayCode:     "1007",
+			DownloadURL:     canonicalTestDownloadURL("kiosk-mock", "job-mock-fail", "job-mock-fail"),
+			SHA256Checksum:  pdfChecksum,
+			TotalPages:      1,
+			TotalSheets:     1,
+			Copies:          1,
+			Duplex:          contracts.DuplexSimplex,
+			StartFromPage:   1,
+			SourcePageCount: 1,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 		_ = store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched)
 
@@ -4238,8 +4388,8 @@ job-media-sheets-completed (integer) = 1
 		}
 
 		client, err := NewClient(ClientConfig{
-			CloudURL: pdfURL,
-			KioskSecret: "test-secret",
+			CloudURL:      pdfURL,
+			KioskSecret:   "test-secret",
 			KioskID:       "kiosk-mock",
 			StateStore:    store,
 			CUPSQueue:     "DCPT310",
@@ -4349,16 +4499,21 @@ func TestCUPSHoldOutcomeHandling(t *testing.T) {
 			pdfURL, pdfChecksum := testPDFServer(t)
 
 			cmd := contracts.PrintJobCommand{
-				JobID:          "job-" + tc.name,
-				KioskID:        "kiosk-hold-test",
-				DisplayCode:    "8888",
-				DownloadURL: canonicalTestDownloadURL("kiosk-hold-test", "job-" + tc.name, "job-" + tc.name),
-				SHA256Checksum: pdfChecksum,
-				TotalPages:     1,
-				TotalSheets:    1,
-				Copies:         1,
-				Duplex:         contracts.DuplexSimplex,
-				StartFromPage:  1,
+				JobID:           "job-" + tc.name,
+				KioskID:         "kiosk-hold-test",
+				DisplayCode:     "8888",
+				DownloadURL:     canonicalTestDownloadURL("kiosk-hold-test", "job-"+tc.name, "job-"+tc.name),
+				SHA256Checksum:  pdfChecksum,
+				TotalPages:      1,
+				TotalSheets:     1,
+				Copies:          1,
+				Duplex:          contracts.DuplexSimplex,
+				StartFromPage:   1,
+				SourcePageCount: 1,
+				PageRange:       "all",
+				PagesPerSheet:   1,
+				Orientation:     "AUTO",
+				ColorMode:       "BW",
 			}
 
 			if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
@@ -4402,12 +4557,12 @@ func TestCUPSHoldOutcomeHandling(t *testing.T) {
 			}
 
 			client, err := NewClient(ClientConfig{
-				CloudURL: pdfURL,
+				CloudURL:    pdfURL,
 				KioskSecret: "test-secret",
-				KioskID:    "kiosk-hold-test",
-				StateStore: store,
-				CUPSQueue:  "DCPT310",
-				CUPSRunner: runner,
+				KioskID:     "kiosk-hold-test",
+				StateStore:  store,
+				CUPSQueue:   "DCPT310",
+				CUPSRunner:  runner,
 				SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
 					return printer.HardwareTelemetry{Online: true, HasLife: true, LifeCount: 1000, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: time.Now().UTC()}
 				},
@@ -5121,7 +5276,7 @@ func TestClient_SafeURL_RemovesEmbeddedUserInfoAndFragment(t *testing.T) {
 	defer st.Close()
 	client, err := NewClient(ClientConfig{
 		CloudURL:      "ws://account:secretpass@example.invalid/ws?token=hidden#fragmentsecret",
-		KioskSecret: "test-secret",
+		KioskSecret:   "test-secret",
 		KioskID:       "kiosk-safe-url",
 		StateStore:    st,
 		PrinterAddr:   "127.0.0.1:9100",
@@ -5312,15 +5467,20 @@ func TestClient_IncompleteJobSync_ReconnectWhileSendMuLocked(t *testing.T) {
 
 	// Persist a real PAUSED_ERROR job in state store
 	pausedCmd := contracts.PrintJobCommand{
-		JobID:          "paused-job-test-001",
-		KioskID:        "kiosk-paused-sync-test",
-		DownloadURL: canonicalTestDownloadURL("kiosk-paused-sync-test", "paused-job-test-001", "paused-job-test-001"),
-		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		TotalPages:     3,
-		TotalSheets:    3,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "paused-job-test-001",
+		KioskID:         "kiosk-paused-sync-test",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-paused-sync-test", "paused-job-test-001", "paused-job-test-001"),
+		SHA256Checksum:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		TotalPages:      3,
+		TotalSheets:     3,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 3,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := store.SaveJob(context.Background(), pausedCmd, contracts.JobStatusPausedError); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)

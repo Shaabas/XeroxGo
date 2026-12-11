@@ -467,6 +467,14 @@ func (s *appServer) deletePendingDraftAttempts(parentCtx, cycleCtx context.Conte
 		if !strings.HasPrefix(att.ObjectKey, "drafts/") {
 			continue
 		}
+		// Re-verify under authoritative state so stale cleanup candidates never delete transferred artifacts.
+		currentAtt, attErr := s.db.GetDraftAttemptByObjectKey(cycleCtx, att.ObjectKey)
+		if attErr != nil || (currentAtt != nil && currentAtt.State == store.DraftAttemptStateTransferred) {
+			continue
+		}
+		if art, artErr := s.db.GetArtifact(cycleCtx, att.ObjectKey); artErr != nil || (art != nil && art.State != store.ArtifactStateDeleted) {
+			continue
+		}
 		delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
 		delErr := targetStore.Delete(delCtx, att.ObjectKey)
 		cancel()
@@ -493,6 +501,11 @@ func (s *appServer) deletePendingArtifactsInBucket(parentCtx, cycleCtx context.C
 		}
 		if !keyAllowed(art.ObjectKey) {
 			continue
+		}
+		if strings.HasPrefix(art.ObjectKey, "drafts/") {
+			if att, attErr := s.db.GetDraftAttemptByObjectKey(cycleCtx, art.ObjectKey); attErr != nil || (att != nil && att.State == store.DraftAttemptStateTransferred && s.nowUTC().Before(att.CleanupHorizonAt)) {
+				continue
+			}
 		}
 		delCtx, cancel := context.WithTimeout(cycleCtx, storageOpTimeout)
 		delErr := targetStore.Delete(delCtx, art.ObjectKey)
@@ -559,24 +572,24 @@ func (s *appServer) reconcileBucketQueue(ctx context.Context, targetStore object
 				if attErr != nil {
 					continue
 				}
-				if att == nil {
-					delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
-					_ = targetStore.Delete(delCtx, entry.Key)
-					delCancel()
+				if att != nil && att.State != store.DraftAttemptStateTransferred {
+					if !now.Before(att.CleanupHorizonAt) &&
+						(att.State == store.DraftDocStateDeleted ||
+							att.State == store.DraftDocStateRevoked ||
+							att.State == store.DraftDocStateFailed ||
+							att.State == store.DraftDocStateExpired) {
+						delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
+						if dErr := targetStore.Delete(delCtx, entry.Key); dErr == nil {
+							_ = s.db.MarkDraftAttemptDeleted(ctx, att.AttemptID, time.Time{})
+						}
+						delCancel()
+					}
 					continue
 				}
-				if !now.Before(att.CleanupHorizonAt) &&
-					(att.State == store.DraftDocStateDeleted ||
-						att.State == store.DraftDocStateRevoked ||
-						att.State == store.DraftDocStateFailed ||
-						att.State == store.DraftDocStateExpired) {
-					delCtx, delCancel := context.WithTimeout(ctx, storageOpTimeout)
-					if dErr := targetStore.Delete(delCtx, entry.Key); dErr == nil {
-						_ = s.db.MarkDraftAttemptDeleted(ctx, att.AttemptID, time.Time{})
-					}
-					delCancel()
+				if att != nil && att.State == store.DraftAttemptStateTransferred && now.Before(att.CleanupHorizonAt) {
+					continue
 				}
-				continue
+				// Transferred (after horizon) or unindexed objects under drafts/ fall through to document_artifacts governance.
 			}
 			art, err := s.db.GetArtifact(ctx, entry.Key)
 			if err != nil {

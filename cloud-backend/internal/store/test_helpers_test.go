@@ -30,7 +30,13 @@ func seedOrderArtifactsForTest(ctx context.Context, s *Store, orderID string) er
 	}
 	nowNS := int64(1)
 	for _, doc := range docs {
-		key := fmt.Sprintf("orders/%s/%s.pdf", orderID, doc.JobID)
+		key := strings.TrimSpace(doc.ObjectKey)
+		if key == "" {
+			key = fmt.Sprintf("orders/%s/%s.pdf", orderID, doc.JobID)
+			if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE order_documents SET object_key = ? WHERE job_id = ?;`), key, doc.JobID); err != nil {
+				return err
+			}
+		}
 		sha := strings.TrimSpace(doc.SHA256Checksum)
 		if sha == "" {
 			sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

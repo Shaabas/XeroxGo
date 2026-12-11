@@ -58,7 +58,7 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 		t.Fatalf("ResetPaperTray: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	h := sha256.Sum256(pdfBytes)
 	checksum := hex.EncodeToString(h[:])
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -165,18 +165,23 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 	client.cfg.CloudURL = wsURLFromHTTP(srv.URL)
 	client.cfg.KioskSecret = "test-secret"
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job_own_1",
-		OrderID:        "ord-own",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-own-def",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-own-def", "ord-own", "job_own_1"),
-		SHA256Checksum: checksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_own_1",
+		OrderID:         "ord-own",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-own-def",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-own-def", "ord-own", "job_own_1"),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -303,16 +308,21 @@ func TestSpooler_UnrelatedDeferredOrder_DoesNotInterruptActivePINTransaction(t *
 	client.pinController = pinCtrl
 
 	unrelatedCmd := contracts.PrintJobCommand{
-		JobID:          "job_other_1",
-		OrderID:        "ord-other",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-unrel-def",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_other_1",
+		OrderID:         "ord-other",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-unrel-def",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, unrelatedCmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob unrelatedCmd: %v", err)
@@ -403,16 +413,21 @@ func TestSpooler_DrainDeferredJobs_FailsClosedOnMissingOrIncompleteDurableState(
 
 	// 1. Non-persisted command in deferredJobs must fail closed
 	nonPersisted := contracts.PrintJobCommand{
-		JobID:          "job-nonpersisted",
-		OrderID:        "ord-nonpersisted",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-fc-def",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-nonpersisted",
+		OrderID:         "ord-nonpersisted",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-fc-def",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	client.deferJobsInOrder([]contracts.PrintJobCommand{nonPersisted})
 	client.drainDeferredJobsIfSafe(ctx)
@@ -425,16 +440,21 @@ func TestSpooler_DrainDeferredJobs_FailsClosedOnMissingOrIncompleteDurableState(
 	client.deferredJobs = nil
 	client.deferredMu.Unlock()
 	incomplete := contracts.PrintJobCommand{
-		JobID:          "job-inc-0",
-		OrderID:        "ord-inc",
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-fc-def",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-inc-0",
+		OrderID:         "ord-inc",
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-fc-def",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, incomplete, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob incomplete: %v", err)
@@ -458,13 +478,15 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 		t.Fatalf("ResetPaperTray: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	checksum := hex.EncodeToString(sum[:])
 
 	var downloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pdf") { downloads.Add(1) }
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			downloads.Add(1)
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pdfBytes)
 	}))
@@ -560,18 +582,23 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 
 	// Unrelated 2-doc order B arrives while printer is healthy and accepting
 	cmdB0 := contracts.PrintJobCommand{
-		JobID:          "job_B_0",
-		OrderID:        "ord-other-B",
-		DocumentIndex:  0,
-		TotalDocuments: 2,
-		KioskID:        "kiosk-2doc-pin",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-2doc-pin", "ord-other-B", "job_B_0"),
-		SHA256Checksum: checksum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job_B_0",
+		OrderID:         "ord-other-B",
+		DocumentIndex:   0,
+		TotalDocuments:  2,
+		KioskID:         "kiosk-2doc-pin",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-2doc-pin", "ord-other-B", "job_B_0"),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmdB1 := cmdB0
 	cmdB1.JobID = "job_B_1"
@@ -689,16 +716,21 @@ func TestSpooler_ConcurrentExecutionOwnership_Vs_SyncCustomerServiceState(t *tes
 	client.CheckPrinterHealth(ctx)
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-conc-own-1",
-		OrderID:        "ord-conc-own-1",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-conc-own",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-conc-own-1",
+		OrderID:         "ord-conc-own-1",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-conc-own",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)

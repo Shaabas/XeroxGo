@@ -29,7 +29,7 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	var cupsMode atomic.Int32 // 0=NOT_ACCEPTING, 1=UNKNOWN, 2=JAM, 3=ACCEPTING
@@ -117,6 +117,11 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-cups-no", OrderID: "ord-cups-no", TotalDocuments: 1, KioskID: "kiosk-local-cups-adm",
 		DownloadURL: canonicalTestDownloadURL("kiosk-local-cups-adm", "ord-cups-no", "job-cups-no"), SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd1)
@@ -135,6 +140,11 @@ func TestSpoolerCanonical_LocalCUPSAdmissionAndRecoveryBarrier(t *testing.T) {
 	cmd2 := contracts.PrintJobCommand{
 		JobID: "job-cups-unk", OrderID: "ord-cups-unk", TotalDocuments: 1, KioskID: "kiosk-local-cups-adm",
 		DownloadURL: canonicalTestDownloadURL("kiosk-local-cups-adm", "ord-cups-unk", "job-cups-unk"), SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd2, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd2)
@@ -177,7 +187,7 @@ func TestSpoolerCanonical_ActivePrint_RealStructuredCUPSRunner(t *testing.T) {
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -296,6 +306,11 @@ func TestSpoolerCanonical_ActivePrint_RealStructuredCUPSRunner(t *testing.T) {
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-real-cups-ipp-01", OrderID: "ord-real-cups-ipp-01", TotalDocuments: 1, KioskID: "kiosk-real-cups-ipp",
 		DownloadURL: canonicalTestDownloadURL("kiosk-real-cups-ipp", "ord-real-cups-ipp-01", "job-real-cups-ipp-01"), SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd)
@@ -395,7 +410,7 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
@@ -469,6 +484,11 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 	cmdDef := contracts.PrintJobCommand{
 		JobID: "job-local-def", OrderID: "ord-local-def", TotalDocuments: 1, KioskID: "kiosk-local-hook",
 		DownloadURL: canonicalTestDownloadURL("kiosk-local-hook", "ord-local-def", "job-local-def"), SHA256Checksum: pdfSum, TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmdDef, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmdDef)
@@ -489,6 +509,11 @@ func TestSpoolerCanonical_LocalCUPSFlipAtPreSubmissionHook_AndDeferredDrainOnce(
 	cmdHook := contracts.PrintJobCommand{
 		JobID: "job-local-hook", OrderID: "ord-local-hook", TotalDocuments: 1, KioskID: "kiosk-local-hook",
 		DownloadURL: canonicalTestDownloadURL("kiosk-local-hook", "ord-local-hook", "job-local-hook"), SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmdHook, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmdHook)
@@ -515,7 +540,7 @@ func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) 
 		t.Fatalf("ResetPaperTray failed: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfBytes)
 	pdfSum := hex.EncodeToString(sum[:])
 	var downloadHits atomic.Int32
@@ -614,6 +639,11 @@ func TestSpoolerCanonical_LocalCUPSDeferredRecovery_CompletesOnce(t *testing.T) 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-local-rec-01", OrderID: "ord-local-rec-01", TotalDocuments: 1, KioskID: "kiosk-local-rec",
 		DownloadURL: canonicalTestDownloadURL("kiosk-local-rec", "ord-local-rec-01", "job-local-rec-01"), SHA256Checksum: pdfSum, TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)

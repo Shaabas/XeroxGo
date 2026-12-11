@@ -2265,3 +2265,74 @@ VALUES (?, ?, ?, ?, 'DISPATCHED', 200, 2, 1, ?, ?);
 		}
 	}
 }
+
+func TestCapturePayment_MissingOrderDocumentsFailsClosedAndPreservesPayment(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	kioskID := "kiosk-miss"
+	orderID := "ord-miss-1"
+
+	// Insert a PENDING_PAYMENT order row + print_configs without persisted order_documents.
+	_, err := s.DB().ExecContext(ctx, `
+INSERT INTO orders (
+	order_id, job_id, kiosk_id, display_code, status, price_paise,
+	total_pages, total_sheets, created_at_ns, updated_at_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		orderID, "job-miss-1", kioskID, "1111", string(contracts.JobStatusPendingPayment), 500,
+		2, 2, now.UnixNano(), now.UnixNano(),
+	)
+	if err != nil {
+		t.Fatalf("insert order: %v", err)
+	}
+	_, err = s.DB().ExecContext(ctx, `
+INSERT INTO print_configs (order_id, download_url, sha256_checksum, total_pages, total_sheets, copies, duplex, start_from_page, color_mode)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		orderID, "https://example.invalid/missing.pdf", strings.Repeat("a", 64), 2, 2, 1, string(contracts.DuplexSimplex), 1, "BW",
+	)
+	if err != nil {
+		t.Fatalf("insert print_configs: %v", err)
+	}
+
+	pay := PaymentRecord{
+		PaymentID:   "pay-miss-1",
+		OrderID:     orderID,
+		KioskID:     kioskID,
+		AmountPaise: 500,
+		Status:      "captured",
+		Provider:    "razorpay",
+	}
+
+	// 1. Fresh payment capture on an order missing order_documents fails closed before dispatch.
+	res, err := s.CapturePaymentAndCheckDispatch(ctx, pay, now)
+	if err == nil || !strings.Contains(err.Error(), "has no documents") {
+		t.Fatalf("expected fail-closed error for missing order documents, got res=%+v err=%v", res, err)
+	}
+	if res != nil {
+		t.Fatalf("expected nil result on fail-closed error, got %+v", res)
+	}
+
+	// 2. If a verified captured payment already exists, idempotent replay also fails closed
+	// without falling back to order.Command or losing the captured payment row.
+	_, err = s.DB().ExecContext(ctx, `
+INSERT INTO payments (payment_id, order_id, kiosk_id, session_id, amount_paise, status, provider, created_at_ns)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+		pay.PaymentID, pay.OrderID, kioskID, "", pay.AmountPaise, "captured", pay.Provider, now.UnixNano(),
+	)
+	if err != nil {
+		t.Fatalf("insert payment: %v", err)
+	}
+
+	res2, err2 := s.CapturePaymentAndCheckDispatch(ctx, pay, now.Add(time.Second))
+	if err2 == nil || !strings.Contains(err2.Error(), "no persisted order documents") || res2 != nil {
+		t.Fatalf("expected idempotent replay to fail closed without fallback, got res=%+v err=%v", res2, err2)
+	}
+
+	var payCount int
+	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM payments WHERE payment_id = ? AND order_id = ?`, pay.PaymentID, pay.OrderID).Scan(&payCount); err != nil {
+		t.Fatalf("query payments: %v", err)
+	}
+	if payCount != 1 {
+		t.Fatalf("expected 1 preserved payment row, got %d", payCount)
+	}
+}

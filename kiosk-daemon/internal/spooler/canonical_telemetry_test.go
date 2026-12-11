@@ -218,7 +218,7 @@ func TestSpoolerCanonical_MidPrintExpiry_ConservativeUncertaintyPause_WithoutFab
 	defer st.Close()
 	_ = st.ResetPaperTray(ctx, 100)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfContent)
 	pdfSum := hex.EncodeToString(sum[:])
 
@@ -319,16 +319,21 @@ func TestSpoolerCanonical_MidPrintExpiry_ConservativeUncertaintyPause_WithoutFab
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-exp-mid-01",
-		OrderID:        "ord-exp-mid-01",
-		KioskID:        "kiosk-mid-exp",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-mid-exp", "ord-exp-mid-01", "job-exp-mid-01"),
-		SHA256Checksum: pdfSum,
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-exp-mid-01",
+		OrderID:         "ord-exp-mid-01",
+		KioskID:         "kiosk-mid-exp",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-mid-exp", "ord-exp-mid-01", "job-exp-mid-01"),
+		SHA256Checksum:  pdfSum,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	client.processJob(ctx, cmd)
@@ -505,20 +510,25 @@ func TestSpoolerCanonical_DurableExecutionBarrier_BlocksDrainAndSubmissionAfterH
 
 	// Unresolved paused job with submitted_to_printer=1 from prior session
 	pausedCmd := contracts.PrintJobCommand{
-		JobID:          "job-unresolved-paused",
-		KioskID:        "kiosk-barrier",
-		DownloadURL: "/api/k/kiosk-barrier/orders/job-unresolved-paused/jobs/job-unresolved-paused/pdf",
-		SHA256Checksum: strings.Repeat("a", 64),
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-unresolved-paused",
+		KioskID:         "kiosk-barrier",
+		DownloadURL:     "/api/k/kiosk-barrier/orders/job-unresolved-paused/jobs/job-unresolved-paused/pdf",
+		SHA256Checksum:  strings.Repeat("a", 64),
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, pausedCmd, contracts.JobStatusPausedError)
 	_ = st.MarkJobSubmitting(ctx, pausedCmd.JobID)
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(2)
 	sum := sha256.Sum256(pdfContent)
 	pdfSum := hex.EncodeToString(sum[:])
 	pdfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -561,16 +571,21 @@ func TestSpoolerCanonical_DurableExecutionBarrier_BlocksDrainAndSubmissionAfterH
 	// Defer a new job and attempt drainDeferredJobsIfSafe when kiosk has no active customer or print worker:
 	// MUST NOT admit work while execution-safety barrier is unresolved.
 	newCmd := contracts.PrintJobCommand{
-		JobID:          "job-new-deferred",
-		OrderID:        "ord-new-deferred",
-		KioskID:        "kiosk-barrier",
-		DownloadURL:    canonicalTestDownloadURL("kiosk-barrier", "ord-new-deferred", "job-new-deferred"),
-		SHA256Checksum: pdfSum,
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-new-deferred",
+		OrderID:         "ord-new-deferred",
+		KioskID:         "kiosk-barrier",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-barrier", "ord-new-deferred", "job-new-deferred"),
+		SHA256Checksum:  pdfSum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	client.queueMu.Lock()
 	client.deferredJobs = append(client.deferredJobs, newCmd)
@@ -823,15 +838,20 @@ func TestSpoolerCanonical_Correction2_ScreenSafetyAndActiveHealthyPrint(t *testi
 	// while still serializing physical submission for another job (excludeJobID=="job-other") AND
 	// blocking once PAUSED_ERROR!
 	activeCmd := contracts.PrintJobCommand{
-		JobID:          "job-active-healthy",
-		KioskID:        "kiosk-c2-screen",
-		DownloadURL: "/api/k/kiosk-c2-screen/orders/job-active-healthy/jobs/job-active-healthy/pdf",
-		SHA256Checksum: strings.Repeat("b", 64),
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-active-healthy",
+		KioskID:         "kiosk-c2-screen",
+		DownloadURL:     "/api/k/kiosk-c2-screen/orders/job-active-healthy/jobs/job-active-healthy/pdf",
+		SHA256Checksum:  strings.Repeat("b", 64),
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, activeCmd, contracts.JobStatusPrinting)
 	_ = st.MarkJobSubmitting(ctx, activeCmd.JobID)

@@ -120,11 +120,11 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 	downloadDir := filepath.Join(kioskTmpDir, "jobs")
 	previewPNG := filepath.Join(kioskTmpDir, "preview.png")
 
-	// 1. Upload 3 distinct documents with heterogeneous print settings
+	// 1. Upload 3 distinct documents with heterogeneous print settings (odd/even duplex, custom range, N-up, AUTO/PORTRAIT/LANDSCAPE, copies, BW/COLOR)
 	docTmpDir := t.TempDir()
 	d0 := createTestPDFWithPages(t, docTmpDir, 3)
-	d1 := createTestPDFWithPages(t, docTmpDir, 2)
-	d2 := createTestPDFWithPages(t, docTmpDir, 2)
+	d1 := createTestPDFWithPages(t, docTmpDir, 4)
+	d2 := createTestPDFWithPages(t, docTmpDir, 4)
 
 	b0, _ := os.ReadFile(d0)
 	b1, _ := os.ReadFile(d1)
@@ -134,9 +134,9 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 		[][]byte{b0, b1, b2},
 		[]string{"Report.pdf", "Invoice.pdf", "Notes.pdf"},
 		`[
-			{"copies": 1, "duplex": "DUPLEX_LONG_EDGE", "color_mode": "BW"},
-			{"copies": 2, "duplex": "SIMPLEX", "color_mode": "COLOR"},
-			{"copies": 1, "duplex": "SIMPLEX", "color_mode": "BW"}
+			{"copies": 1, "duplex": "DUPLEX_LONG_EDGE", "color_mode": "BW", "orientation": "AUTO", "pages_per_sheet": 1, "page_range": "all"},
+			{"copies": 2, "duplex": "SIMPLEX", "color_mode": "COLOR", "orientation": "PORTRAIT", "pages_per_sheet": 2, "page_range": "1,3,4"},
+			{"copies": 1, "duplex": "DUPLEX_SHORT_EDGE", "color_mode": "BW", "orientation": "LANDSCAPE", "pages_per_sheet": 4, "page_range": "1-4"}
 		]`,
 	)
 
@@ -239,6 +239,9 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 		if cd.Status != "COMPLETED" {
 			t.Errorf("expected cloud document %d (jobID=%s) status COMPLETED, got %s", i, cd.JobID, cd.Status)
 		}
+		if !strings.HasPrefix(cd.ObjectKey, "drafts/") {
+			t.Errorf("expected cloud document %d to reuse verified source object key under drafts/, got %q", i, cd.ObjectKey)
+		}
 		status, _, err := st.GetJobDispatchIntentStatus(ctx, cd.JobID)
 		if err != nil || status != "COMPLETED" {
 			t.Errorf("expected dispatch intent %s COMPLETED, got status=%s (err=%v)", cd.JobID, status, err)
@@ -257,7 +260,7 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 	defer kioskDB.Close()
 
 	rows, err := kioskDB.QueryContext(ctx, `
-		SELECT job_id, document_index, total_documents, status, copies, duplex, color_mode, total_pages, total_sheets, sheets_printed
+		SELECT job_id, document_index, total_documents, status, copies, duplex, color_mode, source_page_count, page_range, pages_per_sheet, orientation, total_pages, total_sheets, sheets_printed
 		FROM jobs
 		ORDER BY document_index ASC
 	`)
@@ -267,22 +270,26 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 	defer rows.Close()
 
 	type persistedJob struct {
-		jobID          string
-		documentIndex  int
-		totalDocuments int
-		status         string
-		copies         int
-		duplex         string
-		colorMode      string
-		totalPages     int
-		totalSheets    int
-		sheetsPrinted  int
+		jobID           string
+		documentIndex   int
+		totalDocuments  int
+		status          string
+		copies          int
+		duplex          string
+		colorMode       string
+		sourcePageCount int
+		pageRange       string
+		pagesPerSheet   int
+		orientation     string
+		totalPages      int
+		totalSheets     int
+		sheetsPrinted   int
 	}
 
 	var kioskJobs []persistedJob
 	for rows.Next() {
 		var pj persistedJob
-		if err := rows.Scan(&pj.jobID, &pj.documentIndex, &pj.totalDocuments, &pj.status, &pj.copies, &pj.duplex, &pj.colorMode, &pj.totalPages, &pj.totalSheets, &pj.sheetsPrinted); err != nil {
+		if err := rows.Scan(&pj.jobID, &pj.documentIndex, &pj.totalDocuments, &pj.status, &pj.copies, &pj.duplex, &pj.colorMode, &pj.sourcePageCount, &pj.pageRange, &pj.pagesPerSheet, &pj.orientation, &pj.totalPages, &pj.totalSheets, &pj.sheetsPrinted); err != nil {
 			t.Fatalf("failed to scan kiosk job row: %v", err)
 		}
 		kioskJobs = append(kioskJobs, pj)
@@ -292,21 +299,24 @@ func TestMultiDoc_E2E_FullFlowAndOrdering(t *testing.T) {
 		t.Fatalf("expected 3 jobs in kiosk DB, got %d", len(kioskJobs))
 	}
 
-	// Verify Document 0: 3 pages, duplex long edge, BW, 1 copy => 2 sheets
+	// Verify Document 0: 3 source pages, all, 1-up, AUTO, duplex long edge, BW, 1 copy => 3 sides, 2 sheets
 	if kioskJobs[0].documentIndex != 0 || kioskJobs[0].copies != 1 || kioskJobs[0].duplex != string(contracts.DuplexLongEdge) ||
-		kioskJobs[0].colorMode != "BW" || kioskJobs[0].totalSheets != 2 || kioskJobs[0].sheetsPrinted != 2 || kioskJobs[0].status != "COMPLETED" {
+		kioskJobs[0].colorMode != "BW" || kioskJobs[0].sourcePageCount != 3 || kioskJobs[0].pagesPerSheet != 1 || kioskJobs[0].orientation != "AUTO" ||
+		kioskJobs[0].totalPages != 3 || kioskJobs[0].totalSheets != 2 || kioskJobs[0].sheetsPrinted != 2 || kioskJobs[0].status != "COMPLETED" {
 		t.Errorf("kiosk job 0 mismatch: %+v", kioskJobs[0])
 	}
 
-	// Verify Document 1: 2 pages, simplex, COLOR, 2 copies => 4 sheets
+	// Verify Document 1: 4 source pages, "1,3,4", 2-up, PORTRAIT, simplex, COLOR, 2 copies => 2 sides, 4 sheets
 	if kioskJobs[1].documentIndex != 1 || kioskJobs[1].copies != 2 || kioskJobs[1].duplex != string(contracts.DuplexSimplex) ||
-		kioskJobs[1].colorMode != "COLOR" || kioskJobs[1].totalSheets != 4 || kioskJobs[1].sheetsPrinted != 4 || kioskJobs[1].status != "COMPLETED" {
+		kioskJobs[1].colorMode != "COLOR" || kioskJobs[1].sourcePageCount != 4 || kioskJobs[1].pageRange != "1,3,4" || kioskJobs[1].pagesPerSheet != 2 || kioskJobs[1].orientation != "PORTRAIT" ||
+		kioskJobs[1].totalPages != 2 || kioskJobs[1].totalSheets != 4 || kioskJobs[1].sheetsPrinted != 4 || kioskJobs[1].status != "COMPLETED" {
 		t.Errorf("kiosk job 1 mismatch: %+v", kioskJobs[1])
 	}
 
-	// Verify Document 2: 2 pages, simplex, BW, 1 copy => 2 sheets
-	if kioskJobs[2].documentIndex != 2 || kioskJobs[2].copies != 1 || kioskJobs[2].duplex != string(contracts.DuplexSimplex) ||
-		kioskJobs[2].colorMode != "BW" || kioskJobs[2].totalSheets != 2 || kioskJobs[2].sheetsPrinted != 2 || kioskJobs[2].status != "COMPLETED" {
+	// Verify Document 2: 4 source pages, "1-4", 4-up, LANDSCAPE, duplex short edge, BW, 1 copy => 1 side, 1 sheet
+	if kioskJobs[2].documentIndex != 2 || kioskJobs[2].copies != 1 || kioskJobs[2].duplex != string(contracts.DuplexShortEdge) ||
+		kioskJobs[2].colorMode != "BW" || kioskJobs[2].sourcePageCount != 4 || kioskJobs[2].pagesPerSheet != 4 || kioskJobs[2].orientation != "LANDSCAPE" ||
+		kioskJobs[2].totalPages != 1 || kioskJobs[2].totalSheets != 1 || kioskJobs[2].sheetsPrinted != 1 || kioskJobs[2].status != "COMPLETED" {
 		t.Errorf("kiosk job 2 mismatch: %+v", kioskJobs[2])
 	}
 

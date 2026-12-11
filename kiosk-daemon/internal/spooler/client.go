@@ -30,6 +30,7 @@ import (
 	"xeroxgo/kiosk-daemon/internal/state"
 	"xeroxgo/kiosk-daemon/internal/ui_ipc"
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 type wireMessage struct {
@@ -723,6 +724,11 @@ func (c *Client) Run(ctx context.Context) error {
 	if c.pinController != nil {
 		c.pinController.Start(ctx)
 		defer c.pinController.Stop()
+	}
+
+	// 0. Clean any abandoned qpdf preparation workspace before startup recovery or workers begin.
+	if err := printer.CleanupAbandonedPrepWorkspace(c.cfg.DownloadDir); err != nil {
+		log.Printf("[SPOOLER] Failed to clean abandoned PDF preparation workspace: %v", err)
 	}
 
 	// 1. Read-only startup diagnostics and durable startup recovery BEFORE advertising readiness.
@@ -1419,10 +1425,14 @@ func (c *Client) sendJobAck(ctx context.Context, event contracts.JobProgressEven
 func isConflictingDuplicate(stored, incoming contracts.PrintJobCommand) bool {
 	if incoming.JobID != stored.JobID ||
 		incoming.KioskID != stored.KioskID ||
+		incoming.SourcePageCount != stored.SourcePageCount ||
 		incoming.TotalPages != stored.TotalPages ||
 		incoming.TotalSheets != stored.TotalSheets ||
 		incoming.Copies != stored.Copies ||
 		incoming.Duplex != stored.Duplex ||
+		strings.TrimSpace(incoming.PageRange) != strings.TrimSpace(stored.PageRange) ||
+		incoming.PagesPerSheet != stored.PagesPerSheet ||
+		!strings.EqualFold(strings.TrimSpace(incoming.Orientation), strings.TrimSpace(stored.Orientation)) ||
 		incoming.StartFromPage != stored.StartFromPage ||
 		!strings.EqualFold(incoming.SHA256Checksum, stored.SHA256Checksum) ||
 		incoming.DownloadURL != stored.DownloadURL ||
@@ -1795,14 +1805,18 @@ func (c *Client) handleIncomingJob(cmd contracts.PrintJobCommand) {
 			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid hexadecimal SHA256 checksum", cmd.JobID)
 			return false
 		}
-		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage < 1 || cmd.StartFromPage > cmd.TotalPages {
-			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid page/sheet/copy bounds", cmd.JobID)
+		if cmd.TotalPages < 1 || cmd.TotalSheets < 1 || cmd.Copies < 1 || cmd.StartFromPage != 1 {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid page/sheet/copy/start bounds", cmd.JobID)
 			return false
 		}
 		switch cmd.Duplex {
 		case contracts.DuplexSimplex, contracts.DuplexLongEdge, contracts.DuplexShortEdge:
 		default:
 			log.Printf("[SPOOLER] Rejecting incoming job %s: unsupported duplex mode %q", cmd.JobID, cmd.Duplex)
+			return false
+		}
+		if _, err := printplan.ValidateCommand(cmd); err != nil {
+			log.Printf("[SPOOLER] Rejecting incoming job %s: invalid print plan: %v", cmd.JobID, err)
 			return false
 		}
 		cmd.OrderID = orderID
@@ -1967,7 +1981,7 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 		Mode:            ui_ipc.ModePrinting,
 		CurrentPage:     pagesPrinted,
 		TotalPages:      cmd.TotalPages,
-		ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+		ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 		Message:         "Resuming print monitoring...",
 		Detail:          "Job ID: " + cmd.JobID,
 	})
@@ -2063,7 +2077,7 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 				Mode:            ui_ipc.ModePrinting,
 				CurrentPage:     pagesPrinted,
 				TotalPages:      cmd.TotalPages,
-				ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+				ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 				Message:         "Printing document...",
 				Detail:          "Job ID: " + cmd.JobID,
 			})
@@ -2781,6 +2795,20 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		return
 	}
 
+	// 2b. Fail closed against fresh physical submission if the job has prior progress,
+	// ambiguous submission state, an existing CUPS job ID, or StartFromPage != 1.
+	if savedJob.CUPSJobID != "" && strings.TrimSpace(c.cfg.CUPSQueue) != "" {
+		c.resumeCUPSMonitoring(ctx, savedJob)
+		return
+	}
+	if savedJob.SubmittedToPrinter || savedJob.CUPSJobID != "" || savedJob.BaselineCounterSet ||
+		savedJob.PagesPrinted > 0 || savedJob.SheetsPrinted > 0 || cmd.StartFromPage != 1 {
+		reason := fmt.Sprintf("fresh physical submission blocked (submitted=%v, cups_id=%q, baseline=%v, pages=%d, sheets=%d, start_from_page=%d); manual reconciliation required",
+			savedJob.SubmittedToPrinter, savedJob.CUPSJobID, savedJob.BaselineCounterSet, savedJob.PagesPrinted, savedJob.SheetsPrinted, cmd.StartFromPage)
+		c.handleJobError(ctx, cmd, savedJob.PagesPrinted, savedJob.SheetsPrinted, reason)
+		return
+	}
+
 	// 3. Download & verify PDF
 	finalPath := jobPDFPath(c.cfg.DownloadDir, cmd.JobID)
 
@@ -2862,6 +2890,13 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		}
 	}
 
+	preparedPath, prepCleanup, prepErr := printer.PrepareSourcePDFForPrint(ctx, finalPath, cmd)
+	if prepErr != nil {
+		c.handleJobError(ctx, cmd, pagesPrinted, sheetsPrinted, fmt.Sprintf("failed to prepare source PDF for print: %v", prepErr))
+		return
+	}
+	defer prepCleanup()
+
 	// 5b. Acquire or refresh canonical health snapshot before acquiring calibrationMu
 	// so CheckPrinterHealth never runs while calibrationMu is held.
 	_ = c.ensureOrCurrentHealthSnapshot(ctx)
@@ -2919,8 +2954,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		return
 	}
 
-	// 6. Imposed print artifact (zero Pi-side slicing or transformation)
-	printPath := finalPath
+	// 6. Prepared print artifact (verified source PDF or qpdf-extracted page selection)
+	printPath := preparedPath
 	streamCmd := cmd
 
 	// 7. Register genuine live physical monitoring (PRINTING state is recorded only once pre-submission persistence succeeds)
@@ -2932,7 +2967,7 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 		Mode:            ui_ipc.ModePrinting,
 		CurrentPage:     pagesPrinted,
 		TotalPages:      cmd.TotalPages,
-		ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+		ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 		Message:         "Printing document...",
 		Detail:          docDetail,
 	})
@@ -3051,7 +3086,7 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 					Mode:            ui_ipc.ModePrinting,
 					CurrentPage:     pagesPrinted,
 					TotalPages:      cmd.TotalPages,
-					ProgressPercent: (pagesPrinted * 100) / cmd.TotalPages,
+					ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
 					Message:         "Printing document...",
 					Detail:          docDetail,
 				})
@@ -3396,6 +3431,23 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	}
 }
 
+func jobProgressPercent(sheetsPrinted, totalSheets int) int {
+	if totalSheets <= 0 || sheetsPrinted <= 0 {
+		return 0
+	}
+	if sheetsPrinted >= totalSheets {
+		return 100
+	}
+	pct := int((int64(sheetsPrinted) * 100) / int64(totalSheets))
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
 // recordPhysicalSheetProgress is the single shared accounting implementation used by both
 // initial execution and resumed monitoring to commit atomic SQLite progress and inventory updates.
 func (c *Client) recordPhysicalSheetProgress(
@@ -3421,10 +3473,41 @@ func (c *Client) recordPhysicalSheetProgress(
 	}
 
 	nextPages := *pagesPrinted
-	if cmd.Duplex == contracts.DuplexSimplex {
-		nextPages = (startPage - 1) + streamSheetsCompleted/cmd.Copies
-	} else {
-		nextPages = (startPage - 1) + (streamSheetsCompleted*2)/cmd.Copies
+	if targetSheets > 0 && cmd.TotalPages > 0 {
+		copies := cmd.Copies
+		if copies < 1 {
+			copies = 1
+		}
+		if copies == 1 {
+			copyPages := targetSheets
+			if cmd.Duplex != contracts.DuplexSimplex {
+				copyPages = targetSheets * 2
+			}
+			if startPage > 1 {
+				copyPages += startPage - 1
+			}
+			nextPages = copyPages
+		} else {
+			totalSheets := cmd.TotalSheets
+			if totalSheets <= 0 {
+				sheetsPerCopy := cmd.TotalPages
+				if cmd.Duplex != contracts.DuplexSimplex {
+					sheetsPerCopy = (cmd.TotalPages-1)/2 + 1
+				}
+				totalSheets = sheetsPerCopy * copies
+			}
+			if totalSheets > 0 {
+				basePage := 0
+				if startPage > 1 {
+					basePage = startPage - 1
+				}
+				remainingPages := cmd.TotalPages - basePage
+				if remainingPages < 0 {
+					remainingPages = 0
+				}
+				nextPages = basePage + int((int64(targetSheets)*int64(remainingPages))/int64(totalSheets))
+			}
+		}
 	}
 	if nextPages > cmd.TotalPages {
 		nextPages = cmd.TotalPages

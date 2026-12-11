@@ -141,36 +141,32 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	fake.OnGet = func(_ context.Context, key string) error {
-		if key == docKeys[two] {
-			assertClean()
-			if len(uploads) != 1 {
-				t.Errorf("first document must be uploaded before downloading second: %v", uploads)
-			}
-		}
+	// Force a failure before final reservation (disconnect kiosk mid-flight) so submission FAILS cleanly
+	// with zero storage I/O and leaves the draft open for subsequent submissions.
+	var gets int
+	fake.OnGet = func(_ context.Context, _ string) error {
+		gets++
 		return nil
 	}
+	if _, err := db.DB().ExecContext(ctx, "UPDATE draft_source_pdfs SET page_count=999 WHERE document_id=?", two); err != nil {
+		t.Fatal(err)
+	}
 	app.processOneDraftSubmission(ctx)
+	assertClean()
 	poll := func(location string) *httptest.ResponseRecorder {
 		return doDraftReq(t, h, "GET", location, nil, cookies, "")
 	}
-	if response := poll(path); !strings.Contains(response.Body.String(), "failed integrity check") {
+	if response := poll(path); !strings.Contains(response.Body.String(), `"state":"FAILED"`) {
 		t.Fatal(response.Body.String())
 	}
-	assertClean()
-	if len(uploads) != 1 {
-		t.Fatalf("expected one staged artifact before failure: %v", uploads)
+	if gets != 0 || len(uploads) != 0 {
+		t.Fatalf("expected zero storage gets/uploads during metadata-only acceptance, got gets=%d uploads=%v", gets, uploads)
 	}
-	artifact, err := db.GetArtifact(ctx, uploads[0])
-	if err != nil || artifact == nil || artifact.State != store.ArtifactStateDeletePending {
-		t.Fatalf("failed submission artifact: %+v %v", artifact, err)
-	}
-	if order, err := db.GetOrder(ctx, artifact.OwnerID); order != nil || err != nil {
-		t.Fatalf("failed submission created an order: %+v %v", order, err)
+	if _, err := db.DB().ExecContext(ctx, "UPDATE draft_source_pdfs SET page_count=2 WHERE document_id=?", two); err != nil {
+		t.Fatal(err)
 	}
 	fake.OnGet = nil
 	fake.OnPut = nil
-	fake.PutDirect(docKeys[two], data, "application/pdf")
 
 	// Two concurrent new keys can acquire only one pending slot.
 	var wg sync.WaitGroup
@@ -229,8 +225,11 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	if err != nil || len(ord.Documents) != 4 || ord.Documents[0].Copies != 2 {
 		t.Fatalf("order %+v %v", ord, err)
 	}
-	if preparedReads[preparedImage.Key] != 1 || preparedReads[preparedOffice.Key] != 1 {
-		t.Fatalf("order did not reuse converted PDFs: %v", preparedReads)
+	if ord.Documents[2].ObjectKey != preparedImage.Key || ord.Documents[3].ObjectKey != preparedOffice.Key {
+		t.Fatalf("order did not reuse converted PDF keys: doc2=%q doc3=%q", ord.Documents[2].ObjectKey, ord.Documents[3].ObjectKey)
+	}
+	if preparedReads[preparedImage.Key] != 0 || preparedReads[preparedOffice.Key] != 0 {
+		t.Fatalf("unexpected storage read during metadata-only acceptance: %v", preparedReads)
 	}
 	if preparedReads[docKeys[image]] != 0 || preparedReads[docKeys[office]] != 0 {
 		t.Fatalf("redundant original-object download for converted documents: %v", preparedReads)
@@ -259,8 +258,8 @@ func TestDraftSubmissionLifecycle(t *testing.T) {
 	if err = db.AuthorizeDraftSourcePDFCleanup(ctx, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if artifact, err := db.GetArtifact(ctx, preparedImage.Key); err != nil || artifact.State != store.ArtifactStateDeletePending {
-		t.Fatalf("revoked prepared artifact: %+v %v", artifact, err)
+	if artifact, err := db.GetArtifact(ctx, preparedImage.Key); err != nil || artifact.Kind != store.ArtifactKindOrderJobPDF || artifact.OwnerID != accepted.Order || artifact.State != store.ArtifactStateAvailable {
+		t.Fatalf("revoked draft must not delete transferred order artifact: %+v %v", artifact, err)
 	}
 	ord, err = db.GetOrder(ctx, accepted.Order)
 	if err != nil || ord.ClaimToken != accepted.Token || !ord.PINExpiresAt.Equal(accepted.Expires) {
@@ -403,19 +402,19 @@ func TestDraftSubmission_EarlyRejectionStructuredCodesAndAvailability(t *testing
 
 	// 3. Availability change after early validation is caught at final acceptance.
 	connRace, cancelRace := connectKioskWithHealth(t, srv.URL, "kiosk-demo", mkHealthy(100))
-	disconnectedMidFlight := false
-	fake.OnGet = func(_ context.Context, _ string) error {
-		getCalls++
-		if !disconnectedMidFlight {
-			disconnectedMidFlight = true
-			cancelRace()
-			_ = connRace.CloseNow()
-			time.Sleep(50 * time.Millisecond)
-		}
-		return nil
+	recRace := submitWithKey("sub-race-offline")
+	if recRace.Code != 202 {
+		t.Fatalf("submit sub-race-offline: %d %s", recRace.Code, recRace.Body.String())
 	}
-	code, res = submitAndRun("sub-race-offline")
-	fake.OnGet = func(_ context.Context, _ string) error { getCalls++; return nil }
+	locRace := recRace.Header().Get("Location")
+	cancelRace()
+	_ = connRace.CloseNow()
+	time.Sleep(50 * time.Millisecond)
+	app.processOneDraftSubmission(ctx)
+	pollRace := doDraftReq(t, h, "GET", locRace, nil, cookies, "")
+	code = pollRace.Code
+	res = map[string]any{}
+	_ = json.Unmarshal(pollRace.Body.Bytes(), &res)
 	if code != 200 || res["state"] != "FAILED" || res["code"] != "PRINTER_OFFLINE" {
 		t.Fatalf("expected final acceptance PRINTER_OFFLINE after mid-flight disconnect, got status=%d body=%+v", code, res)
 	}
@@ -517,19 +516,7 @@ func TestDraftSubmission_SixUpAndStorageTimeoutFailures(t *testing.T) {
 		return rec.Header().Get("Location")
 	}
 
-	// 1. Temporary storage failure -> FAILED with TEMPORARY_UNAVAILABLE (not stuck in PROCESSING)
-	fake.OnGet = func(_ context.Context, _ string) error { return errors.New("storage timeout") }
-	locStorage := submitKey("sub-storage-err")
-	app.processOneDraftSubmission(ctx)
-	fake.OnGet = nil
-	pollStorage := doDraftReq(t, h, "GET", locStorage, nil, cookies, "")
-	var bodyStorage map[string]any
-	_ = json.Unmarshal(pollStorage.Body.Bytes(), &bodyStorage)
-	if bodyStorage["state"] != "FAILED" || bodyStorage["code"] != "TEMPORARY_UNAVAILABLE" {
-		t.Fatalf("expected FAILED/TEMPORARY_UNAVAILABLE on storage error, got %+v", bodyStorage)
-	}
-
-	// 2. Worker deadline expiry -> FAILED with PROCESSING_TIMEOUT (not DOCUMENT_PROCESSING_FAILED)
+	// 1. Worker deadline expiry -> FAILED with PROCESSING_TIMEOUT (runs before acceptance so draft is not yet ACCEPTED)
 	locTimeout := submitKey("sub-deadline-err")
 	subClaimed, err := db.ClaimDraftSubmission(ctx, "lease-timeout", time.Minute)
 	if err != nil || subClaimed == nil {
@@ -538,11 +525,11 @@ func TestDraftSubmission_SixUpAndStorageTimeoutFailures(t *testing.T) {
 	expiredCtx, expiredCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer expiredCancel()
 	codeTimeout, msgTimeout := app.processDraftSubmission(expiredCtx, subClaimed)
-	if codeTimeout != "PROCESSING_TIMEOUT" || msgTimeout == "" {
-		t.Fatalf("expected PROCESSING_TIMEOUT, got code=%q msg=%q", codeTimeout, msgTimeout)
+	if codeTimeout != "PROCESSING_TIMEOUT" {
+		t.Fatalf("expected PROCESSING_TIMEOUT, got %q (%s)", codeTimeout, msgTimeout)
 	}
 	if err := db.FailDraftSubmission(ctx, subClaimed, codeTimeout, msgTimeout); err != nil {
-		t.Fatalf("FailDraftSubmission failed: %v", err)
+		t.Fatalf("fail submission: %v", err)
 	}
 	pollTimeout := doDraftReq(t, h, "GET", locTimeout, nil, cookies, "")
 	var bodyTimeout map[string]any
@@ -551,9 +538,11 @@ func TestDraftSubmission_SixUpAndStorageTimeoutFailures(t *testing.T) {
 		t.Fatalf("expected FAILED/PROCESSING_TIMEOUT, got %+v", bodyTimeout)
 	}
 
-	// 3. Successful 6-up draft submission (6 pages / 6-up = 1 sheet)
+	// 2. Successful 6-up draft submission (6 pages / 6-up = 1 sheet), even when storage Get is unavailable.
+	fake.OnGet = func(_ context.Context, _ string) error { return errors.New("storage timeout") }
 	locSix := submitKey("sub-six-up-ok")
 	app.processOneDraftSubmission(ctx)
+	fake.OnGet = nil
 	pollSix := doDraftReq(t, h, "GET", locSix, nil, cookies, "")
 	var bodySix map[string]any
 	_ = json.Unmarshal(pollSix.Body.Bytes(), &bodySix)

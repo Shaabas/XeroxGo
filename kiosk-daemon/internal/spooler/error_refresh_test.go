@@ -480,6 +480,11 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	client.refreshPrinterHealthTelemetry(ctx)
 	if err := client.cfg.StateStore.SaveJob(ctx, contracts.PrintJobCommand{
 		JobID: "job-exec-unsafe", KioskID: "kiosk-refresh", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}, contracts.JobStatusPausedError); err != nil {
 		t.Fatalf("SaveJob: %v", err)
 	}
@@ -561,16 +566,21 @@ func TestLiveMonitoredReadinessEvaluation_DoesNotBlockOnActiveMu(t *testing.T) {
 	client.refreshPrinterHealthTelemetry(ctx)
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-live-mon-lock-free",
-		OrderID:        "ord-live-mon-lock-free",
-		KioskID:        "kiosk-err-refresh-1",
-		DownloadURL: "/api/k/kiosk-err-refresh-1/orders/ord-live-mon-lock-free/jobs/job-live-mon-lock-free/pdf",
-		SHA256Checksum: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		TotalPages:     2,
-		TotalSheets:    2,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-live-mon-lock-free",
+		OrderID:         "ord-live-mon-lock-free",
+		KioskID:         "kiosk-err-refresh-1",
+		DownloadURL:     "/api/k/kiosk-err-refresh-1/orders/ord-live-mon-lock-free/jobs/job-live-mon-lock-free/pdf",
+		SHA256Checksum:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		TotalPages:      2,
+		TotalSheets:     2,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := client.cfg.StateStore.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 		t.Fatalf("SaveJob: %v", err)

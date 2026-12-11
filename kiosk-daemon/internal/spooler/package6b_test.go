@@ -39,12 +39,22 @@ func TestPackage6B_DefinitelyUnsubmittedFailure_FinalizesWithoutInventoryInvalid
 		KioskID: "kiosk-1", DisplayCode: "1111", DownloadURL: "/api/k/kiosk-1/orders/job-unsub-0/jobs/job-unsub-0/pdf",
 		SHA256Checksum: strings.Repeat("0", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	doc1 := contracts.PrintJobCommand{
 		JobID: "job-unsub-1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 2,
 		KioskID: "kiosk-1", DisplayCode: "1111", DownloadURL: "/api/k/kiosk-1/orders/job-unsub-1/jobs/job-unsub-1/pdf",
 		SHA256Checksum: strings.Repeat("1", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	for _, cmd := range []contracts.PrintJobCommand{doc0, doc1} {
 		if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
@@ -103,6 +113,11 @@ func TestPackage6B_SubmittedFailure_ActiveFaultPausesAndInvalidatesInventory_The
 			KioskID: "kiosk-1", DisplayCode: "2222", DownloadURL: "/api/k/kiosk-1/orders/job-1/jobs/job-1/pdf",
 			SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 			Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+			SourcePageCount: 2,
+			PageRange:       "all",
+			PagesPerSheet:   1,
+			Orientation:     "AUTO",
+			ColorMode:       "BW",
 		}
 	}
 	d0, d1, d2 := makeDoc("job-sub-0", 0), makeDoc("job-sub-1", 1), makeDoc("job-sub-2", 2)
@@ -250,6 +265,11 @@ func TestPackage6B_OutcomeSyncRetransmitsOnReconnectWithOriginalTimestamp(t *tes
 		KioskID: "kiosk-sync", DisplayCode: "3333", DownloadURL: "/api/k/kiosk-sync/orders/ord-sync-1/jobs/job-sync-1/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -351,6 +371,11 @@ func TestPackage6B_HealthyButPrinting_And_PreCancellationTelemetry_CannotFinaliz
 		KioskID: "kiosk-1", DisplayCode: "1212", DownloadURL: "/api/k/kiosk-1/orders/ord-quiesce-1/jobs/job-quiesce-1/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob: %v", err)
@@ -453,6 +478,11 @@ func TestPackage6B_ActiveFaultWithResumedProcessingCUPS_AttemptsSafeTermination(
 		KioskID: "kiosk-1", DisplayCode: "1313", DownloadURL: "/api/k/kiosk-1/orders/ord-resproc-1/jobs/job-resproc-1/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "1.1", 8, time.Now().UTC())
@@ -508,6 +538,11 @@ func TestPackage6B_CompletedCUPSWithFullVerifiedSheets_WithoutCounterEvidence_Ca
 		KioskID: "kiosk-1", DisplayCode: "1414", DownloadURL: "/api/k/kiosk-1/orders/ord-comp6b-nocnt/jobs/job-comp6b-nocnt/pdf",
 		SHA256Checksum: strings.Repeat("e", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "1.1", 8, time.Now().UTC())
@@ -578,12 +613,22 @@ func TestPackage6B_InterruptedCUPS_WithValidCounterEvidence_CompletesAndFinalize
 		KioskID: "kiosk-1", DisplayCode: "1415", DownloadURL: "/api/k/kiosk-1/orders/job-comp6b-v0/jobs/job-comp6b-v0/pdf",
 		SHA256Checksum: strings.Repeat("e", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-comp6b-v1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 2,
 		KioskID: "kiosk-1", DisplayCode: "1415", DownloadURL: "/api/k/kiosk-1/orders/job-comp6b-v1/jobs/job-comp6b-v1/pdf",
 		SHA256Checksum: strings.Repeat("f", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd0, contracts.JobStatusDispatched)
 	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusDispatched)
@@ -674,6 +719,11 @@ func TestPackage6B_FailedSQLiteTx_RetainsFailClosedBarrier(t *testing.T) {
 		KioskID: "kiosk-1", DisplayCode: "1515", DownloadURL: "/api/k/kiosk-1/orders/ord-failtx-1/jobs/job-failtx-1/pdf",
 		SHA256Checksum: strings.Repeat("f", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = realSt.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 
@@ -717,6 +767,11 @@ func TestPackage6B_LostCompletedOutcome_RetransmitsWithOriginalTimestamp_And_Sta
 		KioskID: "kiosk-compsync", DisplayCode: "1616", DownloadURL: "/api/k/kiosk-compsync/orders/ord-compsync-1/jobs/job-compsync-1/pdf",
 		SHA256Checksum: strings.Repeat("1", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusPrinting)
 	origTS := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Millisecond)
@@ -875,6 +930,11 @@ func TestPackage6B_IdleConnection_ReceivesNewPendingOutcomeViaSignalAndAck(t *te
 		KioskID: "kiosk-idle-sig", DisplayCode: "1717", DownloadURL: "/api/k/kiosk-idle-sig/orders/ord-idle-sig-1/jobs/job-idle-sig-1/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusPrinting)
 	if err := st.RecordSheetProgress(ctx, contracts.JobProgressEvent{
@@ -929,6 +989,11 @@ func TestPackage6B_PendingOutcomeQueryFailure_BlocksAdmission(t *testing.T) {
 		KioskID: "kiosk-1", DisplayCode: "1818", DownloadURL: "/api/k/kiosk-1/orders/ord-penderr-1/jobs/job-penderr-1/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	client.handleIncomingJob(cmd)
 	if j, err := realSt.GetJob(ctx, cmd.JobID); err != nil || j != nil {
@@ -976,6 +1041,11 @@ func TestPackage6B_ThreeHealthyHealthCheckCycles_DoNotClearUnresolvedPersistence
 		KioskID: "kiosk-1", DisplayCode: "1919", DownloadURL: "/api/k/kiosk-1/orders/ord-bar-1/jobs/job-bar-1/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = realSt.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 
@@ -1068,12 +1138,22 @@ func TestPackage6B_UnrelatedFinalization_DoesNotClearPersistenceBarrier(t *testi
 		KioskID: "kiosk-1", DisplayCode: "2020", DownloadURL: "/api/k/kiosk-1/orders/ord-bar-a/jobs/job-bar-a/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmdB := contracts.PrintJobCommand{
 		JobID: "job-bar-b", OrderID: "ord-bar-b", DocumentIndex: 0, TotalDocuments: 1,
 		KioskID: "kiosk-1", DisplayCode: "2021", DownloadURL: "/api/k/kiosk-1/orders/ord-bar-b/jobs/job-bar-b/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = realSt.SaveJob(ctx, cmdA, contracts.JobStatusDispatched)
 	_ = realSt.SaveJob(ctx, cmdB, contracts.JobStatusDispatched)
@@ -1125,6 +1205,11 @@ func TestPackage6B_VerifyPostTerminationQuiescence_NoRecursiveDeadlock(t *testin
 		KioskID: "kiosk-1", DisplayCode: "2121", DownloadURL: "/api/k/kiosk-1/orders/ord-dlq-1/jobs/job-dlq-1/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "1.1", 8, time.Now().UTC())
@@ -1257,12 +1342,22 @@ func TestPackage6B_RestartSafety_UnsubmittedFinalizeFailure_CannotReprint(t *tes
 		KioskID: "kiosk-1", DisplayCode: "2323", DownloadURL: "/api/k/kiosk-1/orders/ord-restart-unsub/jobs/job-ru-0/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-ru-1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 2,
 		KioskID: "kiosk-1", DisplayCode: "2323", DownloadURL: "/api/k/kiosk-1/orders/ord-restart-unsub/jobs/job-ru-1/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st1.SaveJob(ctx, cmd0, contracts.JobStatusDispatched); err != nil {
 		t.Fatalf("SaveJob(cmd0): %v", err)
@@ -1445,7 +1540,7 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 		t.Fatalf("openCalibratedTestStore: %v", err)
 	}
 
-	pdfBytes := []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+	pdfBytes := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfBytes)
 	var doc0DownloadCount, doc1DownloadCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1465,12 +1560,22 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 		KioskID: "kiosk-1", DisplayCode: "2424", DownloadURL: "/api/k/kiosk-1/orders/ord-resume-disp/jobs/job-rd-0/pdf",
 		SHA256Checksum: hex.EncodeToString(sum[:]), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-rd-1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 2,
 		KioskID: "kiosk-1", DisplayCode: "2424", DownloadURL: "/api/k/kiosk-1/orders/ord-resume-disp/jobs/job-rd-1/pdf",
 		SHA256Checksum: hex.EncodeToString(sum[:]), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd0, contracts.JobStatusCompleted); err != nil {
 		t.Fatalf("SaveJob cmd0: %v", err)
@@ -1490,7 +1595,7 @@ func TestPackage6B_Restart_UntouchedDispatchedJobs_ResumeNormally(t *testing.T) 
 	client, err := NewClient(ClientConfig{
 		CloudURL: wsURLFromHTTP(srv.URL), KioskSecret: "test-secret", KioskID: "kiosk-1", StateStore: st2, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
-		MockHealth:     testHealthyMockHealth,
+		MockHealth: testHealthyMockHealth,
 		MockCUPSPrint: func(_ context.Context, _ string, cmd contracts.PrintJobCommand, _ string, onPage func(int)) error {
 			switch cmd.JobID {
 			case cmd0.JobID:
@@ -1562,7 +1667,9 @@ func TestPackage6B_ProcessingBoundaryFailure_PreventsDownloadAndPrint(t *testing
 
 	var downloaded, printed atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pdf") { downloaded.Store(true) }
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			downloaded.Store(true)
+		}
 		_, _ = w.Write([]byte("%PDF-1.4\n"))
 	}))
 	defer srv.Close()
@@ -1572,6 +1679,11 @@ func TestPackage6B_ProcessingBoundaryFailure_PreventsDownloadAndPrint(t *testing
 		KioskID: "kiosk-1", DisplayCode: "2525", DownloadURL: "/api/k/kiosk-1/orders/ord-bf-1/jobs/job-bf-1/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 
@@ -1618,18 +1730,33 @@ func TestPackage6B_Restart_CompletedPrefixPreserved_StartedOrderStopsWithoutRepr
 		KioskID: "kiosk-1", DisplayCode: "2626", DownloadURL: "/api/k/kiosk-1/orders/job-sp-0/jobs/job-sp-0/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-sp-1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 3,
 		KioskID: "kiosk-1", DisplayCode: "2626", DownloadURL: "/api/k/kiosk-1/orders/job-sp-1/jobs/job-sp-1/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd2 := contracts.PrintJobCommand{
 		JobID: "job-sp-2", OrderID: orderID, DocumentIndex: 2, TotalDocuments: 3,
 		KioskID: "kiosk-1", DisplayCode: "2626", DownloadURL: "/api/k/kiosk-1/orders/job-sp-2/jobs/job-sp-2/pdf",
 		SHA256Checksum: strings.Repeat("c", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd0, contracts.JobStatusCompleted)
 	_ = st.SaveJob(ctx, cmd1, contracts.JobStatusSpooling)
@@ -1708,6 +1835,11 @@ func TestPackage6B_Restart_PotentiallySubmittedJob_NeverAutoReprints(t *testing.
 		KioskID: "kiosk-1", DisplayCode: "2727", DownloadURL: "/api/k/kiosk-1/orders/ord-ps-1/jobs/job-ps-1/pdf",
 		SHA256Checksum: strings.Repeat("d", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusSpooling)
 	_ = st.MarkJobSubmittingWithBaseline(ctx, cmd.JobID, true, 100, "1.1", 8, time.Now().UTC())
@@ -1766,12 +1898,22 @@ func TestPackage6B_DuplicateAndLateSibling_CannotRestartFailedOrder(t *testing.T
 		KioskID: "kiosk-1", DisplayCode: "2828", DownloadURL: "/api/k/kiosk-1/orders/" + orderID + "/jobs/job-dl-0/pdf",
 		SHA256Checksum: strings.Repeat("e", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	cmd1 := contracts.PrintJobCommand{
 		JobID: "job-dl-1", OrderID: orderID, DocumentIndex: 1, TotalDocuments: 2,
 		KioskID: "kiosk-1", DisplayCode: "2828", DownloadURL: "/api/k/kiosk-1/orders/" + orderID + "/jobs/job-dl-1/pdf",
 		SHA256Checksum: strings.Repeat("f", 64), TotalPages: 2, TotalSheets: 2, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd0, contracts.JobStatusSpooling); err != nil {
 		t.Fatalf("SaveJob cmd0: %v", err)
@@ -1800,7 +1942,7 @@ func TestPackage6B_DuplicateAndLateSibling_CannotRestartFailedOrder(t *testing.T
 	client, err := NewClient(ClientConfig{
 		CloudURL: "ws://127.0.0.1:1/ws", KioskID: "kiosk-1", StateStore: st, CUPSQueue: "DCPT310",
 		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
-		MockHealth:     testHealthyMockHealth,
+		MockHealth: testHealthyMockHealth,
 		MockCUPSPrint: func(_ context.Context, _ string, _ contracts.PrintJobCommand, _ string, _ func(int)) error {
 			printed.Store(true)
 			return nil
@@ -1838,6 +1980,11 @@ func TestPackage6B_DuplicateAndLateSibling_CannotRestartFailedOrder(t *testing.T
 		KioskID: "kiosk-1", DisplayCode: "2829", DownloadURL: "/api/k/kiosk-1/orders/ord-duplate-ok/jobs/job-dl-ok-0/pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	client.handleIncomingJob(okCmd)
 	if okJob, err := st.GetJob(ctx, okCmd.JobID); err != nil || okJob == nil || okJob.Status != contracts.JobStatusDispatched {
@@ -1923,6 +2070,11 @@ func TestPackage6B_StartupGetJobsByOrderIDFailure_RetainsBarrierAndNeverEmitsUnc
 		KioskID: "kiosk-sgbo", DisplayCode: "2929", DownloadURL: "https://example.com/doc.pdf",
 		SHA256Checksum: strings.Repeat("a", 64), TotalPages: 1, TotalSheets: 1, Copies: 1,
 		Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
 
@@ -1955,7 +2107,7 @@ func TestPackage6B_StartupGetJobsByOrderIDFailure_RetainsBarrierAndNeverEmitsUnc
 	client, err := NewClient(ClientConfig{
 		CloudURL: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), KioskID: "kiosk-sgbo", StateStore: wrapped,
 		CUPSQueue: "DCPT310", DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
-		MockHealth:     testHealthyMockHealth,
+		MockHealth: testHealthyMockHealth,
 		MockCUPSPrint: func(_ context.Context, _ string, _ contracts.PrintJobCommand, _ string, _ func(int)) error {
 			printed.Store(true)
 			return nil

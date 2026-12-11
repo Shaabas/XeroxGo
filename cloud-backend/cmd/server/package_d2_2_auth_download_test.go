@@ -5,9 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -320,39 +318,21 @@ VALUES ('sess_wrong_kiosk', 'kiosk-other', ?, 'COMPLETED', 500, ?, ?, ?);`,
 func TestD22_StableCanonicalPathsAcrossMultiDocAndRedispatch(t *testing.T) {
 	fakeObj := objectstore.NewFakeStore()
 	app, st, _ := setupD21AppServer(t, fakeObj)
+	app.cfg.independentUploadsEnabled = true
 	ctx := context.Background()
 
 	tmpDir := t.TempDir()
 	pdf1, _ := os.ReadFile(createTestPDFWithPages(t, tmpDir, 1))
 	pdf2, _ := os.ReadFile(createTestPDFWithPages(t, tmpDir, 2))
 
-	body := &bytes.Buffer{}
-	mw := multipart.NewWriter(body)
-	fw1, _ := mw.CreateFormFile("files", "doc1.pdf")
-	_, _ = fw1.Write(pdf1)
-	fw2, _ := mw.CreateFormFile("files", "doc2.pdf")
-	_, _ = fw2.Write(pdf2)
-	metaJSON, _ := json.Marshal([]map[string]any{
-		{"copies": 1, "duplex": "SIMPLEX", "color_mode": "BW"},
-		{"copies": 1, "duplex": "SIMPLEX", "color_mode": "BW"},
+	sub := submitDraftOrderForTest(t, app, app.routes(), "kiosk-d22-multi", [][]byte{pdf1, pdf2}, []string{"doc1.pdf", "doc2.pdf"}, []docItemMeta{
+		{Copies: 1, Duplex: "SIMPLEX", ColorMode: "BW"},
+		{Copies: 1, Duplex: "SIMPLEX", ColorMode: "BW"},
 	})
-	_ = mw.WriteField("metadata", string(metaJSON))
-	_ = mw.Close()
-
-	req := httptest.NewRequest(http.MethodPost, "/api/k/kiosk-d22-multi/upload", body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rec := httptest.NewRecorder()
-	app.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("upload failed: %d: %s", rec.Code, rec.Body.String())
-	}
-
 	var resp struct {
-		OrderID string `json:"order_id"`
+		OrderID string
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
+	resp.OrderID, _ = sub["order_id"].(string)
 
 	docsBefore, err := st.GetOrderDocuments(ctx, resp.OrderID)
 	if err != nil || len(docsBefore) != 2 {

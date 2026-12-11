@@ -298,16 +298,21 @@ func runMidPrintFaultScenario(t *testing.T, scenario string, expectedErrMsg stri
 
 	uniqueJobID := fmt.Sprintf("job-midprint-%s-%d-%d", scenario, os.Getpid(), time.Now().UnixNano()%1000000)
 	cmd := contracts.PrintJobCommand{
-		JobID:          uniqueJobID,
-		KioskID:        "kiosk-midprint-01",
-		DisplayCode:    "M999",
-		DownloadURL:    "https://example.local/doc.pdf",
-		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           uniqueJobID,
+		KioskID:         "kiosk-midprint-01",
+		DisplayCode:     "M999",
+		DownloadURL:     "https://example.local/doc.pdf",
+		SHA256Checksum:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
 	}
 
 	if err := store.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
@@ -678,9 +683,16 @@ func TestMidPrintHardwareFault_DistinguishCompletedFromHeld(t *testing.T) {
 
 	// Submit a fast job that will complete immediately (no gate)
 	cmd := contracts.PrintJobCommand{
-		JobID:       fmt.Sprintf("job-completed-%d", os.Getpid()),
-		Copies:      1,
-		TotalSheets: 1,
+		JobID:           fmt.Sprintf("job-completed-%d", os.Getpid()),
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Duplex:          contracts.DuplexSimplex,
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
 	}
 
 	var cupsJobID string

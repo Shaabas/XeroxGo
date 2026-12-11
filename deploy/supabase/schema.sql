@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS order_documents (
     document_index INTEGER NOT NULL CHECK (document_index >= 0),
     original_filename TEXT NOT NULL,
     download_url TEXT NOT NULL,
+    object_key TEXT NOT NULL DEFAULT '',
     sha256_checksum TEXT NOT NULL,
+    source_page_count INTEGER NOT NULL DEFAULT 0,
     total_pages INTEGER NOT NULL CHECK (total_pages > 0),
     total_sheets INTEGER NOT NULL CHECK (total_sheets > 0),
     copies INTEGER NOT NULL CHECK (copies > 0),
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS order_documents (
     UNIQUE(order_id, document_index)
 );
 CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_order_documents_object_key ON order_documents (object_key) WHERE object_key <> '';
 
 CREATE TABLE IF NOT EXISTS pin_reservations (
     kiosk_id TEXT NOT NULL,

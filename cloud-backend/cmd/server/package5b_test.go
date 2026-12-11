@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,12 +38,13 @@ func setupPackage5BTestServer(t *testing.T) (*appServer, *httptest.Server, strin
 
 	kioskSecret := "p5b-kiosk-secret-123456"
 	cfg := &serverConfig{
-		addr:           "localhost:0",
-		dbPath:         dbPath,
-		jobsDir:        jobsDir,
-		kioskSecret:    []byte(kioskSecret),
-		devMode:        false,
-		duplexEnabled:  false,
+		addr:                      "localhost:0",
+		dbPath:                    dbPath,
+		jobsDir:                   jobsDir,
+		kioskSecret:               []byte(kioskSecret),
+		devMode:                   false,
+		duplexEnabled:             false,
+		independentUploadsEnabled: true,
 	}
 
 	hub := ws.NewHub(st)
@@ -58,7 +58,9 @@ func setupPackage5BTestServer(t *testing.T) (*appServer, *httptest.Server, strin
 		convWake: make(chan struct{}, 10),
 	}
 
-	mux := app.routes()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.ServeHTTP)
+	mux.HandleFunc("/", app.routes().ServeHTTP)
 
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -157,69 +159,75 @@ func TestPackage5B_CloudCapabilityRejectionWithoutSilentConversion(t *testing.T)
 	pdfPath := createTestPDFWithPages(t, tmpDir, 2)
 	pdfBytes, _ := os.ReadFile(pdfPath)
 
-	postUpload := func(fields map[string]string) int {
-		body := &bytes.Buffer{}
-		w := multipart.NewWriter(body)
-		part, _ := w.CreateFormFile("file", "doc.pdf")
-		_, _ = part.Write(pdfBytes)
-		for k, v := range fields {
-			_ = w.WriteField(k, v)
+	submitDraftCheck := func(kioskID string, docsMeta []docItemMeta) (string, string) {
+		t.Helper()
+		const origin = "https://xeroxgo.example"
+		h := app.routes()
+		root := doDraftReq(t, h, http.MethodPost, "/api/drafts", nil, nil, origin)
+		if root.Code != http.StatusCreated {
+			t.Fatalf("create draft: %d %s", root.Code, root.Body.String())
 		}
-		_ = w.Close()
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/k/kiosk-5b-cap/upload", body)
-		req.Header.Set("Content-Type", w.FormDataContentType())
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("upload failed: %v", err)
+		cookies := root.Result().Cookies()
+		type subDoc struct {
+			DocumentID string      `json:"document_id"`
+			Options    docItemMeta `json:"options"`
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode
+		var subDocs []subDoc
+		for i, meta := range docsMeta {
+			docID, _ := addTestDirectDocument(t, h, cookies, fmt.Sprintf("doc%d.pdf", i), pdfBytes)
+			app.processNextDraftVerification(context.Background())
+			subDocs = append(subDocs, subDoc{DocumentID: docID, Options: meta})
+		}
+		payload, _ := json.Marshal(map[string]interface{}{
+			"kiosk_id":  kioskID,
+			"documents": subDocs,
+		})
+		req := httptest.NewRequest(http.MethodPost, origin+"/api/drafts/submissions", bytes.NewReader(payload))
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Idempotency-Key", fmt.Sprintf("idem-%d", time.Now().UnixNano()))
+		for _, ck := range cookies {
+			req.AddCookie(ck)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusAccepted {
+			t.Fatalf("submit draft: %d %s", rr.Code, rr.Body.String())
+		}
+		loc := rr.Header().Get("Location")
+		app.processOneDraftSubmission(context.Background())
+		poll := doDraftReq(t, h, http.MethodGet, loc, nil, cookies, origin)
+		var stResp map[string]interface{}
+		_ = json.Unmarshal(poll.Body.Bytes(), &stResp)
+		s, _ := stResp["state"].(string)
+		code, _ := stResp["code"].(string)
+		return s, code
 	}
 
-	if code := postUpload(map[string]string{"color_mode": "COLOR"}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for COLOR under demo policy, got %d", code)
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{ColorMode: "COLOR"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for COLOR under demo policy, got %s/%s", st, code)
 	}
-	if code := postUpload(map[string]string{"duplex": "DUPLEX_LONG_EDGE"}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for DUPLEX_LONG_EDGE under demo policy, got %d", code)
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{Duplex: "DUPLEX_LONG_EDGE"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for DUPLEX_LONG_EDGE under demo policy, got %s/%s", st, code)
 	}
-	if code := postUpload(map[string]string{"duplex": "DUPLEX_SHORT_EDGE"}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for DUPLEX_SHORT_EDGE under demo policy, got %d", code)
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{Duplex: "DUPLEX_SHORT_EDGE"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for DUPLEX_SHORT_EDGE under demo policy, got %s/%s", st, code)
 	}
-	if code := postUpload(map[string]string{"paper_size": "LETTER"}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for LETTER paper_size under demo policy, got %d", code)
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{PaperSize: "LETTER"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for LETTER paper_size under demo policy, got %s/%s", st, code)
 	}
-	if code := postUpload(map[string]string{"copies": "2", "duplex": "SIMPLEX", "color_mode": "BW", "pages_per_sheet": "2"}); code != http.StatusOK {
-		t.Fatalf("expected 200 for BW/SIMPLEX/2-copies/2-up under demo policy, got %d", code)
-	}
-
-	// Multi-doc metadata with non-A4 paper_size must be rejected
-	postMultiUpload := func(metadata string) int {
-		body := &bytes.Buffer{}
-		w := multipart.NewWriter(body)
-		part1, _ := w.CreateFormFile("file", "doc1.pdf")
-		_, _ = part1.Write(pdfBytes)
-		part2, _ := w.CreateFormFile("file", "doc2.pdf")
-		_, _ = part2.Write(pdfBytes)
-		_ = w.WriteField("metadata", metadata)
-		_ = w.Close()
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/k/kiosk-5b-cap/upload", body)
-		req.Header.Set("Content-Type", w.FormDataContentType())
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("multi-upload failed: %v", err)
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{Copies: 2, Duplex: "SIMPLEX", ColorMode: "BW", PagesPerSheet: 2}}); st != "ACCEPTED" {
+		t.Fatalf("expected ACCEPTED for BW/SIMPLEX/2-copies/2-up under demo policy, got %s/%s", st, code)
 	}
 
-	if code := postMultiUpload(`[{"copies":1,"paper_size":"LETTER"},{"copies":1,"paper_size":"A4"}]`); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for non-A4 paper_size in multi-file metadata, got %d", code)
+	// Multi-doc metadata with non-A4 paper_size, duplex, or color must be rejected
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{Copies: 1, PaperSize: "LETTER"}, {Copies: 1, PaperSize: "A4"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for non-A4 paper_size in multi-file metadata, got %s/%s", st, code)
 	}
-	if code := postMultiUpload(`[{"copies":1,"duplex":"DUPLEX_LONG_EDGE"},{"copies":1,"duplex":"SIMPLEX"}]`); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for DUPLEX in multi-file metadata, got %d", code)
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{Copies: 1, Duplex: "DUPLEX_LONG_EDGE"}, {Copies: 1, Duplex: "SIMPLEX"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for DUPLEX in multi-file metadata, got %s/%s", st, code)
 	}
-	if code := postMultiUpload(`[{"copies":1,"color_mode":"COLOR"},{"copies":1,"color_mode":"BW"}]`); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for COLOR in multi-file metadata, got %d", code)
+	if st, code := submitDraftCheck("kiosk-5b-cap", []docItemMeta{{Copies: 1, ColorMode: "COLOR"}, {Copies: 1, ColorMode: "BW"}}); st != "FAILED" || code != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for COLOR in multi-file metadata, got %s/%s", st, code)
 	}
 
 	// Verify /api/pricing advertises duplex_enabled=false and color_enabled=false
@@ -256,27 +264,45 @@ func TestPackage5B_ColorPricingDoesNotOverrideDemoPolicy(t *testing.T) {
 		t.Fatalf("expected color_enabled=false even when Pricing.ColorEnabled is true in DB, got %v", pricingResp["color_enabled"])
 	}
 
-	// 2. Upload with color_mode=COLOR must still be rejected
+	// 2. Draft submission with color_mode=COLOR must still be rejected
 	tmpDir := t.TempDir()
 	pdfPath := createTestPDFWithPages(t, tmpDir, 1)
 	pdfBytes, _ := os.ReadFile(pdfPath)
 
-	body := &bytes.Buffer{}
-	w := multipart.NewWriter(body)
-	part, _ := w.CreateFormFile("file", "doc.pdf")
-	_, _ = part.Write(pdfBytes)
-	_ = w.WriteField("color_mode", "COLOR")
-	_ = w.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/k/kiosk-5b-color/upload", body)
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	upResp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("upload request failed: %v", err)
+	const origin = "https://xeroxgo.example"
+	h := app.routes()
+	root := doDraftReq(t, h, http.MethodPost, "/api/drafts", nil, nil, origin)
+	if root.Code != http.StatusCreated {
+		t.Fatalf("create draft: %d %s", root.Code, root.Body.String())
 	}
-	_ = upResp.Body.Close()
-	if upResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 Bad Request for COLOR upload under demo policy despite DB color=true, got %d", upResp.StatusCode)
+	cookies := root.Result().Cookies()
+	docID, _ := addTestDirectDocument(t, h, cookies, "doc.pdf", pdfBytes)
+	app.processNextDraftVerification(context.Background())
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"kiosk_id":  "kiosk-5b-color",
+		"documents": []map[string]interface{}{{"document_id": docID, "options": map[string]interface{}{"color_mode": "COLOR"}}},
+	})
+	subReq := httptest.NewRequest(http.MethodPost, origin+"/api/drafts/submissions", bytes.NewReader(payload))
+	subReq.Header.Set("Origin", origin)
+	subReq.Header.Set("Idempotency-Key", "idem-5b-color")
+	for _, ck := range cookies {
+		subReq.AddCookie(ck)
+	}
+	subRec := httptest.NewRecorder()
+	h.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusAccepted {
+		t.Fatalf("submit failed: %d %s", subRec.Code, subRec.Body.String())
+	}
+	loc := subRec.Header().Get("Location")
+	app.processOneDraftSubmission(context.Background())
+	poll := doDraftReq(t, h, http.MethodGet, loc, nil, cookies, origin)
+	var stResp map[string]interface{}
+	_ = json.Unmarshal(poll.Body.Bytes(), &stResp)
+	gotState, _ := stResp["state"].(string)
+	gotCode, _ := stResp["code"].(string)
+	if gotState != "FAILED" || gotCode != "INVALID_DOCUMENT_SETTINGS" {
+		t.Fatalf("expected FAILED/INVALID_DOCUMENT_SETTINGS for COLOR under demo policy despite DB color=true, got %s/%s", gotState, gotCode)
 	}
 }
 
@@ -1399,23 +1425,40 @@ func TestPackage5B_UploadPINReservationAndCalibrationAtomicOrdering(t *testing.T
 		t.Fatalf("read test pdf failed: %v", err)
 	}
 
-	postUpload := func(copies string) int {
-		body := &bytes.Buffer{}
-		w := multipart.NewWriter(body)
-		part, _ := w.CreateFormFile("file", "doc.pdf")
-		_, _ = part.Write(pdfBytes)
-		_ = w.WriteField("copies", copies)
-		_ = w.WriteField("duplex", "SIMPLEX")
-		_ = w.WriteField("color_mode", "BW")
-		_ = w.Close()
-		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/k/%s/upload", ts.URL, kioskID), body)
-		req.Header.Set("Content-Type", w.FormDataContentType())
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("upload failed: %v", err)
+	submitDraftReservation := func(copies int) (string, string) {
+		const origin = "https://xeroxgo.example"
+		h := app.routes()
+		root := doDraftReq(t, h, http.MethodPost, "/api/drafts", nil, nil, origin)
+		if root.Code != http.StatusCreated {
+			t.Fatalf("create draft: %d %s", root.Code, root.Body.String())
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode
+		cookies := root.Result().Cookies()
+		docID, _ := addTestDirectDocument(t, h, cookies, "doc.pdf", pdfBytes)
+		app.processNextDraftVerification(context.Background())
+
+		payload, _ := json.Marshal(map[string]interface{}{
+			"kiosk_id":  kioskID,
+			"documents": []map[string]interface{}{{"document_id": docID, "options": map[string]interface{}{"copies": copies, "duplex": "SIMPLEX", "color_mode": "BW"}}},
+		})
+		subReq := httptest.NewRequest(http.MethodPost, origin+"/api/drafts/submissions", bytes.NewReader(payload))
+		subReq.Header.Set("Origin", origin)
+		subReq.Header.Set("Idempotency-Key", fmt.Sprintf("idem-%d", time.Now().UnixNano()))
+		for _, ck := range cookies {
+			subReq.AddCookie(ck)
+		}
+		subRec := httptest.NewRecorder()
+		h.ServeHTTP(subRec, subReq)
+		if subRec.Code != http.StatusAccepted {
+			t.Fatalf("submit failed: %d %s", subRec.Code, subRec.Body.String())
+		}
+		loc := subRec.Header().Get("Location")
+		app.processOneDraftSubmission(context.Background())
+		poll := doDraftReq(t, h, http.MethodGet, loc, nil, cookies, origin)
+		var stResp map[string]interface{}
+		_ = json.Unmarshal(poll.Body.Bytes(), &stResp)
+		s, _ := stResp["state"].(string)
+		code, _ := stResp["code"].(string)
+		return s, code
 	}
 
 	readDone := make(chan struct{})
@@ -1425,13 +1468,18 @@ func TestPackage5B_UploadPINReservationAndCalibrationAtomicOrdering(t *testing.T
 		<-proceedCommit
 	}
 
-	uploadStatusCh := make(chan int, 1)
+	type subRes struct {
+		state string
+		code  string
+	}
+	uploadStatusCh := make(chan subRes, 1)
 	go func() {
-		uploadStatusCh <- postUpload("25") // 2 pages * 25 copies = 50 sheets
+		st, code := submitDraftReservation(25) // 2 pages * 25 copies = 50 sheets
+		uploadStatusCh <- subRes{state: st, code: code}
 	}()
 
 	<-readDone
-	// Upload read 100 sheets and is paused before CreateOrderWithPaperCheck. Start downward calibration to 2 sheets.
+	// Reservation read 100 sheets and is paused before CreateOrderWithPaperCheck. Start downward calibration to 2 sheets.
 	refillErrCh := make(chan error, 1)
 	go func() {
 		refillErrCh <- app.hub.SendRefill(ctx, kioskID, 2)
@@ -1446,8 +1494,8 @@ func TestPackage5B_UploadPINReservationAndCalibrationAtomicOrdering(t *testing.T
 
 	close(proceedCommit)
 	app.beforeReserveCommitFn = nil
-	if code := <-uploadStatusCh; code != http.StatusOK {
-		t.Fatalf("expected upload that started before calibration to commit with 200 OK, got %d", code)
+	if res := <-uploadStatusCh; res.state != "ACCEPTED" {
+		t.Fatalf("expected submission that started before calibration to commit as ACCEPTED, got %+v", res)
 	}
 
 	// Calibration now transmits and completes to 2 sheets
@@ -1464,8 +1512,8 @@ func TestPackage5B_UploadPINReservationAndCalibrationAtomicOrdering(t *testing.T
 		t.Fatalf("SendRefill(2) failed: %v", err)
 	}
 
-	// Subsequent 50-sheet upload MUST be rejected (409 INSUFFICIENT_PAPER) against calibrated 2 sheets
-	if code := postUpload("25"); code != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict for 50-sheet upload after calibration to 2 sheets, got %d", code)
+	// Subsequent 50-sheet submission MUST be rejected (INSUFFICIENT_PAPER) against calibrated 2 sheets
+	if st, code := submitDraftReservation(25); st != "FAILED" || code != "INSUFFICIENT_PAPER" {
+		t.Fatalf("expected FAILED/INSUFFICIENT_PAPER for 50-sheet submission after calibration to 2 sheets, got %s/%s", st, code)
 	}
 }

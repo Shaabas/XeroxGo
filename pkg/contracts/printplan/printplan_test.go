@@ -240,3 +240,56 @@ func TestBuild_IdentitySelections(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateCommand(t *testing.T) {
+	validBase := func() contracts.PrintJobCommand {
+		return contracts.PrintJobCommand{
+			JobID:           "job-1",
+			OrderID:         "ord-1",
+			SourcePageCount: 8,
+			PageRange:       "1,3,5,8",
+			PagesPerSheet:   2,
+			Orientation:     "LANDSCAPE",
+			ColorMode:       "COLOR",
+			Duplex:          contracts.DuplexLongEdge,
+			Copies:          2,
+			TotalPages:      2,
+			TotalSheets:     2,
+		}
+	}
+
+	plan, err := ValidateCommand(validBase())
+	if err != nil {
+		t.Fatalf("ValidateCommand(valid) failed: %v", err)
+	}
+	if plan.AllPages || !reflect.DeepEqual(plan.SelectedPages, []int{1, 3, 5, 8}) || plan.ContentSidesPerCopy != 2 || plan.ExpectedTotalPhysicalSheets != 2 {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*contracts.PrintJobCommand)
+	}{
+		{"zero_source_page_count", func(c *contracts.PrintJobCommand) { c.SourcePageCount = 0 }},
+		{"invalid_pages_per_sheet", func(c *contracts.PrintJobCommand) { c.PagesPerSheet = 3 }},
+		{"zero_pages_per_sheet", func(c *contracts.PrintJobCommand) { c.PagesPerSheet = 0 }},
+		{"missing_orientation", func(c *contracts.PrintJobCommand) { c.Orientation = "" }},
+		{"invalid_orientation", func(c *contracts.PrintJobCommand) { c.Orientation = "DIAGONAL" }},
+		{"missing_color_mode", func(c *contracts.PrintJobCommand) { c.ColorMode = "" }},
+		{"invalid_color_mode", func(c *contracts.PrintJobCommand) { c.ColorMode = "SEPIA" }},
+		{"zero_copies", func(c *contracts.PrintJobCommand) { c.Copies = 0 }},
+		{"total_pages_mismatch", func(c *contracts.PrintJobCommand) { c.TotalPages = 3 }},
+		{"total_sheets_mismatch", func(c *contracts.PrintJobCommand) { c.TotalSheets = 4 }},
+		{"invalid_page_range", func(c *contracts.PrintJobCommand) { c.PageRange = "9-10" }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := validBase()
+			tc.mutate(&cmd)
+			if _, err := ValidateCommand(cmd); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

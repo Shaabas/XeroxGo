@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/url"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"xeroxgo/pkg/contracts"
+	"xeroxgo/pkg/contracts/printplan"
 )
 
 // CommandRunner executes a command with context and returns combined output or stdout.
@@ -609,34 +611,76 @@ func (e *AttributionCompromisedError) Error() string {
 }
 
 // ExpectedCounterDelta returns the expected hardware counter delta for the job given its unit.
-// For RFC 3805 unit 7 (impressions) on simplex, 1 impression equals 1 sheet.
+// For RFC 3805 unit 7 (impressions), each imposed content side is 1 impression, so expected
+// impressions across copies is TotalPages * Copies (unused duplex backs are not assumed to
+// increment hardware impression counters).
 // For unit 8 (sheets) or uncalibrated mock unit 0, expected delta equals TotalSheets.
 func ExpectedCounterDelta(cmd contracts.PrintJobCommand, unit int64) int {
-	if cmd.Duplex == contracts.DuplexSimplex {
-		return cmd.TotalSheets
-	}
-	if unit == 7 && cmd.TotalPages > 0 && cmd.Copies > 0 {
-		return cmd.TotalPages * cmd.Copies
-	}
-	return cmd.TotalSheets
-}
-
-// ImpressionsToSheets converts attributable hardware counter delta into physical sheets.
-func ImpressionsToSheets(cmd contracts.PrintJobCommand, unit int64, delta int64) int {
-	if delta <= 0 {
+	if cmd.TotalSheets <= 0 {
 		return 0
 	}
 	if cmd.Duplex == contracts.DuplexSimplex || unit != 7 {
-		if int(delta) > cmd.TotalSheets {
+		return cmd.TotalSheets
+	}
+	if cmd.TotalPages <= 0 || cmd.Copies <= 0 {
+		return 0
+	}
+	p := int64(cmd.TotalPages)
+	c := int64(cmd.Copies)
+	if p > math.MaxInt64/c {
+		return 0
+	}
+	expected := p * c
+	if expected > int64(math.MaxInt) {
+		return 0
+	}
+	return int(expected)
+}
+
+// ImpressionsToSheets converts attributable hardware counter delta into cumulative physical sheets.
+// For unit 7 (impressions) on duplex jobs, each collated copy starts on a new sheet:
+//
+//	completeCopies = D / P, remainingImpressions = D % P
+//	sheets = completeCopies * S + ceil(remainingImpressions / 2)
+//
+// where P = TotalPages (content sides per copy) and S = ceil(P / 2) (sheets per copy).
+func ImpressionsToSheets(cmd contracts.PrintJobCommand, unit int64, delta int64) int {
+	if delta <= 0 || cmd.TotalSheets <= 0 {
+		return 0
+	}
+	if cmd.Duplex == contracts.DuplexSimplex || unit != 7 {
+		if delta >= int64(cmd.TotalSheets) {
 			return cmd.TotalSheets
 		}
 		return int(delta)
 	}
-	sheets := int((delta + 1) / 2)
-	if sheets > cmd.TotalSheets {
+	p := int64(cmd.TotalPages)
+	c := int64(cmd.Copies)
+	if p <= 0 || c <= 0 {
+		return 0
+	}
+	if p > math.MaxInt64/c {
+		return 0
+	}
+	expected := p * c
+	d := delta
+	if d > expected {
+		d = expected
+	}
+	sheetsPerCopy := (p-1)/2 + 1
+	completeCopies := d / p
+	remImpressions := d % p
+	if completeCopies > math.MaxInt64/sheetsPerCopy {
 		return cmd.TotalSheets
 	}
-	return sheets
+	sheets := completeCopies * sheetsPerCopy
+	if remImpressions > 0 {
+		sheets += (remImpressions-1)/2 + 1
+	}
+	if sheets > int64(cmd.TotalSheets) {
+		return cmd.TotalSheets
+	}
+	return int(sheets)
 }
 
 func isValidPageCounterReading(telem HardwareTelemetry) error {
@@ -823,6 +867,64 @@ func PrintPDFWithCUPSCustom(
 	return PrintPDFWithCUPSHooksCustom(ctx, runner, queue, cmd, pdfPath, onPage, pollInterval, nil)
 }
 
+// BuildCUPSPrintArgs validates the print command and constructs the canonical lp arguments.
+func BuildCUPSPrintArgs(queue string, cmd contracts.PrintJobCommand, pdfPath string) ([]string, error) {
+	if strings.TrimSpace(queue) == "" {
+		return nil, errors.New("queue name cannot be empty")
+	}
+	if strings.TrimSpace(pdfPath) == "" {
+		return nil, errors.New("pdf path cannot be empty")
+	}
+	if strings.TrimSpace(cmd.JobID) == "" {
+		return nil, errors.New("job_id cannot be empty")
+	}
+
+	plan, err := printplan.ValidateCommand(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("invalid print command: %w", err)
+	}
+	if plan.Copies > 999 {
+		return nil, fmt.Errorf("copies must be between 1 and 999, got %d", plan.Copies)
+	}
+
+	lpArgs := []string{
+		"-d", queue,
+		"-n", strconv.Itoa(plan.Copies),
+		"-t", cmd.JobID,
+		"-o", "media=A4",
+		"-o", "print-scaling=fit",
+		"-o", "number-up=" + strconv.Itoa(plan.PagesPerSheet),
+		"-o", "number-up-layout=lrtb",
+		"-o", "collate=true",
+		"-o", "multiple-document-handling=separate-documents-collated-copies",
+	}
+
+	switch plan.Duplex {
+	case contracts.DuplexLongEdge:
+		lpArgs = append(lpArgs, "-o", "sides=two-sided-long-edge")
+	case contracts.DuplexShortEdge:
+		lpArgs = append(lpArgs, "-o", "sides=two-sided-short-edge")
+	default:
+		lpArgs = append(lpArgs, "-o", "sides=one-sided")
+	}
+
+	if plan.ColorMode == "COLOR" {
+		lpArgs = append(lpArgs, "-o", "print-color-mode=color")
+	} else {
+		lpArgs = append(lpArgs, "-o", "print-color-mode=monochrome")
+	}
+
+	switch plan.Orientation {
+	case "PORTRAIT":
+		lpArgs = append(lpArgs, "-o", "orientation-requested=3")
+	case "LANDSCAPE":
+		lpArgs = append(lpArgs, "-o", "orientation-requested=4")
+	}
+
+	lpArgs = append(lpArgs, pdfPath)
+	return lpArgs, nil
+}
+
 // PrintPDFWithCUPSHooksCustom executes submission with optional pre- and post-submission hooks.
 func PrintPDFWithCUPSHooksCustom(
 	ctx context.Context,
@@ -859,31 +961,11 @@ func PrintPDFWithCUPSHooksCustom(
 		runner = defaultCommandRunner
 	}
 
-	// 1. Build lp command arguments
-	lpArgs := []string{
-		"-d", queue,
-		"-n", strconv.Itoa(cmd.Copies),
-		"-t", cmd.JobID,
+	// 1. Build canonical lp command arguments
+	lpArgs, err := BuildCUPSPrintArgs(queue, cmd, pdfPath)
+	if err != nil {
+		return err
 	}
-
-	switch cmd.Duplex {
-	case contracts.DuplexLongEdge:
-		lpArgs = append(lpArgs, "-o", "sides=two-sided-long-edge")
-	case contracts.DuplexShortEdge:
-		lpArgs = append(lpArgs, "-o", "sides=two-sided-short-edge")
-	default:
-		lpArgs = append(lpArgs, "-o", "sides=one-sided")
-	}
-
-	colorMode := strings.ToUpper(strings.TrimSpace(cmd.ColorMode))
-	if colorMode == "COLOR" {
-		lpArgs = append(lpArgs, "-o", "print-color-mode=color")
-	} else {
-		lpArgs = append(lpArgs, "-o", "print-color-mode=monochrome")
-	}
-	lpArgs = append(lpArgs, "-o", "media=A4")
-
-	lpArgs = append(lpArgs, pdfPath)
 
 	var snmpCfg *SNMPConfig
 	var telemPoller func(context.Context) HardwareTelemetry
@@ -1160,6 +1242,9 @@ func (t *counterAttributionTracker) validateAndTrackCounter(telem HardwareTeleme
 	delta := telem.LifeCount - t.baseline.Value
 	if delta < int64(t.baseline.PersistedSheets) {
 		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: counter delta %d is inconsistent with persisted progress %d sheets", delta, t.baseline.PersistedSheets))
+	}
+	if t.expectedDelta <= 0 {
+		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: invalid expected counter delta %d", t.expectedDelta))
 	}
 	if delta > int64(t.expectedDelta) {
 		return 0, t.markAnomaly(fmt.Sprintf("counter anomaly: unexpected counter increase %d exceeds expected %d", delta, t.expectedDelta))

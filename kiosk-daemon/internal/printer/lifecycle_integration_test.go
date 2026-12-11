@@ -82,9 +82,9 @@ func cupsQueueOrMetadataExists(queue string, metaPath string) bool {
 }
 
 // teardownCUPSQueue performs verified queue deletion during test teardown:
-//  - Never unconditionally deletes ownership metadata.
-//  - Preserves ownership metadata on disk if verified remove-cups fails.
-//  - Reports teardown failures as test failures via t.Errorf, not ignored errors or warnings.
+//   - Never unconditionally deletes ownership metadata.
+//   - Preserves ownership metadata on disk if verified remove-cups fails.
+//   - Reports teardown failures as test failures via t.Errorf, not ignored errors or warnings.
 func teardownCUPSQueue(t *testing.T, emuScript string, emuEnv []string, queueName string, metaFile string) {
 	t.Helper()
 	if !cupsQueueOrMetadataExists(queueName, metaFile) {
@@ -113,6 +113,7 @@ func teardownCUPSQueue(t *testing.T, emuScript string, emuEnv []string, queueNam
 //  7. Assertion of exactly one submission attempt per job (hooks, CUPS records, spool sequence).
 //  8. Spool evidence distinguishing one submission with multiple artifacts (.pdf, .prn) from multiple submissions.
 //  9. Verification that physical sheets delivered is NOT incremented solely by CUPS completion.
+//
 // 10. Querying real SNMP hardware telemetry via PollHardwareTelemetry.
 // 11. Preserving system queue isolation and 3-way URI ownership protections.
 // 12. Preserving recoverable ownership metadata outside t.TempDir() if queue deletion fails.
@@ -238,16 +239,21 @@ func TestCUPSPrintLifecycle_RealEmulatorSubmissionAndTracking(t *testing.T) {
 	uniqueJobID := fmt.Sprintf("job-live-lifecycle-%d-%d", os.Getpid(), time.Now().UnixNano()%1000000)
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          uniqueJobID,
-		KioskID:        "kiosk-live-01",
-		DisplayCode:    "X742",
-		DownloadURL:    "https://example.local/doc.pdf",
-		SHA256Checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		TotalPages:     1,
-		TotalSheets:    1,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           uniqueJobID,
+		KioskID:         "kiosk-live-01",
+		DisplayCode:     "X742",
+		DownloadURL:     "https://example.local/doc.pdf",
+		SHA256Checksum:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
 	}
 
 	if err := store.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {

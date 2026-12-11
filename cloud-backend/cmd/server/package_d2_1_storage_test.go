@@ -66,38 +66,21 @@ func setupD21AppServer(t *testing.T, objStore objectstore.Store) (*appServer, *s
 func TestD21_AcceptedOrderSurvivesRestartAndWorkdirLoss(t *testing.T) {
 	fakeObj := objectstore.NewFakeStore()
 	app, st, jobsDir := setupD21AppServer(t, fakeObj)
+	app.cfg.independentUploadsEnabled = true
 	mux := app.routes()
 
 	tmpDir := t.TempDir()
 	pdfPath := createTestPDFWithPages(t, tmpDir, 2)
 	pdfBytes, _ := os.ReadFile(pdfPath)
 
-	body := &bytes.Buffer{}
-	mw := multipart.NewWriter(body)
-	fw, _ := mw.CreateFormFile("files", "notes.pdf")
-	_, _ = fw.Write(pdfBytes)
-	_ = mw.Close()
-
-	req := httptest.NewRequest(http.MethodPost, "/api/k/kiosk-d21/upload", body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("upload status = %d, want 200: %s", rec.Code, rec.Body.String())
-	}
-
-	var upResp struct {
-		OrderID   string `json:"order_id"`
-		Documents []struct {
-			JobID       string `json:"job_id"`
-			DownloadURL string `json:"download_url"`
-		} `json:"documents"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &upResp); err != nil {
-		t.Fatalf("decode upload response: %v", err)
-	}
-	if len(upResp.Documents) != 1 {
-		t.Fatalf("expected 1 document, got %d", len(upResp.Documents))
+	sub := submitDraftOrderForTest(t, app, mux, "kiosk-d21", [][]byte{pdfBytes}, []string{"notes.pdf"}, []docItemMeta{{
+		Copies: 1, Duplex: "SIMPLEX", ColorMode: "BW",
+	}})
+	orderID, _ := sub["order_id"].(string)
+	ctx := context.Background()
+	docsBefore, err := st.GetOrderDocuments(ctx, orderID)
+	if err != nil || len(docsBefore) != 1 {
+		t.Fatalf("expected 1 document, got %d (err=%v)", len(docsBefore), err)
 	}
 
 	// Simulate ephemeral Render filesystem loss + backend restart
@@ -114,16 +97,15 @@ func TestD21_AcceptedOrderSurvivesRestartAndWorkdirLoss(t *testing.T) {
 	}
 	restartedMux := restartedApp.routes()
 
-	ctx := context.Background()
 	now := time.Now().UTC()
-	ord, _ := st.GetOrder(ctx, upResp.OrderID)
-	sess, err := st.CreateOrGetKioskSession(ctx, ord.Command.KioskID, upResp.OrderID, 5*time.Minute, now)
+	ord, _ := st.GetOrder(ctx, orderID)
+	sess, err := st.CreateOrGetKioskSession(ctx, ord.Command.KioskID, orderID, 5*time.Minute, now)
 	if err != nil {
 		t.Fatalf("CreateOrGetKioskSession: %v", err)
 	}
 	if _, err := st.CapturePaymentAndCheckDispatch(ctx, store.PaymentRecord{
 		PaymentID:   "pay_d21_restart",
-		OrderID:     upResp.OrderID,
+		OrderID:     orderID,
 		KioskID:     ord.Command.KioskID,
 		SessionID:   sess.SessionID,
 		AmountPaise: ord.PricePaise,
@@ -133,7 +115,7 @@ func TestD21_AcceptedOrderSurvivesRestartAndWorkdirLoss(t *testing.T) {
 		t.Fatalf("CapturePaymentAndCheckDispatch: %v", err)
 	}
 
-	dlReq := httptest.NewRequest(http.MethodGet, upResp.Documents[0].DownloadURL, nil)
+	dlReq := httptest.NewRequest(http.MethodGet, docsBefore[0].DownloadURL, nil)
 	dlReq.Header.Set("Authorization", "Bearer d21_test_kiosk_secret_32_bytes_ok")
 	dlRec := httptest.NewRecorder()
 	restartedMux.ServeHTTP(dlRec, dlReq)
@@ -146,49 +128,6 @@ func TestD21_AcceptedOrderSurvivesRestartAndWorkdirLoss(t *testing.T) {
 	if !bytes.HasPrefix(dlRec.Body.Bytes(), []byte("%PDF-")) {
 		t.Fatal("expected valid PDF bytes from objectstore")
 	}
-}
-
-func TestD21_PartialMultiDocUploadFailureNeverIssuesPIN(t *testing.T) {
-	fakeObj := objectstore.NewFakeStore()
-	app, st, _ := setupD21AppServer(t, fakeObj)
-	mux := app.routes()
-
-	putCount := 0
-	fakeObj.OnPut = func(_ context.Context, _ string, _ []byte, _ string) error {
-		putCount++
-		if putCount == 2 {
-			return errors.New("simulated storage outage on second file")
-		}
-		return nil
-	}
-
-	tmpDir := t.TempDir()
-	pdf1, _ := os.ReadFile(createTestPDFWithPages(t, tmpDir, 1))
-	pdf2, _ := os.ReadFile(createTestPDFWithPages(t, tmpDir, 1))
-
-	body := &bytes.Buffer{}
-	mw := multipart.NewWriter(body)
-	fw1, _ := mw.CreateFormFile("files", "a.pdf")
-	_, _ = fw1.Write(pdf1)
-	fw2, _ := mw.CreateFormFile("files", "b.pdf")
-	_, _ = fw2.Write(pdf2)
-	_ = mw.Close()
-
-	req := httptest.NewRequest(http.MethodPost, "/api/k/kiosk-d21/upload", body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("partial upload failure status = %d, want 502: %s", rec.Code, rec.Body.String())
-	}
-
-	// Reconciliation cleans up the first uploaded object
-	app.runRetentionAndReconciliationOnce(context.Background())
-	if keys := fakeObj.Keys(); len(keys) != 0 {
-		t.Fatalf("expected all staged objects cleaned up after partial failure, remaining: %v", keys)
-	}
-	// Verify no orders were created
-	_ = st
 }
 
 func TestD21_CrashRecoveryAndDelayedPutReconciliation(t *testing.T) {
@@ -480,70 +419,6 @@ func TestD21_IntegrityRejectionAndDeletionRetryBackoff(t *testing.T) {
 	artAfter, _ := st.GetArtifact(ctx, objKey)
 	if artAfter == nil || artAfter.State != store.ArtifactStateDeleted {
 		t.Fatalf("expected DELETED after retry succeeds, got %+v", artAfter)
-	}
-}
-
-func TestD21_OriginalPINLifetimeAfterSlowUpload(t *testing.T) {
-	fakeObj := objectstore.NewFakeStore()
-	app, st, _ := setupD21AppServer(t, fakeObj)
-
-	uploadStarted := make(chan struct{})
-	releaseUpload := make(chan struct{})
-	var uploadFinishedAt time.Time
-	fakeObj.OnPut = func(_ context.Context, _ string, _ []byte, _ string) error {
-		close(uploadStarted)
-		<-releaseUpload
-		uploadFinishedAt = time.Now().UTC()
-		return nil
-	}
-
-	tmpDir := t.TempDir()
-	pdfBytes, _ := os.ReadFile(createTestPDFWithPages(t, tmpDir, 1))
-	body := &bytes.Buffer{}
-	mw := multipart.NewWriter(body)
-	fw, _ := mw.CreateFormFile("files", "slow.pdf")
-	_, _ = fw.Write(pdfBytes)
-	_ = mw.Close()
-
-	req := httptest.NewRequest(http.MethodPost, "/api/k/kiosk-slow/upload", body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rec := httptest.NewRecorder()
-
-	requestStartedAt := time.Now().UTC()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		app.routes().ServeHTTP(rec, req)
-	}()
-
-	<-uploadStarted
-	// Simulate slow storage upload (2.2s) before upload completes.
-	// Pre-upload expiry calculation (requestStartedAt + 10m) would leave <= 9m57.8s from uploadFinishedAt.
-	time.Sleep(2200 * time.Millisecond)
-	close(releaseUpload)
-	wg.Wait()
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("slow upload status = %d, want 200: %s", rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		OrderID string `json:"order_id"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal upload response: %v", err)
-	}
-	ord, err := st.GetOrder(context.Background(), resp.OrderID)
-	if err != nil || ord == nil {
-		t.Fatalf("GetOrder: %v", err)
-	}
-	// PIN expiry must be ~10 minutes AFTER uploadFinishedAt, not consumed by the slow upload
-	remainingFromUploadEnd := ord.PINExpiresAt.Sub(uploadFinishedAt)
-	if remainingFromUploadEnd < 9*time.Minute+59*time.Second {
-		t.Fatalf("PIN validity was consumed by slow upload: remaining=%v", remainingFromUploadEnd)
-	}
-	if totalFromRequestStart := ord.PINExpiresAt.Sub(requestStartedAt); totalFromRequestStart < 10*time.Minute+2*time.Second {
-		t.Fatalf("PIN expiry appears anchored to request start rather than post-upload: delta=%v", totalFromRequestStart)
 	}
 }
 

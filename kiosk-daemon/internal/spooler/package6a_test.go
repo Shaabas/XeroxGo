@@ -28,19 +28,24 @@ func TestPackage6A_BaselineDurabilityAndResumedMonitoringIdempotency(t *testing.
 	ctx := context.Background()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:          "job-6a-resume",
-		OrderID:        "ord-6a-resume",
-		DocumentIndex:  0,
-		TotalDocuments: 1,
-		KioskID:        "kiosk-6a",
-		DisplayCode:    "6060",
-		DownloadURL: "/api/k/kiosk-6a/orders/job-1/jobs/job-1/pdf",
-		SHA256Checksum: strings.Repeat("a", 64),
-		TotalPages:     3,
-		TotalSheets:    3,
-		Copies:         1,
-		Duplex:         contracts.DuplexSimplex,
-		StartFromPage:  1,
+		JobID:           "job-6a-resume",
+		OrderID:         "ord-6a-resume",
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         "kiosk-6a",
+		DisplayCode:     "6060",
+		DownloadURL:     "/api/k/kiosk-6a/orders/job-1/jobs/job-1/pdf",
+		SHA256Checksum:  strings.Repeat("a", 64),
+		TotalPages:      3,
+		TotalSheets:     3,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 3,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusSpooling); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)
@@ -154,7 +159,7 @@ func TestPackage6A_AmbiguousSubmissionNeverReplays(t *testing.T) {
 	}
 	defer st.Close()
 
-	pdfContent := []byte("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+	pdfContent := buildValidTestPDFBytes(1)
 	sum := sha256.Sum256(pdfContent)
 	checksum := hex.EncodeToString(sum[:])
 
@@ -204,6 +209,10 @@ func TestPackage6A_AmbiguousSubmissionNeverReplays(t *testing.T) {
 		JobID: "job-6a-ambig", OrderID: "ord-6a-ambig", DocumentIndex: 0, TotalDocuments: 1,
 		KioskID: "kiosk-6a-ambig", DisplayCode: "6161", DownloadURL: canonicalTestDownloadURL("kiosk-6a-ambig", "ord-6a-ambig", "job-6a-ambig"), SHA256Checksum: checksum,
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex, ColorMode: "BW", StartFromPage: 1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
 	}
 	ctx := context.Background()
 	_ = st.SaveJob(ctx, cmd, contracts.JobStatusDispatched)
@@ -233,6 +242,11 @@ func TestPackage6A_StartupReconciliation_CannotBypassBaselineOrVerification(t *t
 		JobID: "job-6a-nobase", OrderID: "ord-6a-nobase", DocumentIndex: 0, TotalDocuments: 1,
 		KioskID: "kiosk-6a", DisplayCode: "7777", DownloadURL: "/api/k/kiosk-6a/orders/ord-6a-nobase/jobs/job-6a-nobase/pdf",
 		SHA256Checksum: strings.Repeat("b", 64), TotalPages: 2, TotalSheets: 2, Copies: 1, Duplex: contracts.DuplexSimplex, StartFromPage: 1,
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
 	}
 	if err := st.SaveJob(ctx, cmd, contracts.JobStatusPrinting); err != nil {
 		t.Fatalf("SaveJob failed: %v", err)

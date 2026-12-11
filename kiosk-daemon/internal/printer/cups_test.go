@@ -3,6 +3,7 @@ package printer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,11 +41,16 @@ func validTestBaseline(lifeCount int64, unit int64) CounterBaseline {
 
 func TestPrintPDFWithCUPS_Validation(t *testing.T) {
 	validCmd := contracts.PrintJobCommand{
-		JobID:       "job-123",
-		Copies:      1,
-		TotalPages:  1,
-		TotalSheets: 1,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-123",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -158,11 +164,16 @@ func TestPrintPDFWithCUPS_Success(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-xyz",
-		Copies:      2,
-		TotalPages:  4,
-		TotalSheets: 4,
-		Duplex:      contracts.DuplexLongEdge,
+		JobID:           "job-xyz",
+		SourcePageCount: 4,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          2,
+		TotalPages:      4,
+		TotalSheets:     4,
+		Duplex:          contracts.DuplexLongEdge,
 	}
 
 	var completedSheets []int
@@ -187,7 +198,7 @@ func TestPrintPDFWithCUPS_Success(t *testing.T) {
 
 	foundLP := false
 	for _, c := range executedCommands {
-		if strings.Contains(c, "lp -d DCPT310 -n 2 -t job-xyz -o sides=two-sided-long-edge -o print-color-mode=monochrome -o media=A4 /var/kiosk/job-xyz.pdf") {
+		if strings.Contains(c, "lp -d DCPT310 -n 2 -t job-xyz -o media=A4 -o print-scaling=fit -o number-up=1 -o number-up-layout=lrtb -o collate=true -o multiple-document-handling=separate-documents-collated-copies -o sides=two-sided-long-edge -o print-color-mode=monochrome /var/kiosk/job-xyz.pdf") {
 			foundLP = true
 			break
 		}
@@ -208,6 +219,7 @@ func TestPrintPDFWithCUPS_ColorModes(t *testing.T) {
 		colorMode    string
 		wantFlag     string
 		dontWantFlag string
+		wantErr      bool
 	}{
 		{
 			name:      "explicit COLOR mode",
@@ -225,14 +237,14 @@ func TestPrintPDFWithCUPS_ColorModes(t *testing.T) {
 			wantFlag:  "-o print-color-mode=monochrome",
 		},
 		{
-			name:      "explicit MONOCHROME mode",
+			name:      "invalid MONOCHROME mode fails closed",
 			colorMode: "MONOCHROME",
-			wantFlag:  "-o print-color-mode=monochrome",
+			wantErr:   true,
 		},
 		{
-			name:      "empty default color mode",
+			name:      "empty color mode fails closed",
 			colorMode: "",
-			wantFlag:  "-o print-color-mode=monochrome",
+			wantErr:   true,
 		},
 	}
 
@@ -254,18 +266,32 @@ func TestPrintPDFWithCUPS_ColorModes(t *testing.T) {
 			}
 
 			cmd := contracts.PrintJobCommand{
-				JobID:       "job-color-test",
-				Copies:      1,
-				TotalPages:  1,
-				TotalSheets: 1,
-				ColorMode:   tc.colorMode,
+				JobID:           "job-color-test",
+				SourcePageCount: 1,
+				PageRange:       "all",
+				PagesPerSheet:   1,
+				Orientation:     "AUTO",
+				Duplex:          contracts.DuplexSimplex,
+				Copies:          1,
+				TotalPages:      1,
+				TotalSheets:     1,
+				ColorMode:       tc.colorMode,
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 
 			hooks := &CUPSPrintHooks{TelemetryPoller: validStaticTestPoller(1000, 8), OnSubmittingWithBaseline: func(CounterBaseline) error { return nil }}
-			_ = PrintPDFWithCUPSHooksCustom(ctx, runner, "TestQueue", cmd, "/tmp/dummy.pdf", nil, 10*time.Millisecond, hooks)
+			err := PrintPDFWithCUPSHooksCustom(ctx, runner, "TestQueue", cmd, "/tmp/dummy.pdf", nil, 10*time.Millisecond, hooks)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for colorMode=%q, got nil", tc.colorMode)
+				}
+				if recordedCmd != "" {
+					t.Fatalf("lp must not be called for invalid colorMode=%q, got: %s", tc.colorMode, recordedCmd)
+				}
+				return
+			}
 
 			if tc.wantFlag != "" && !strings.Contains(recordedCmd, tc.wantFlag) {
 				t.Errorf("expected command to contain %q, got: %s", tc.wantFlag, recordedCmd)
@@ -318,11 +344,16 @@ job-media-sheets-completed (integer) = 4
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-ipp-1",
-		Copies:      1,
-		TotalPages:  8,
-		TotalSheets: 4,
-		Duplex:      contracts.DuplexLongEdge,
+		JobID:           "job-ipp-1",
+		SourcePageCount: 8,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      8,
+		TotalSheets:     4,
+		Duplex:          contracts.DuplexLongEdge,
 	}
 
 	onPage := func(sheets int) {
@@ -386,11 +417,16 @@ job-media-sheets-completed (integer) = 4
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-ipp-2",
-		Copies:      1,
-		TotalPages:  8,
-		TotalSheets: 4,
-		Duplex:      contracts.DuplexLongEdge,
+		JobID:           "job-ipp-2",
+		SourcePageCount: 8,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      8,
+		TotalSheets:     4,
+		Duplex:          contracts.DuplexLongEdge,
 	}
 
 	onPage := func(sheets int) {
@@ -454,10 +490,16 @@ func TestPrintPDFWithCUPS_LPError(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-err",
-		Copies:      1,
-		TotalSheets: 1,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-err",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	hooks := &CUPSPrintHooks{TelemetryPoller: validStaticTestPoller(1000, 8), OnSubmittingWithBaseline: func(CounterBaseline) error { return nil }}
@@ -491,10 +533,16 @@ func TestPrintPDFWithCUPS_QueueStoppedError(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-fail",
-		Copies:      1,
-		TotalSheets: 1,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-fail",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	hooks := &CUPSPrintHooks{TelemetryPoller: validStaticTestPoller(1000, 8), OnSubmittingWithBaseline: func(CounterBaseline) error { return nil }}
@@ -524,10 +572,16 @@ job-state-reasons (keyword) = filter-failed
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-abort",
-		Copies:      1,
-		TotalSheets: 2,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-abort",
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	hooks := &CUPSPrintHooks{TelemetryPoller: validStaticTestPoller(1000, 8), OnSubmittingWithBaseline: func(CounterBaseline) error { return nil }}
@@ -557,10 +611,16 @@ job-state-reasons (keyword) = job-canceled-by-user
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-canceled",
-		Copies:      1,
-		TotalSheets: 2,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-canceled",
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	hooks := &CUPSPrintHooks{TelemetryPoller: validStaticTestPoller(1000, 8), OnSubmittingWithBaseline: func(CounterBaseline) error { return nil }}
@@ -614,10 +674,16 @@ job-state-reasons (keyword) = job-completed-successfully
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-recover",
-		Copies:      1,
-		TotalSheets: 3,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-recover",
+		SourcePageCount: 3,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      3,
+		TotalSheets:     3,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	var completedSheets int
@@ -658,10 +724,16 @@ func TestPrintPDFWithCUPS_DisappearedJob_Unknown(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-ghost",
-		Copies:      1,
-		TotalSheets: 2,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-ghost",
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	var completedCalled bool
@@ -718,10 +790,16 @@ job-state-reasons (keyword) = job-completed-successfully
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-nosynthetic",
-		Copies:      1,
-		TotalSheets: 10,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-nosynthetic",
+		SourcePageCount: 10,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      10,
+		TotalSheets:     10,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	onPage := func(sheets int) {
@@ -784,10 +862,16 @@ func TestPrintPDFWithCUPS_TransientPollErrors_Recovers(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-transient",
-		Copies:      1,
-		TotalSheets: 2,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-transient",
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	hooks := &CUPSPrintHooks{
@@ -854,10 +938,16 @@ func TestPrintPDFWithCUPS_CancellationCancelsJob(t *testing.T) {
 	}
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-cancel",
-		Copies:      1,
-		TotalSheets: 5,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-cancel",
+		SourcePageCount: 5,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      5,
+		TotalSheets:     5,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	hooks := &CUPSPrintHooks{TelemetryPoller: validStaticTestPoller(1000, 8), OnSubmittingWithBaseline: func(CounterBaseline) error { return nil }}
@@ -878,11 +968,16 @@ func TestPrintPDFWithCUPSHooksCustom(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-hook-test",
-		Copies:      1,
-		TotalPages:  1,
-		TotalSheets: 1,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-hook-test",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	var submittingCalled bool
@@ -950,11 +1045,16 @@ func TestPrintPDFWithCUPSHooks_OnSubmittingError_AbortsBeforeLP(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-hook-presub-fail",
-		Copies:      1,
-		TotalPages:  1,
-		TotalSheets: 1,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-hook-presub-fail",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	var runnerInvoked bool
@@ -995,11 +1095,16 @@ func TestPrintPDFWithCUPSHooks_OnSubmittedError_IdentifiesAcceptedCUPSJob(t *tes
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-hook-postsub-fail",
-		Copies:      1,
-		TotalPages:  1,
-		TotalSheets: 1,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-hook-postsub-fail",
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	var lpCalls int
@@ -1043,11 +1148,16 @@ func TestMonitorCUPSJobCustom_ActiveToCompleted(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-mon-test",
-		Copies:      1,
-		TotalPages:  2,
-		TotalSheets: 2,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-mon-test",
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      2,
+		TotalSheets:     2,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	pollCount := 0
@@ -1203,11 +1313,16 @@ func TestMonitorCUPSJobWithTelemetryCustom_PaperJam(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-jam-test",
-		Copies:      1,
-		TotalPages:  9,
-		TotalSheets: 9,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-jam-test",
+		SourcePageCount: 9,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      9,
+		TotalSheets:     9,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -1250,11 +1365,16 @@ func TestMonitorCUPSJobWithTelemetryCustom_CoverOpen(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-cover-test",
-		Copies:      1,
-		TotalPages:  5,
-		TotalSheets: 5,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-cover-test",
+		SourcePageCount: 5,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      5,
+		TotalSheets:     5,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -1292,11 +1412,16 @@ func TestMonitorCUPSJobWithTelemetryCustom_OutOfPaper(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-empty-test",
-		Copies:      1,
-		TotalPages:  5,
-		TotalSheets: 5,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-empty-test",
+		SourcePageCount: 5,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      5,
+		TotalSheets:     5,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -1334,11 +1459,16 @@ func TestMonitorCUPSJobWithTelemetryCustom_OdometerTracking(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-odometer-test",
-		Copies:      1,
-		TotalPages:  3,
-		TotalSheets: 3,
-		Duplex:      contracts.DuplexSimplex,
+		JobID:           "job-odometer-test",
+		SourcePageCount: 3,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+		Copies:          1,
+		TotalPages:      3,
+		TotalSheets:     3,
+		Duplex:          contracts.DuplexSimplex,
 	}
 
 	var pollCount int32
@@ -1522,4 +1652,93 @@ func TestResolveSNMPTarget(t *testing.T) {
 			t.Errorf("ResolveSNMPTarget raw TCP empty = %q, want empty", target4)
 		}
 	})
+}
+
+func TestBuildCUPSPrintArgs_Matrix(t *testing.T) {
+	orientations := []struct {
+		name     string
+		wantFlag string
+	}{
+		{"AUTO", ""},
+		{"PORTRAIT", "orientation-requested=3"},
+		{"LANDSCAPE", "orientation-requested=4"},
+	}
+	nups := []int{1, 2, 4, 6}
+	duplexModes := []struct {
+		mode     contracts.DuplexMode
+		wantFlag string
+	}{
+		{contracts.DuplexSimplex, "sides=one-sided"},
+		{contracts.DuplexLongEdge, "sides=two-sided-long-edge"},
+		{contracts.DuplexShortEdge, "sides=two-sided-short-edge"},
+	}
+	colors := []struct {
+		mode     string
+		wantFlag string
+	}{
+		{"BW", "print-color-mode=monochrome"},
+		{"COLOR", "print-color-mode=color"},
+	}
+
+	for _, ori := range orientations {
+		for _, nup := range nups {
+			for _, dup := range duplexModes {
+				for _, col := range colors {
+					cmd := contracts.PrintJobCommand{
+						JobID:           "job-matrix",
+						SourcePageCount: 12,
+						PageRange:       "1-12",
+						PagesPerSheet:   nup,
+						Orientation:     ori.name,
+						ColorMode:       col.mode,
+						Duplex:          dup.mode,
+						Copies:          3,
+						TotalPages:      12 / nup,
+						TotalSheets: 3 * func() int {
+							s := 12 / nup
+							if dup.mode != contracts.DuplexSimplex {
+								return (s + 1) / 2
+							}
+							return s
+						}(),
+					}
+					args, err := BuildCUPSPrintArgs("HPTankTest", cmd, "/tmp/prepared.pdf")
+					if err != nil {
+						t.Fatalf("BuildCUPSPrintArgs(%s, %d-up, %s, %s) failed: %v", ori.name, nup, dup.mode, col.mode, err)
+					}
+					joined := strings.Join(args, " ")
+					for _, req := range []string{
+						"-d HPTankTest",
+						"-n 3",
+						"-t job-matrix",
+						"-o media=A4",
+						"-o print-scaling=fit",
+						fmt.Sprintf("-o number-up=%d", nup),
+						"-o number-up-layout=lrtb",
+						"-o collate=true",
+						"-o multiple-document-handling=separate-documents-collated-copies",
+						"-o " + dup.wantFlag,
+						"-o " + col.wantFlag,
+					} {
+						if !strings.Contains(joined, req) {
+							t.Fatalf("missing %q in args: %s", req, joined)
+						}
+					}
+					if ori.wantFlag == "" {
+						if strings.Contains(joined, "orientation-requested") {
+							t.Fatalf("AUTO must omit orientation-requested, got: %s", joined)
+						}
+					} else if !strings.Contains(joined, "-o "+ori.wantFlag) {
+						t.Fatalf("missing -o %s in args: %s", ori.wantFlag, joined)
+					}
+					if strings.Contains(joined, "page-ranges") || strings.Contains(joined, "input-page-ranges") {
+						t.Fatalf("must never emit page-ranges or input-page-ranges, got: %s", joined)
+					}
+					if args[len(args)-1] != "/tmp/prepared.pdf" {
+						t.Fatalf("last arg = %q, want /tmp/prepared.pdf", args[len(args)-1])
+					}
+				}
+			}
+		}
+	}
 }

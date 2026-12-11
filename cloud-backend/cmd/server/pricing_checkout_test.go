@@ -8,65 +8,54 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"xeroxgo/cloud-backend/internal/objectstore"
 	"xeroxgo/cloud-backend/internal/store"
-	"xeroxgo/cloud-backend/internal/ws"
 	"xeroxgo/pkg/contracts"
 )
 
-func setupPricingTestServer(t *testing.T) (*appServer, *http.ServeMux, string) {
+func setupPricingTestServer(t *testing.T) (*appServer, http.Handler, string) {
 	t.Helper()
-	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "pricing_test.db")
-	s, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatalf("failed to open test store: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	jobsDir := filepath.Join(tmpDir, "jobs")
-	if err := os.MkdirAll(jobsDir, 0700); err != nil {
-		t.Fatalf("failed to create jobs dir: %v", err)
-	}
-
-	webhookSecret := []byte("whsec_test_secret_32_characters_ok")
-	cfg := &serverConfig{
-		addr:           "localhost:0",
-		dbPath:         dbPath,
-		jobsDir:        jobsDir,
-		devMode:        true,
-		duplexEnabled:  true,
-		colorEnabled:   true,
-	}
-
-	hub := ws.NewHub(s)
-	app := &appServer{
-		cfg:      cfg,
-		db:       s,
-		hub:      hub,
-		convWake: make(chan struct{}, 10),
-	}
+	fake := objectstore.NewFakeStore()
+	app, _, _ := setupD21AppServer(t, testViewingStore{fake})
+	app.cfg.independentUploadsEnabled = true
+	app.cfg.devMode = true
+	app.cfg.duplexEnabled = true
+	app.cfg.colorEnabled = true
+	webhookSecret := "whsec_test_secret_32_characters_ok"
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/k/", app.handleUpload)
-	mux.HandleFunc("/api/pricing", app.handlePublicPricing)
+	mux.HandleFunc("/", app.routes().ServeHTTP)
 	mux.HandleFunc("/api/test/capture", app.handleFixtureCapture)
-	mux.HandleFunc("/api/orders/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path[len(r.URL.Path)-7:] == "/status" {
-			app.handleOrderStatus(w, r)
-		} else {
-			http.NotFound(w, r)
-		}
-	})
+	mux.HandleFunc("/ws", app.hub.ServeHTTP)
 
-	return app, mux, string(webhookSecret)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	now := time.Now().UTC()
+	_, cancelKiosk := connectKioskWithHealth(t, srv.URL, "kiosk_test", contracts.PrinterHealth{
+		Online:                 true,
+		State:                  "IDLE",
+		EvaluatedHealth:        contracts.EvaluatedHealthHealthy,
+		NativeIPPAdmission:     contracts.AcceptingJobsAccepting,
+		LocalCUPSAdmission:     contracts.AcceptingJobsAccepting,
+		PaperTrayStatus:        "OK",
+		EstimatedSheets:        100,
+		ConfiguredTrayCapacity: 250,
+		InventoryCalibrated:    true,
+		ExecutionSafe:          true,
+		UpdatedAt:              now,
+	})
+	t.Cleanup(cancelKiosk)
+
+	return app, mux, webhookSecret
 }
 
 func signDemoFixturePayload(payload []byte, secret string) string {
@@ -75,39 +64,37 @@ func signDemoFixturePayload(payload []byte, secret string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func uploadDocForPricing(t *testing.T, mux *http.ServeMux, pdfPath string, copies string, duplex string, colorMode string, pageRange string) map[string]interface{} {
+func uploadDocForPricing(t *testing.T, app *appServer, mux http.Handler, pdfPath string, copies string, duplex string, colorMode string, pageRange string) map[string]interface{} {
 	t.Helper()
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
 	fileBytes, err := os.ReadFile(pdfPath)
 	if err != nil {
 		t.Fatalf("failed to read test pdf: %v", err)
 	}
-
-	part, _ := writer.CreateFormFile("file", filepath.Base(pdfPath))
-	_, _ = part.Write(fileBytes)
-	_ = writer.WriteField("copies", copies)
-	_ = writer.WriteField("duplex", duplex)
-	_ = writer.WriteField("color_mode", colorMode)
-	if pageRange != "" {
-		_ = writer.WriteField("page_range", pageRange)
+	c, err := strconv.Atoi(copies)
+	if err != nil || c < 1 {
+		c = 1
 	}
-	writer.Close()
-
-	req := httptest.NewRequest(http.MethodPost, "/api/k/kiosk_test/upload", body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	rr := httptest.NewRecorder()
-
-	mux.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("upload failed: status %d, body: %s", rr.Code, rr.Body.String())
+	sub := submitDraftOrderForTest(t, app, mux, "kiosk_test", [][]byte{fileBytes}, []string{filepath.Base(pdfPath)}, []docItemMeta{{
+		Copies:    c,
+		Duplex:    duplex,
+		ColorMode: colorMode,
+		PageRange: pageRange,
+	}})
+	receipt, _ := sub["receipt"].(map[string]interface{})
+	orderID, _ := receipt["order_id"].(string)
+	if orderID == "" {
+		orderID, _ = sub["order_id"].(string)
 	}
-
-	var resp map[string]interface{}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("failed to unmarshal upload response: %v", err)
+	ord, err := app.db.GetOrder(context.Background(), orderID)
+	if err != nil {
+		t.Fatalf("GetOrder(%s) failed: %v (sub=%+v)", orderID, err, sub)
 	}
-	return resp
+	return map[string]interface{}{
+		"order_id":          ord.OrderID,
+		"total_pages":       float64(ord.TotalPages),
+		"total_sheets":      float64(ord.TotalSheets),
+		"total_price_paise": float64(ord.PricePaise),
+	}
 }
 
 // Requirement 17: Test 1/3/5-page jobs, multiple copies, custom ranges, simplex/duplex, and B&W/color.
@@ -193,7 +180,7 @@ func TestPricing_TiersAndConfigurations(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := uploadDocForPricing(t, mux, tc.pdfPath, tc.copies, tc.duplex, tc.colorMode, tc.pageRange)
+			resp := uploadDocForPricing(t, app, mux, tc.pdfPath, tc.copies, tc.duplex, tc.colorMode, tc.pageRange)
 
 			gotPages := int(resp["total_pages"].(float64))
 			gotSheets := int(resp["total_sheets"].(float64))
@@ -225,7 +212,7 @@ func TestPricing_FractionalRupeesCalculation(t *testing.T) {
 
 	// 3 content pages, 1 copy simplex = 3 sides * 150 paise = 450 paise (₹4.50)
 	doc3p := createTestPDFWithPages(t, tmpDir, 3)
-	resp := uploadDocForPricing(t, mux, doc3p, "1", "SIMPLEX", "BW", "")
+	resp := uploadDocForPricing(t, app, mux, doc3p, "1", "SIMPLEX", "BW", "")
 
 	orderID := resp["order_id"].(string)
 	totalCost := int64(resp["total_price_paise"].(float64))
@@ -257,7 +244,7 @@ func TestPricing_PreservesAgreedPriceWhenAdminPricingChanges(t *testing.T) {
 
 	doc3p := createTestPDFWithPages(t, tmpDir, 3)
 	// Order 1: 3 pages * 1 copy * 200 paise = 600 paise
-	resp1 := uploadDocForPricing(t, mux, doc3p, "1", "SIMPLEX", "BW", "")
+	resp1 := uploadDocForPricing(t, app, mux, doc3p, "1", "SIMPLEX", "BW", "")
 	orderID1 := resp1["order_id"].(string)
 	if int64(resp1["total_price_paise"].(float64)) != 600 {
 		t.Fatalf("order 1 total_price_paise = %v, want 600", resp1["total_price_paise"])
@@ -293,7 +280,7 @@ func TestPricing_PreservesAgreedPriceWhenAdminPricingChanges(t *testing.T) {
 
 	// New Order 2 created after admin update uses the new 400 paise rate:
 	// 3 pages * 1 copy * 400 paise = 1200 paise
-	resp2 := uploadDocForPricing(t, mux, doc3p, "1", "SIMPLEX", "BW", "")
+	resp2 := uploadDocForPricing(t, app, mux, doc3p, "1", "SIMPLEX", "BW", "")
 	if int64(resp2["total_price_paise"].(float64)) != 1200 {
 		t.Errorf("Order 2 total_price_paise = %v, want 1200", resp2["total_price_paise"])
 	}
@@ -311,7 +298,7 @@ func TestPricing_RazorpayWebhookAmountVerification(t *testing.T) {
 
 	// Create order for 3 pages simplex = 600 paise
 	doc3p := createTestPDFWithPages(t, tmpDir, 3)
-	resp := uploadDocForPricing(t, mux, doc3p, "1", "SIMPLEX", "BW", "")
+	resp := uploadDocForPricing(t, app, mux, doc3p, "1", "SIMPLEX", "BW", "")
 	orderID := resp["order_id"].(string)
 
 	sess, err := app.db.CreateOrGetKioskSession(ctx, "kiosk_test", orderID, 15*time.Minute, time.Now())

@@ -211,7 +211,7 @@ func (s *appServer) processDraftSubmission(ctx context.Context, sub *store.Draft
 		sources = append(sources, orderSource{draftDocumentID: item.ID})
 		options = append(options, item.Options)
 	}
-	_, failure := s.processOrder(ctx, nil, payload.KioskID, sources, options, sub)
+	failure := s.processOrder(ctx, payload.KioskID, sources, options, sub)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		log.Printf("[DRAFT_SUBMISSION] submission_id=%s stage=timeout doc_index=-1 code=PROCESSING_TIMEOUT elapsed_ms=%d", sub.ID, time.Since(started).Milliseconds())
 		return "PROCESSING_TIMEOUT", "Document processing timed out. Please try again."

@@ -17,13 +17,17 @@ func TestPackage6A_PreSubmissionOrderingAndExplicitCUPSOptions(t *testing.T) {
 	defer cancel()
 
 	cmd := contracts.PrintJobCommand{
-		JobID:       "job-6a-pre",
-		KioskID:     "kiosk-6a",
-		TotalPages:  2,
-		TotalSheets: 6,
-		Copies:      3,
-		Duplex:      contracts.DuplexSimplex,
-		ColorMode:   "BW",
+		JobID:           "job-6a-pre",
+		KioskID:         "kiosk-6a",
+		SourcePageCount: 2,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		TotalPages:      2,
+		TotalSheets:     6,
+		Copies:          3,
+		Duplex:          contracts.DuplexSimplex,
+		ColorMode:       "BW",
 	}
 
 	var events []string
@@ -204,10 +208,10 @@ func TestPackage6A_CounterAnomaliesAndCombinedCompletionPolicy(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		runner    CommandRunner
-		poller    func(context.Context) HardwareTelemetry
-		wantErr   string
+		name    string
+		runner  CommandRunner
+		poller  func(context.Context) HardwareTelemetry
+		wantErr string
 	}{
 		{
 			name:   "counter_decrease_reset",
@@ -320,6 +324,7 @@ func TestPackage6A_OwnershipVerification_DefaultRunnerAndFailClosed(t *testing.T
 
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-6a-own", OrderID: "ord-6a-own", KioskID: "kiosk-6a",
+		SourcePageCount: 1, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO", ColorMode: "BW",
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex,
 	}
 	validPoller := func(ctx context.Context) HardwareTelemetry {
@@ -373,6 +378,7 @@ func TestPackage6A_OwnershipVerification_DefaultRunnerAndFailClosed(t *testing.T
 func TestPackage6A_MissingPollerOrInvalidCounterMetadataPreventsSubmission(t *testing.T) {
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-6a-meta", OrderID: "ord-6a-meta", KioskID: "kiosk-6a",
+		SourcePageCount: 1, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO", ColorMode: "BW",
 		TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex,
 	}
 
@@ -399,27 +405,27 @@ func TestPackage6A_MissingPollerOrInvalidCounterMetadataPreventsSubmission(t *te
 		telem HardwareTelemetry
 	}{
 		{
-			name: "missing_counter_unit",
+			name:  "missing_counter_unit",
 			telem: HardwareTelemetry{Online: true, HasLife: true, LifeCount: 100, CounterIndex: "1.1", CounterUnit: 0, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: now},
 		},
 		{
-			name: "missing_counter_index",
+			name:  "missing_counter_index",
 			telem: HardwareTelemetry{Online: true, HasLife: true, LifeCount: 100, CounterIndex: "", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: now},
 		},
 		{
-			name: "missing_flags_bitmask",
+			name:  "missing_flags_bitmask",
 			telem: HardwareTelemetry{Online: true, HasLife: true, LifeCount: 100, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: false, StatusState: "IDLE", ObservedAt: now},
 		},
 		{
-			name: "zero_observed_at",
+			name:  "zero_observed_at",
 			telem: HardwareTelemetry{Online: true, HasLife: true, LifeCount: 100, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE"},
 		},
 		{
-			name: "stale_observed_at",
+			name:  "stale_observed_at",
 			telem: HardwareTelemetry{Online: true, HasLife: true, LifeCount: 100, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: now.Add(-15 * time.Second)},
 		},
 		{
-			name: "future_observed_at",
+			name:  "future_observed_at",
 			telem: HardwareTelemetry{Online: true, HasLife: true, LifeCount: 100, CounterIndex: "1.1", CounterUnit: 8, HasCounterMeta: true, HasFlags: true, StatusState: "IDLE", ObservedAt: now.Add(20 * time.Second)},
 		},
 	}
@@ -685,6 +691,7 @@ func TestPackage6A_SelectedMarkerPolling_DirectWithoutTableWalk(t *testing.T) {
 func TestPackage6A_TerminalPositiveEvidence_Quiescence_Ownership_And_PersistedWatermark(t *testing.T) {
 	cmd := contracts.PrintJobCommand{
 		JobID: "job-6a-rem", OrderID: "ord-6a-rem", KioskID: "kiosk-6a",
+		SourcePageCount: 3, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO", ColorMode: "BW",
 		TotalPages: 3, TotalSheets: 3, Copies: 1, Duplex: contracts.DuplexSimplex,
 	}
 

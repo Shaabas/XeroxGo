@@ -138,7 +138,9 @@ type OrderDocument struct {
 	DocumentIndex    int                  `json:"document_index"`
 	OriginalFilename string               `json:"original_filename"`
 	DownloadURL      string               `json:"download_url"`
+	ObjectKey        string               `json:"-"`
 	SHA256Checksum   string               `json:"sha256_checksum"`
+	SourcePageCount  int                  `json:"source_page_count,omitempty"`
 	TotalPages       int                  `json:"total_pages"`
 	TotalSheets      int                  `json:"total_sheets"`
 	Copies           int                  `json:"copies"`
@@ -153,7 +155,7 @@ type OrderDocument struct {
 	UpdatedAt        time.Time            `json:"updated_at"`
 }
 
-// Command converts an OrderDocument to a contracts.PrintJobCommand.
+// Command converts an OrderDocument to a contracts.PrintJobCommand without silent defaults.
 func (d OrderDocument) Command(kioskID, displayCode string, totalDocs int) contracts.PrintJobCommand {
 	return contracts.PrintJobCommand{
 		JobID:            d.JobID,
@@ -161,15 +163,19 @@ func (d OrderDocument) Command(kioskID, displayCode string, totalDocs int) contr
 		DocumentIndex:    d.DocumentIndex,
 		TotalDocuments:   totalDocs,
 		OriginalFilename: d.OriginalFilename,
-		ColorMode:        d.ColorMode,
+		ColorMode:        strings.ToUpper(strings.TrimSpace(d.ColorMode)),
 		KioskID:          kioskID,
 		DisplayCode:      displayCode,
 		DownloadURL:      d.DownloadURL,
 		SHA256Checksum:   d.SHA256Checksum,
+		SourcePageCount:  d.SourcePageCount,
 		TotalPages:       d.TotalPages,
 		TotalSheets:      d.TotalSheets,
 		Copies:           d.Copies,
 		Duplex:           d.Duplex,
+		PageRange:        d.PageRange,
+		Orientation:      strings.ToUpper(strings.TrimSpace(d.Orientation)),
+		PagesPerSheet:    d.PagesPerSheet,
 		StartFromPage:    1,
 	}
 }
@@ -314,7 +320,9 @@ CREATE TABLE IF NOT EXISTS order_documents (
     document_index INTEGER NOT NULL CHECK (document_index >= 0),
     original_filename TEXT NOT NULL,
     download_url TEXT NOT NULL,
+    object_key TEXT NOT NULL DEFAULT '',
     sha256_checksum TEXT NOT NULL,
+    source_page_count INTEGER NOT NULL DEFAULT 0,
     total_pages INTEGER NOT NULL CHECK (total_pages > 0),
     total_sheets INTEGER NOT NULL CHECK (total_sheets > 0),
     copies INTEGER NOT NULL CHECK (copies > 0),
@@ -330,6 +338,7 @@ CREATE TABLE IF NOT EXISTS order_documents (
     UNIQUE(order_id, document_index)
 );
 CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_order_documents_object_key ON order_documents (object_key) WHERE object_key <> '';
 
 CREATE TABLE IF NOT EXISTS print_configs (
     order_id TEXT PRIMARY KEY
@@ -514,7 +523,7 @@ CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
     draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
     object_key TEXT NOT NULL UNIQUE,
-    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'TRANSFERRED', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
     token_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     cleanup_horizon_at_ns BIGINT NOT NULL,
     next_retry_at_ns BIGINT NOT NULL DEFAULT 0,
@@ -631,8 +640,11 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"ALTER TABLE orders ADD COLUMN IF NOT EXISTS total_sheets INTEGER NOT NULL DEFAULT 0;",
 			"CREATE INDEX IF NOT EXISTS idx_orders_kiosk_pin ON orders (kiosk_id, display_code, status);",
 			"CREATE INDEX IF NOT EXISTS idx_orders_job_id ON orders (job_id);",
-			"CREATE TABLE IF NOT EXISTS order_documents (job_id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE, document_index INTEGER NOT NULL CHECK (document_index >= 0), original_filename TEXT NOT NULL, download_url TEXT NOT NULL, sha256_checksum TEXT NOT NULL, total_pages INTEGER NOT NULL CHECK (total_pages > 0), total_sheets INTEGER NOT NULL CHECK (total_sheets > 0), copies INTEGER NOT NULL CHECK (copies > 0), duplex TEXT NOT NULL, color_mode TEXT NOT NULL DEFAULT 'BW', page_range TEXT NOT NULL DEFAULT '', orientation TEXT NOT NULL DEFAULT 'AUTO', pages_per_sheet INTEGER NOT NULL DEFAULT 1, price_paise BIGINT NOT NULL CHECK (price_paise >= 0), status TEXT NOT NULL, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, UNIQUE(order_id, document_index));",
+			"CREATE TABLE IF NOT EXISTS order_documents (job_id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE, document_index INTEGER NOT NULL CHECK (document_index >= 0), original_filename TEXT NOT NULL, download_url TEXT NOT NULL, object_key TEXT NOT NULL DEFAULT '', sha256_checksum TEXT NOT NULL, source_page_count INTEGER NOT NULL DEFAULT 0, total_pages INTEGER NOT NULL CHECK (total_pages > 0), total_sheets INTEGER NOT NULL CHECK (total_sheets > 0), copies INTEGER NOT NULL CHECK (copies > 0), duplex TEXT NOT NULL, color_mode TEXT NOT NULL DEFAULT 'BW', page_range TEXT NOT NULL DEFAULT '', orientation TEXT NOT NULL DEFAULT 'AUTO', pages_per_sheet INTEGER NOT NULL DEFAULT 1, price_paise BIGINT NOT NULL CHECK (price_paise >= 0), status TEXT NOT NULL, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, UNIQUE(order_id, document_index));",
+			"ALTER TABLE order_documents ADD COLUMN IF NOT EXISTS object_key TEXT NOT NULL DEFAULT '';",
+			"ALTER TABLE order_documents ADD COLUMN IF NOT EXISTS source_page_count INTEGER NOT NULL DEFAULT 0;",
 			"CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);",
+			"CREATE UNIQUE INDEX IF NOT EXISTS idx_order_documents_object_key ON order_documents (object_key) WHERE object_key <> '';",
 			"CREATE TABLE IF NOT EXISTS conversions (id TEXT PRIMARY KEY, token TEXT NOT NULL, original_filename TEXT NOT NULL, file_size BIGINT NOT NULL, status TEXT NOT NULL, error_message TEXT NOT NULL DEFAULT '', source_object_key TEXT NOT NULL DEFAULT '', result_object_key TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL, expires_at_ns BIGINT NOT NULL);",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS source_object_key TEXT NOT NULL DEFAULT '';",
 			"ALTER TABLE conversions ADD COLUMN IF NOT EXISTS result_object_key TEXT NOT NULL DEFAULT '';",
@@ -678,7 +690,9 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_demo_token ON payment_attempts (
 			"CREATE TABLE IF NOT EXISTS draft_documents (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE, original_filename TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', expected_size_bytes BIGINT NOT NULL CHECK (expected_size_bytes > 0 AND expected_size_bytes <= 50000000), expected_sha256 TEXT NOT NULL, current_attempt_id TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('UPLOADING', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')), token_expires_at_ns BIGINT NOT NULL DEFAULT 0, cleanup_horizon_at_ns BIGINT NOT NULL, actual_size_bytes BIGINT NOT NULL DEFAULT 0, actual_sha256 TEXT NOT NULL DEFAULT '', failure_reason TEXT NOT NULL DEFAULT '', worker_lease_id TEXT NOT NULL DEFAULT '', lease_expires_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
 			"CREATE INDEX IF NOT EXISTS idx_draft_documents_draft ON draft_documents(draft_id, created_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_draft_documents_verify ON draft_documents(state, lease_expires_at_ns);",
-			"CREATE TABLE IF NOT EXISTS draft_upload_attempts (attempt_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE, draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE, object_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')), token_expires_at_ns BIGINT NOT NULL DEFAULT 0, cleanup_horizon_at_ns BIGINT NOT NULL, next_retry_at_ns BIGINT NOT NULL DEFAULT 0, object_deleted_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
+			"CREATE TABLE IF NOT EXISTS draft_upload_attempts (attempt_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE, draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE, object_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'TRANSFERRED', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')), token_expires_at_ns BIGINT NOT NULL DEFAULT 0, cleanup_horizon_at_ns BIGINT NOT NULL, next_retry_at_ns BIGINT NOT NULL DEFAULT 0, object_deleted_at_ns BIGINT NOT NULL DEFAULT 0, created_at_ns BIGINT NOT NULL, updated_at_ns BIGINT NOT NULL);",
+			"ALTER TABLE draft_upload_attempts DROP CONSTRAINT IF EXISTS draft_upload_attempts_state_check;",
+			"ALTER TABLE draft_upload_attempts ADD CONSTRAINT draft_upload_attempts_state_check CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'TRANSFERRED', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED'));",
 			"CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_cleanup ON draft_upload_attempts(object_deleted_at_ns, cleanup_horizon_at_ns, next_retry_at_ns);",
 			"CREATE INDEX IF NOT EXISTS idx_draft_upload_attempts_doc ON draft_upload_attempts(document_id);",
 			"CREATE TABLE IF NOT EXISTS kiosks (kiosk_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), created_at_ns BIGINT NOT NULL DEFAULT 0, updated_at_ns BIGINT NOT NULL DEFAULT 0);",
@@ -852,7 +866,9 @@ CREATE TABLE IF NOT EXISTS order_documents (
     document_index INTEGER NOT NULL CHECK (document_index >= 0),
     original_filename TEXT NOT NULL,
     download_url TEXT NOT NULL,
+    object_key TEXT NOT NULL DEFAULT '',
     sha256_checksum TEXT NOT NULL,
+    source_page_count INTEGER NOT NULL DEFAULT 0,
     total_pages INTEGER NOT NULL CHECK (total_pages > 0),
     total_sheets INTEGER NOT NULL CHECK (total_sheets > 0),
     copies INTEGER NOT NULL CHECK (copies > 0),
@@ -868,6 +884,7 @@ CREATE TABLE IF NOT EXISTS order_documents (
     UNIQUE(order_id, document_index)
 );
 CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_order_documents_object_key ON order_documents (object_key) WHERE object_key <> '';
 
 CREATE TABLE IF NOT EXISTS print_configs (
     order_id TEXT PRIMARY KEY
@@ -1052,7 +1069,7 @@ CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
     draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
     object_key TEXT NOT NULL UNIQUE,
-    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'TRANSFERRED', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
     token_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     cleanup_horizon_at_ns BIGINT NOT NULL,
     next_retry_at_ns BIGINT NOT NULL DEFAULT 0,
@@ -1167,7 +1184,9 @@ CREATE TABLE IF NOT EXISTS order_documents (
     document_index INTEGER NOT NULL CHECK (document_index >= 0),
     original_filename TEXT NOT NULL,
     download_url TEXT NOT NULL,
+    object_key TEXT NOT NULL DEFAULT '',
     sha256_checksum TEXT NOT NULL,
+    source_page_count INTEGER NOT NULL DEFAULT 0,
     total_pages INTEGER NOT NULL CHECK (total_pages > 0),
     total_sheets INTEGER NOT NULL CHECK (total_sheets > 0),
     copies INTEGER NOT NULL CHECK (copies > 0),
@@ -1183,6 +1202,7 @@ CREATE TABLE IF NOT EXISTS order_documents (
     UNIQUE(order_id, document_index)
 );
 CREATE INDEX IF NOT EXISTS idx_order_documents_order ON order_documents (order_id, document_index);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_order_documents_object_key ON order_documents (object_key) WHERE object_key <> '';
 `)
 
 	// Preflight check: detect existing duplicate active sessions before migrating SQLite.
@@ -1284,7 +1304,7 @@ CREATE TABLE IF NOT EXISTS draft_upload_attempts (
     document_id TEXT NOT NULL REFERENCES draft_documents(id) ON DELETE CASCADE,
     draft_id TEXT NOT NULL REFERENCES customer_drafts(id) ON DELETE CASCADE,
     object_key TEXT NOT NULL UNIQUE,
-    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
+    state TEXT NOT NULL CHECK (state IN ('SIGNED', 'VERIFYING', 'VERIFIED_SOURCE', 'TRANSFERRED', 'FAILED', 'REVOKED', 'EXPIRED', 'DELETED')),
     token_expires_at_ns BIGINT NOT NULL DEFAULT 0,
     cleanup_horizon_at_ns BIGINT NOT NULL,
     next_retry_at_ns BIGINT NOT NULL DEFAULT 0,
@@ -1547,6 +1567,39 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_intents_order ON dispatch_intents (order
 	}
 	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_conversions_status_lease ON conversions(status, lease_expires_at_ns);"); err != nil {
 		return fmt.Errorf("open store: sqlite create idx_conversions_status_lease: %w", err)
+	}
+
+	colsOrderDocs := map[string]bool{}
+	rowsOD, err := db.Query("PRAGMA table_info(order_documents);")
+	if err != nil {
+		return fmt.Errorf("open store: sqlite query order_documents column info: %w", err)
+	}
+	for rowsOD.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt *string
+		if err := rowsOD.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rowsOD.Close()
+			return fmt.Errorf("open store: sqlite scan order_documents column info: %w", err)
+		}
+		colsOrderDocs[name] = true
+	}
+	_ = rowsOD.Close()
+	if len(colsOrderDocs) > 0 {
+		if !colsOrderDocs["object_key"] {
+			if _, err := db.Exec("ALTER TABLE order_documents ADD COLUMN object_key TEXT NOT NULL DEFAULT '';"); err != nil {
+				return fmt.Errorf("open store: sqlite add order_documents.object_key: %w", err)
+			}
+		}
+		if !colsOrderDocs["source_page_count"] {
+			if _, err := db.Exec("ALTER TABLE order_documents ADD COLUMN source_page_count INTEGER NOT NULL DEFAULT 0;"); err != nil {
+				return fmt.Errorf("open store: sqlite add order_documents.source_page_count: %w", err)
+			}
+		}
+		if _, err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_order_documents_object_key ON order_documents (object_key) WHERE object_key <> '';"); err != nil {
+			return fmt.Errorf("open store: sqlite create idx_order_documents_object_key: %w", err)
+		}
 	}
 
 	return nil
@@ -1889,17 +1942,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 		_, err = tx.ExecContext(ctx, s.rebind(`
 INSERT INTO order_documents (
     job_id, order_id, document_index, original_filename, download_url,
-    sha256_checksum, total_pages, total_sheets, copies, duplex,
+    object_key, sha256_checksum, source_page_count, total_pages, total_sheets, copies, duplex,
     color_mode, page_range, orientation, pages_per_sheet, price_paise,
     status, created_at_ns, updated_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 `),
 			doc.JobID,
 			order.OrderID,
 			doc.DocumentIndex,
 			doc.OriginalFilename,
 			doc.DownloadURL,
+			doc.ObjectKey,
 			doc.SHA256Checksum,
+			doc.SourcePageCount,
 			doc.TotalPages,
 			doc.TotalSheets,
 			doc.Copies,
@@ -2020,23 +2075,7 @@ WHERE o.order_id = ?;
 	}
 
 	result := &Order{
-		OrderID: resOrderID,
-		Command: contracts.PrintJobCommand{
-			JobID:          jobID,
-			OrderID:        resOrderID,
-			DocumentIndex:  0,
-			TotalDocuments: 1,
-			KioskID:        kioskID,
-			DisplayCode:    displayCode,
-			DownloadURL:    downloadURL,
-			SHA256Checksum: sha256Check,
-			TotalPages:     totalPages,
-			TotalSheets:    totalSheets,
-			Copies:         copies,
-			Duplex:         contracts.DuplexMode(duplexStr),
-			StartFromPage:  startFromPage,
-			ColorMode:      colorMode,
-		},
+		OrderID:      resOrderID,
 		Status:       contracts.JobStatus(statusStr),
 		PricePaise:   pricePaise,
 		ColorMode:    colorMode,
@@ -2048,25 +2087,14 @@ WHERE o.order_id = ?;
 		ClaimToken:   claimToken,
 	}
 
-	// Fetch child documents from order_documents
+	// Fetch child documents from order_documents; commands must originate from persisted document metadata.
 	docs, err := s.GetOrderDocuments(ctx, orderID)
 	if err != nil {
 		return nil, fmt.Errorf("get order: child documents for %s: %w", orderID, err)
 	}
 	result.Documents = docs
 	if len(docs) > 0 {
-		result.Command.JobID = docs[0].JobID
-		result.Command.OrderID = resOrderID
-		result.Command.DocumentIndex = 0
-		result.Command.TotalDocuments = len(docs)
-		result.Command.OriginalFilename = docs[0].OriginalFilename
-		result.Command.DownloadURL = docs[0].DownloadURL
-		result.Command.SHA256Checksum = docs[0].SHA256Checksum
-		result.Command.TotalPages = docs[0].TotalPages
-		result.Command.TotalSheets = docs[0].TotalSheets
-		result.Command.Copies = docs[0].Copies
-		result.Command.Duplex = docs[0].Duplex
-		result.Command.ColorMode = docs[0].ColorMode
+		result.Command = docs[0].Command(kioskID, displayCode, len(docs))
 	}
 
 	return result, nil
@@ -2132,8 +2160,8 @@ func (s *Store) GetOrderDocuments(ctx context.Context, orderID string) ([]OrderD
 
 	query := `
 SELECT
-    job_id, order_id, document_index, original_filename, download_url, sha256_checksum,
-    total_pages, total_sheets, copies, duplex, color_mode, page_range, orientation,
+    job_id, order_id, document_index, original_filename, download_url, object_key, sha256_checksum,
+    source_page_count, total_pages, total_sheets, copies, duplex, color_mode, page_range, orientation,
     pages_per_sheet, price_paise, status, created_at_ns, updated_at_ns
 FROM order_documents
 WHERE order_id = ?
@@ -2148,13 +2176,13 @@ ORDER BY document_index ASC;
 	var docs []OrderDocument
 	for rows.Next() {
 		var (
-			dJobID, dOrdID, dFilename, dURL, dCheck, dDuplex, dColor, dRange, dOrient, dStatus string
-			dIdx, dPages, dSheets, dCopies, dPPS                                               int
-			dPrice, dCreatedNS, dUpdatedNS                                                     int64
+			dJobID, dOrdID, dFilename, dURL, dObjKey, dCheck, dDuplex, dColor, dRange, dOrient, dStatus string
+			dIdx, dSrcPages, dPages, dSheets, dCopies, dPPS                                             int
+			dPrice, dCreatedNS, dUpdatedNS                                                              int64
 		)
 		if err := rows.Scan(
-			&dJobID, &dOrdID, &dIdx, &dFilename, &dURL, &dCheck,
-			&dPages, &dSheets, &dCopies, &dDuplex, &dColor, &dRange, &dOrient,
+			&dJobID, &dOrdID, &dIdx, &dFilename, &dURL, &dObjKey, &dCheck,
+			&dSrcPages, &dPages, &dSheets, &dCopies, &dDuplex, &dColor, &dRange, &dOrient,
 			&dPPS, &dPrice, &dStatus, &dCreatedNS, &dUpdatedNS,
 		); err != nil {
 			return nil, fmt.Errorf("get order documents: scan: %w", err)
@@ -2165,7 +2193,9 @@ ORDER BY document_index ASC;
 			DocumentIndex:    dIdx,
 			OriginalFilename: dFilename,
 			DownloadURL:      dURL,
+			ObjectKey:        dObjKey,
 			SHA256Checksum:   dCheck,
+			SourcePageCount:  dSrcPages,
 			TotalPages:       dPages,
 			TotalSheets:      dSheets,
 			Copies:           dCopies,
@@ -2202,19 +2232,19 @@ func (s *Store) GetOrderDocument(ctx context.Context, jobID string) (*OrderDocum
 func (s *Store) getOrderDocumentWithQueryer(ctx context.Context, q queryable, jobID string) (*OrderDocument, error) {
 	query := `
 SELECT
-    job_id, order_id, document_index, original_filename, download_url, sha256_checksum,
-    total_pages, total_sheets, copies, duplex, color_mode, page_range, orientation,
+    job_id, order_id, document_index, original_filename, download_url, object_key, sha256_checksum,
+    source_page_count, total_pages, total_sheets, copies, duplex, color_mode, page_range, orientation,
     pages_per_sheet, price_paise, status, created_at_ns, updated_at_ns
 FROM order_documents
 WHERE job_id = ?;
 `
 	var (
-		dJobID, dOrdID, dFilename, dURL, dCheck, dDuplex, dColor, dRange, dOrient, dStatus string
-		dIdx, dPages, dSheets, dCopies, dPPS                                               int
-		dPrice, dCreatedNS, dUpdatedNS                                                     int64
+		dJobID, dOrdID, dFilename, dURL, dObjKey, dCheck, dDuplex, dColor, dRange, dOrient, dStatus string
+		dIdx, dSrcPages, dPages, dSheets, dCopies, dPPS                                             int
+		dPrice, dCreatedNS, dUpdatedNS                                                              int64
 	)
-	err := q.QueryRowContext(ctx, s.rebind(query), jobID).Scan(&dJobID, &dOrdID, &dIdx, &dFilename, &dURL, &dCheck,
-		&dPages, &dSheets, &dCopies, &dDuplex, &dColor, &dRange, &dOrient,
+	err := q.QueryRowContext(ctx, s.rebind(query), jobID).Scan(&dJobID, &dOrdID, &dIdx, &dFilename, &dURL, &dObjKey, &dCheck,
+		&dSrcPages, &dPages, &dSheets, &dCopies, &dDuplex, &dColor, &dRange, &dOrient,
 		&dPPS, &dPrice, &dStatus, &dCreatedNS, &dUpdatedNS,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2230,7 +2260,9 @@ WHERE job_id = ?;
 		DocumentIndex:    dIdx,
 		OriginalFilename: dFilename,
 		DownloadURL:      dURL,
+		ObjectKey:        dObjKey,
 		SHA256Checksum:   dCheck,
+		SourcePageCount:  dSrcPages,
 		TotalPages:       dPages,
 		TotalSheets:      dSheets,
 		Copies:           dCopies,
@@ -3635,6 +3667,23 @@ func IsVerifiedCapturedStatus(status string) bool {
 	return s == "captured" || s == "paid"
 }
 
+func buildOrderDocumentCommands(order *Order, kioskID string) ([]contracts.PrintJobCommand, error) {
+	if order == nil {
+		return nil, ErrOrderNotFound
+	}
+	if len(order.Documents) == 0 {
+		return nil, fmt.Errorf("order %s has no persisted order documents", order.Command.OrderID)
+	}
+	if strings.TrimSpace(kioskID) == "" {
+		kioskID = order.Command.KioskID
+	}
+	cmds := make([]contracts.PrintJobCommand, len(order.Documents))
+	for i, doc := range order.Documents {
+		cmds[i] = doc.Command(kioskID, order.Command.DisplayCode, len(order.Documents))
+	}
+	return cmds, nil
+}
+
 // CapturePaymentAndCheckDispatch atomically records payment, transitions order status to PAID_WAITING,
 // and determines whether an active unexpired kiosk session authorizes physical print dispatch.
 // If an active session authorizes dispatch, the session is completed, order transitions to DISPATCHED,
@@ -3713,14 +3762,9 @@ func (s *Store) CapturePaymentAndCheckDispatch(ctx context.Context, p PaymentRec
 		if order == nil {
 			return nil, fmt.Errorf("capture payment: duplicate payment order %s not found: %w", p.OrderID, ErrOrderNotFound)
 		}
-		var cmds []contracts.PrintJobCommand
-		if len(order.Documents) > 0 {
-			cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-			for i, doc := range order.Documents {
-				cmds[i] = doc.Command(order.Command.KioskID, order.Command.DisplayCode, len(order.Documents))
-			}
-		} else {
-			cmds = []contracts.PrintJobCommand{order.Command}
+		cmds, cmdErr := buildOrderDocumentCommands(order, order.Command.KioskID)
+		if cmdErr != nil {
+			return nil, fmt.Errorf("capture payment: %w", cmdErr)
 		}
 		return &PaymentCaptureResult{
 			OrderStatus:      order.Status,
@@ -3844,14 +3888,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 					if order == nil {
 						return nil, fmt.Errorf("capture payment: conflict recovery order %s not found: %w", p.OrderID, ErrOrderNotFound)
 					}
-					var cmds []contracts.PrintJobCommand
-					if len(order.Documents) > 0 {
-						cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-						for i, doc := range order.Documents {
-							cmds[i] = doc.Command(orderKioskID, order.Command.DisplayCode, len(order.Documents))
-						}
-					} else {
-						cmds = []contracts.PrintJobCommand{order.Command}
+					cmds, cmdErr := buildOrderDocumentCommands(order, orderKioskID)
+					if cmdErr != nil {
+						return nil, fmt.Errorf("capture payment: %w", cmdErr)
 					}
 					return &PaymentCaptureResult{
 						OrderStatus:      order.Status,
@@ -3904,14 +3943,9 @@ WHERE order_id = ? AND status = 'CREATED';
 		if order == nil {
 			return nil, fmt.Errorf("capture payment: committed order %s not found: %w", p.OrderID, ErrOrderNotFound)
 		}
-		var cmds []contracts.PrintJobCommand
-		if len(order.Documents) > 0 {
-			cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-			for i, doc := range order.Documents {
-				cmds[i] = doc.Command(orderKioskID, order.Command.DisplayCode, len(order.Documents))
-			}
-		} else {
-			cmds = []contracts.PrintJobCommand{order.Command}
+		cmds, cmdErr := buildOrderDocumentCommands(order, orderKioskID)
+		if cmdErr != nil {
+			return nil, fmt.Errorf("capture payment: %w", cmdErr)
 		}
 		return &PaymentCaptureResult{
 			OrderStatus:      currentStatus,
@@ -4128,14 +4162,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 				if order == nil {
 					return nil, fmt.Errorf("capture payment: conflict recovery order %s not found: %w", p.OrderID, ErrOrderNotFound)
 				}
-				var cmds []contracts.PrintJobCommand
-				if len(order.Documents) > 0 {
-					cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-					for i, doc := range order.Documents {
-						cmds[i] = doc.Command(order.Command.KioskID, order.Command.DisplayCode, len(order.Documents))
-					}
-				} else {
-					cmds = []contracts.PrintJobCommand{order.Command}
+				cmds, cmdErr := buildOrderDocumentCommands(order, order.Command.KioskID)
+				if cmdErr != nil {
+					return nil, fmt.Errorf("capture payment: %w", cmdErr)
 				}
 				return &PaymentCaptureResult{
 					OrderStatus:      order.Status,
@@ -4192,15 +4221,12 @@ WHERE order_id = ? AND status = 'CREATED';
 	var cmd *contracts.PrintJobCommand
 	var cmds []contracts.PrintJobCommand
 	if dispatchEligible {
-		cmd = &order.Command
-		if len(order.Documents) > 0 {
-			cmds = make([]contracts.PrintJobCommand, len(order.Documents))
-			for i, doc := range order.Documents {
-				cmds[i] = doc.Command(orderKioskID, order.Command.DisplayCode, len(order.Documents))
-			}
-		} else {
-			cmds = []contracts.PrintJobCommand{order.Command}
+		var cmdErr error
+		cmds, cmdErr = buildOrderDocumentCommands(order, orderKioskID)
+		if cmdErr != nil {
+			return nil, fmt.Errorf("capture payment: %w", cmdErr)
 		}
+		cmd = &cmds[0]
 	} else {
 		cmd = &order.Command
 	}

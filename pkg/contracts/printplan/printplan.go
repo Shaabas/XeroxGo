@@ -292,3 +292,44 @@ func Build(sourcePageCount int, opts Options) (Plan, error) {
 		ExpectedUnusedDuplexBacks:   unusedBacks,
 	}, nil
 }
+
+// ValidateCommand strictly validates a PrintJobCommand against canonical printplan rules
+// without silently defaulting missing required execution settings.
+func ValidateCommand(cmd contracts.PrintJobCommand) (Plan, error) {
+	if cmd.SourcePageCount <= 0 {
+		return Plan{}, fmt.Errorf("source_page_count must be positive, got %d", cmd.SourcePageCount)
+	}
+	if cmd.PagesPerSheet != 1 && cmd.PagesPerSheet != 2 && cmd.PagesPerSheet != 4 && cmd.PagesPerSheet != 6 {
+		return Plan{}, fmt.Errorf("pages_per_sheet must be 1, 2, 4, or 6, got %d", cmd.PagesPerSheet)
+	}
+	orient := strings.ToUpper(strings.TrimSpace(cmd.Orientation))
+	if orient != OrientationAuto && orient != OrientationPortrait && orient != OrientationLandscape {
+		return Plan{}, fmt.Errorf("orientation must be AUTO, PORTRAIT, or LANDSCAPE, got %q", cmd.Orientation)
+	}
+	color := strings.ToUpper(strings.TrimSpace(cmd.ColorMode))
+	if color != ColorModeBW && color != ColorModeColor {
+		return Plan{}, fmt.Errorf("color_mode must be BW or COLOR, got %q", cmd.ColorMode)
+	}
+	if cmd.Copies <= 0 {
+		return Plan{}, fmt.Errorf("copies must be at least 1, got %d", cmd.Copies)
+	}
+
+	plan, err := Build(cmd.SourcePageCount, Options{
+		Copies:        cmd.Copies,
+		Duplex:        cmd.Duplex,
+		ColorMode:     color,
+		PageRange:     cmd.PageRange,
+		Orientation:   orient,
+		PagesPerSheet: cmd.PagesPerSheet,
+	})
+	if err != nil {
+		return Plan{}, err
+	}
+	if cmd.TotalPages != plan.ContentSidesPerCopy {
+		return Plan{}, fmt.Errorf("total_pages (%d) does not match canonical content sides per copy (%d)", cmd.TotalPages, plan.ContentSidesPerCopy)
+	}
+	if cmd.TotalSheets != plan.ExpectedTotalPhysicalSheets {
+		return Plan{}, fmt.Errorf("total_sheets (%d) does not match canonical total physical sheets (%d)", cmd.TotalSheets, plan.ExpectedTotalPhysicalSheets)
+	}
+	return plan, nil
+}
