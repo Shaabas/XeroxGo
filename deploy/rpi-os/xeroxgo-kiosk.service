@@ -7,7 +7,7 @@
 Description=XeroxGo Kiosk Spooler & HDMI Display Daemon (kiosk-demo)
 Documentation=https://github.com/Shaabas/XeroxGo
 After=network-online.target time-sync.target cups.service
-Wants=network-online.target time-sync.target
+Wants=network-online.target time-sync.target cups.service
 Conflicts=getty@tty1.service xeroxgo-kiosk-emu.service
 ConditionPathExists=!/etc/xeroxgo-printer.switching
 
