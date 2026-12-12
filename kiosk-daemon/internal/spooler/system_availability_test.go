@@ -17,7 +17,7 @@ import (
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
 	"xeroxgo/kiosk-daemon/internal/pin"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -79,7 +79,7 @@ func TestSpooler_OwnOrderDeferredRecovery_DuringActivePINTransaction(t *testing.
 			sess: &cloud.SessionDetails{SessionID: "sess-own", OrderID: "ord-own", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
 			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-own", OrderID: "ord-own", SessionID: "sess-own", AmountPaise: 500, QRPayload: "upi://pay"},
 		},
-		RenderScreen: func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen: func(ui.ScreenState) error { return nil },
 	}, src)
 	if err != nil {
 		t.Fatalf("pin.NewController: %v", err)
@@ -251,7 +251,7 @@ func TestSpooler_UnrelatedDeferredOrder_DoesNotInterruptActivePINTransaction(t *
 			sess: &cloud.SessionDetails{SessionID: "sess-cust", OrderID: "ord-cust", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
 			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-cust", OrderID: "ord-cust", SessionID: "sess-cust", AmountPaise: 500, QRPayload: "upi://pay"},
 		},
-		RenderScreen: func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen: func(ui.ScreenState) error { return nil },
 	}, src)
 	if err != nil {
 		t.Fatalf("pin.NewController: %v", err)
@@ -505,7 +505,7 @@ func TestSpooler_UnrelatedTwoDocOrder_CheckAndAdmit_PreservesActivePINTransactio
 			sess: &cloud.SessionDetails{SessionID: "sess-cust-A", OrderID: "ord-cust-A", Status: "PAYMENT_PENDING", ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339), SecondsRemaining: 300},
 			att:  &cloud.PaymentAttemptDetails{AttemptID: "att-cust-A", OrderID: "ord-cust-A", SessionID: "sess-cust-A", AmountPaise: 500, QRPayload: "upi://pay"},
 		},
-		RenderScreen: func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen: func(ui.ScreenState) error { return nil },
 	}, src)
 	if err != nil {
 		t.Fatalf("pin.NewController: %v", err)
@@ -671,7 +671,7 @@ func TestSpooler_ConcurrentExecutionOwnership_Vs_SyncCustomerServiceState(t *tes
 	pinCtrl, err := pin.NewController(pin.Config{
 		KioskID:      "kiosk-conc-own",
 		LookupClient: &stubPINLookupWithOrder{},
-		RenderScreen: func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen: func(ui.ScreenState) error { return nil },
 	}, input.NewSimulatedSource(4))
 	if err != nil {
 		t.Fatalf("pin.NewController: %v", err)

@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"xeroxgo/kiosk-daemon/internal/printer"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -193,7 +193,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 
 	// 4. Deferred job resumes EXACTLY ONCE when ACCEPTING returns, even when screen is ALREADY ModeIdle
 	client.currentModeMu.Lock()
-	client.currentMode = ui_ipc.ModeIdle
+	client.currentMode = ui.ModeIdle
 	client.currentModeMu.Unlock()
 
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -241,7 +241,7 @@ func TestSpooler_NativeIPPAdmission_PinAndDeferredAndPreSubmitGate(t *testing.T)
 	adm.Store(2)
 	// Confirm screen is already ModeIdle before health check drains deferredJobs
 	client.currentModeMu.Lock()
-	client.currentMode = ui_ipc.ModeIdle
+	client.currentMode = ui.ModeIdle
 	client.currentModeMu.Unlock()
 	client.CheckPrinterHealth(ctx)
 

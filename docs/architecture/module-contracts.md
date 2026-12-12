@@ -285,7 +285,7 @@ flowchart TD
   - Keypad PIN Controller: [`kiosk-daemon/internal/pin/controller.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/pin/controller.go)
   - Spooler Client: [`kiosk-daemon/internal/spooler/client.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client.go)
   - Local SQLite Store: [`kiosk-daemon/internal/state/store.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/state/store.go)
-  - Framebuffer Rasterizer: [`kiosk-daemon/internal/ui_ipc/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go)
+  - Framebuffer Rasterizer: [`kiosk-daemon/internal/ui/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go)
   - Keypad Input Device: [`kiosk-daemon/internal/input/keyboard.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/input/keyboard.go)
 - **Inputs:**
   - Keypad keystroke events from `/dev/tty1` or stdin.

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"xeroxgo/kiosk-daemon/internal/printer"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -552,7 +552,7 @@ func TestResolveJobErrorPresentation_ExecutionPaths(t *testing.T) {
 }
 
 func TestRenderScreen_DistinguishesDifferentErrorCodesWithSharedText(t *testing.T) {
-	var rendered []ui_ipc.ScreenState
+	var rendered []ui.ScreenState
 	client := &Client{
 		cfg: ClientConfig{
 			ScreenSink: func(*image.RGBA) error { return nil },

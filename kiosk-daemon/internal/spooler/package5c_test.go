@@ -14,7 +14,7 @@ import (
 	"github.com/coder/websocket"
 	"xeroxgo/kiosk-daemon/internal/input"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -89,7 +89,7 @@ func TestPackage5C_DisconnectWhileHealthy_AndRecoveryTransitions(t *testing.T) {
 		client.currentModeMu.Lock()
 		m := client.currentMode
 		client.currentModeMu.Unlock()
-		return !client.PINController().IsBlocked() && m == ui_ipc.ModeIdle
+		return !client.PINController().IsBlocked() && m == ui.ModeIdle
 	}) {
 		client.currentModeMu.Lock()
 		m := client.currentMode
@@ -114,7 +114,7 @@ func TestPackage5C_DisconnectWhileHealthy_AndRecoveryTransitions(t *testing.T) {
 		m := client.currentMode
 		code := client.lastErrorCode
 		client.currentModeMu.Unlock()
-		return client.PINController().IsBlocked() && m == ui_ipc.ModeError && code == ErrCodeCloudDisconnected
+		return client.PINController().IsBlocked() && m == ui.ModeError && code == ErrCodeCloudDisconnected
 	}) {
 		client.currentModeMu.Lock()
 		m := client.currentMode
@@ -132,7 +132,7 @@ func TestPackage5C_DisconnectWhileHealthy_AndRecoveryTransitions(t *testing.T) {
 		client.currentModeMu.Lock()
 		m := client.currentMode
 		client.currentModeMu.Unlock()
-		return !client.PINController().IsBlocked() && m == ui_ipc.ModeIdle
+		return !client.PINController().IsBlocked() && m == ui.ModeIdle
 	}) {
 		t.Fatal("expected automatic recovery to ModeIdle upon cloud reconnection")
 	}

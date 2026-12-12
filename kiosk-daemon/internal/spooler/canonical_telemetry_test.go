@@ -18,7 +18,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -818,19 +818,19 @@ func TestSpoolerCanonical_Correction2_ScreenSafetyAndActiveHealthyPrint(t *testi
 	<-runDone
 
 	for _, rs := range client.RenderHistory() {
-		if rs.Mode == ui_ipc.ModeIdle {
+		if rs.Mode == ui.ModeIdle {
 			t.Fatalf("startup with UNVERIFIED telemetry rendered ModeIdle: %+v", rs)
 		}
 	}
 
 	// Attempt to bypass via renderScreen(ModeIdle) or scheduleResetToIdle -> must remain suppressed.
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "x", Message: "Ready to print"})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModeIdle, QRContent: "x", Message: "Ready to print"})
 	client.scheduleResetToIdle(15 * time.Millisecond)
 	time.Sleep(40 * time.Millisecond)
 	client.currentModeMu.Lock()
 	modeAfter := client.currentMode
 	client.currentModeMu.Unlock()
-	if modeAfter == ui_ipc.ModeIdle {
+	if modeAfter == ui.ModeIdle {
 		t.Fatal("scheduleResetToIdle/renderScreen must not advertise ModeIdle while UNVERIFIED")
 	}
 

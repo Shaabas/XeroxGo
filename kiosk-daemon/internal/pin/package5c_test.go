@@ -9,7 +9,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 )
 
 func TestPackage5C_AvailabilityBarrierBlocksInputAndCancelsInFlightCheckout(t *testing.T) {
@@ -17,8 +17,8 @@ func TestPackage5C_AvailabilityBarrierBlocksInputAndCancelsInFlightCheckout(t *t
 	defer sim.Close()
 
 	var screensMu sync.Mutex
-	var screens []ui_ipc.ScreenState
-	renderFn := func(s ui_ipc.ScreenState) error {
+	var screens []ui.ScreenState
+	renderFn := func(s ui.ScreenState) error {
 		screensMu.Lock()
 		screens = append(screens, s)
 		screensMu.Unlock()
@@ -116,7 +116,7 @@ func TestPackage5C_AvailabilityBarrierBlocksInputAndCancelsInFlightCheckout(t *t
 	}
 	screensMu.Lock()
 	for _, s := range screens {
-		if s.Mode == ui_ipc.ModePaymentPending && s.QRContent != "" {
+		if s.Mode == ui.ModePaymentPending && s.QRContent != "" {
 			t.Fatalf("late async response must not render payment QR while unavailable")
 		}
 	}
@@ -136,8 +136,8 @@ func TestPackage5C_LateLookupAndInitiateDiscardedOnUnavailability(t *testing.T) 
 	defer sim.Close()
 
 	var screensMu sync.Mutex
-	var screens []ui_ipc.ScreenState
-	renderFn := func(s ui_ipc.ScreenState) error {
+	var screens []ui.ScreenState
+	renderFn := func(s ui.ScreenState) error {
 		screensMu.Lock()
 		screens = append(screens, s)
 		screensMu.Unlock()
@@ -239,7 +239,7 @@ func TestPackage5C_LateLookupAndInitiateDiscardedOnUnavailability(t *testing.T) 
 	}
 	screensMu.Lock()
 	for _, s := range screens {
-		if s.Mode == ui_ipc.ModePaymentPending && s.QRContent != "" {
+		if s.Mode == ui.ModePaymentPending && s.QRContent != "" {
 			t.Fatalf("late initiate response must not render payment QR while unavailable")
 		}
 	}

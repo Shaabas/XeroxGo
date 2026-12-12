@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -77,9 +77,9 @@ type errorPresentation struct {
 	Copy errorCopy
 }
 
-func (p errorPresentation) screenState() ui_ipc.ScreenState {
-	return ui_ipc.ScreenState{
-		Mode:             ui_ipc.ModeError,
+func (p errorPresentation) screenState() ui.ScreenState {
+	return ui.ScreenState{
+		Mode:             ui.ModeError,
 		Message:          p.Copy.Title,
 		Detail:           p.Copy.Description,
 		ErrorTitle:       p.Copy.Title,

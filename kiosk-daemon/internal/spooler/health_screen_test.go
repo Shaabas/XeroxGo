@@ -21,7 +21,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -170,7 +170,7 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 	printingSeen := false
 	for time.Now().Before(deadline) {
 		for _, st := range client.RenderHistory() {
-			if st.Mode == ui_ipc.ModePrinting {
+			if st.Mode == ui.ModePrinting {
 				printingSeen = true
 				break
 			}
@@ -190,12 +190,12 @@ func TestHealthScreen_JamDuringPrinting_OverridesModePrintingToError(t *testing.
 
 	// Verify ModeError immediately overrides ModePrinting
 	errorSeen := false
-	var lastError ui_ipc.ScreenState
+	var lastError ui.ScreenState
 	deadline = time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		history := client.RenderHistory()
 		for _, st := range history[preJamLen:] {
-			if st.Mode == ui_ipc.ModeError {
+			if st.Mode == ui.ModeError {
 				errorSeen = true
 				lastError = st
 			}
@@ -290,7 +290,7 @@ func TestHealthScreen_FaultPersistence_DoesNotResetToReadyToPrint(t *testing.T) 
 	currentMode := client.currentMode
 	client.currentModeMu.Unlock()
 
-	if currentMode != ui_ipc.ModeError {
+	if currentMode != ui.ModeError {
 		t.Fatalf("currentMode = %s, want ModeError (should not reset while fault persists)", currentMode)
 	}
 
@@ -298,7 +298,7 @@ func TestHealthScreen_FaultPersistence_DoesNotResetToReadyToPrint(t *testing.T) 
 	history := client.RenderHistory()
 	if len(history) > 0 {
 		last := history[len(history)-1]
-		if last.Mode == ui_ipc.ModeIdle {
+		if last.Mode == ui.ModeIdle {
 			t.Fatal("unexpected ModeIdle in history while hardware fault persists")
 		}
 	}
@@ -332,8 +332,8 @@ func TestHealthScreen_StaleProgressUpdates_CannotOverwriteErrorScreen(t *testing
 
 	// Set hardware fault active and render ModeError
 	client.setHardwareFault(true, "paper jam", "A paper feed issue occurred with the printer.")
-	_ = client.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
+	_ = client.renderScreen(ui.ScreenState{
+		Mode:    ui.ModeError,
 		Message: "A paper feed issue occurred with the printer.",
 		Detail:  "Order Ref: job-stale • Completed: 1 of 5 pages",
 	})
@@ -341,8 +341,8 @@ func TestHealthScreen_StaleProgressUpdates_CannotOverwriteErrorScreen(t *testing
 	historyLenBefore := len(client.RenderHistory())
 
 	// Attempt a stale progress callback to render ModePrinting
-	_ = client.renderScreen(ui_ipc.ScreenState{
-		Mode:            ui_ipc.ModePrinting,
+	_ = client.renderScreen(ui.ScreenState{
+		Mode:            ui.ModePrinting,
 		CurrentPage:     2,
 		TotalPages:      5,
 		ProgressPercent: 40,
@@ -359,7 +359,7 @@ func TestHealthScreen_StaleProgressUpdates_CannotOverwriteErrorScreen(t *testing
 	mode := client.currentMode
 	client.currentModeMu.Unlock()
 
-	if mode != ui_ipc.ModeError {
+	if mode != ui.ModeError {
 		t.Fatalf("expected currentMode to remain ModeError, got %s", mode)
 	}
 }
@@ -496,8 +496,8 @@ func TestHealthScreen_Recovery_RefreshesScreenWithoutReprintingOrCompleting(t *t
 
 	// 1. Initial fault state
 	client.setHardwareFault(true, "paper feed jam detected in printer", "A paper feed issue occurred with the printer.")
-	_ = client.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
+	_ = client.renderScreen(ui.ScreenState{
+		Mode:    ui.ModeError,
 		Message: "A paper feed issue occurred with the printer.",
 		Detail:  "Order Ref: job-interrupted-01 • Completed: 2 of 5 pages",
 	})
@@ -535,13 +535,13 @@ func TestHealthScreen_Recovery_RefreshesScreenWithoutReprintingOrCompleting(t *t
 	currentMode := client.currentMode
 	client.currentModeMu.Unlock()
 
-	if currentMode != ui_ipc.ModeError {
+	if currentMode != ui.ModeError {
 		t.Fatalf("expected currentMode to remain ModeError while paused barrier active, got %s", currentMode)
 	}
 
 	history := client.RenderHistory()
 	lastState := history[len(history)-1]
-	if lastState.Mode == ui_ipc.ModeIdle {
+	if lastState.Mode == ui.ModeIdle {
 		t.Fatalf("must not render ModeIdle while durable execution-safety barrier is unresolved: %v", lastState)
 	}
 
@@ -781,7 +781,7 @@ func TestHealthScreen_SimultaneousProgressAndFault_RaceFree(t *testing.T) {
 	mode := client.currentMode
 	client.currentModeMu.Unlock()
 
-	if mode != ui_ipc.ModeError {
+	if mode != ui.ModeError {
 		t.Fatalf("expected currentMode to be ModeError, got %s", mode)
 	}
 }
@@ -908,9 +908,9 @@ func TestHealthScreen_DuplicateErrorHandling_ExactlyOnce(t *testing.T) {
 		t.Fatal("expected job to be in PAUSED_ERROR state")
 	}
 
-	var errorRenders []ui_ipc.ScreenState
+	var errorRenders []ui.ScreenState
 	for _, st := range client.RenderHistory() {
-		if st.Mode == ui_ipc.ModeError {
+		if st.Mode == ui.ModeError {
 			errorRenders = append(errorRenders, st)
 		}
 	}
@@ -1199,8 +1199,8 @@ func TestHealthScreen_UnstableRecovery_TransientAndSNMPTimeoutRejected(t *testin
 	}
 
 	client.setHardwareFault(true, "paper feed jam detected in printer", "A paper feed issue occurred with the printer.")
-	_ = client.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
+	_ = client.renderScreen(ui.ScreenState{
+		Mode:    ui.ModeError,
 		Message: "A paper feed issue occurred with the printer.",
 	})
 
@@ -1261,7 +1261,7 @@ func TestHealthScreen_UnstableRecovery_TransientAndSNMPTimeoutRejected(t *testin
 	mode := client.currentMode
 	client.currentModeMu.Unlock()
 
-	if mode != ui_ipc.ModeIdle {
+	if mode != ui.ModeIdle {
 		t.Fatalf("expected currentMode to be ModeIdle after reliable recovery, got %s", mode)
 	}
 }
@@ -1404,7 +1404,7 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 
 	deadline := time.Now().Add(4 * time.Second)
 	paused := false
-	var finalError ui_ipc.ScreenState
+	var finalError ui.ScreenState
 	found := false
 	for time.Now().Before(deadline) {
 		if !paused {
@@ -1416,7 +1416,7 @@ func TestHealthScreen_BackgroundAndJobPolling_CoordinatedScreen(t *testing.T) {
 		if paused {
 			history := client.RenderHistory()
 			for i := len(history) - 1; i >= 0; i-- {
-				if history[i].Mode == ui_ipc.ModeError {
+				if history[i].Mode == ui.ModeError {
 					finalError = history[i]
 					found = true
 					break
@@ -1720,7 +1720,7 @@ func TestHealthScreen_ConcurrentCheckThenRender_ErrorScreenNeverOverwritten(t *t
 			t.Fatalf("state.Open failed: %v", err)
 		}
 
-		var lastScreenState ui_ipc.ScreenState
+		var lastScreenState ui.ScreenState
 		var screenStateMu sync.Mutex
 
 		cfg := ClientConfig{
@@ -1752,8 +1752,8 @@ func TestHealthScreen_ConcurrentCheckThenRender_ErrorScreenNeverOverwritten(t *t
 		}
 
 		// Initial idle render
-		_ = client.renderScreen(ui_ipc.ScreenState{
-			Mode:    ui_ipc.ModeIdle,
+		_ = client.renderScreen(ui.ScreenState{
+			Mode:    ui.ModeIdle,
 			Message: "Ready to print",
 		})
 
@@ -1771,8 +1771,8 @@ func TestHealthScreen_ConcurrentCheckThenRender_ErrorScreenNeverOverwritten(t *t
 					case <-stopPrinting:
 						return
 					default:
-						_ = client.renderScreen(ui_ipc.ScreenState{
-							Mode:            ui_ipc.ModePrinting,
+						_ = client.renderScreen(ui.ScreenState{
+							Mode:            ui.ModePrinting,
 							CurrentPage:     page,
 							TotalPages:      10,
 							ProgressPercent: page * 10,
@@ -1791,8 +1791,8 @@ func TestHealthScreen_ConcurrentCheckThenRender_ErrorScreenNeverOverwritten(t *t
 
 		// Fault transition: set hardware fault active and render ModeError
 		client.setHardwareFault(true, "paper feed jam detected in printer", "A paper feed issue occurred with the printer.")
-		_ = client.renderScreen(ui_ipc.ScreenState{
-			Mode:    ui_ipc.ModeError,
+		_ = client.renderScreen(ui.ScreenState{
+			Mode:    ui.ModeError,
 			Message: "A paper feed issue occurred with the printer.",
 			Detail:  "Order Ref: ord_race_123 • Completed: 3 of 10 pages",
 		})
@@ -1806,7 +1806,7 @@ func TestHealthScreen_ConcurrentCheckThenRender_ErrorScreenNeverOverwritten(t *t
 		finalMode := client.currentMode
 		client.currentModeMu.Unlock()
 
-		if finalMode != ui_ipc.ModeError {
+		if finalMode != ui.ModeError {
 			store.Close()
 			t.Fatalf("iteration %d: expected finalMode ModeError, got %s", iter, finalMode)
 		}
@@ -1815,7 +1815,7 @@ func TestHealthScreen_ConcurrentCheckThenRender_ErrorScreenNeverOverwritten(t *t
 		sinkMode := lastScreenState.Mode
 		screenStateMu.Unlock()
 
-		if sinkMode != ui_ipc.ModeError {
+		if sinkMode != ui.ModeError {
 			store.Close()
 			t.Fatalf("iteration %d: expected ScreenSink final state ModeError, got %s", iter, sinkMode)
 		}
@@ -1851,8 +1851,8 @@ func TestHealthScreen_ModeIdleSuppressedDuringActiveHardwareFault(t *testing.T) 
 
 	// 1. Hardware fault active and ModeError rendered
 	client.setHardwareFault(true, "printer cover is open", "The printer cover was opened.")
-	_ = client.renderScreen(ui_ipc.ScreenState{
-		Mode:    ui_ipc.ModeError,
+	_ = client.renderScreen(ui.ScreenState{
+		Mode:    ui.ModeError,
 		Message: "The printer cover was opened.",
 		Detail:  "A printer hardware fault requires attention.",
 	})
@@ -1860,8 +1860,8 @@ func TestHealthScreen_ModeIdleSuppressedDuringActiveHardwareFault(t *testing.T) 
 	historyLen := len(client.RenderHistory())
 
 	// 2. Attempt to render ModeIdle
-	_ = client.renderScreen(ui_ipc.ScreenState{
-		Mode:      ui_ipc.ModeIdle,
+	_ = client.renderScreen(ui.ScreenState{
+		Mode:      ui.ModeIdle,
 		QRContent: "https://kiosk.test/idle",
 		Message:   "Ready to print",
 	})
@@ -1876,7 +1876,7 @@ func TestHealthScreen_ModeIdleSuppressedDuringActiveHardwareFault(t *testing.T) 
 	mode := client.currentMode
 	client.currentModeMu.Unlock()
 
-	if mode != ui_ipc.ModeError {
+	if mode != ui.ModeError {
 		t.Fatalf("expected currentMode to remain ModeError, got %s", mode)
 	}
 }
@@ -2792,7 +2792,7 @@ func TestCompletionAccounting_CUPSCompleted_PartialOdometerProgress_PreservesPau
 		t.Fatal("expected screen frames rendered")
 	}
 	lastScreen := history[len(history)-1]
-	if lastScreen.Mode != ui_ipc.ModeError {
+	if lastScreen.Mode != ui.ModeError {
 		t.Fatalf("expected last screen ModeError, got %v", lastScreen.Mode)
 	}
 }
