@@ -8,7 +8,7 @@ Description=XeroxGo Emulator Kiosk Daemon (kiosk-emu)
 Documentation=https://github.com/Shaabas/XeroxGo
 Requires=xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
 After=network-online.target time-sync.target cups.service xeroxgo-emu-ipp.service xeroxgo-emu-snmp.service
-Wants=network-online.target time-sync.target
+Wants=network-online.target time-sync.target cups.service
 Conflicts=xeroxgo-kiosk.service
 ConditionPathExists=!/etc/xeroxgo-printer.switching
 
