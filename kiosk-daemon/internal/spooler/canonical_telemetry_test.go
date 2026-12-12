@@ -1049,11 +1049,26 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 	defer srv.Close()
 
 	var phase atomic.Int32 // 0=healthy idle, 1=active printing with warning(3)+printing(4)+0x01
-	var warningConsumed atomic.Bool
+	var sawPrintingWarning atomic.Bool
+	var observedDuringProcessing atomic.Bool
 	var lpSubmitted atomic.Bool
 	var holdCalled atomic.Bool
 	var cancelCalled atomic.Bool
 	var jobPollCount atomic.Int32
+	var postWarningPolls atomic.Int32
+	var clientPtr atomic.Pointer[Client]
+
+	hasServiceRequestedWarning := func(h contracts.PrinterHealth) bool {
+		if h.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
+			return false
+		}
+		for _, w := range h.Warnings {
+			if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+				return true
+			}
+		}
+		return false
+	}
 
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		switch name {
@@ -1073,7 +1088,7 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 			if len(args) > 0 && args[0] == "-v" {
 				return []byte("device for HPTank: ipp://169.254.83.201:631/ipp/print\n"), nil
 			}
-			if lpSubmitted.Load() && jobPollCount.Load() < 2 {
+			if lpSubmitted.Load() && !observedDuringProcessing.Load() {
 				return []byte("HPTank-901 user 1024 Fri Dec 11 16:00:00 2026"), nil
 			}
 			return []byte(""), nil
@@ -1088,9 +1103,16 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 					phase.Store(1)
 					return []byte("job-state (enum) = processing\njob-state-reasons (keyword) = job-printing\n"), nil
 				}
-				return []byte("job-state (enum) = completed\njob-state-reasons (keyword) = job-completed-successfully\njob-impressions-completed (integer) = 1\njob-media-sheets-completed (integer) = 1\n"), nil
+				c := clientPtr.Load()
+				if c != nil && sawPrintingWarning.Load() && hasServiceRequestedWarning(c.CurrentHealthSnapshot(ctx)) {
+					if postWarningPolls.Add(1) >= 2 {
+						observedDuringProcessing.Store(true)
+						return []byte("job-state (enum) = completed\njob-state-reasons (keyword) = job-completed-successfully\njob-impressions-completed (integer) = 1\njob-media-sheets-completed (integer) = 1\n"), nil
+					}
+				}
+				return []byte("job-state (enum) = processing\njob-state-reasons (keyword) = job-printing\n"), nil
 			}
-			if phase.Load() == 1 {
+			if phase.Load() == 1 && !observedDuringProcessing.Load() {
 				return []byte("printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\n"), nil
 			}
 			return []byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\n"), nil
@@ -1103,7 +1125,7 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 		stateStr := "IDLE"
 		if lpSubmitted.Load() && jobPollCount.Load() >= 1 {
 			life = 1001
-			if jobPollCount.Load() == 1 {
+			if !observedDuringProcessing.Load() {
 				stateStr = "PRINTING"
 			}
 		}
@@ -1139,7 +1161,7 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 			errBytes := []byte{0x00}
 			if phase.Load() == 1 {
 				devStatus = 3
-				if jobPollCount.Load() >= 2 {
+				if observedDuringProcessing.Load() {
 					prtStatus = 3
 				} else {
 					prtStatus = 4
@@ -1157,9 +1179,11 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 					ErrorFlags:   printer.DecodeErrorBitmask(errBytes),
 				}},
 			}, sheets, time.Now().UTC()).Health
-			for _, w := range h.Warnings {
-				if w.Code == "snmp_service_requested" && w.Source == "snmp" {
-					warningConsumed.Store(true)
+			if devStatus == 3 && prtStatus == 4 && errBytes[0] == 0x01 {
+				for _, w := range h.Warnings {
+					if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+						sawPrintingWarning.Store(true)
+					}
 				}
 			}
 			return h
@@ -1168,6 +1192,7 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
+	clientPtr.Store(client)
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
@@ -1203,13 +1228,8 @@ func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterru
 	}
 	client.processJob(ctx, cmd)
 
-	// Allow at least one telemetry refresh while phase==1 to confirm consumption.
-	deadline = time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) && !warningConsumed.Load() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !warningConsumed.Load() {
-		t.Fatal("expected warning(3)+printing(4)+serviceRequested(0x01) observation to be consumed during active execution")
+	if !sawPrintingWarning.Load() || !observedDuringProcessing.Load() {
+		t.Fatalf("expected warning(3)+printing(4)+serviceRequested(0x01) in canonical snapshot during active execution (sawPrinting=%v observedDuringProcessing=%v)", sawPrintingWarning.Load(), observedDuringProcessing.Load())
 	}
 	if client.isHardwareFaultActive() {
 		t.Fatal("noncritical serviceRequested warning must not activate hardware fault latch")
