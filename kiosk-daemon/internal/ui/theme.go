@@ -52,3 +52,40 @@ var (
 	colorCircleGreenBg   = color.RGBA{R: 209, G: 250, B: 229, A: 255} // #D1FAE5
 	colorBlack           = color.RGBA{R: 0, G: 0, B: 0, A: 255}
 )
+
+// Floral header geometry uses the canonical 1920×1080 canvas. The 1.5 px
+// reference separator width rounds to 2 px on the integer pixel grid.
+const (
+	floralHeaderMargin         = 180
+	floralHeaderTop            = 60
+	floralHeaderHeight         = 69
+	floralLogoWidth            = 372
+	floralTaglineGap           = 30
+	floralTaglineSize          = 28.5
+	floralClockSize            = 33
+	floralClockGap             = 27
+	floralClockSeparatorWidth  = 2
+	floralClockSeparatorHeight = 39
+)
+
+var (
+	floralHeaderBounds = image.Rect(floralHeaderMargin, floralHeaderTop, ScreenWidth-floralHeaderMargin, floralHeaderTop+floralHeaderHeight)
+
+	colorFloralCream          = color.RGBA{R: 251, G: 245, B: 238, A: 255}  // #FBF5EE
+	colorFloralEspresso       = color.RGBA{R: 89, G: 58, B: 46, A: 255}     // #593A2E
+	colorFloralBrown          = color.RGBA{R: 93, G: 65, B: 54, A: 255}     // #5D4136
+	colorFloralMutedBrown     = color.RGBA{R: 121, G: 89, B: 78, A: 255}    // #79594E
+	colorFloralRose           = color.RGBA{R: 184, G: 74, B: 72, A: 255}    // #B84A48
+	colorFloralCoralTop       = color.RGBA{R: 227, G: 124, B: 121, A: 255}  // #E37C79
+	colorFloralCoralMiddle    = color.RGBA{R: 205, G: 92, B: 89, A: 255}    // #CD5C59
+	colorFloralCoralBottom    = color.RGBA{R: 189, G: 76, B: 74, A: 255}    // #BD4C4A
+	colorFloralSoftBlush      = color.RGBA{R: 248, G: 232, B: 227, A: 255}  // #F8E8E3
+	colorFloralBlushPill      = color.RGBA{R: 245, G: 226, B: 222, A: 255}  // #F5E2DE
+	colorFloralCardSurface    = color.RGBA{R: 255, G: 253, B: 251, A: 255}  // #FFFDFB
+	colorFloralCardBorder     = color.NRGBA{R: 222, G: 196, B: 184, A: 148} // rgba(222,196,184,0.58)
+	colorFloralInputBorder    = color.RGBA{R: 226, G: 204, B: 193, A: 255}  // #E2CCC1
+	colorFloralInputActive    = color.RGBA{R: 201, G: 77, B: 74, A: 255}    // #C94D4A
+	colorFloralErrorText      = color.RGBA{R: 132, G: 43, B: 48, A: 255}    // #842B30
+	colorFloralErrorBlush     = color.RGBA{R: 243, G: 217, B: 214, A: 255}  // #F3D9D6
+	colorFloralClockSeparator = color.NRGBA{R: 88, G: 60, B: 48, A: 122}    // rgba(88,60,48,0.48)
+)
