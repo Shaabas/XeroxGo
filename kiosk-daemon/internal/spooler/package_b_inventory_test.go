@@ -776,12 +776,14 @@ type failingInventoryGuardStore struct {
 	StateStore
 	failBegin       atomic.Bool
 	writeBeforeFail atomic.Bool
+	beginCalled     atomic.Bool
 	failEnd         atomic.Bool
 	failHas         atomic.Bool
 	failResolve     atomic.Bool
 }
 
 func (f *failingInventoryGuardStore) BeginInventoryObservation(ctx context.Context) error {
+	f.beginCalled.Store(true)
 	if f.failBegin.Load() {
 		if f.writeBeforeFail.Load() {
 			_ = f.StateStore.BeginInventoryObservation(ctx)
@@ -993,6 +995,14 @@ func TestPackageB_DurableObservationGuard_InterruptedBeginAndRecovery_AndCapacit
 		}
 	}
 
+	beforeFail, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot beforeFail: %v", err)
+	}
+	if pendBefore, err := st.HasPendingInventoryObservation(ctx); err != nil || pendBefore {
+		t.Fatalf("expected clear durable guard before failure, got pend=%v err=%v", pendBefore, err)
+	}
+
 	// 1. Guard establishment failure with durable guard confirmed clear fails closed
 	// without acquiring hardware observation and without arming pending invalidation.
 	blockedH, _, _ := client.refreshPrinterHealthTelemetry(ctx)
@@ -1005,16 +1015,53 @@ func TestPackageB_DurableObservationGuard_InterruptedBeginAndRecovery_AndCapacit
 	if dec := contracts.EvaluateHealthAvailability(blockedH, time.Now().UTC(), DefaultTelemetryMaxAge); dec.Available {
 		t.Fatalf("expected failed acquisition to block customer availability, got %+v", dec)
 	}
+	if okAdm, _ := canAcceptFreshPhysicalAdmission(blockedH); okAdm {
+		t.Fatal("expected local physical admission gate to reject failed acquisition snapshot")
+	}
+	if okSnapAdm, _ := canAcceptFreshPhysicalAdmission(client.CurrentHealthSnapshot(ctx)); okSnapAdm {
+		t.Fatal("expected local physical admission gate to reject current failed acquisition snapshot")
+	}
 
-	// 2. Recovery on next cycle preserves durable calibration and estimated sheets=90.
+	// Refill attempt while failed acquisition snapshot is current must be rejected and leave SQLite unchanged.
+	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-fail-refill", Sheets: ptrIntSpooler(75)})
+
+	afterFail, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot afterFail: %v", err)
+	}
+	pendAfterFail, err := st.HasPendingInventoryObservation(ctx)
+	if err != nil {
+		t.Fatalf("HasPendingInventoryObservation afterFail: %v", err)
+	}
+	if afterFail.EstimatedSheets != beforeFail.EstimatedSheets || afterFail.Calibrated != beforeFail.Calibrated ||
+		afterFail.InventorySeq != beforeFail.InventorySeq || pendAfterFail {
+		t.Fatalf("expected SQLite durable state unchanged after failed Begin & rejected refill: before=%+v after=%+v pend=%v", beforeFail, afterFail, pendAfterFail)
+	}
+
+	// 2. Recovery on next cycle preserves durable calibration, estimated sheets=90, and inventory_seq.
 	wrapped.failBegin.Store(false)
 	client.refreshPrinterHealthTelemetry(ctx)
 	if client.isPersistenceBlocked() {
 		t.Fatal("expected persistence block cleared after successful recovery cycle")
 	}
+	afterRecov, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot afterRecov: %v", err)
+	}
+	pendAfterRecov, err := st.HasPendingInventoryObservation(ctx)
+	if err != nil {
+		t.Fatalf("HasPendingInventoryObservation afterRecov: %v", err)
+	}
+	if afterRecov.EstimatedSheets != beforeFail.EstimatedSheets || !afterRecov.Calibrated ||
+		afterRecov.InventorySeq != beforeFail.InventorySeq || pendAfterRecov {
+		t.Fatalf("expected SQLite durable state unchanged after recovery: before=%+v after=%+v pend=%v", beforeFail, afterRecov, pendAfterRecov)
+	}
 	hRecovered := client.CurrentHealthSnapshot(ctx)
 	if !hRecovered.InventoryCalibrated || hRecovered.EstimatedSheets != 90 {
 		t.Fatalf("expected recovery to preserve calibration and estimate=90, got cal=%v sheets=%d", hRecovered.InventoryCalibrated, hRecovered.EstimatedSheets)
+	}
+	if okAdm, admReason := canAcceptFreshPhysicalAdmission(hRecovered); !okAdm {
+		t.Fatalf("expected local physical admission restored after recovery, got %s", admReason)
 	}
 	if dec := contracts.EvaluateHealthAvailability(hRecovered, time.Now().UTC(), DefaultTelemetryMaxAge); !dec.Available {
 		t.Fatalf("expected availability restored after recovery without recalibration, got %+v", dec)
@@ -1481,9 +1528,10 @@ func TestPackageB_PreAcquisitionGuardPolicy_AndInvalidationLogging(t *testing.T)
 			t.Fatal(err)
 		}
 
+		wrapped := &failingInventoryGuardStore{StateStore: st}
 		var pollerCalled atomic.Bool
 		client, err := NewClient(ClientConfig{
-			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-precancel", StateStore: st, CUPSQueue: "HPTank",
+			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-precancel", StateStore: wrapped, CUPSQueue: "HPTank",
 			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
 		})
 		if err != nil {
@@ -1497,6 +1545,9 @@ func TestPackageB_PreAcquisitionGuardPolicy_AndInvalidationLogging(t *testing.T)
 		cancCtx, cancel := context.WithCancel(ctx)
 		cancel()
 		h, _, _ := client.refreshPrinterHealthTelemetry(cancCtx)
+		if wrapped.beginCalled.Load() {
+			t.Fatal("BeginInventoryObservation must not be attempted on already-canceled context")
+		}
 		if pollerCalled.Load() {
 			t.Fatal("hardware acquisition must not run on already-canceled context")
 		}
@@ -1575,10 +1626,12 @@ func TestPackageB_PreAcquisitionGuardPolicy_AndInvalidationLogging(t *testing.T)
 			t.Fatal(err)
 		}
 
-		wrapped := &failingInventoryGuardStore{StateStore: st}
-		wrapped.failBegin.Store(true)
-		wrapped.failHas.Store(true)
+		before, err := st.GetPaperSupplySnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
 
+		wrapped := &failingInventoryGuardStore{StateStore: st}
 		client, err := NewClient(ClientConfig{
 			CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-has-fail", StateStore: wrapped, CUPSQueue: "HPTank",
 			DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
@@ -1588,9 +1641,20 @@ func TestPackageB_PreAcquisitionGuardPolicy_AndInvalidationLogging(t *testing.T)
 		}
 		client.healthPoller = mkHealthyPoller()
 
+		client.persistenceMu.Lock()
+		startupFailed := client.startupRecoveryFailed
+		client.persistenceMu.Unlock()
+		if startupFailed || client.isPersistenceBlocked() {
+			t.Fatalf("expected clean startup without recovery failure or persistence block, got startupFailed=%v blocked=%v", startupFailed, client.isPersistenceBlocked())
+		}
+
+		// Enable runtime Begin and HasPending failures only after NewClient succeeds.
+		wrapped.failBegin.Store(true)
+		wrapped.failHas.Store(true)
+
 		client.refreshPrinterHealthTelemetry(ctx)
 		if !client.isPersistenceBlocked() {
-			t.Fatal("expected fail-closed persistence block when HasPendingInventoryObservation fails")
+			t.Fatal("expected fail-closed persistence block when HasPendingInventoryObservation fails at runtime")
 		}
 		wrapped.failBegin.Store(false)
 		wrapped.failHas.Store(false)
@@ -1599,8 +1663,8 @@ func TestPackageB_PreAcquisitionGuardPolicy_AndInvalidationLogging(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if after.Calibrated {
-			t.Fatalf("expected conservative invalidation after unverified guard state, got %+v", after)
+		if after.Calibrated || after.InventorySeq != before.InventorySeq+1 {
+			t.Fatalf("expected recovery to invalidate calibration exactly once (seq %d -> %d), got %+v", before.InventorySeq, before.InventorySeq+1, after)
 		}
 	})
 
