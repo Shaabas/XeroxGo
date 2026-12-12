@@ -2159,10 +2159,12 @@ func TestEvaluateCanonicalPrinterHealth_PreserveCalibrationOnMediaConflict(t *te
 	malformedReasonsIPP.StateReasonsValid = false
 
 	disqualifyingCases := []struct {
-		name string
-		cups IPPPrinterStateResult
-		ipp  IPPPrinterStateResult
-		snmp SNMPObservation
+		name      string
+		cups      IPPPrinterStateResult
+		ipp       IPPPrinterStateResult
+		snmp      SNMPObservation
+		wantFault bool
+		wantEmpty bool
 	}{
 		{
 			name: "explicit_media_empty_error",
@@ -2231,28 +2233,36 @@ func TestEvaluateCanonicalPrinterHealth_PreserveCalibrationOnMediaConflict(t *te
 			snmp: mkSNMP(2, 3, nil, -3, false),
 		},
 		{
-			name: "stale_native_ipp",
-			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
-			ipp:  staleIPP,
-			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+			name:      "stale_native_ipp_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       staleIPP,
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
 		},
 		{
-			name: "missing_reasons_native_ipp",
-			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
-			ipp:  missingReasonsIPP,
-			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+			name:      "missing_reasons_native_ipp_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       missingReasonsIPP,
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
 		},
 		{
-			name: "malformed_reasons_native_ipp",
-			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
-			ipp:  malformedReasonsIPP,
-			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+			name:      "malformed_reasons_native_ipp_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       malformedReasonsIPP,
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
 		},
 		{
-			name: "non_native_ipp_source",
-			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
-			ipp:  mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
-			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+			name:      "non_native_ipp_source_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
 		},
 		{
 			name: "processing_printer_state",
@@ -2299,6 +2309,30 @@ func TestEvaluateCanonicalPrinterHealth_PreserveCalibrationOnMediaConflict(t *te
 			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
 		},
 		{
+			name:      "independent_ipp_cover_open_with_media_conflict",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "cover-open-error", Keyword: "cover-open", Severity: SeverityError}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "independent_cups_jam_with_media_conflict",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-jam-error", Keyword: "media-jam", Severity: SeverityError}),
+			ipp:       mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "independent_ipp_toner_empty_with_media_conflict",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "toner-empty-error", Keyword: "toner-empty", Severity: SeverityError}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
 			name: "unverified_contradictory_service_requested",
 			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
 			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
@@ -2309,6 +2343,12 @@ func TestEvaluateCanonicalPrinterHealth_PreserveCalibrationOnMediaConflict(t *te
 	for _, tc := range disqualifyingCases {
 		t.Run("disqualified/"+tc.name, func(t *testing.T) {
 			res := eval(tc.cups, tc.ipp, tc.snmp)
+			if tc.wantEmpty && res.PaperTrayStatus != "EMPTY" {
+				t.Fatalf("expected PaperTrayStatus=EMPTY for %s, got %q", tc.name, res.PaperTrayStatus)
+			}
+			if tc.wantFault && res.EvaluatedHealth != contracts.EvaluatedHealthFault {
+				t.Fatalf("expected EvaluatedHealth=FAULT for %s, got %s", tc.name, res.EvaluatedHealth)
+			}
 			if res.PreserveCalibrationOnMediaConflict {
 				t.Fatalf("expected PreserveCalibrationOnMediaConflict=false for %s", tc.name)
 			}

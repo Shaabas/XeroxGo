@@ -867,8 +867,12 @@ func (e *evaluatorState) canPreserveCalibrationOnMediaConflict(
 	if paperJam || coverOpen || outputFull || len(e.extraFaults) > 0 {
 		return false
 	}
-	for _, bf := range e.blockingFaults {
-		if bf != "out of paper / media empty" {
+	if len(e.blockingReasons) == 0 {
+		return false
+	}
+	mediaCode := strings.ToLower(FaultMediaEmpty)
+	for _, br := range e.blockingReasons {
+		if br.Code != mediaCode {
 			return false
 		}
 	}
