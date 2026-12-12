@@ -3908,12 +3908,22 @@ func (c *Client) retryPendingInventoryInvalidationLocked(ctx context.Context) (s
 		pCtx, pCancel = context.WithTimeout(context.Background(), 3*time.Second)
 		defer pCancel()
 	}
-	invSnap, _, err := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(pCtx)
+	c.persistenceMu.Lock()
+	originReason := c.pendingInventoryInvalidReason
+	c.persistenceMu.Unlock()
+	if originReason == "" {
+		originReason = "pending_inventory_invalidation"
+	}
+	invSnap, changed, err := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(pCtx)
 	if err != nil {
-		c.setPendingInventoryInvalidation(true, err.Error())
+		c.setPendingInventoryInvalidation(true, firstNonEmptyString(originReason, err.Error()))
 		return state.PaperSupplySnapshot{}, false
 	}
 	c.setPendingInventoryInvalidation(false, "")
+	if changed {
+		log.Printf("[INVENTORY_INVALIDATE] kiosk=%s reason=%q inventory_seq=%d estimated_sheets=%d",
+			c.cfg.KioskID, originReason, invSnap.InventorySeq, invSnap.EstimatedSheets)
+	}
 	return invSnap, true
 }
 
@@ -3951,13 +3961,16 @@ func (c *Client) reconcileStartupInventoryGuard(ctx context.Context) {
 		return
 	}
 	log.Printf("[SPOOLER] Detected unresolved durable inventory observation guard on startup; conservatively invalidating calibration")
-	if _, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx); invErr != nil {
+	if invSnap, changed, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(ctx); invErr != nil {
 		log.Printf("[SPOOLER] Failed to resolve startup inventory guard: %v; failing closed", invErr)
 		c.persistenceMu.Lock()
 		c.startupRecoveryFailed = true
 		c.persistenceMu.Unlock()
 		c.setPendingInventoryInvalidation(true, fmt.Sprintf("startup inventory guard invalidation failed: %v", invErr))
 		return
+	} else if changed {
+		log.Printf("[INVENTORY_INVALIDATE] kiosk=%s reason=%q inventory_seq=%d estimated_sheets=%d",
+			c.cfg.KioskID, "startup_unresolved_guard", invSnap.InventorySeq, invSnap.EstimatedSheets)
 	}
 	c.setPendingInventoryInvalidation(false, "")
 }
@@ -4857,11 +4870,13 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 
 	if !guardEstablished {
 		c.calibrationMu.Lock()
-		curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(ctx)
+		readCtx, readCancel := context.WithTimeout(context.WithoutCancel(ctx), 1*time.Second)
+		curSnap, supplyErr := c.cfg.StateStore.GetPaperSupplySnapshot(readCtx)
 		if supplyErr != nil {
-			est, _ := c.cfg.StateStore.GetEstimatedSheets(ctx)
+			est, _ := c.cfg.StateStore.GetEstimatedSheets(readCtx)
 			curSnap = state.PaperSupplySnapshot{EstimatedSheets: est, Calibrated: false}
 		}
+		readCancel()
 		curSnap.Calibrated = false
 		blockedH := clonePrinterHealth(rawH)
 		blockedH.ConfiguredTrayCapacity = c.configuredTrayCapacity()
@@ -4962,12 +4977,16 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 	case freshOK && rawH.PaperTrayStatus == "EMPTY":
 		// Fresh canonical evidence of actual physical paper depletion: durably invalidate calibration
 		// and resolve the observation guard atomically before advertising availability.
-		if invSnap, _, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(resolveCtx); invErr != nil {
+		if invSnap, changed, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(resolveCtx); invErr != nil {
 			curSnap.Calibrated = false
 			c.setPendingInventoryInvalidation(true, fmt.Sprintf("failed to persist paper depletion invalidation: %v", invErr))
 		} else {
 			c.setPendingInventoryInvalidation(false, "")
 			curSnap = invSnap
+			if changed {
+				log.Printf("[INVENTORY_INVALIDATE] kiosk=%s reason=%q inventory_seq=%d estimated_sheets=%d",
+					c.cfg.KioskID, "paper_depletion", invSnap.InventorySeq, invSnap.EstimatedSheets)
+			}
 		}
 	case ctx.Err() != nil && !freshOK:
 		// Shutdown canceled hardware acquisition before fresh evidence completed; leave guard pending
@@ -5049,9 +5068,7 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 
 	guardStart := time.Now()
 	if withInventoryGuard && c.cfg.StateStore != nil {
-		if guardErr := c.cfg.StateStore.BeginInventoryObservation(ctx); guardErr != nil {
-			errMsg := fmt.Sprintf("failed to persist inventory observation guard: %v", guardErr)
-			c.setPendingInventoryInvalidation(true, errMsg)
+		failGuard := func(errMsg string) (contracts.PrinterHealth, printer.ReconciledHealthResult, string, uint64, time.Time, *printer.CanonicalHealthInput, bool) {
 			execSafe, execReason := c.computeExecutionSafety(ctx, "")
 			return contracts.PrinterHealth{
 				Online:                 false,
@@ -5071,6 +5088,21 @@ func (c *Client) acquireTelemetryCycleLocked(ctx context.Context, withInventoryG
 				ErrorMessage:           errMsg,
 				UpdatedAt:              now,
 			}, printer.ReconciledHealthResult{}, "UNKNOWN", seq, now, nil, false
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return failGuard(fmt.Sprintf("inventory observation skipped: %v", ctx.Err()))
+		}
+		if guardErr := c.cfg.StateStore.BeginInventoryObservation(ctx); guardErr != nil {
+			errMsg := fmt.Sprintf("failed to persist inventory observation guard: %v", guardErr)
+			checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			pending, checkErr := c.cfg.StateStore.HasPendingInventoryObservation(checkCtx)
+			checkCancel()
+			if checkErr != nil || pending || c.hasPendingInventoryInvalidation() {
+				if !c.hasPendingInventoryInvalidation() {
+					c.setPendingInventoryInvalidation(true, errMsg)
+				}
+			}
+			return failGuard(errMsg)
 		}
 	}
 
