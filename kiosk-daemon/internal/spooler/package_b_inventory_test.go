@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/gosnmp/gosnmp"
 
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
@@ -774,12 +775,20 @@ func ptrIntSpooler(v int) *int { return &v }
 
 type failingInventoryGuardStore struct {
 	StateStore
-	failBegin       atomic.Bool
-	writeBeforeFail atomic.Bool
-	beginCalled     atomic.Bool
-	failEnd         atomic.Bool
-	failHas         atomic.Bool
-	failResolve     atomic.Bool
+	failBegin         atomic.Bool
+	writeBeforeFail   atomic.Bool
+	beginCalled       atomic.Bool
+	failEnd           atomic.Bool
+	failHas           atomic.Bool
+	failResolve       atomic.Bool
+	failGetIncomplete atomic.Bool
+}
+
+func (f *failingInventoryGuardStore) GetIncompleteJobs(ctx context.Context) ([]state.StoredJob, error) {
+	if f.failGetIncomplete.Load() {
+		return nil, errors.New("injected get incomplete jobs failure")
+	}
+	return f.StateStore.GetIncompleteJobs(ctx)
 }
 
 func (f *failingInventoryGuardStore) BeginInventoryObservation(ctx context.Context) error {
@@ -1771,4 +1780,294 @@ func TestPackageB_PreAcquisitionGuardPolicy_AndInvalidationLogging(t *testing.T)
 			t.Fatalf("expected repeated depletion not to increment seq again: %d vs %d", after1.InventorySeq, after2.InventorySeq)
 		}
 	})
+}
+
+type p7cSNMPSession struct {
+	errBytes  []byte
+	trayLevel int32
+}
+
+func (s *p7cSNMPSession) Close() error { return nil }
+func (s *p7cSNMPSession) Get(oids []string) (*gosnmp.SnmpPacket, error) {
+	vars := make([]gosnmp.SnmpPDU, 0, len(oids))
+	for _, oid := range oids {
+		switch strings.TrimPrefix(oid, ".") {
+		case "1.3.6.1.2.1.25.3.2.1.5.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.2.1.5.1", Type: gosnmp.Integer, Value: 2})
+		case "1.3.6.1.2.1.25.3.5.1.1.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.1.1", Type: gosnmp.Integer, Value: 3})
+		case "1.3.6.1.2.1.25.3.5.1.2.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.2.1", Type: gosnmp.OctetString, Value: s.errBytes})
+		case "1.3.6.1.2.1.43.8.2.1.9.1.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.9.1.1", Type: gosnmp.Integer, Value: 150})
+		case "1.3.6.1.2.1.43.8.2.1.10.1.1":
+			vars = append(vars, gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.10.1.1", Type: gosnmp.Integer, Value: int(s.trayLevel)})
+		default:
+			vars = append(vars, gosnmp.SnmpPDU{Name: oid, Type: gosnmp.NoSuchObject})
+		}
+	}
+	return &gosnmp.SnmpPacket{Variables: vars}, nil
+}
+func (s *p7cSNMPSession) Walk(rootOid string, walkFn gosnmp.WalkFunc) error {
+	switch strings.TrimPrefix(rootOid, ".") {
+	case "1.3.6.1.2.1.25.3.2.1", "1.3.6.1.2.1.25.3.2.1.5":
+		return walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.2.1.5.1", Type: gosnmp.Integer, Value: 2})
+	case "1.3.6.1.2.1.25.3.5.1":
+		_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.1.1", Type: gosnmp.Integer, Value: 3})
+		return walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.25.3.5.1.2.1", Type: gosnmp.OctetString, Value: s.errBytes})
+	case "1.3.6.1.2.1.43.8.2.1":
+		_ = walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.9.1.1", Type: gosnmp.Integer, Value: 150})
+		return walkFn(gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.43.8.2.1.10.1.1", Type: gosnmp.Integer, Value: int(s.trayLevel)})
+	case "1.3.6.1.2.1.43.18.1.1":
+		return nil
+	default:
+		return nil
+	}
+}
+
+func TestPackageB_IdleMediaConflict_PreservesCalibration_AndRecovery(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "pkgb_p7c.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.CalibratePaperTraySnapshot(ctx, 9); err != nil {
+		t.Fatalf("CalibratePaperTraySnapshot: %v", err)
+	}
+	initSnap, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ippConflict atomic.Bool
+	var genuineEmpty atomic.Bool
+
+	wrapped := &failingInventoryGuardStore{StateStore: st}
+	client, err := NewClient(ClientConfig{
+		CloudURL: "ws://127.0.0.1:8080/ws", KioskID: "kiosk-pb-p7c", StateStore: wrapped,
+		CUPSQueue: "HPTankTest", SNMPTarget: "169.254.83.201",
+		DownloadDir: tmpDir, IdleQRContent: "https://example.com/qr", ScreenSink: noopSink,
+		SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
+			if genuineEmpty.Load() {
+				return &p7cSNMPSession{errBytes: []byte{0x40}, trayLevel: 0}, nil
+			}
+			return &p7cSNMPSession{errBytes: []byte{0x00}, trayLevel: -3}, nil
+		},
+		MockCUPSState: func(ctx context.Context, q string) (printer.IPPPrinterStateResult, error) {
+			res := printer.ParseIPPPrinterStateWithSource(
+				[]byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"),
+				printer.CapabilitySourceCUPSQueue, q, "ipp://localhost:631/printers/"+q,
+			)
+			res.EndpointReachable = true
+			res.QueueAccessible = true
+			res.ObservedAt = time.Now().UTC()
+			return res, nil
+		},
+		MockIPPState: func(ctx context.Context, q string) (printer.IPPPrinterStateResult, error) {
+			raw := "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = none\n"
+			if genuineEmpty.Load() {
+				raw = "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-error\n"
+			} else if ippConflict.Load() {
+				raw = "printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\nprinter-state-reasons (keyword) = media-empty-report\n"
+			}
+			res := printer.ParseIPPPrinterStateWithSource(
+				[]byte(raw), printer.CapabilitySourceNativeIPP, q, "ipp://169.254.83.201:631/ipp/print",
+			)
+			res.EndpointReachable = true
+			res.QueueAccessible = true
+			res.ObservedAt = time.Now().UTC()
+			return res, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1-2. Introduce qualifying idle media conflict while calibrated with 9 sheets.
+	ippConflict.Store(true)
+	hConflict, _, _ := client.refreshPrinterHealthTelemetry(ctx)
+	// 3. Availability, hardware fault latch, and refill remain blocked.
+	if hConflict.EvaluatedHealth != contracts.EvaluatedHealthFault || hConflict.PaperTrayStatus != "EMPTY" || !client.isHardwareFaultActive() {
+		t.Fatalf("expected FAULT/EMPTY with fault latch active during conflict, got health=%s tray=%s latch=%v", hConflict.EvaluatedHealth, hConflict.PaperTrayStatus, client.isHardwareFaultActive())
+	}
+	if dec := contracts.EvaluateHealthAvailability(hConflict, time.Now().UTC(), DefaultTelemetryMaxAge); dec.Available {
+		t.Fatalf("expected printing availability blocked during media conflict, got %+v", dec)
+	}
+	if okAdmit, admitReason := client.canAdmitFreshPhysicalSubmission(ctx); okAdmit {
+		t.Fatalf("expected canAdmitFreshPhysicalSubmission(ctx)=false during media conflict, got true (%s)", admitReason)
+	}
+	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-p7c-block", Sheets: ptrIntSpooler(20)})
+
+	// 4. Confirm SQLite sheets=9, calibrated=true, seq unchanged, pending=0.
+	snap1, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pend1, err := st.HasPendingInventoryObservation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap1.EstimatedSheets != 9 || !snap1.Calibrated || snap1.InventorySeq != initSnap.InventorySeq || pend1 {
+		t.Fatalf("expected SQLite preserved (9, true, seq=%d, pend=false), got %+v pend=%v", initSnap.InventorySeq, snap1, pend1)
+	}
+
+	// 5-6. Restore healthy observations; availability stays blocked during first 2 cycles, READY returns on 3rd.
+	ippConflict.Store(false)
+	for i := 0; i < 2; i++ {
+		hStep, _, _ := client.refreshPrinterHealthTelemetry(ctx)
+		if dec := contracts.EvaluateHealthAvailability(hStep, time.Now().UTC(), DefaultTelemetryMaxAge); dec.Available || !client.isHardwareFaultActive() {
+			t.Fatalf("recovery cycle %d/3 must keep availability blocked and latch active, got avail=%+v latch=%v", i+1, dec, client.isHardwareFaultActive())
+		}
+	}
+	hCycle3, _, _ := client.refreshPrinterHealthTelemetry(ctx)
+	if client.isHardwareFaultActive() {
+		t.Fatal("expected hardware fault latch cleared after 3rd healthy cycle")
+	}
+	if dec := contracts.EvaluateHealthAvailability(hCycle3, time.Now().UTC(), DefaultTelemetryMaxAge); !dec.Available || dec.EffectiveStock != 9 {
+		t.Fatalf("expected READY with 9 sheets after 3rd healthy cycle without recalibration, got %+v", dec)
+	}
+	if okAdmit, admitReason := client.canAdmitFreshPhysicalSubmission(ctx); !okAdmit {
+		t.Fatalf("expected canAdmitFreshPhysicalSubmission(ctx)=true after 3rd healthy cycle, got false (%s)", admitReason)
+	}
+
+	// Helper to ensure calibrated 9-sheet baseline before each independent invalidation scenario.
+	ensureCalibratedBaseline := func(reqID string) state.PaperSupplySnapshot {
+		t.Helper()
+		ippConflict.Store(false)
+		genuineEmpty.Store(false)
+		for i := 0; i < 3; i++ {
+			client.refreshPrinterHealthTelemetry(ctx)
+		}
+		client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: reqID, Sheets: ptrIntSpooler(9)})
+		s, err := st.GetPaperSupplySnapshot(ctx)
+		if err != nil {
+			t.Fatalf("GetPaperSupplySnapshot: %v", err)
+		}
+		if !s.Calibrated || s.EstimatedSheets != 9 {
+			t.Fatalf("expected calibrated=true sheets=9 before scenario %s, got %+v", reqID, s)
+		}
+		return s
+	}
+
+	// 8a. Active job in activeJobs cannot use the idle preservation exception.
+	beforeActive := ensureCalibratedBaseline("req-p7c-active")
+	ippConflict.Store(true)
+	client.activeMu.Lock()
+	client.activeJobs["job-active-p7c"] = true
+	client.activeMu.Unlock()
+	client.refreshPrinterHealthTelemetry(ctx)
+	client.activeMu.Lock()
+	delete(client.activeJobs, "job-active-p7c")
+	client.activeMu.Unlock()
+	snapActive, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snapActive.Calibrated || snapActive.InventorySeq != beforeActive.InventorySeq+1 {
+		t.Fatalf("expected activeJobs conflict to invalidate calibration once, got %+v (before=%+v)", snapActive, beforeActive)
+	}
+
+	// 8b. Live print monitor without activeJobs entry cannot use the idle preservation exception.
+	beforeMonitor := ensureCalibratedBaseline("req-p7c-mon")
+	ippConflict.Store(true)
+	client.monitoredMu.Lock()
+	client.monitoredJobs["job-mon-p7c"] = true
+	client.monitoredMu.Unlock()
+	client.refreshPrinterHealthTelemetry(ctx)
+	client.monitoredMu.Lock()
+	delete(client.monitoredJobs, "job-mon-p7c")
+	client.monitoredMu.Unlock()
+	snapMon, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snapMon.Calibrated || snapMon.InventorySeq != beforeMonitor.InventorySeq+1 {
+		t.Fatalf("expected live monitor conflict to invalidate calibration once, got %+v (before=%+v)", snapMon, beforeMonitor)
+	}
+
+	// 8c. Unresolved durable print job without activeJobs or live monitor cannot use the exception.
+	beforeDurableJob := ensureCalibratedBaseline("req-p7c-durjob")
+	unresolvedCmd := contracts.PrintJobCommand{
+		JobID: "job-unresolved-p7c", OrderID: "ord-unresolved-p7c", KioskID: "kiosk-pb-p7c",
+		DownloadURL: "/api/k/kiosk-pb-p7c/orders/ord-unresolved-p7c/jobs/job-unresolved-p7c/pdf",
+		SHA256Checksum: "abc", TotalPages: 1, TotalSheets: 1, Copies: 1, Duplex: contracts.DuplexSimplex,
+		StartFromPage: 1, SourcePageCount: 1, PageRange: "all", PagesPerSheet: 1, Orientation: "AUTO", ColorMode: "BW",
+	}
+	if err := st.SaveJob(ctx, unresolvedCmd, contracts.JobStatusPrinting); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	ippConflict.Store(true)
+	client.refreshPrinterHealthTelemetry(ctx)
+	snapDurJob, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snapDurJob.Calibrated || snapDurJob.InventorySeq != beforeDurableJob.InventorySeq+1 {
+		t.Fatalf("expected unresolved durable job conflict to invalidate calibration once, got %+v (before=%+v)", snapDurJob, beforeDurableJob)
+	}
+	if err := st.UpdateProgress(ctx, contracts.JobProgressEvent{
+		JobID: unresolvedCmd.JobID, OrderID: unresolvedCmd.OrderID, Status: contracts.JobStatusCompleted, PagesPrinted: 1, SheetsPrinted: 1,
+	}); err != nil {
+		t.Fatalf("UpdateProgress: %v", err)
+	}
+
+	// 8d. GetIncompleteJobs failure must deny preservation and invalidate calibration once.
+	beforeIncErr := ensureCalibratedBaseline("req-p7c-incerr")
+	ippConflict.Store(true)
+	wrapped.failGetIncomplete.Store(true)
+	client.refreshPrinterHealthTelemetry(ctx)
+	wrapped.failGetIncomplete.Store(false)
+	snapIncErr, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snapIncErr.Calibrated || snapIncErr.InventorySeq != beforeIncErr.InventorySeq+1 {
+		t.Fatalf("expected GetIncompleteJobs failure to invalidate calibration once, got %+v (before=%+v)", snapIncErr, beforeIncErr)
+	}
+
+	// 10. Previously invalidated calibration is never restored automatically when healthy returns.
+	ippConflict.Store(false)
+	for i := 0; i < 3; i++ {
+		client.refreshPrinterHealthTelemetry(ctx)
+	}
+	snapStillUncal, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if snapStillUncal.Calibrated {
+		t.Fatal("previously invalidated calibration must never be restored automatically")
+	}
+
+	// 9. Failed guard clearing retains conservative invalidation behavior.
+	beforeEndFail := ensureCalibratedBaseline("req-p7c-recal")
+	ippConflict.Store(true)
+	wrapped.failEnd.Store(true)
+	client.refreshPrinterHealthTelemetry(ctx)
+	if !client.isPersistenceBlocked() {
+		t.Fatal("expected failed EndInventoryObservation during media conflict to arm persistence block")
+	}
+	wrapped.failEnd.Store(false)
+	client.refreshPrinterHealthTelemetry(ctx)
+	afterEndFail, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if afterEndFail.Calibrated || afterEndFail.InventorySeq != beforeEndFail.InventorySeq+1 {
+		t.Fatalf("expected conservative invalidation after EndInventoryObservation failure, got %+v", afterEndFail)
+	}
+
+	// 7. Genuine depletion still invalidates calibration exactly once.
+	beforeDeplete := ensureCalibratedBaseline("req-p7c-recal2")
+	genuineEmpty.Store(true)
+	client.refreshPrinterHealthTelemetry(ctx)
+	client.refreshPrinterHealthTelemetry(ctx)
+	afterDeplete, err := st.GetPaperSupplySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("GetPaperSupplySnapshot: %v", err)
+	}
+	if afterDeplete.Calibrated || afterDeplete.InventorySeq != beforeDeplete.InventorySeq+1 {
+		t.Fatalf("expected genuine depletion to invalidate exactly once (seq %d -> %d), got %+v", beforeDeplete.InventorySeq, beforeDeplete.InventorySeq+1, afterDeplete)
+	}
 }

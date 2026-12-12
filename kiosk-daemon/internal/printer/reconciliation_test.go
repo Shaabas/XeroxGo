@@ -2024,3 +2024,334 @@ func TestReconcilePrinterHealth_ServiceRequestedSeverity(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluateCanonicalPrinterHealth_PreserveCalibrationOnMediaConflict(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	mkIPP := func(src string, state IPPPrinterState, accepting contracts.AcceptingJobsStatus, reasons ...IPPPrinterReason) IPPPrinterStateResult {
+		raw := make([]string, 0, len(reasons))
+		for _, r := range reasons {
+			raw = append(raw, r.Raw)
+		}
+		return IPPPrinterStateResult{
+			Source:              src,
+			State:               state,
+			AcceptingJobs:       accepting,
+			StateReasonsPresent: true,
+			StateReasonsValid:   true,
+			RawReasons:          raw,
+			ParsedReasons:       reasons,
+			EndpointReachable:   true,
+			QueueAccessible:     true,
+			ObservedAt:          now,
+		}
+	}
+
+	mkSNMP := func(devStatus, prtStatus int, errBytes []byte, trayLevel int64, levelKnown bool, alerts ...SNMPAlert) SNMPObservation {
+		var inputs []SNMPInputTray
+		if trayLevel != -999 {
+			inputs = []SNMPInputTray{{
+				Index:         "1.1",
+				MaxCapacity:   150,
+				CapacityKnown: true,
+				CurrentLevel:  trayLevel,
+				LevelKnown:    levelKnown,
+			}}
+		}
+		return EvaluateSNMPProbe(&SNMPProbeResult{
+			TargetHost:         "169.254.83.201",
+			AlertTableVerified: true,
+			Alerts:             alerts,
+			Printers: []SNMPPrinterDevice{{
+				Index:        "1",
+				DeviceStatus: devStatus,
+				Status:       prtStatus,
+				ErrorRaw:     errBytes,
+				ErrorFlags:   DecodeErrorBitmask(errBytes),
+			}},
+			Inputs: inputs,
+		}, 9, now)
+	}
+
+	eval := func(cups IPPPrinterStateResult, ipp IPPPrinterStateResult, snmp SNMPObservation) ReconciledHealthResult {
+		return EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:        &cups,
+			IPP:              ipp,
+			SNMP:             snmp,
+			CUPSQueried:      true,
+			SNMPQueried:      true,
+			EvalTime:         now,
+			MaxSourceAge:     6 * time.Second,
+			RequireCUPS:      true,
+			RequireIPP:       true,
+			RequireNativeIPP: true,
+			RequireSNMP:      true,
+		})
+	}
+
+	qualifyingCases := []struct {
+		name string
+		cups IPPPrinterStateResult
+		ipp  IPPPrinterStateResult
+		snmp SNMPObservation
+	}{
+		{
+			name: "cups_media_empty_report_with_low_paper_and_low_toner_snmp_warnings",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(2, 3, []byte{0xA0}, 10, true),
+		},
+		{
+			name: "cups_media_needed_report_with_service_requested_warning",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-needed-report", Keyword: "media-needed", Severity: SeverityReport}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(3, 3, []byte{0x01}, -3, false),
+		},
+		{
+			name: "native_ipp_media_empty_report_with_snmp_minus3",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "native_ipp_media_needed_report_with_positive_tray_level",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-needed-report", Keyword: "media-needed", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, 10, true),
+		},
+		{
+			name: "cups_media_empty_warning",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-warning", Keyword: "media-empty", Severity: SeverityWarning}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "native_ipp_media_needed_warning_with_service_requested_and_low_toner",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-needed-warning", Keyword: "media-needed", Severity: SeverityWarning}),
+			snmp: mkSNMP(3, 3, []byte{0x21}, 12, true),
+		},
+	}
+
+	for _, tc := range qualifyingCases {
+		t.Run("qualifies/"+tc.name, func(t *testing.T) {
+			res := eval(tc.cups, tc.ipp, tc.snmp)
+			if !res.PreserveCalibrationOnMediaConflict {
+				t.Fatalf("expected PreserveCalibrationOnMediaConflict=true, got false (faults=%v)", res.BlockingFaults)
+			}
+			// Public health result must remain FAULT with EMPTY tray and blocking reasons.
+			if res.EvaluatedHealth != contracts.EvaluatedHealthFault || res.PaperTrayStatus != "EMPTY" || len(res.BlockingReasons) == 0 || res.Online {
+				t.Fatalf("expected public FAULT/EMPTY/offline with blocking reasons, got health=%s tray=%s online=%v reasons=%+v",
+					res.EvaluatedHealth, res.PaperTrayStatus, res.Online, res.BlockingReasons)
+			}
+			h := res.ToContract(9, true, true, "")
+			if h.EvaluatedHealth != contracts.EvaluatedHealthFault || h.PaperTrayStatus != "EMPTY" || len(h.BlockingReasons) == 0 {
+				t.Fatalf("ToContract must preserve FAULT/EMPTY/BlockingReasons, got %+v", h)
+			}
+		})
+	}
+
+	staleIPP := mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport})
+	staleIPP.ObservedAt = now.Add(-10 * time.Second)
+	missingReasonsIPP := mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport})
+	missingReasonsIPP.StateReasonsPresent = false
+	malformedReasonsIPP := mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport})
+	malformedReasonsIPP.StateReasonsValid = false
+
+	disqualifyingCases := []struct {
+		name      string
+		cups      IPPPrinterStateResult
+		ipp       IPPPrinterStateResult
+		snmp      SNMPObservation
+		wantFault bool
+		wantEmpty bool
+	}{
+		{
+			name: "explicit_media_empty_error",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-error", Keyword: "media-empty", Severity: SeverityError}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "explicit_media_needed_error",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-needed-error", Keyword: "media-needed", Severity: SeverityError}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "unsuffixed_media_empty",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "unsuffixed_media_needed",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-needed", Keyword: "media-needed", Severity: SeverityReport}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "input_tray_missing_report",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "input-tray-missing-report", Keyword: "input-tray-missing", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "snmp_zero_tray_level",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, 0, true),
+		},
+		{
+			name: "snmp_no_paper_0x40",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x40}, -3, false),
+		},
+		{
+			name: "snmp_tray_empty_byte1_0x04",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00, 0x04}, -3, false),
+		},
+		{
+			name: "snmp_unknown_tray_minus2",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -2, false),
+		},
+		{
+			name: "snmp_missing_tray",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -999, false),
+		},
+		{
+			name: "snmp_missing_error_flags",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, nil, -3, false),
+		},
+		{
+			name:      "stale_native_ipp_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       staleIPP,
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "missing_reasons_native_ipp_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       missingReasonsIPP,
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "malformed_reasons_native_ipp_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       malformedReasonsIPP,
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "non_native_ipp_source_with_fresh_cups_media_report",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name: "processing_printer_state",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateProcessing, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateProcessing, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 4, []byte{0x00}, -3, false),
+		},
+		{
+			name: "stopped_printer_state",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateStopped, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "independent_jam_fault",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x04}, -3, false),
+		},
+		{
+			name: "independent_cover_open_fault",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x08}, -3, false),
+		},
+		{
+			name: "independent_critical_alert",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false, SNMPAlert{Index: "1", Severity: 3, Code: 1, Description: "fuser fault"}),
+		},
+		{
+			name: "device_down",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp: mkSNMP(5, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name: "multiple_media_reasons_with_disqualifying_error",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting,
+				IPPPrinterReason{Raw: "media-empty-warning", Keyword: "media-empty", Severity: SeverityWarning},
+				IPPPrinterReason{Raw: "media-needed-error", Keyword: "media-needed", Severity: SeverityError}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(2, 3, []byte{0x00}, -3, false),
+		},
+		{
+			name:      "independent_ipp_cover_open_with_media_conflict",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "cover-open-error", Keyword: "cover-open", Severity: SeverityError}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "independent_cups_jam_with_media_conflict",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-jam-error", Keyword: "media-jam", Severity: SeverityError}),
+			ipp:       mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name:      "independent_ipp_toner_empty_with_media_conflict",
+			cups:      mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:       mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "toner-empty-error", Keyword: "toner-empty", Severity: SeverityError}),
+			snmp:      mkSNMP(2, 3, []byte{0x00}, -3, false),
+			wantFault: true,
+			wantEmpty: true,
+		},
+		{
+			name: "unverified_contradictory_service_requested",
+			cups: mkIPP(CapabilitySourceCUPSQueue, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting, IPPPrinterReason{Raw: "media-empty-report", Keyword: "media-empty", Severity: SeverityReport}),
+			ipp:  mkIPP(CapabilitySourceNativeIPP, IPPPrinterStateIdle, contracts.AcceptingJobsAccepting),
+			snmp: mkSNMP(2, 3, []byte{0x01}, -3, false),
+		},
+	}
+
+	for _, tc := range disqualifyingCases {
+		t.Run("disqualified/"+tc.name, func(t *testing.T) {
+			res := eval(tc.cups, tc.ipp, tc.snmp)
+			if tc.wantEmpty && res.PaperTrayStatus != "EMPTY" {
+				t.Fatalf("expected PaperTrayStatus=EMPTY for %s, got %q", tc.name, res.PaperTrayStatus)
+			}
+			if tc.wantFault && res.EvaluatedHealth != contracts.EvaluatedHealthFault {
+				t.Fatalf("expected EvaluatedHealth=FAULT for %s, got %s", tc.name, res.EvaluatedHealth)
+			}
+			if res.PreserveCalibrationOnMediaConflict {
+				t.Fatalf("expected PreserveCalibrationOnMediaConflict=false for %s", tc.name)
+			}
+		})
+	}
+}

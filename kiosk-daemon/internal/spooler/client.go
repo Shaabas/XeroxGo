@@ -4973,8 +4973,14 @@ func (c *Client) refreshPrinterHealthTelemetryTimed(ctx context.Context) (contra
 		est, _ := c.cfg.StateStore.GetEstimatedSheets(resolveCtx)
 		curSnap = state.PaperSupplySnapshot{EstimatedSheets: est, Calibrated: false}
 	}
+	preserveMediaConflict := false
+	if freshOK && rawH.PaperTrayStatus == "EMPTY" && rec.PreserveCalibrationOnMediaConflict && !c.hasActiveJobOrLiveMonitor() {
+		if incJobs, incErr := c.cfg.StateStore.GetIncompleteJobs(resolveCtx); incErr == nil && len(incJobs) == 0 {
+			preserveMediaConflict = true
+		}
+	}
 	switch {
-	case freshOK && rawH.PaperTrayStatus == "EMPTY":
+	case freshOK && rawH.PaperTrayStatus == "EMPTY" && !preserveMediaConflict:
 		// Fresh canonical evidence of actual physical paper depletion: durably invalidate calibration
 		// and resolve the observation guard atomically before advertising availability.
 		if invSnap, changed, invErr := c.cfg.StateStore.ResolveInventoryObservationWithInvalidation(resolveCtx); invErr != nil {
