@@ -140,6 +140,11 @@ type ReconciledHealthResult struct {
 	EvaluatedAt        time.Time        `json:"evaluated_at"`
 	EffectiveUpdatedAt time.Time        `json:"effective_updated_at,omitempty"`
 	DiagnosticDetails  []DiagnosticItem `json:"diagnostic_details,omitempty"`
+
+	// PreserveCalibrationOnMediaConflict is an internal canonical decision indicating
+	// that EMPTY was triggered solely by noncritical IPP/CUPS media reports/warnings
+	// contradicted by fresh verified SNMP paper presence with no blocking hardware fault.
+	PreserveCalibrationOnMediaConflict bool `json:"-"`
 }
 
 // HasBlockingFaults returns true if there are one or more confirmed blocking faults.
@@ -841,6 +846,93 @@ func (e *evaluatorState) canOverrideRetainedCUPSPaperReports() bool {
 	return true
 }
 
+func isNoncriticalMediaConflictReason(r IPPPrinterReason) bool {
+	raw := strings.ToLower(strings.TrimSpace(r.Raw))
+	switch raw {
+	case "media-empty-report", "media-needed-report", "media-empty-warning", "media-needed-warning":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *evaluatorState) canPreserveCalibrationOnMediaConflict(
+	paperTrayStatus string,
+	paperJam, coverOpen, outputFull, paperEmpty bool,
+	evaluatedHealth contracts.EvaluatedHealthStatus,
+) bool {
+	if paperTrayStatus != "EMPTY" || !paperEmpty || evaluatedHealth != contracts.EvaluatedHealthFault {
+		return false
+	}
+	if paperJam || coverOpen || outputFull || len(e.extraFaults) > 0 {
+		return false
+	}
+	for _, bf := range e.blockingFaults {
+		if bf != "out of paper / media empty" {
+			return false
+		}
+	}
+
+	if !e.cupsValid || !e.cupsFresh.Available || !e.cupsFresh.Fresh || e.in.CUPSState == nil {
+		return false
+	}
+	cs := e.in.CUPSState
+	if cs.State != IPPPrinterStateIdle || cs.AcceptingJobs != AcceptingJobsAccepting ||
+		!cs.StateReasonsPresent || !cs.StateReasonsValid ||
+		(len(cs.RawReasons) > 0 && len(cs.ParsedReasons) == 0) {
+		return false
+	}
+
+	if !e.ippValid || !e.ippFresh.Available || !e.ippFresh.Fresh {
+		return false
+	}
+	if e.in.IPP.Source != CapabilitySourceNativeIPP ||
+		e.in.IPP.State != IPPPrinterStateIdle ||
+		e.in.IPP.AcceptingJobs != AcceptingJobsAccepting ||
+		!e.in.IPP.StateReasonsPresent || !e.in.IPP.StateReasonsValid ||
+		(len(e.in.IPP.RawReasons) > 0 && len(e.in.IPP.ParsedReasons) == 0) {
+		return false
+	}
+
+	if !e.snmpValid || !e.snmpFresh.Available || !e.snmpFresh.Fresh || e.in.LegacySNMP != nil {
+		return false
+	}
+	if !e.snmpHealth.Online || e.snmpHealth.State != "IDLE" ||
+		e.in.SNMP.PrinterStatus != 3 ||
+		(e.in.SNMP.DeviceStatus != 2 && e.in.SNMP.DeviceStatus != 3) ||
+		!e.in.SNMP.HasErrorFlags {
+		return false
+	}
+	if e.in.SNMP.InputTrayPaperPresence != SNMPPaperPresenceKnownPositive &&
+		e.in.SNMP.InputTrayPaperPresence != SNMPPaperPresenceAtLeastOne {
+		return false
+	}
+	if e.in.SNMP.HasBlockingFault || len(e.in.SNMP.BlockingFaults) > 0 || len(e.snmpFaults) > 0 ||
+		e.snmpJam || e.snmpCover || e.snmpOutputFull || e.snmpPaperEmpty || e.snmpDeviceDown || e.snmpCriticalAlert {
+		return false
+	}
+	if e.snmpHealth.PaperTrayStatus != "OK" && e.snmpHealth.PaperTrayStatus != "LOW" {
+		return false
+	}
+	f := e.in.SNMP.ErrorFlags
+	if f.NoPaper || f.InputTrayEmpty || f.InputTrayMissing || f.Jammed || f.DoorOpen ||
+		f.OutputFull || f.Offline || f.NoToner || f.MarkerSupplyMissing {
+		return false
+	}
+
+	qualifyingMedia := 0
+	for _, r := range append(append([]IPPPrinterReason(nil), cs.ParsedReasons...), e.in.IPP.ParsedReasons...) {
+		kw := strings.ToLower(strings.TrimSpace(r.Keyword))
+		if kw == "media-empty" || kw == "media-needed" || kw == "input-tray-missing" {
+			if !isNoncriticalMediaConflictReason(r) {
+				return false
+			}
+			qualifyingMedia++
+		}
+	}
+	return qualifyingMedia > 0
+}
+
 func (e *evaluatorState) analyzeCUPS() {
 	if !e.cupsValid || e.in.CUPSState == nil {
 		e.unknownConditions = appendUnique(e.unknownConditions, "CUPS telemetry unavailable or unverified")
@@ -1418,9 +1510,12 @@ func (e *evaluatorState) run() ReconciledHealthResult {
 		}
 	}
 
+	preserveMediaConflict := e.canPreserveCalibrationOnMediaConflict(paperTrayStatus, paperJam, coverOpen, outputFull, paperEmpty, evaluatedHealth)
+
 	return ReconciledHealthResult{
-		EffectiveState:         effectiveState,
-		EvaluatedHealth:        evaluatedHealth,
+		EffectiveState:                     effectiveState,
+		EvaluatedHealth:                    evaluatedHealth,
+		PreserveCalibrationOnMediaConflict: preserveMediaConflict,
 		NativeIPPAdmission:     nativeIPPAdmission,
 		LocalCUPSAdmission:     localCUPSAdmission,
 		Online:                 online,
