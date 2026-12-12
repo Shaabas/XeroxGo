@@ -22,6 +22,15 @@ var (
 // RenderTo renders the screen state directly into an existing destination buffer.
 // This zero-alloc path enables 60 FPS transitions without triggering Go GC passes.
 func RenderTo(dst *image.RGBA, state ScreenState) error {
+	return renderTo(dst, state, func() time.Time { return nowFunc() })
+}
+
+// RenderPreviewTo renders using at for the header clock.
+func RenderPreviewTo(dst *image.RGBA, state ScreenState, at time.Time) error {
+	return renderTo(dst, state, func() time.Time { return at })
+}
+
+func renderTo(dst *image.RGBA, state ScreenState, clock func() time.Time) error {
 	if dst == nil {
 		return fmt.Errorf("destination buffer cannot be nil")
 	}
@@ -36,7 +45,7 @@ func RenderTo(dst *image.RGBA, state ScreenState) error {
 
 	// Fast-path: Idle and PIN Entry modes render directly into dst
 	if state.Mode == ModeIdle || state.Mode == ModePINEntry {
-		return renderIdle(dst, state)
+		return renderIdle(dst, state, clock)
 	}
 
 	// For non-idle modes (Downloading, Printing, Completed, Error, PaymentPending):
@@ -55,7 +64,7 @@ func RenderTo(dst *image.RGBA, state ScreenState) error {
 
 	// 2. Top floating header (no background banner, no horizontal divider line, no pipe separator)
 	drawFloatingHeader(fullCanvas)
-	drawClockWidget(fullCanvas, 1880, 47, nowFunc())
+	drawClockWidget(fullCanvas, 1880, 47, clock())
 
 	// 4. Mode-specific content
 	switch state.Mode {
@@ -68,7 +77,7 @@ func RenderTo(dst *image.RGBA, state ScreenState) error {
 	case ModeError:
 		renderError(fullCanvas, state)
 	case ModePINEntry:
-		renderPINEntry(fullCanvas, state)
+		renderPINEntry(fullCanvas, state, clock)
 	case ModePaymentPending:
 		renderPaymentPending(fullCanvas, state)
 	}

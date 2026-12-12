@@ -1609,3 +1609,50 @@ func TestFramebufferSink_AspectPreservingLetterbox(t *testing.T) {
 		t.Fatalf("expected blue center pixel, got BGRA=%v", fbBytes[midOff:midOff+4])
 	}
 }
+
+func TestRenderPreviewToPreservesLiveClock(t *testing.T) {
+	originalClock := nowFunc
+	defer func() { nowFunc = originalClock }()
+	defer ConfigureTarget(FramebufferGeometry{Width: ScreenWidth, Height: ScreenHeight})
+
+	at := time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC)
+	liveAt := at
+	clockCalls := 0
+	nowFunc = func() time.Time {
+		clockCalls++
+		return liveAt
+	}
+	bounds := image.Rect(0, 0, 1280, 720)
+	ConfigureTarget(FramebufferGeometry{Width: bounds.Dx(), Height: bounds.Dy()})
+
+	for _, state := range []ScreenState{
+		{Mode: ModeIdle, QRContent: "https://xeroxgo.invalid/", TransitionFrom: -1},
+		{Mode: ModePINEntry, QRContent: "https://xeroxgo.invalid/", TransitionFrom: -1, PINDigits: "12"},
+		{Mode: ModePrinting, CurrentPage: 3, TotalPages: 5},
+	} {
+		t.Run(string(state.Mode), func(t *testing.T) {
+			liveAt = at
+			clockCalls = 0
+			preview, live := image.NewRGBA(bounds), image.NewRGBA(bounds)
+			if err := RenderPreviewTo(preview, state, at); err != nil {
+				t.Fatal(err)
+			}
+			if clockCalls != 0 {
+				t.Fatal("preview read the live clock")
+			}
+			if err := RenderTo(live, state); err != nil {
+				t.Fatal(err)
+			}
+			if clockCalls != 1 || !bytes.Equal(preview.Pix, live.Pix) {
+				t.Fatal("matching preview and live clocks should produce identical pixels")
+			}
+			liveAt = at.Add(24*time.Hour + time.Minute)
+			if err := RenderTo(live, state); err != nil {
+				t.Fatal(err)
+			}
+			if clockCalls != 2 || bytes.Equal(preview.Pix, live.Pix) {
+				t.Fatal("live rendering should read and reflect the updated clock")
+			}
+		})
+	}
+}

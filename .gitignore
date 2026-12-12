@@ -8,3 +8,6 @@
 kiosk-daemon/previews/
 .vercel
 node_modules/
+
+/ui-previews/
+/kiosk-daemon/ui-previews/
