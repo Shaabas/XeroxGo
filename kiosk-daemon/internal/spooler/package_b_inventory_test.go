@@ -1895,6 +1895,9 @@ func TestPackageB_IdleMediaConflict_PreservesCalibration_AndRecovery(t *testing.
 	if dec := contracts.EvaluateHealthAvailability(hConflict, time.Now().UTC(), DefaultTelemetryMaxAge); dec.Available {
 		t.Fatalf("expected printing availability blocked during media conflict, got %+v", dec)
 	}
+	if okAdmit, admitReason := client.canAdmitFreshPhysicalSubmission(ctx); okAdmit {
+		t.Fatalf("expected canAdmitFreshPhysicalSubmission(ctx)=false during media conflict, got true (%s)", admitReason)
+	}
 	client.handleRefillMessage(ctx, nil, wireMessage{Type: "refill", RequestID: "req-p7c-block", Sheets: ptrIntSpooler(20)})
 
 	// 4. Confirm SQLite sheets=9, calibrated=true, seq unchanged, pending=0.
@@ -1924,6 +1927,9 @@ func TestPackageB_IdleMediaConflict_PreservesCalibration_AndRecovery(t *testing.
 	}
 	if dec := contracts.EvaluateHealthAvailability(hCycle3, time.Now().UTC(), DefaultTelemetryMaxAge); !dec.Available || dec.EffectiveStock != 9 {
 		t.Fatalf("expected READY with 9 sheets after 3rd healthy cycle without recalibration, got %+v", dec)
+	}
+	if okAdmit, admitReason := client.canAdmitFreshPhysicalSubmission(ctx); !okAdmit {
+		t.Fatalf("expected canAdmitFreshPhysicalSubmission(ctx)=true after 3rd healthy cycle, got false (%s)", admitReason)
 	}
 
 	// Helper to ensure calibrated 9-sheet baseline before each independent invalidation scenario.
