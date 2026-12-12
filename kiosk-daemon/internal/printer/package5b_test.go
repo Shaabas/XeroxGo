@@ -200,3 +200,183 @@ func TestPackage5B_ConservativeCapacityEnforcement(t *testing.T) {
 		t.Fatalf("expected EstimatedSheets to be conservatively capped to physical capacity 100, got %d", contract.EstimatedSheets)
 	}
 }
+
+func TestRequiresCapabilityRediscovery_DecisionMatrix(t *testing.T) {
+	policy := DefaultDemoCapabilityPolicy()
+	baseCmd := contracts.PrintJobCommand{
+		JobID:     "job-rediscovery-1",
+		ColorMode: "BW",
+		Duplex:    contracts.DuplexSimplex,
+		Copies:    1,
+	}
+
+	completeCaps := PrinterCapabilities{
+		Source:                 CapabilitySourceCUPSQueue,
+		Queue:                  "HPTank",
+		PDFSupport:             CapabilityUnknown, // Unknown PDF must not block or trigger rediscovery for CUPS
+		A4Support:              CapabilitySupported,
+		SimplexSupport:         CapabilitySupported,
+		DuplexLongEdgeSupport:  CapabilityUnknown, // Unused optional feature
+		DuplexShortEdgeSupport: CapabilityUnknown, // Unused optional feature
+		ColorSupport:           CapabilityUnknown, // Unused optional feature for BW job
+		MonochromeSupport:      CapabilitySupported,
+	}
+
+	tests := []struct {
+		name            string
+		cmd             contracts.PrintJobCommand
+		policy          PrinterCapabilityPolicy
+		hw              *PrinterCapabilities
+		wantRediscovery bool
+		wantValidErr    bool
+	}{
+		{
+			name:            "nil capabilities triggers rediscovery",
+			cmd:             baseCmd,
+			policy:          policy,
+			hw:              nil,
+			wantRediscovery: true,
+			wantValidErr:    true,
+		},
+		{
+			name:            "empty source triggers rediscovery",
+			cmd:             baseCmd,
+			policy:          policy,
+			hw:              &PrinterCapabilities{A4Support: CapabilitySupported, SimplexSupport: CapabilitySupported, MonochromeSupport: CapabilitySupported},
+			wantRediscovery: true,
+			wantValidErr:    true,
+		},
+		{
+			name:   "startup initialized source with all unknown triggers rediscovery",
+			cmd:    baseCmd,
+			policy: policy,
+			hw: &PrinterCapabilities{
+				Source:                 CapabilitySourceCUPSQueue,
+				Queue:                  "HPTank",
+				PDFSupport:             CapabilityUnknown,
+				A4Support:              CapabilityUnknown,
+				SimplexSupport:         CapabilityUnknown,
+				DuplexLongEdgeSupport:  CapabilityUnknown,
+				DuplexShortEdgeSupport: CapabilityUnknown,
+				ColorSupport:           CapabilityUnknown,
+				MonochromeSupport:      CapabilityUnknown,
+			},
+			wantRediscovery: true,
+			wantValidErr:    true,
+		},
+		{
+			name:   "partial discovery with PDF only triggers rediscovery",
+			cmd:    baseCmd,
+			policy: policy,
+			hw: &PrinterCapabilities{
+				Source:                  CapabilitySourceCUPSQueue,
+				Queue:                   "HPTank",
+				PDFSupport:              CapabilitySupported,
+				DocumentFormatSupported: []string{"application/pdf"},
+				A4Support:               CapabilityUnknown,
+				SimplexSupport:          CapabilityUnknown,
+				MonochromeSupport:       CapabilityUnknown,
+			},
+			wantRediscovery: true,
+			wantValidErr:    true,
+		},
+		{
+			name:            "complete required capabilities with unknown PDF and unused features skips rediscovery and passes",
+			cmd:             baseCmd,
+			policy:          policy,
+			hw:              &completeCaps,
+			wantRediscovery: false,
+			wantValidErr:    false,
+		},
+		{
+			name:            "default normalization empty ColorMode and Duplex passes without rediscovery",
+			cmd:             contracts.PrintJobCommand{JobID: "job-norm", Copies: 1},
+			policy:          policy,
+			hw:              &completeCaps,
+			wantRediscovery: false,
+			wantValidErr:    false,
+		},
+		{
+			name:   "explicit unsupported A4 with unknown simplex does not rediscover and rejects",
+			cmd:    baseCmd,
+			policy: policy,
+			hw: &PrinterCapabilities{
+				Source:            CapabilitySourceCUPSQueue,
+				A4Support:         CapabilityUnsupported,
+				SimplexSupport:    CapabilityUnknown,
+				MonochromeSupport: CapabilitySupported,
+			},
+			wantRediscovery: false,
+			wantValidErr:    true,
+		},
+		{
+			name:   "explicit unsupported requested simplex does not rediscover and rejects",
+			cmd:    baseCmd,
+			policy: policy,
+			hw: &PrinterCapabilities{
+				Source:            CapabilitySourceCUPSQueue,
+				A4Support:         CapabilitySupported,
+				SimplexSupport:    CapabilityUnsupported,
+				MonochromeSupport: CapabilitySupported,
+			},
+			wantRediscovery: false,
+			wantValidErr:    true,
+		},
+		{
+			name:   "contradictory color evidence does not rediscover and rejects",
+			cmd:    baseCmd,
+			policy: policy,
+			hw: &PrinterCapabilities{
+				Source:            CapabilitySourceCUPSQueue,
+				A4Support:         CapabilitySupported,
+				SimplexSupport:    CapabilitySupported,
+				ColorSupport:      CapabilityUnsupported,
+				MonochromeSupport: CapabilityUnsupported,
+			},
+			wantRediscovery: false,
+			wantValidErr:    true,
+		},
+		{
+			name:            "policy-disallowed COLOR job does not rediscover even when capabilities are nil",
+			cmd:             contracts.PrintJobCommand{JobID: "job-color", ColorMode: "COLOR", Duplex: contracts.DuplexSimplex, Copies: 1},
+			policy:          policy,
+			hw:              nil,
+			wantRediscovery: false,
+			wantValidErr:    true,
+		},
+		{
+			name:            "invalid copies count does not rediscover even when capabilities are nil",
+			cmd:             contracts.PrintJobCommand{JobID: "job-bad-copies", ColorMode: "BW", Duplex: contracts.DuplexSimplex, Copies: 0},
+			policy:          policy,
+			hw:              nil,
+			wantRediscovery: false,
+			wantValidErr:    true,
+		},
+		{
+			name:   "RequireA4 false ignores unknown A4",
+			cmd:    baseCmd,
+			policy: PrinterCapabilityPolicy{RequireA4: false, AllowColor: false, AllowDuplex: false, AllowMultiCopy: true},
+			hw: &PrinterCapabilities{
+				Source:            CapabilitySourceCUPSQueue,
+				A4Support:         CapabilityUnknown,
+				SimplexSupport:    CapabilitySupported,
+				MonochromeSupport: CapabilitySupported,
+			},
+			wantRediscovery: false,
+			wantValidErr:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRediscovery := RequiresCapabilityRediscovery(tc.cmd, tc.policy, tc.hw)
+			if gotRediscovery != tc.wantRediscovery {
+				t.Fatalf("RequiresCapabilityRediscovery() = %v, want %v", gotRediscovery, tc.wantRediscovery)
+			}
+			gotErr := ValidateJobAgainstPolicyAndHardware(tc.cmd, tc.policy, tc.hw)
+			if (gotErr != nil) != tc.wantValidErr {
+				t.Fatalf("ValidateJobAgainstPolicyAndHardware() err = %v, wantValidErr = %v", gotErr, tc.wantValidErr)
+			}
+		})
+	}
+}

@@ -442,15 +442,29 @@ func SyntheticDemoCapabilities() PrinterCapabilities {
 // Reject nil, absent, unknown, empty or contradictory required capability evidence.
 // Note: native printer PDFSupport is NOT required when CUPS driverless queue conversion handles PDF submission.
 func ValidateJobAgainstPolicyAndHardware(cmd contracts.PrintJobCommand, policy PrinterCapabilityPolicy, hw *PrinterCapabilities) error {
+	err, _ := evaluateJobAgainstPolicyAndHardware(cmd, policy, hw)
+	return err
+}
+
+// RequiresCapabilityRediscovery reports whether a job lacks required hardware
+// capability evidence (missing, empty, or UNKNOWN/unverified) and therefore
+// warrants a bounded on-demand rediscovery attempt. Policy-disallowed, invalid,
+// contradictory, or known-unsupported jobs return false.
+func RequiresCapabilityRediscovery(cmd contracts.PrintJobCommand, policy PrinterCapabilityPolicy, hw *PrinterCapabilities) bool {
+	_, incomplete := evaluateJobAgainstPolicyAndHardware(cmd, policy, hw)
+	return incomplete
+}
+
+func normalizeAndValidateJobPolicy(cmd contracts.PrintJobCommand, policy PrinterCapabilityPolicy) (string, contracts.DuplexMode, error) {
 	colorMode := strings.ToUpper(strings.TrimSpace(cmd.ColorMode))
 	if colorMode == "" {
 		colorMode = "BW"
 	}
 	if colorMode != "BW" && colorMode != "COLOR" {
-		return fmt.Errorf("unsupported color mode %q", cmd.ColorMode)
+		return "", "", fmt.Errorf("unsupported color mode %q", cmd.ColorMode)
 	}
 	if colorMode == "COLOR" && !policy.AllowColor {
-		return errors.New("color printing is not supported by configured printer policy")
+		return "", "", errors.New("color printing is not supported by configured printer policy")
 	}
 
 	duplex := cmd.Duplex
@@ -461,110 +475,120 @@ func ValidateJobAgainstPolicyAndHardware(cmd contracts.PrintJobCommand, policy P
 	case contracts.DuplexSimplex:
 	case contracts.DuplexLongEdge, contracts.DuplexShortEdge:
 		if !policy.AllowDuplex {
-			return fmt.Errorf("duplex mode %s is not supported by configured printer policy", duplex)
+			return "", "", fmt.Errorf("duplex mode %s is not supported by configured printer policy", duplex)
 		}
 	default:
-		return fmt.Errorf("unsupported duplex mode %q", cmd.Duplex)
+		return "", "", fmt.Errorf("unsupported duplex mode %q", cmd.Duplex)
 	}
 
 	if cmd.Copies < 1 {
-		return fmt.Errorf("invalid copies count %d", cmd.Copies)
+		return "", "", fmt.Errorf("invalid copies count %d", cmd.Copies)
 	}
 	if cmd.Copies > 1 && !policy.AllowMultiCopy {
-		return errors.New("multi-copy printing is not supported by configured printer policy")
+		return "", "", errors.New("multi-copy printing is not supported by configured printer policy")
+	}
+
+	return colorMode, duplex, nil
+}
+
+func evaluateJobAgainstPolicyAndHardware(cmd contracts.PrintJobCommand, policy PrinterCapabilityPolicy, hw *PrinterCapabilities) (error, bool) {
+	colorMode, duplex, err := normalizeAndValidateJobPolicy(cmd, policy)
+	if err != nil {
+		return err, false
 	}
 
 	// Hardware capabilities must be present and verified. Missing discovery is NOT permission to print.
 	if hw == nil {
-		return errors.New("printer capability discovery is missing or unverified; physical submission rejected")
+		return errors.New("printer capability discovery is missing or unverified; physical submission rejected"), true
 	}
 	if !hw.HasCapabilityAttributes() || strings.TrimSpace(hw.Source) == "" {
-		return errors.New("printer capability evidence is empty or absent; physical submission rejected")
+		return errors.New("printer capability evidence is empty or absent; physical submission rejected"), true
 	}
 
 	// Contradictory evidence checks
 	if hw.ColorSupport == CapabilityUnsupported && hw.MonochromeSupport == CapabilityUnsupported {
-		return errors.New("contradictory printer capability evidence: both color and monochrome reported unsupported")
+		return errors.New("contradictory printer capability evidence: both color and monochrome reported unsupported"), false
 	}
 	if hw.SimplexSupport == CapabilityUnsupported && hw.DuplexLongEdgeSupport == CapabilityUnsupported && hw.DuplexShortEdgeSupport == CapabilityUnsupported {
-		return errors.New("contradictory printer capability evidence: all sides modes reported unsupported")
+		return errors.New("contradictory printer capability evidence: all sides modes reported unsupported"), false
+	}
+
+	var firstErr error
+	var hasHardRejection bool
+	var hasUnknown bool
+	record := func(status CapabilityStatus, unsupportedErr, unknownErr error, invalidFmt string) {
+		switch status {
+		case CapabilitySupported:
+			// Verified
+		case CapabilityUnsupported:
+			hasHardRejection = true
+			if firstErr == nil {
+				firstErr = unsupportedErr
+			}
+		case CapabilityUnknown, "":
+			hasUnknown = true
+			if firstErr == nil {
+				firstErr = unknownErr
+			}
+		default:
+			hasHardRejection = true
+			if firstErr == nil {
+				firstErr = fmt.Errorf(invalidFmt, status)
+			}
+		}
 	}
 
 	// A4 support verification
 	if policy.RequireA4 {
-		switch hw.A4Support {
-		case CapabilitySupported:
-			// Verified
-		case CapabilityUnsupported:
-			return errors.New("printer hardware does not support A4 paper")
-		case CapabilityUnknown, "":
-			return errors.New("printer A4 paper capability is unknown or unverified")
-		default:
-			return fmt.Errorf("invalid A4 capability status %q", hw.A4Support)
-		}
+		record(
+			hw.A4Support,
+			errors.New("printer hardware does not support A4 paper"),
+			errors.New("printer A4 paper capability is unknown or unverified"),
+			"invalid A4 capability status %q",
+		)
 	}
 
 	// Sides support verification
 	switch duplex {
 	case contracts.DuplexSimplex:
-		switch hw.SimplexSupport {
-		case CapabilitySupported:
-			// Verified
-		case CapabilityUnsupported:
-			return errors.New("printer hardware does not support simplex (one-sided) printing")
-		case CapabilityUnknown, "":
-			return errors.New("printer simplex capability is unknown or unverified")
-		default:
-			return fmt.Errorf("invalid simplex capability status %q", hw.SimplexSupport)
-		}
+		record(
+			hw.SimplexSupport,
+			errors.New("printer hardware does not support simplex (one-sided) printing"),
+			errors.New("printer simplex capability is unknown or unverified"),
+			"invalid simplex capability status %q",
+		)
 	case contracts.DuplexLongEdge:
-		switch hw.DuplexLongEdgeSupport {
-		case CapabilitySupported:
-			// Verified
-		case CapabilityUnsupported:
-			return fmt.Errorf("printer hardware does not support duplex mode %s", duplex)
-		case CapabilityUnknown, "":
-			return errors.New("printer duplex long-edge capability is unknown or unverified")
-		default:
-			return fmt.Errorf("invalid duplex long-edge capability status %q", hw.DuplexLongEdgeSupport)
-		}
+		record(
+			hw.DuplexLongEdgeSupport,
+			fmt.Errorf("printer hardware does not support duplex mode %s", duplex),
+			errors.New("printer duplex long-edge capability is unknown or unverified"),
+			"invalid duplex long-edge capability status %q",
+		)
 	case contracts.DuplexShortEdge:
-		switch hw.DuplexShortEdgeSupport {
-		case CapabilitySupported:
-			// Verified
-		case CapabilityUnsupported:
-			return fmt.Errorf("printer hardware does not support duplex mode %s", duplex)
-		case CapabilityUnknown, "":
-			return errors.New("printer duplex short-edge capability is unknown or unverified")
-		default:
-			return fmt.Errorf("invalid duplex short-edge capability status %q", hw.DuplexShortEdgeSupport)
-		}
+		record(
+			hw.DuplexShortEdgeSupport,
+			fmt.Errorf("printer hardware does not support duplex mode %s", duplex),
+			errors.New("printer duplex short-edge capability is unknown or unverified"),
+			"invalid duplex short-edge capability status %q",
+		)
 	}
 
 	// Color / Monochrome support verification
 	if colorMode == "COLOR" {
-		switch hw.ColorSupport {
-		case CapabilitySupported:
-			// Verified
-		case CapabilityUnsupported:
-			return errors.New("printer hardware does not support color printing")
-		case CapabilityUnknown, "":
-			return errors.New("printer color capability is unknown or unverified")
-		default:
-			return fmt.Errorf("invalid color capability status %q", hw.ColorSupport)
-		}
+		record(
+			hw.ColorSupport,
+			errors.New("printer hardware does not support color printing"),
+			errors.New("printer color capability is unknown or unverified"),
+			"invalid color capability status %q",
+		)
 	} else {
-		switch hw.MonochromeSupport {
-		case CapabilitySupported:
-			// Verified
-		case CapabilityUnsupported:
-			return errors.New("printer hardware does not support monochrome printing")
-		case CapabilityUnknown, "":
-			return errors.New("printer monochrome capability is unknown or unverified")
-		default:
-			return fmt.Errorf("invalid monochrome capability status %q", hw.MonochromeSupport)
-		}
+		record(
+			hw.MonochromeSupport,
+			errors.New("printer hardware does not support monochrome printing"),
+			errors.New("printer monochrome capability is unknown or unverified"),
+			"invalid monochrome capability status %q",
+		)
 	}
 
-	return nil
+	return firstErr, hasUnknown && !hasHardRejection
 }

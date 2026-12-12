@@ -2923,6 +2923,13 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	}
 	defer prepCleanup()
 
+	// 5a. Bounded on-demand capability rediscovery when required evidence is incomplete.
+	// Must execute outside calibrationMu and acqMu, at most once per fresh job.
+	if c.shouldAttemptCapabilityRediscovery(cmd) {
+		_ = c.DiscoverStartupCapabilities(ctx)
+		_ = c.CheckPrinterHealth(ctx)
+	}
+
 	// 5b. Acquire or refresh canonical health snapshot before acquiring calibrationMu
 	// so CheckPrinterHealth never runs while calibrationMu is held.
 	_ = c.ensureOrCurrentHealthSnapshot(ctx)
@@ -5432,7 +5439,21 @@ func (c *Client) isSimulationMode() bool {
 		c.healthPoller != nil
 }
 
-func (c *Client) validateJobCapabilities(ctx context.Context, cmd contracts.PrintJobCommand) error {
+func (c *Client) shouldAttemptCapabilityRediscovery(cmd contracts.PrintJobCommand) bool {
+	if c == nil {
+		return false
+	}
+	if strings.TrimSpace(c.cfg.CUPSQueue) == "" {
+		return false
+	}
+	if c.cfg.MockCapabilities != nil || c.isSimulationMode() {
+		return false
+	}
+	hwCaps := c.Capabilities()
+	return printer.RequiresCapabilityRediscovery(cmd, c.capabilityPolicy(), &hwCaps)
+}
+
+func (c *Client) validateJobCapabilities(_ context.Context, cmd contracts.PrintJobCommand) error {
 	policy := c.capabilityPolicy()
 	var hwPtr *printer.PrinterCapabilities
 	if c != nil && c.cfg.MockCapabilities != nil {
@@ -5451,9 +5472,6 @@ func (c *Client) validateJobCapabilities(ctx context.Context, cmd contracts.Prin
 		hwPtr = &synth
 	} else if c != nil {
 		hwCaps := c.Capabilities()
-		if hwCaps.Source == "" && strings.TrimSpace(c.cfg.CUPSQueue) != "" {
-			hwCaps = c.DiscoverStartupCapabilities(ctx)
-		}
 		if hwCaps.HasCapabilityAttributes() {
 			hwPtr = &hwCaps
 		}
