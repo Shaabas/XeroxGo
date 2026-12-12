@@ -26,7 +26,7 @@ func pinState(digits string) ui.ScreenState {
 func previewFixtures() []screenGroup {
 	pinVerifying := pinState("1234")
 	pinVerifying.PINLoading = true
-	pinInvalid := pinState("0000")
+	pinInvalid := pinState("")
 	pinInvalid.PINError = "Invalid or expired PIN. Please try again."
 
 	summary := &ui.OrderSummary{
@@ -39,6 +39,7 @@ func previewFixtures() []screenGroup {
 	}
 	active := generating
 	active.QRContent, active.TimeoutSeconds = checkoutURL, 95
+	// Synthetic renderer-only diagnostic state. Production checkout expiration returns to idle.
 	terminal := generating
 	terminal.PINError = "Print session expired. Please press Esc and try again."
 	terminal.TimeoutSeconds = 0
@@ -48,7 +49,6 @@ func previewFixtures() []screenGroup {
 	releaseFailed := generating
 	releaseFailed.PINError = "Unable to release print job. Please ask attendant for assistance."
 	releaseFailed.PrintReleaseFailed = true
-	releaseFailed.TimeoutSeconds = 0
 
 	return []screenGroup{
 		{"idle", []fixture{
@@ -72,7 +72,7 @@ func previewFixtures() []screenGroup {
 		}},
 		{"downloading", []fixture{
 			{"downloading-start", ui.ScreenState{Mode: ui.ModeDownloading}},
-			{"downloading-progress", ui.ScreenState{Mode: ui.ModeDownloading, ProgressPercent: 45}},
+			{"downloading-progress", ui.ScreenState{Mode: ui.ModeDownloading, ProgressPercent: 50}},
 			{"downloading-finished", ui.ScreenState{Mode: ui.ModeDownloading, ProgressPercent: 100}},
 		}},
 		{"printing", []fixture{

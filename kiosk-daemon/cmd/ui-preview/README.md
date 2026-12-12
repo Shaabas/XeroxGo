@@ -24,3 +24,5 @@ The screen groups are `all`, `idle`, `pin`, `payment`, `downloading`, `printing`
 The command creates the output directory if needed. The default is `./ui-previews`, relative to the current directory. Existing files with matching filenames are replaced. The header clock uses a fixed timestamp of `2026-01-01T10:30:00+05:30` unless overridden with `--time`.
 
 The fixtures contain synthetic data. Use only synthetic custom PINs. All sample QR payloads use the reserved `.invalid` domain, including the demo checkout preview.
+
+`payment-terminal-error` is a synthetic renderer-only diagnostic fixture for terminal error branch coverage. Production checkout expiration returns to idle.

@@ -232,3 +232,27 @@ func TestHelp(t *testing.T) {
 		t.Fatalf("help = %q, error = %v", report.String(), err)
 	}
 }
+
+func TestCorrectedFixtureStates(t *testing.T) {
+	fixtures, err := selectFixtures("all", "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := make(map[string]ui.ScreenState)
+	for _, entry := range fixtures {
+		states[entry.name] = entry.state
+	}
+
+	pin := states["pin-invalid"]
+	if pin.PINDigits != "" || pin.PINError != "Invalid or expired PIN. Please try again." {
+		t.Errorf("invalid PIN fixture must clear the PIN and preserve the error, got digits %q and error %q",
+			pin.PINDigits, pin.PINError)
+	}
+	release := states["payment-release-failed"]
+	if !release.PrintReleaseFailed || release.SessionID == "" || release.TimeoutSeconds <= 0 {
+		t.Errorf("release failure fixture must show a session countdown, got %+v", release)
+	}
+	if progress := states["downloading-progress"].ProgressPercent; progress != 50 {
+		t.Errorf("download fixture progress = %d, want 50", progress)
+	}
+}
