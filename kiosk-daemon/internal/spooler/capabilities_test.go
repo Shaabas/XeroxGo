@@ -2,14 +2,19 @@ package spooler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
+	"xeroxgo/pkg/contracts"
 )
 
 func TestStartupCapabilityDiscovery_Success(t *testing.T) {
@@ -344,5 +349,421 @@ func TestStartupCapabilityDiscovery_RawPJLMode_NoIPPQuery(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for client.Run to terminate")
+	}
+}
+
+func setupCapabilityRecoveryTestClient(
+	t *testing.T,
+	tmpDir string,
+	cupsQueue string,
+	runner printer.CommandRunner,
+	snmpCounter *atomic.Int64,
+) (*Client, *state.Store) {
+	t.Helper()
+	store, err := state.Open(filepath.Join(tmpDir, "state.db"))
+	if err != nil {
+		t.Fatalf("failed to create state store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ctx := context.Background()
+	if err := store.CalibratePaperTray(ctx, 20); err != nil {
+		t.Fatalf("CalibratePaperTray failed: %v", err)
+	}
+
+	if snmpCounter == nil {
+		snmpCounter = &atomic.Int64{}
+		snmpCounter.Store(100)
+	}
+	client, err := NewClient(ClientConfig{
+		CloudURL:                     "ws://127.0.0.1:8080/ws",
+		KioskID:                      "kiosk-cap-recovery",
+		StateStore:                   store,
+		PrinterAddr:                  func() string { if cupsQueue == "" { return "127.0.0.1:9100" }; return "" }(),
+		CUPSQueue:                    cupsQueue,
+		NativeIPPURI:                 "ipp://127.0.0.1:631/ipp/print",
+		CUPSRunner:                   runner,
+		SNMPTarget:                   "127.0.0.1",
+		DownloadDir:                  tmpDir,
+		IdleQRContent:                "https://kiosk-cap-recovery",
+		ScreenSink:                   noopSink,
+		RequiredRecoveryHealthyCount: 1,
+		CompletionSettleWindow:       10 * time.Millisecond,
+		SNMPMonitorFactory: func(ctx context.Context, cfg printer.SNMPConfig) (printer.DynamicSNMPSession, error) {
+			return &p7cSNMPSession{errBytes: []byte{0x00}, trayLevel: 20}, nil
+		},
+		SNMPPoller: func(ctx context.Context) printer.HardwareTelemetry {
+			return printer.HardwareTelemetry{
+				Online:          true,
+				LifeCount:       snmpCounter.Load(),
+				HasLife:         true,
+				CounterIndex:    "1.1",
+				CounterUnit:     7,
+				CounterUnitName: "impressions",
+				IsPageCounter:   true,
+				HasCounterMeta:  true,
+				ObservedAt:      time.Now().UTC(),
+				HasFlags:        true,
+				StatusState:     "IDLE",
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	return client, store
+}
+
+func prepareValidPDFJob(t *testing.T, store *state.Store, downloadDir, kioskID, orderID, jobID string, colorMode string, duplex contracts.DuplexMode) contracts.PrintJobCommand {
+	t.Helper()
+	pdfBytes := buildValidTestPDFBytes(1)
+	h := sha256.Sum256(pdfBytes)
+	checksum := hex.EncodeToString(h[:])
+	if err := os.WriteFile(jobPDFPath(downloadDir, jobID), pdfBytes, 0644); err != nil {
+		t.Fatalf("failed to write test PDF: %v", err)
+	}
+	cmd := contracts.PrintJobCommand{
+		JobID:           jobID,
+		OrderID:         orderID,
+		DocumentIndex:   0,
+		TotalDocuments:  1,
+		KioskID:         kioskID,
+		DisplayCode:     "4321",
+		DownloadURL:     canonicalTestDownloadURL(kioskID, orderID, jobID),
+		SHA256Checksum:  checksum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          duplex,
+		ColorMode:       colorMode,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+	}
+	if err := store.SaveJob(context.Background(), cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob failed: %v", err)
+	}
+	return cmd
+}
+
+func TestCapabilityRecovery_Integration_StartupFailureThenRediscoveryPermitsSubmission(t *testing.T) {
+	tmpDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var startupPhaseDone atomic.Bool
+	var discoveryQueries atomic.Int32
+	var lpSubmissions atomic.Int32
+	var snmpCounter atomic.Int64
+	snmpCounter.Store(100)
+	var clientRef atomic.Pointer[Client]
+
+	// Complete capabilities EXCEPT PDFSupport is omitted (UNKNOWN), proving
+	// unknown PDF support does not reject otherwise compatible CUPS printing.
+	healthyCapsAndStateIPP := `"/usr/share/cups/ipptool/get-printer-attributes.test":
+status-code = successful-ok
+printer-name (nameWithoutLanguage) = HPTank
+printer-state (enum) = idle
+printer-state-reasons (keyword) = none
+printer-is-accepting-jobs (boolean) = true
+media-supported (1setOf keyword) = iso_a4_210x297mm,na_letter_8.5x11in
+sides-supported (1setOf keyword) = one-sided
+print-color-mode-supported (1setOf keyword) = monochrome
+`
+	nativeIPPState := `"/usr/share/cups/ipptool/get-printer-attributes.test":
+status-code = successful-ok
+printer-name (nameWithoutLanguage) = HP LaserJet Tank 1020w
+printer-state (enum) = idle
+printer-state-reasons (keyword) = none
+printer-is-accepting-jobs (boolean) = true
+`
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch name {
+		case "ipptool":
+			if len(args) >= 3 && strings.Contains(args[1], "localhost:631/printers/") {
+				callNum := discoveryQueries.Add(1)
+				if c := clientRef.Load(); c != nil {
+					if !c.calibrationMu.TryLock() {
+						t.Errorf("calibrationMu must NOT be held during capability/IPP discovery")
+					} else {
+						c.calibrationMu.Unlock()
+					}
+					if startupPhaseDone.Load() && callNum == 1 {
+						if !c.acqMu.TryLock() {
+							t.Errorf("acqMu must NOT be held during capability discovery")
+						} else {
+							c.acqMu.Unlock()
+						}
+					}
+				}
+				if !startupPhaseDone.Load() {
+					return []byte("ipptool: Connection refused\n"), errors.New("exit status 1")
+				}
+				return []byte(healthyCapsAndStateIPP), nil
+			}
+			if len(args) >= 3 && strings.Contains(args[1], "127.0.0.1:631/ipp/print") {
+				if args[2] == "get-printer-attributes.test" {
+					return []byte(nativeIPPState), nil
+				}
+				return []byte("Get-Jobs [PASS]\nRECEIVED: 75 bytes in response\nstatus-code = successful-ok\nattributes-charset (charset) = utf-8\nattributes-natural-language (naturalLanguage) = en\n"), nil
+			}
+			if len(args) >= 3 && strings.Contains(args[1], "localhost:631/jobs/") {
+				return []byte("status-code = successful-ok\njob-state (enum) = completed\njob-state-reasons (keyword) = job-completed-successfully\njob-media-sheets-completed (integer) = 1\n"), nil
+			}
+		case "lpstat":
+			if len(args) >= 2 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://127.0.0.1:631/ipp/print\n"), nil
+			}
+			return []byte(""), nil
+		case "lp":
+			lpSubmissions.Add(1)
+			snmpCounter.Add(1)
+			return []byte("request id is HPTank-101 (1 file(s))\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, store := setupCapabilityRecoveryTestClient(t, tmpDir, "HPTank", runner, &snmpCounter)
+	clientRef.Store(client)
+
+	// 1. Startup discovery fails; Source is already CUPS_QUEUE with UNKNOWN capabilities.
+	initCaps := client.DiscoverStartupCapabilities(ctx)
+	if initCaps.Source != printer.CapabilitySourceCUPSQueue {
+		t.Fatalf("expected initial Source=%q, got %q", printer.CapabilitySourceCUPSQueue, initCaps.Source)
+	}
+	if initCaps.A4Support != printer.CapabilityUnknown {
+		t.Fatalf("expected A4Support=UNKNOWN after failed startup discovery, got %s", initCaps.A4Support)
+	}
+	if discoveryQueries.Load() != 1 {
+		t.Fatalf("expected 1 discovery query during startup, got %d", discoveryQueries.Load())
+	}
+	// Populate an initial health sample (like Run() startup) so pre-5a snapshot check
+	// does not trigger an unrelated initial CheckPrinterHealth call.
+	_ = client.CheckPrinterHealth(ctx)
+
+	// Now CUPS becomes ready for on-demand recovery.
+	startupPhaseDone.Store(true)
+	discoveryQueries.Store(0)
+
+	// 2. First fresh job triggers bounded on-demand rediscovery (1 capability query + 1 CUPS health query)
+	// and succeeds without PDFSupport being required.
+	cmd1 := prepareValidPDFJob(t, store, tmpDir, "kiosk-cap-recovery", "ord_cap_1", "job_cap_1", "BW", contracts.DuplexSimplex)
+	client.processJob(ctx, cmd1)
+
+	stored1, err := store.GetJob(ctx, cmd1.JobID)
+	if err != nil || stored1 == nil {
+		t.Fatalf("GetJob(%s) failed: %v", cmd1.JobID, err)
+	}
+	if stored1.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected job 1 COMPLETED after recovery, got %s (reason=%q)", stored1.Status, stored1.ErrorReason)
+	}
+	if lpSubmissions.Load() != 1 {
+		t.Fatalf("expected 1 lp submission after recovery, got %d", lpSubmissions.Load())
+	}
+	// 1 query from DiscoverStartupCapabilities + 1 query from CheckPrinterHealth's QueryIPPPrinterState
+	if got := discoveryQueries.Load(); got != 2 {
+		t.Fatalf("expected 2 localhost CUPS ipptool queries (1 rediscovery + 1 post-rediscovery CheckPrinterHealth), got %d", got)
+	}
+	if caps := client.Capabilities(); caps.PDFSupport != printer.CapabilityUnknown || caps.A4Support != printer.CapabilitySupported {
+		t.Fatalf("unexpected cached capabilities after recovery: PDF=%s A4=%s", caps.PDFSupport, caps.A4Support)
+	}
+
+	// 3. Second fresh job has complete required capabilities cached, so ZERO capability rediscovery occurs.
+	discoveryQueries.Store(0)
+	cmd2 := prepareValidPDFJob(t, store, tmpDir, "kiosk-cap-recovery", "ord_cap_2", "job_cap_2", "BW", contracts.DuplexSimplex)
+	client.processJob(ctx, cmd2)
+
+	stored2, err := store.GetJob(ctx, cmd2.JobID)
+	if err != nil || stored2 == nil {
+		t.Fatalf("GetJob(%s) failed: %v", cmd2.JobID, err)
+	}
+	if stored2.Status != contracts.JobStatusCompleted {
+		t.Fatalf("expected job 2 COMPLETED with cached capabilities, got %s (reason=%q)", stored2.Status, stored2.ErrorReason)
+	}
+	if lpSubmissions.Load() != 2 {
+		t.Fatalf("expected 2 total lp submissions, got %d", lpSubmissions.Load())
+	}
+	if got := discoveryQueries.Load(); got != 0 {
+		t.Fatalf("expected 0 localhost CUPS ipptool queries for cached capabilities, got %d", got)
+	}
+}
+
+func TestCapabilityRecovery_Integration_PartialFailedUnsupportedAndPolicyRejections(t *testing.T) {
+	nativeIPPState := `"/usr/share/cups/ipptool/get-printer-attributes.test":
+status-code = successful-ok
+printer-name (nameWithoutLanguage) = HP LaserJet Tank 1020w
+printer-state (enum) = idle
+printer-state-reasons (keyword) = none
+printer-is-accepting-jobs (boolean) = true
+`
+	partialPDFOnly := `"/usr/share/cups/ipptool/get-printer-attributes.test":
+status-code = successful-ok
+printer-name (nameWithoutLanguage) = HPTank
+printer-state (enum) = idle
+printer-state-reasons (keyword) = none
+printer-is-accepting-jobs (boolean) = true
+document-format-supported (1setOf mimeMediaType) = application/pdf
+`
+	incompleteNameOnly := `"/usr/share/cups/ipptool/get-printer-attributes.test":
+status-code = successful-ok
+printer-name (nameWithoutLanguage) = HPTank
+printer-state (enum) = idle
+printer-state-reasons (keyword) = none
+printer-is-accepting-jobs (boolean) = true
+`
+	unsupportedA4 := `"/usr/share/cups/ipptool/get-printer-attributes.test":
+status-code = successful-ok
+printer-name (nameWithoutLanguage) = HPTank
+printer-state (enum) = idle
+printer-state-reasons (keyword) = none
+printer-is-accepting-jobs (boolean) = true
+media-supported (1setOf keyword) = na_letter_8.5x11in
+sides-supported (1setOf keyword) = one-sided
+print-color-mode-supported (1setOf keyword) = monochrome
+`
+
+	cases := []struct {
+		name               string
+		initialIPP         string
+		rediscoveryIPP     string
+		rediscoveryErr     error
+		colorMode          string
+		wantLocalhostCalls int32
+	}{
+		{
+			name:               "partial discovery then failed rediscovery rejects without lp",
+			initialIPP:         partialPDFOnly,
+			rediscoveryErr:     errors.New("ipptool failed"),
+			colorMode:          "BW",
+			wantLocalhostCalls: 2, // 1 rediscovery + 1 CheckPrinterHealth
+		},
+		{
+			name:               "partial discovery then still incomplete rediscovery rejects without lp",
+			initialIPP:         partialPDFOnly,
+			rediscoveryIPP:     incompleteNameOnly,
+			colorMode:          "BW",
+			wantLocalhostCalls: 2, // 1 rediscovery + 1 CheckPrinterHealth
+		},
+		{
+			name:               "explicit unsupported A4 skips rediscovery and rejects without lp",
+			initialIPP:         unsupportedA4,
+			colorMode:          "BW",
+			wantLocalhostCalls: 0,
+		},
+		{
+			name:               "policy-disallowed COLOR job skips rediscovery and rejects without lp",
+			initialIPP:         partialPDFOnly,
+			colorMode:          "COLOR",
+			wantLocalhostCalls: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			ctx := context.Background()
+			var startupDone atomic.Bool
+			var localhostCalls atomic.Int32
+			var lpCalls atomic.Int32
+
+			runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				switch name {
+				case "ipptool":
+					if len(args) >= 3 && strings.Contains(args[1], "localhost:631/printers/") {
+						if !startupDone.Load() {
+							return []byte(tc.initialIPP), nil
+						}
+						localhostCalls.Add(1)
+						if tc.rediscoveryErr != nil {
+							return []byte("ipptool: failed\n"), tc.rediscoveryErr
+						}
+						if tc.rediscoveryIPP != "" {
+							return []byte(tc.rediscoveryIPP), nil
+						}
+						return []byte(tc.initialIPP), nil
+					}
+					if len(args) >= 3 && strings.Contains(args[1], "127.0.0.1:631/ipp/print") {
+						return []byte(nativeIPPState), nil
+					}
+				case "lpstat":
+					if len(args) >= 2 && args[0] == "-v" {
+						return []byte("device for HPTank: ipp://127.0.0.1:631/ipp/print\n"), nil
+					}
+					return []byte(""), nil
+				case "lp":
+					lpCalls.Add(1)
+					return []byte("request id is HPTank-999\n"), nil
+				}
+				return []byte(""), nil
+			}
+
+			client, store := setupCapabilityRecoveryTestClient(t, tmpDir, "HPTank", runner, nil)
+			_ = client.DiscoverStartupCapabilities(ctx)
+			_ = client.CheckPrinterHealth(ctx)
+			startupDone.Store(true)
+
+			cmd := prepareValidPDFJob(t, store, tmpDir, "kiosk-cap-recovery", "ord_reject", "job_reject", tc.colorMode, contracts.DuplexSimplex)
+			client.processJob(ctx, cmd)
+
+			if lpCalls.Load() != 0 {
+				t.Fatalf("expected 0 lp physical submissions, got %d", lpCalls.Load())
+			}
+			if got := localhostCalls.Load(); got != tc.wantLocalhostCalls {
+				t.Fatalf("expected %d localhost CUPS ipptool calls, got %d", tc.wantLocalhostCalls, got)
+			}
+			stored, err := store.GetJob(ctx, cmd.JobID)
+			if err != nil || stored == nil {
+				t.Fatalf("GetJob failed: %v", err)
+			}
+			if stored.Status != contracts.JobStatusFailedRefundable {
+				t.Fatalf("expected FAILED_REFUNDABLE, got %s (reason=%q)", stored.Status, stored.ErrorReason)
+			}
+		})
+	}
+}
+
+func TestCapabilityRecovery_ValidateJobCapabilities_IsCacheOnlyAndRawPJL(t *testing.T) {
+	tmpDir := t.TempDir()
+	ctx := context.Background()
+
+	var runnerCalls atomic.Int32
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		runnerCalls.Add(1)
+		return []byte(""), nil
+	}
+
+	// 1. CUPS mode with empty Source or UNKNOWN capabilities: validateJobCapabilities must be cache-only.
+	client, _ := setupCapabilityRecoveryTestClient(t, tmpDir, "HPTank", runner, nil)
+	client.capsMu.Lock()
+	client.capabilities = printer.PrinterCapabilities{}
+	client.capsMu.Unlock()
+
+	cmd := contracts.PrintJobCommand{
+		JobID:     "job-cache-only",
+		ColorMode: "BW",
+		Duplex:    contracts.DuplexSimplex,
+		Copies:    1,
+	}
+	if err := client.validateJobCapabilities(ctx, cmd); err == nil {
+		t.Fatal("expected validateJobCapabilities to reject empty capabilities")
+	}
+	if runnerCalls.Load() != 0 {
+		t.Fatalf("expected 0 CUPSRunner calls from cache-only validateJobCapabilities, got %d", runnerCalls.Load())
+	}
+
+	// 2. Raw PJL mode (empty CUPSQueue): no rediscovery and validateJobCapabilities rejects.
+	pjlDir := t.TempDir()
+	pjlClient, _ := setupCapabilityRecoveryTestClient(t, pjlDir, "", runner, nil)
+	if pjlClient.shouldAttemptCapabilityRediscovery(cmd) {
+		t.Fatal("expected shouldAttemptCapabilityRediscovery=false in raw PJL mode")
+	}
+	if err := pjlClient.validateJobCapabilities(ctx, cmd); err == nil {
+		t.Fatal("expected validateJobCapabilities to reject in raw PJL mode without capabilities")
+	}
+	if runnerCalls.Load() != 0 {
+		t.Fatalf("expected 0 CUPSRunner calls in raw PJL mode, got %d", runnerCalls.Load())
 	}
 }
