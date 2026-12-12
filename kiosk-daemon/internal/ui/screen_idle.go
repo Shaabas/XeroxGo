@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 )
@@ -141,7 +142,7 @@ func getIdleBase(qrContent string) (*image.RGBA, error) {
 	return base, nil
 }
 
-func renderIdle(dst *image.RGBA, state ScreenState) error {
+func renderIdle(dst *image.RGBA, state ScreenState, clock func() time.Time) error {
 	qrContent := state.QRContent
 	if strings.TrimSpace(qrContent) == "" {
 		qrContent = "https://xeroxgo.vercel.app"
@@ -413,14 +414,14 @@ func renderIdle(dst *image.RGBA, state ScreenState) error {
 	if !isNative1080p {
 		clockX, clockY = scaleCanonicalPoint(1880, 47, vp, s)
 	}
-	drawClockWidgetScaled(dst, clockX, clockY, s, faces.reg20, nowFunc())
+	drawClockWidgetScaled(dst, clockX, clockY, s, faces.reg20, clock())
 
 	return nil
 }
 
-func renderPINEntry(dst *image.RGBA, state ScreenState) {
+func renderPINEntry(dst *image.RGBA, state ScreenState, clock func() time.Time) {
 	if strings.TrimSpace(state.QRContent) == "" {
 		state.QRContent = "https://xeroxgo.vercel.app"
 	}
-	_ = renderIdle(dst, state)
+	_ = renderIdle(dst, state, clock)
 }
