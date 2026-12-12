@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"image"
-	"image/color"
 	"strings"
 
 	xdraw "golang.org/x/image/draw"
@@ -11,9 +10,7 @@ import (
 
 // renderReviewOrderAndPayment renders the unified Review Order & Payment screen.
 func renderReviewOrderAndPayment(dst *image.RGBA, state ScreenState) {
-	card := image.Rect(40, 110, 1880, 1040)
-	fillRoundedRect(dst, card, 24, colorCardBg)
-	strokeRoundedRect(dst, card, 24, 2, colorBorder)
+	drawContentCard(dst)
 
 	// Title & Subtitle at top of container
 	drawText(dst, faceBold48, "Review Order & Payment", 100, 175, colorTextPrimary)
@@ -23,8 +20,6 @@ func renderReviewOrderAndPayment(dst *image.RGBA, state ScreenState) {
 	if summary == nil {
 		return
 	}
-
-	colorEmeraldGreen := color.RGBA{R: 4, G: 120, B: 87, A: 255}
 
 	topY := 320
 	cardH := 510
@@ -77,11 +72,11 @@ func renderReviewOrderAndPayment(dst *image.RGBA, state ScreenState) {
 	strokeRoundedRect(dst, rightCard, 20, 2, colorPillGreenBorder)
 
 	// Left portion: Price & Verification note
-	drawText(dst, faceBold24, "Total Amount Due", 1015, topY+45, colorEmeraldGreen)
+	drawText(dst, faceBold24, "Total Amount Due", 1015, topY+45, colorPaymentText)
 
 	rupees := float64(summary.TotalPricePaise) / 100.0
 	priceStr := fmt.Sprintf("Rs. %.2f", rupees)
-	drawText(dst, faceBold56, priceStr, 1015, topY+95, colorEmeraldGreen)
+	drawText(dst, faceBold56, priceStr, 1015, topY+95, colorPaymentText)
 
 	drawText(dst, faceReg20, "incl. of all taxes", 1015, topY+175, colorTextSecondary)
 
@@ -102,42 +97,26 @@ func renderReviewOrderAndPayment(dst *image.RGBA, state ScreenState) {
 		}
 	} else if strings.TrimSpace(state.PINError) != "" {
 		failLabel, retryLabel := paymentPendingErrorLabels(state)
-		fW := measureTextWidth(faceBold20, failLabel)
-		drawText(dst, faceBold20, failLabel, qrBox.Min.X+(qrBox.Dx()-fW)/2, topY+150, colorErrorRed)
-		rW := measureTextWidth(faceReg18, retryLabel)
-		drawText(dst, faceReg18, retryLabel, qrBox.Min.X+(qrBox.Dx()-rW)/2, topY+185, colorTextSecondary)
-	} else if state.PINLoading {
-		genLabel := "Preparing Session..."
-		gW := measureTextWidth(faceBold20, genLabel)
-		drawText(dst, faceBold20, genLabel, qrBox.Min.X+(qrBox.Dx()-gW)/2, topY+160, colorPrimaryBlue)
-		waitLabel := "Please wait"
-		wW := measureTextWidth(faceReg20, waitLabel)
-		drawText(dst, faceReg20, waitLabel, qrBox.Min.X+(qrBox.Dx()-wW)/2, topY+195, colorTextSecondary)
+		drawTextCenteredInRect(dst, faceBold20, failLabel, qrBox, topY+150, colorErrorRed)
+		drawTextCenteredInRect(dst, faceReg18, retryLabel, qrBox, topY+185, colorTextSecondary)
 	} else {
-		genLabel := "Generating QR..."
-		gW := measureTextWidth(faceBold20, genLabel)
-		drawText(dst, faceBold20, genLabel, qrBox.Min.X+(qrBox.Dx()-gW)/2, topY+160, colorTextSecondary)
-		waitLabel := "Please wait"
-		wW := measureTextWidth(faceReg20, waitLabel)
-		drawText(dst, faceReg20, waitLabel, qrBox.Min.X+(qrBox.Dx()-wW)/2, topY+195, colorTextSecondary)
+		genLabel, labelColor := "Generating QR...", colorTextSecondary
+		if state.PINLoading {
+			genLabel, labelColor = "Preparing Session...", colorPrimaryBlue
+		}
+		drawTextCenteredInRect(dst, faceBold20, genLabel, qrBox, topY+160, labelColor)
+		drawTextCenteredInRect(dst, faceReg20, "Please wait", qrBox, topY+195, colorTextSecondary)
 	}
 
-	// Matching Mint-Green Demo Checkout Pill below QR box
-	upiPill := image.Rect(1460, topY+365, 1800, topY+415)
-	pillBg := color.RGBA{R: 209, G: 250, B: 229, A: 255}     // Mint green accent #D1FAE5
-	pillBorder := color.RGBA{R: 167, G: 243, B: 208, A: 255} // Emerald border #A7F3D0
-	drawPill(dst, upiPill, pillBg, pillBorder)
-	upiText := "Demo Checkout"
-	upiW := measureTextWidth(faceBold18, upiText)
-	drawText(dst, faceBold18, upiText, upiPill.Min.X+(upiPill.Dx()-upiW)/2, topY+380, colorEmeraldGreen)
+	// Demo Checkout badge below the QR box.
+	checkoutBadge := image.Rect(1460, topY+365, 1800, topY+415)
+	drawPill(dst, checkoutBadge, colorCheckoutBadgeBg, colorCheckoutBadgeBorder)
+	drawTextCenteredInRect(dst, faceBold18, "Demo Checkout", checkoutBadge, topY+380, colorPaymentText)
 
 	// Expiry Timer inside Right Card at the bottom (only once a valid session exists)
 	if state.TimeoutSeconds > 0 && !state.PINLoading && strings.TrimSpace(state.SessionID) != "" {
 		timerStr := fmt.Sprintf("Session expires in %ds", state.TimeoutSeconds)
-		timW := measureTextWidth(faceBold18, timerStr)
-		timerY := bottomY - 45
-		timerX := rightCard.Min.X + (rightCard.Dx()-timW)/2
-		drawText(dst, faceBold18, timerStr, timerX, timerY, colorErrorRed)
+		drawTextCenteredInRect(dst, faceBold18, timerStr, rightCard, bottomY-45, colorErrorRed)
 	}
 
 	// Inline Error / Notice Banner if present
@@ -145,8 +124,7 @@ func renderReviewOrderAndPayment(dst *image.RGBA, state ScreenState) {
 		errPill := image.Rect(100, 850, 1820, 895)
 		drawPill(dst, errPill, colorPillRedBg, colorPillRedBorder)
 		errMsg := strings.TrimSpace(state.PINError)
-		eW := measureTextWidth(faceBold20, errMsg)
-		drawText(dst, faceBold20, errMsg, errPill.Min.X+(errPill.Dx()-eW)/2, 862, colorErrorRed)
+		drawTextCenteredInRect(dst, faceBold20, errMsg, errPill, 862, colorErrorRed)
 	}
 
 	// Centered cancel instruction in gray text where buttons used to be

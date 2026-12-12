@@ -20,33 +20,9 @@ func renderCompleted(dst *image.RGBA, _ ScreenState) {
 	checkY := 390 - checkH/2
 	drawSuccessCheckmark(dst, image.Rect(checkX, checkY, checkX+checkW, checkY+checkH))
 
-	// Title: Inter-Bold 76 px, #10B981, baseline y = 630
-	drawTextBaselineCentered(dst, faceBold76, "Printing Finished", 960, 630, colorSuccessGreen)
-
-	// Description: Inter-Regular 34 px, #334155, baseline y = 700
-	const maxTextWidth = 1600
-	descLines := wrapCenteredLines(faceReg34, "Please collect all your printed pages from the output tray.", maxTextWidth)
-	descY := 700
-	for i, line := range descLines {
-		drawTextBaselineCentered(dst, faceReg34, line, 960, descY+i*46, colorTextMutedDark)
-	}
-
-	// Secondary instruction: Inter-Regular 28 px, #64748B, baseline y = 768
-	extraDescLines := 0
-	if len(descLines) > 1 {
-		extraDescLines = len(descLines) - 1
-	}
-	instrLines := wrapCenteredLines(faceReg28, "This screen will return to the home page automatically.", maxTextWidth)
-	instrY := 768 + extraDescLines*46
-	for i, line := range instrLines {
-		drawTextBaselineCentered(dst, faceReg28, line, 960, instrY+i*38, colorTextSecondary)
-	}
-
-	extraInstrLines := 0
-	if len(instrLines) > 1 {
-		extraInstrLines = len(instrLines) - 1
-	}
-	extraY := extraDescLines*46 + extraInstrLines*38
+	extraY := drawResultText(dst, "Printing Finished",
+		"Please collect all your printed pages from the output tray.",
+		"This screen will return to the home page automatically.", colorSuccessGreen)
 
 	// Closing message: Inter-Regular 28 px, #64748B, baseline y = 898
 	drawTextBaselineCentered(dst, faceReg28, "Thank you for using XeroxGo.", 960, 898+extraY, colorTextSecondary)
@@ -88,35 +64,9 @@ func renderError(dst *image.RGBA, state ScreenState) {
 		instr = "Please try again later."
 	}
 
-	// Title: Inter-Bold 76 px, #EF4444, baseline y = 630
-	drawTextBaselineCentered(dst, faceBold76, title, 960, 630, colorErrorRed)
-
-	// Description: Inter-Regular 34 px, #334155, baseline y = 700 (wrapped if long)
-	const maxTextWidth = 1600
-	descLines := wrapCenteredLines(faceReg34, desc, maxTextWidth)
-	descY := 700
-	for i, line := range descLines {
-		drawTextBaselineCentered(dst, faceReg34, line, 960, descY+i*46, colorTextMutedDark)
-	}
-
-	// Customer instruction: Inter-Regular 28 px, #64748B, baseline y = 768 (shifted if description wrapped)
-	extraDescLines := 0
-	if len(descLines) > 1 {
-		extraDescLines = len(descLines) - 1
-	}
-	instrLines := wrapCenteredLines(faceReg28, instr, maxTextWidth)
-	instrY := 768 + extraDescLines*46
-	for i, line := range instrLines {
-		drawTextBaselineCentered(dst, faceReg28, line, 960, instrY+i*38, colorTextSecondary)
-	}
-
-	extraInstrLines := 0
-	if len(instrLines) > 1 {
-		extraInstrLines = len(instrLines) - 1
-	}
+	extraY := drawResultText(dst, title, desc, instr, colorErrorRed)
 
 	if code := strings.TrimSpace(state.ErrorCode); code != "" {
-		extraY := extraDescLines*46 + extraInstrLines*38
 		drawTextBaselineCenteredSpaced(dst, faceReg20, "ERROR CODE", 960, 858+extraY, 2.5, colorTextSecondary)
 		drawTextBaselineCenteredSpaced(dst, faceBold32, code, 960, 898+extraY, 1.5, colorTextMutedDark)
 	}
