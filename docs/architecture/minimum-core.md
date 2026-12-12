@@ -57,7 +57,7 @@ flowchart TD
         K_PIN["internal/pin/controller.go"]
         K_SPOOL["internal/spooler/client.go"]
         K_STATE["internal/state/store.go (/var/kiosk/state.db)"]
-        K_FB["internal/ui_ipc/renderer.go (/dev/fb0)"]
+        K_FB["internal/ui/framebuffer.go (/dev/fb0)"]
     end
 
     subgraph Tier5["5. Print Spooling & Sensors"]
@@ -189,7 +189,7 @@ Every subsystem across the monorepo has been classified according to the 6-tier 
 | **CUPS Print Engine** | [`kiosk-daemon/internal/printer/cups.go:335`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/printer/cups.go#L335) | **`CORE`** | Print execution via `lp`, monitoring IPP attributes and SNMP odometer. Supports desktop tank and network queues. |
 | **PJL RAW 9100 Engine** | [`kiosk-daemon/internal/printer/pjl.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/printer/pjl.go) | **`CORE / HARDWARE-TARGET`** | Direct TCP RAW socket spooling to port 9100. Specifically configured for the **production Brother HL-L5210DN** directly connected to the Raspberry Pi 4 over Ethernet ([`deploy/rpi-os/xeroxgo-kiosk.default:19-21`](file:///home/shabas/Projects/XeroxGo/deploy/rpi-os/xeroxgo-kiosk.default#L19-L21)). |
 | **Hardware Sensor Monitored Completion** | [`kiosk-daemon/internal/printer/cups.go:453-580`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/printer/cups.go#L453-L580) | **`SAFETY-CRITICAL`** | `MonitorCUPSJobWithTelemetryCustom`: monitors physical sheet delivery via SNMP marker life count before marking job complete. |
-| **Pure Go Framebuffer Renderer** | [`kiosk-daemon/internal/ui_ipc/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go) | **`CORE`** | CGO-free direct `/dev/fb0` software rasterizer for Idle, PIN, Summary, Payment QR, and Progress screens. |
+| **Pure Go Framebuffer Renderer** | [`kiosk-daemon/internal/ui/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go) | **`CORE`** | CGO-free direct `/dev/fb0` software rasterizer for Idle, PIN, Summary, Payment QR, and Progress screens. |
 | **Customer Web Portal** | [`frontend/index.html`](file:///home/shabas/Projects/XeroxGo/frontend/index.html), [`frontend/js/portal.js`](file:///home/shabas/Projects/XeroxGo/frontend/js/portal.js) | **`CORE`** | PWA client interface handling upload, preview, print configuration, and PIN display. |
 | **Monorepo Verification Gate** | [`scripts/verify_gate.sh`](file:///home/shabas/Projects/XeroxGo/scripts/verify_gate.sh) | **`SUPPORT`** | Continuous verification of contracts, CGO bans, Go vet, ARM64/host builds, and race detector test suite. |
 | **CI/CD Pipeline** | [`.github/workflows/ci.yml`](file:///home/shabas/Projects/XeroxGo/.github/workflows/ci.yml) | **`SUPPORT`** | GitHub Actions workflow executing verification gate and deploying frontend to Vercel Edge. |
@@ -209,7 +209,7 @@ Every subsystem across the monorepo has been classified according to the 6-tier 
 | **Single-Tier Pricing API** | [`cloud-backend/cmd/server/admin_handlers.go:14-30`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/admin_handlers.go#L14-L30) (`handlePublicPricing`) | **`LEGACY`** | Flat per-sheet endpoint `/api/pricing`. Superseded by full-matrix `/api/admin/pricing`. |
 | **Frontend Web Codebase** | [`frontend/js/portal.js`](file:///home/shabas/Projects/XeroxGo/frontend/js/portal.js), [`frontend/js/admin.js`](file:///home/shabas/Projects/XeroxGo/frontend/js/admin.js) | **`UNVERIFIED`** | 3,632 lines of client JavaScript with **zero automated unit or integration tests**. |
 | **Physical Keypad TTY Reading** | [`kiosk-daemon/internal/input/keyboard.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/input/keyboard.go) | **`UNVERIFIED`** | Direct Linux termios ioctl reading from `/dev/tty1`. Tested via simulated mocks, but lacks virtual console test. |
-| **Physical Framebuffer Sync** | [`kiosk-daemon/internal/ui_ipc/renderer.go:210-250`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go#L210-L250) | **`UNVERIFIED`** | `FBIOPUT_VSCREENINFO` ioctl calls verified on hardware, but mocked via memory buffers in automated tests. |
+| **Physical Framebuffer Sync** | [`kiosk-daemon/internal/ui/framebuffer.go:80`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/framebuffer.go#L80) | **`UNVERIFIED`** | `FBIOPUT_VSCREENINFO` ioctl calls verified on hardware, but mocked via memory buffers in automated tests. |
 
 ---
 
@@ -381,7 +381,7 @@ The following critical gaps exist in the current automated test suite:
    - File: [`kiosk-daemon/internal/input/keyboard.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/input/keyboard.go).
    - Defect: Raw termios syscalls and escape sequences (`\r`, `\x7f`, numeric keys) are tested via simulated memory channels (`simulated.go`), but lack automated integration testing against a virtual Linux PTY.
 3. **Physical Framebuffer Hardware Synchronization:**
-   - File: [`kiosk-daemon/internal/ui_ipc/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go).
+   - File: [`kiosk-daemon/internal/ui/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go).
    - Defect: Screen rendering is tested via memory buffers and PNG sinks (`viewer/server.go`), but actual `FBIOPUT_VSCREENINFO` ioctl double-buffering is verified only manually on physical Raspberry Pi hardware.
 4. **Shell Script Verification:**
    - Files: `scripts/deploy_pi.sh`, `scripts/install_kiosk_service.sh`, `scripts/setup_plymouth.sh`.

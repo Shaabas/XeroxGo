@@ -154,7 +154,7 @@ flowchart TD
   - Local State: [`kiosk-daemon/internal/state/store.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/state/store.go)
   - Audio Chime: [`kiosk-daemon/internal/audio/audio.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/audio/audio.go)
   - Cloud Client: [`kiosk-daemon/internal/cloud/pin_client.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/cloud/pin_client.go)
-  - Framebuffer Renderer: [`kiosk-daemon/internal/ui_ipc/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go), [`draw_helpers.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/draw_helpers.go)
+  - Framebuffer Renderer: [`kiosk-daemon/internal/ui/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go), [`draw_helpers.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/draw_helpers.go)
   - Spooler Client: [`kiosk-daemon/internal/spooler/client.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client.go)
 - **Invariants:**
   - Direct rendering to `/dev/fb0` uses 100% pure Go software rasterization with zero CGO, X11, or Wayland dependencies.
@@ -206,7 +206,7 @@ flowchart TD
 | **Zero CGO SQLite** | Storage Drivers | Gate 2 recursive grep scanning across all Go files for `mattn/go-sqlite3` | [`scripts/verify_gate.sh:61-92`](file:///home/shabas/Projects/XeroxGo/scripts/verify_gate.sh#L61-L92) |
 | **Direct Hardware Isolation** | Frontend $\rightarrow$ Kiosk | Network topology: frontend has no IP route or credentials for Raspberry Pi | [`frontend/vercel.json:3-12`](file:///home/shabas/Projects/XeroxGo/frontend/vercel.json#L3-L12) |
 | **Kiosk Database Isolation** | Kiosk $\rightarrow$ Cloud DB | Kiosk daemon has no database credentials; interacts strictly via WebSocket and HTTPS APIs | [`kiosk-daemon/cmd/daemon/main.go:243-279`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/cmd/daemon/main.go#L243-L279) |
-| **Framebuffer Purity** | UI Rasterizer | Pure Go drawing engine without X11, Wayland, or CGO graphics libraries | [`kiosk-daemon/internal/ui_ipc/renderer.go:1-60`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go#L1-L60) |
+| **Framebuffer Purity** | UI Rasterizer | Pure Go drawing engine without X11, Wayland, or CGO graphics libraries | [`kiosk-daemon/internal/ui/renderer.go:1-60`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go#L1-L60) |
 | **Signed PDF Downloads** | PDF Storage Access | HMAC-SHA256 URL signatures with strict Unix epoch expiration | [`cloud-backend/cmd/server/main.go:148-166`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/main.go#L148-L166) |
 | **Ingress Proxy Verification** | Cloud API Access | Frontend API routes require `X-XeroxGo-Proxy-Secret` header injected by Vercel Edge | [`cloud-backend/cmd/server/main.go:2008-2031`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/main.go#L2008-L2031) |
 

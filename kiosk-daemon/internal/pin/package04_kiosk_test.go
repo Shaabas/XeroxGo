@@ -10,7 +10,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -123,7 +123,7 @@ func TestPackage04_DirectCheckout_LifecycleAndSingleQR(t *testing.T) {
 	<-claimStarted
 	waitUntil(t, time.Second, "claiming checkout state", func() bool {
 		last := rnd.LastState()
-		return last.Mode == ui_ipc.ModePaymentPending && last.PINLoading
+		return last.Mode == ui.ModePaymentPending && last.PINLoading
 	})
 	claimingState := rnd.LastState()
 	if claimingState.TimeoutSeconds != 0 {
@@ -138,7 +138,7 @@ func TestPackage04_DirectCheckout_LifecycleAndSingleQR(t *testing.T) {
 	<-initStarted
 	waitUntil(t, time.Second, "initiating checkout state", func() bool {
 		last := rnd.LastState()
-		return last.Mode == ui_ipc.ModePaymentPending && !last.PINLoading && last.SessionID == "sess_pkg4_single_1"
+		return last.Mode == ui.ModePaymentPending && !last.PINLoading && last.SessionID == "sess_pkg4_single_1"
 	})
 	initState := rnd.LastState()
 	if initState.TimeoutSeconds <= 0 {
@@ -236,7 +236,7 @@ func TestPackage04_CheckoutExpiryRespectsCloudDeadline(t *testing.T) {
 
 	waitUntil(t, time.Second, "session countdown <= 1s rendered", func() bool {
 		last := rnd.LastState()
-		return last.Mode == ui_ipc.ModePaymentPending && last.SessionID == "sess_short_1s" && last.TimeoutSeconds == 1
+		return last.Mode == ui.ModePaymentPending && last.SessionID == "sess_short_1s" && last.TimeoutSeconds == 1
 	})
 
 	// Must expire and cancel at ~1s rather than waiting 120s

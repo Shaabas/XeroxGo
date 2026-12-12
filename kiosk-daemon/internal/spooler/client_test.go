@@ -27,7 +27,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -538,7 +538,7 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 		client.renderHistoryMu.Lock()
 		var uiCompleted bool
 		for _, s := range client.renderHistory {
-			if s.Mode == ui_ipc.ModeCompleted {
+			if s.Mode == ui.ModeCompleted {
 				uiCompleted = true
 				break
 			}
@@ -590,13 +590,13 @@ func TestClientProcessesJobEndToEnd(t *testing.T) {
 	var hasIdle, hasDownload, hasPrint, hasCompleted bool
 	for _, s := range history {
 		switch s.Mode {
-		case ui_ipc.ModeIdle:
+		case ui.ModeIdle:
 			hasIdle = true
-		case ui_ipc.ModeDownloading:
+		case ui.ModeDownloading:
 			hasDownload = true
-		case ui_ipc.ModePrinting:
+		case ui.ModePrinting:
 			hasPrint = true
-		case ui_ipc.ModeCompleted:
+		case ui.ModeCompleted:
 			hasCompleted = true
 		}
 	}
@@ -1809,13 +1809,13 @@ func TestClientResetsToIdleAfterCompletion(t *testing.T) {
 	resetSeen := false
 	for time.Now().Before(deadline) {
 		client.renderHistoryMu.Lock()
-		history := make([]ui_ipc.ScreenState, len(client.renderHistory))
+		history := make([]ui.ScreenState, len(client.renderHistory))
 		copy(history, client.renderHistory)
 		client.renderHistoryMu.Unlock()
 
 		if len(history) >= 4 {
 			last := history[len(history)-1]
-			if last.Mode == ui_ipc.ModeIdle && last.QRContent == "https://kiosk.test/idle" {
+			if last.Mode == ui.ModeIdle && last.QRContent == "https://kiosk.test/idle" {
 				resetSeen = true
 				break
 			}

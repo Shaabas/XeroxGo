@@ -18,7 +18,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -865,7 +865,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 	client.currentModeMu.Lock()
 	mode0 := client.currentMode
 	client.currentModeMu.Unlock()
-	if mode0 == ui_ipc.ModeCompleted {
+	if mode0 == ui.ModeCompleted {
 		t.Fatalf("expected mode != ModeCompleted after doc 0, got %s", mode0)
 	}
 
@@ -880,7 +880,7 @@ func TestMultiDoc_OrderCompletionSemantics(t *testing.T) {
 	client.currentModeMu.Lock()
 	mode1 := client.currentMode
 	client.currentModeMu.Unlock()
-	if mode1 != ui_ipc.ModeCompleted {
+	if mode1 != ui.ModeCompleted {
 		t.Fatalf("expected mode == ModeCompleted after doc 1, got %s", mode1)
 	}
 }

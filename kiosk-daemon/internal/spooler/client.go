@@ -28,7 +28,7 @@ import (
 	"xeroxgo/kiosk-daemon/internal/pin"
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 	"xeroxgo/pkg/contracts/printplan"
 )
@@ -115,7 +115,7 @@ type ClientConfig struct {
 	ErrorDisplayDuration         time.Duration
 	HealthPollInterval           time.Duration
 	RequiredRecoveryHealthyCount int
-	ScreenSink                   ui_ipc.Sink
+	ScreenSink                   ui.Sink
 	HTTPClient                   *http.Client
 	MockHealth                   func(ctx context.Context, estimatedSheets int) contracts.PrinterHealth
 	MockCUPSPrint                func(ctx context.Context, queue string, cmd contracts.PrintJobCommand, pdfPath string, onPage func(sheetsCompleted int)) error
@@ -193,10 +193,10 @@ type Client struct {
 	lastRenderErr   error
 
 	renderHistoryMu sync.Mutex
-	renderHistory   []ui_ipc.ScreenState
+	renderHistory   []ui.ScreenState
 
 	currentModeMu   sync.Mutex
-	currentMode     ui_ipc.ScreenMode
+	currentMode     ui.ScreenMode
 	lastErrorMsg    string
 	lastErrorDetail string
 	lastErrorCode   string
@@ -589,10 +589,10 @@ func (c *Client) sanitizeError(err error) string {
 }
 
 // RenderHistory returns a copy of the screen states recorded during client execution.
-func (c *Client) RenderHistory() []ui_ipc.ScreenState {
+func (c *Client) RenderHistory() []ui.ScreenState {
 	c.renderHistoryMu.Lock()
 	defer c.renderHistoryMu.Unlock()
-	historyCopy := make([]ui_ipc.ScreenState, len(c.renderHistory))
+	historyCopy := make([]ui.ScreenState, len(c.renderHistory))
 	copy(historyCopy, c.renderHistory)
 	return historyCopy
 }
@@ -2003,8 +2003,8 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 	pagesPrinted := job.PagesPrinted
 	sheetsPrinted := job.SheetsPrinted
 
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:            ui_ipc.ModePrinting,
+	_ = c.renderScreen(ui.ScreenState{
+		Mode:            ui.ModePrinting,
 		CurrentPage:     pagesPrinted,
 		TotalPages:      cmd.TotalPages,
 		ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
@@ -2099,8 +2099,8 @@ func (c *Client) resumeCUPSMonitoring(ctx context.Context, job *state.StoredJob)
 			return
 		}
 		if !c.isHardwareFaultActive() && !faultHandled.Load() {
-			_ = c.renderScreen(ui_ipc.ScreenState{
-				Mode:            ui_ipc.ModePrinting,
+			_ = c.renderScreen(ui.ScreenState{
+				Mode:            ui.ModePrinting,
 				CurrentPage:     pagesPrinted,
 				TotalPages:      cmd.TotalPages,
 				ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
@@ -2805,8 +2805,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	log.Printf("[SPOOLER] Processing job %s (doc %d/%d, order %s): downloading from %s",
 		cmd.JobID, cmd.DocumentIndex+1, cmd.TotalDocuments, orderID, cmd.DownloadURL)
 	// 1. Initial screen transition to DOWNLOADING
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:            ui_ipc.ModeDownloading,
+	_ = c.renderScreen(ui.ScreenState{
+		Mode:            ui.ModeDownloading,
 		ProgressPercent: 0,
 		Message:         "Downloading document...",
 		Detail:          docDetail,
@@ -2855,8 +2855,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	}
 
 	// Screen: Download 100%
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:            ui_ipc.ModeDownloading,
+	_ = c.renderScreen(ui.ScreenState{
+		Mode:            ui.ModeDownloading,
 		ProgressPercent: 100,
 		Message:         "Download verified",
 		Detail:          docDetail,
@@ -2989,8 +2989,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 	c.calibrationMu.Unlock()
 	defer c.setMonitoredJob(cmd.JobID, false)
 
-	_ = c.renderScreen(ui_ipc.ScreenState{
-		Mode:            ui_ipc.ModePrinting,
+	_ = c.renderScreen(ui.ScreenState{
+		Mode:            ui.ModePrinting,
 		CurrentPage:     pagesPrinted,
 		TotalPages:      cmd.TotalPages,
 		ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
@@ -3108,8 +3108,8 @@ func (c *Client) processJob(ctx context.Context, cmd contracts.PrintJobCommand) 
 			}
 
 			if !c.isHardwareFaultActive() && !faultHandled.Load() {
-				_ = c.renderScreen(ui_ipc.ScreenState{
-					Mode:            ui_ipc.ModePrinting,
+				_ = c.renderScreen(ui.ScreenState{
+					Mode:            ui.ModePrinting,
 					CurrentPage:     pagesPrinted,
 					TotalPages:      cmd.TotalPages,
 					ProgressPercent: jobProgressPercent(sheetsPrinted, cmd.TotalSheets),
@@ -3640,8 +3640,8 @@ func (c *Client) completeJob(ctx context.Context, cmd contracts.PrintJobCommand)
 			detail = fmt.Sprintf("Order: %s • All %d documents printed", orderID, cmd.TotalDocuments)
 		}
 
-		_ = c.renderScreen(ui_ipc.ScreenState{
-			Mode:            ui_ipc.ModeCompleted,
+		_ = c.renderScreen(ui.ScreenState{
+			Mode:            ui.ModeCompleted,
 			CurrentPage:     cmd.TotalPages,
 			TotalPages:      cmd.TotalPages,
 			ProgressPercent: 100,
@@ -3653,8 +3653,8 @@ func (c *Client) completeJob(ctx context.Context, cmd contracts.PrintJobCommand)
 	} else {
 		log.Printf("[SPOOLER] Completed document %d of %d for order %s; awaiting remaining documents",
 			cmd.DocumentIndex+1, cmd.TotalDocuments, orderID)
-		_ = c.renderScreen(ui_ipc.ScreenState{
-			Mode:            ui_ipc.ModePrinting,
+		_ = c.renderScreen(ui.ScreenState{
+			Mode:            ui.ModePrinting,
 			CurrentPage:     cmd.TotalPages,
 			TotalPages:      cmd.TotalPages,
 			ProgressPercent: 100,
@@ -5962,7 +5962,7 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	lastErrCode := c.lastErrorCode
 	c.currentModeMu.Unlock()
 
-	if hasActiveJobs && (ready || currentMode != ui_ipc.ModeError) {
+	if hasActiveJobs && (ready || currentMode != ui.ModeError) {
 		return
 	}
 
@@ -5972,9 +5972,9 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 	}
 
 	if ready {
-		if currentMode != ui_ipc.ModeIdle && !c.isIdleTimerActive() {
-			_ = c.renderScreen(ui_ipc.ScreenState{
-				Mode:      ui_ipc.ModeIdle,
+		if currentMode != ui.ModeIdle && !c.isIdleTimerActive() {
+			_ = c.renderScreen(ui.ScreenState{
+				Mode:      ui.ModeIdle,
 				QRContent: c.cfg.IdleQRContent,
 				Message:   "Ready to print",
 			})
@@ -5988,7 +5988,7 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 
 	pres := resolveServiceErrorPresentation(snap, cloudDisconnected, c.isHardwareFaultActive(), c.isPersistenceBlocked(), time.Now().UTC())
 	errState := pres.screenState()
-	if currentMode == ui_ipc.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail && lastErrCode == errState.ErrorCode {
+	if currentMode == ui.ModeError && lastErrMsg == errState.Message && lastErrDetail == errState.Detail && lastErrCode == errState.ErrorCode {
 		return
 	}
 	_ = c.renderMachineErrorScreenWithExpectedMode(ctx, currentMode)
@@ -5997,8 +5997,8 @@ func (c *Client) syncCustomerServiceState(ctx context.Context) {
 func (c *Client) syncIdleOrBlockedScreen(ctx context.Context) bool {
 	ready, _, _ := c.isServiceReadyForIdle(ctx)
 	if ready {
-		_ = c.renderScreen(ui_ipc.ScreenState{
-			Mode:      ui_ipc.ModeIdle,
+		_ = c.renderScreen(ui.ScreenState{
+			Mode:      ui.ModeIdle,
 			QRContent: c.cfg.IdleQRContent,
 			Message:   "Ready to print",
 		})
@@ -6222,8 +6222,8 @@ func (c *Client) downloadAndVerify(ctx context.Context, cmd contracts.PrintJobCo
 				}
 				if (pct-lastPct >= 10 || pct == 100) && pct > lastPct {
 					lastPct = pct
-					_ = c.renderScreen(ui_ipc.ScreenState{
-						Mode:            ui_ipc.ModeDownloading,
+					_ = c.renderScreen(ui.ScreenState{
+						Mode:            ui.ModeDownloading,
 						ProgressPercent: pct,
 						Message:         "Downloading document...",
 						Detail:          "Job ID: " + cmd.JobID,
@@ -6361,34 +6361,34 @@ const (
 )
 
 func (c *Client) renderMachineErrorScreen(ctx context.Context) error {
-	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceMachine, "", false, false, false)
+	return c.renderScreenWithSource(ctx, ui.ScreenState{Mode: ui.ModeError}, errorSourceMachine, "", false, false, false)
 }
 
-func (c *Client) renderMachineErrorScreenWithExpectedMode(ctx context.Context, expectedMode ui_ipc.ScreenMode) error {
-	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceMachine, expectedMode, true, false, false)
+func (c *Client) renderMachineErrorScreenWithExpectedMode(ctx context.Context, expectedMode ui.ScreenMode) error {
+	return c.renderScreenWithSource(ctx, ui.ScreenState{Mode: ui.ModeError}, errorSourceMachine, expectedMode, true, false, false)
 }
 
 func (c *Client) renderJobErrorScreen(ctx context.Context, jobSubmitted, isDownloadFailure bool) error {
-	return c.renderScreenWithSource(ctx, ui_ipc.ScreenState{Mode: ui_ipc.ModeError}, errorSourceJob, "", false, jobSubmitted, isDownloadFailure)
+	return c.renderScreenWithSource(ctx, ui.ScreenState{Mode: ui.ModeError}, errorSourceJob, "", false, jobSubmitted, isDownloadFailure)
 }
 
-func (c *Client) renderScreen(state ui_ipc.ScreenState) error {
+func (c *Client) renderScreen(state ui.ScreenState) error {
 	return c.renderScreenWithSourceAndAdGuard(context.Background(), state, errorSourceDirect, "", false, false, 0, false, false)
 }
 
-func (c *Client) renderIdleAdFrame(ctx context.Context, state ui_ipc.ScreenState, expectedAdGen uint64) error {
+func (c *Client) renderIdleAdFrame(ctx context.Context, state ui.ScreenState, expectedAdGen uint64) error {
 	// Check PIN transaction ownership OUTSIDE renderMu to preserve pin.Controller.mu -> renderMu lock order.
 	if c.pinController != nil && c.pinController.HasActiveTransaction() {
 		return nil
 	}
-	return c.renderScreenWithSourceAndAdGuard(ctx, state, errorSourceDirect, ui_ipc.ModeIdle, true, true, expectedAdGen, false, false)
+	return c.renderScreenWithSourceAndAdGuard(ctx, state, errorSourceDirect, ui.ModeIdle, true, true, expectedAdGen, false, false)
 }
 
-func (c *Client) renderScreenWithSource(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, expectedMode ui_ipc.ScreenMode, checkExpectedMode, jobSubmitted, isDownloadFailure bool) error {
+func (c *Client) renderScreenWithSource(ctx context.Context, state ui.ScreenState, source errorRenderSource, expectedMode ui.ScreenMode, checkExpectedMode, jobSubmitted, isDownloadFailure bool) error {
 	return c.renderScreenWithSourceAndAdGuard(ctx, state, source, expectedMode, checkExpectedMode, false, 0, jobSubmitted, isDownloadFailure)
 }
 
-func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_ipc.ScreenState, source errorRenderSource, expectedMode ui_ipc.ScreenMode, checkExpectedMode, checkAdGen bool, expectedAdGen uint64, jobSubmitted, isDownloadFailure bool) error {
+func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui.ScreenState, source errorRenderSource, expectedMode ui.ScreenMode, checkExpectedMode, checkAdGen bool, expectedAdGen uint64, jobSubmitted, isDownloadFailure bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -6410,7 +6410,7 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 
 	isFault := c.isHardwareFaultActive()
 
-	if state.Mode == ui_ipc.ModeIdle && checkExpectedMode {
+	if state.Mode == ui.ModeIdle && checkExpectedMode {
 		if currentMode != expectedMode {
 			return nil
 		}
@@ -6423,18 +6423,18 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 	}
 
 	// Prevent printing/downloading progress updates from overwriting an active hardware fault screen or existing error
-	if (state.Mode == ui_ipc.ModePrinting || state.Mode == ui_ipc.ModeDownloading) && (isFault || currentMode == ui_ipc.ModeError) {
+	if (state.Mode == ui.ModePrinting || state.Mode == ui.ModeDownloading) && (isFault || currentMode == ui.ModeError) {
 		log.Printf("[SPOOLER] Suppressing %s render: hardware fault active or screen already in ModeError (%s)", state.Mode, c.getFaultReason())
 		return nil
 	}
 
-	if state.Mode == ui_ipc.ModeError {
+	if state.Mode == ui.ModeError {
 		switch source {
 		case errorSourceMachine:
 			// Preserve active printing/downloading when a job actually owns execution.
 			// Abandoned PIN/checkout/execution screens or completion screens are allowed to
 			// transition to the authoritative machine error when !ready.
-			if c.activeJobCount.Load() > 0 && (currentMode == ui_ipc.ModeDownloading || currentMode == ui_ipc.ModePrinting) {
+			if c.activeJobCount.Load() > 0 && (currentMode == ui.ModeDownloading || currentMode == ui.ModePrinting) {
 				log.Printf("[SPOOLER] Suppressing machine ModeError render: active job owns %s", currentMode)
 				return nil
 			}
@@ -6453,11 +6453,11 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 			if state.PrinterModel == "" && c.cfg.PrinterModel != "" {
 				state.PrinterModel = c.cfg.PrinterModel
 			}
-			if currentMode == ui_ipc.ModeError && state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode {
+			if currentMode == ui.ModeError && state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode {
 				return nil
 			}
 		case errorSourceJob:
-			if currentMode == ui_ipc.ModeError && (isFault || lastErrSource == errorSourceMachine) {
+			if currentMode == ui.ModeError && (isFault || lastErrSource == errorSourceMachine) {
 				log.Printf("[SPOOLER] Suppressing stale job ModeError render: authoritative machine error active (%s)", c.getFaultReason())
 				return nil
 			}
@@ -6466,11 +6466,11 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 			if state.PrinterModel == "" && c.cfg.PrinterModel != "" {
 				state.PrinterModel = c.cfg.PrinterModel
 			}
-			if currentMode == ui_ipc.ModeError && state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode {
+			if currentMode == ui.ModeError && state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode {
 				return nil
 			}
 		default:
-			if currentMode == ui_ipc.ModeError && (isFault || (state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode)) {
+			if currentMode == ui.ModeError && (isFault || (state.Message == lastErrMsg && state.Detail == lastErrDetail && state.ErrorCode == lastErrCode)) {
 				if isFault {
 					log.Printf("[SPOOLER] Suppressing duplicate ModeError render: screen already in ModeError (%s)", c.getFaultReason())
 				}
@@ -6480,7 +6480,7 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 	}
 
 	// Prevent idle reset or idle frame from violating active fault, readiness, or execution safety barriers
-	if state.Mode == ui_ipc.ModeIdle {
+	if state.Mode == ui.ModeIdle {
 		if isFault {
 			log.Printf("[SPOOLER] Suppressing ModeIdle render: hardware fault active (%s)", c.getFaultReason())
 			return nil
@@ -6505,7 +6505,7 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 
 	c.currentModeMu.Lock()
 	c.currentMode = state.Mode
-	if state.Mode == ui_ipc.ModeError {
+	if state.Mode == ui.ModeError {
 		c.lastErrorMsg = state.Message
 		c.lastErrorDetail = state.Detail
 		c.lastErrorCode = state.ErrorCode
@@ -6518,12 +6518,12 @@ func (c *Client) renderScreenWithSourceAndAdGuard(ctx context.Context, state ui_
 	}
 	c.currentModeMu.Unlock()
 
-	targetW, targetH := ui_ipc.GetTargetResolution()
+	targetW, targetH := ui.GetTargetResolution()
 	if c.canvas == nil || c.canvas.Bounds().Dx() != targetW || c.canvas.Bounds().Dy() != targetH {
 		c.canvas = image.NewRGBA(image.Rect(0, 0, targetW, targetH))
 	}
 
-	if err := ui_ipc.RenderTo(c.canvas, state); err != nil {
+	if err := ui.RenderTo(c.canvas, state); err != nil {
 		c.lastRenderErrMu.Lock()
 		c.lastRenderErr = err
 		c.lastRenderErrMu.Unlock()
@@ -6552,12 +6552,12 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.currentModeMu.Lock()
-			slideCount := ui_ipc.GetAdSlideCount()
+			slideCount := ui.GetAdSlideCount()
 			if slideCount <= 1 {
 				c.currentModeMu.Unlock()
 				continue
 			}
-			isIdle := (c.currentMode == ui_ipc.ModeIdle)
+			isIdle := (c.currentMode == ui.ModeIdle)
 			gen := c.adSlideGen
 			fromIdx := c.adSlideIndex % slideCount
 			toIdx := (c.adSlideIndex + 1) % slideCount
@@ -6597,7 +6597,7 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 				}
 
 				c.currentModeMu.Lock()
-				stillIdle := (c.currentMode == ui_ipc.ModeIdle) && (c.adSlideGen == gen)
+				stillIdle := (c.currentMode == ui.ModeIdle) && (c.adSlideGen == gen)
 				c.currentModeMu.Unlock()
 
 				if !stillIdle {
@@ -6607,8 +6607,8 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 				elapsed := time.Since(startTime)
 				if elapsed >= animDuration {
 					// Final static frame
-					_ = c.renderIdleAdFrame(ctx, ui_ipc.ScreenState{
-						Mode:           ui_ipc.ModeIdle,
+					_ = c.renderIdleAdFrame(ctx, ui.ScreenState{
+						Mode:           ui.ModeIdle,
 						QRContent:      c.cfg.IdleQRContent,
 						Message:        "Ready to print",
 						AdSlideIndex:   toIdx,
@@ -6619,8 +6619,8 @@ func (c *Client) idleCarouselLoop(ctx context.Context) {
 				}
 
 				prog := float64(elapsed) / float64(animDuration)
-				_ = c.renderIdleAdFrame(ctx, ui_ipc.ScreenState{
-					Mode:           ui_ipc.ModeIdle,
+				_ = c.renderIdleAdFrame(ctx, ui.ScreenState{
+					Mode:           ui.ModeIdle,
 					QRContent:      c.cfg.IdleQRContent,
 					Message:        "Ready to print",
 					AdSlideIndex:   toIdx,

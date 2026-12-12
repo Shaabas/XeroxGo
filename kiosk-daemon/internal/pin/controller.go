@@ -14,7 +14,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -36,7 +36,7 @@ type Config struct {
 	ClaimTimeout      time.Duration // Per-attempt timeout for acquiring claim slot or claiming an order (default 15s)
 	CancelWaitTimeout time.Duration // Duration to wait for in-flight cancellation to resolve before failing safely (default 5s)
 	CountdownInterval time.Duration // Tick interval for countdown timer (default 1s)
-	RenderScreen      func(ui_ipc.ScreenState) error
+	RenderScreen      func(ui.ScreenState) error
 	LookupClient      cloud.PINLookupClient
 	IdleQRContent     string
 	PaymentURLBase    string
@@ -353,8 +353,8 @@ func (c *Controller) resetToIdleLocked() {
 		return
 	}
 
-	_ = c.cfg.RenderScreen(ui_ipc.ScreenState{
-		Mode:         ui_ipc.ModeIdle,
+	_ = c.cfg.RenderScreen(ui.ScreenState{
+		Mode:         ui.ModeIdle,
 		QRContent:    c.cfg.IdleQRContent,
 		Message:      "Ready to print",
 		PrinterModel: c.cfg.PrinterModel,
@@ -1268,8 +1268,8 @@ func (c *Controller) renderPINEntryLocked() {
 		remSeconds = int(c.cfg.InactivityTimeout.Seconds())
 	}
 
-	_ = c.cfg.RenderScreen(ui_ipc.ScreenState{
-		Mode:           ui_ipc.ModePINEntry,
+	_ = c.cfg.RenderScreen(ui.ScreenState{
+		Mode:           ui.ModePINEntry,
 		PINDigits:      c.pinBuffer,
 		PINLoading:     c.state == StatePINLoading,
 		PINError:       c.pinError,
@@ -1338,7 +1338,7 @@ func (c *Controller) renderPaymentPendingLocked(remainingSeconds int) {
 		return
 	}
 
-	summary := &ui_ipc.OrderSummary{
+	summary := &ui.OrderSummary{
 		OrderID:         c.currentOrder.OrderID,
 		TotalPricePaise: c.currentOrder.TotalPricePaise,
 		TotalPages:      c.currentOrder.TotalPages,
@@ -1357,8 +1357,8 @@ func (c *Controller) renderPaymentPendingLocked(remainingSeconds int) {
 
 	printReleaseFailed := c.pinError != "" && c.currentSession != nil && c.isPaidOrderLocked()
 
-	_ = c.cfg.RenderScreen(ui_ipc.ScreenState{
-		Mode:               ui_ipc.ModePaymentPending,
+	_ = c.cfg.RenderScreen(ui.ScreenState{
+		Mode:               ui.ModePaymentPending,
 		OrderSummary:       summary,
 		SessionID:          sessID,
 		QRContent:          c.currentQRPayload,

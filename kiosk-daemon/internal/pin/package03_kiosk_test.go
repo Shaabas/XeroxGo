@@ -11,7 +11,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 )
 
 // Scenario 6: Timeout at 120s returns kiosk to idle and invalidates checkout.
@@ -109,7 +109,7 @@ func TestPackage03_Scenario06_CheckoutTimeout120s_ReturnsToIdleAndCancelsSession
 	}
 
 	last := rnd.LastState()
-	if last.Mode != ui_ipc.ModeIdle {
+	if last.Mode != ui.ModeIdle {
 		t.Fatalf("expected ModeIdle screen after timeout, got %s", last.Mode)
 	}
 }
@@ -680,7 +680,7 @@ func TestPackage03_CancellationFailure_RetryRecoversFreshSession(t *testing.T) {
 		t.Fatalf("expected clean pinError after successful retry, got %s", ctrl.GetPINError())
 	}
 	last := rnd.LastState()
-	if last.Mode != ui_ipc.ModePaymentPending {
+	if last.Mode != ui.ModePaymentPending {
 		t.Fatalf("expected ModePaymentPending, got %s", last.Mode)
 	}
 	if last.QRContent == "" {

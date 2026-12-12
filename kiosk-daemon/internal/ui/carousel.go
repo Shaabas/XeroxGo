@@ -1,4 +1,4 @@
-package ui_ipc
+package ui
 
 import (
 	"image"

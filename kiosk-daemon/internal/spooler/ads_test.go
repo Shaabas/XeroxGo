@@ -22,7 +22,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/input"
 	"xeroxgo/kiosk-daemon/internal/printer"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -159,7 +159,7 @@ func TestD23b_AdImageValidation_RedirectsSecretsAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected valid PNG to succeed: %v", err)
 	}
-	if img.Bounds().Dx() != ui_ipc.AdCardWidth || img.Bounds().Dy() != ui_ipc.AdCardHeight {
+	if img.Bounds().Dx() != ui.AdCardWidth || img.Bounds().Dy() != ui.AdCardHeight {
 		t.Fatalf("unexpected prepared dimensions: %v", img.Bounds())
 	}
 	if sawAuthHeader.Load() {
@@ -185,8 +185,8 @@ func TestD23b_CoverCropWithoutDistortion(t *testing.T) {
 			}
 		}
 	}
-	croppedWide := coverCropAdImage(wide, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight)
-	if croppedWide.Bounds().Dx() != ui_ipc.AdCardWidth || croppedWide.Bounds().Dy() != ui_ipc.AdCardHeight {
+	croppedWide := coverCropAdImage(wide, ui.AdCardWidth, ui.AdCardHeight)
+	if croppedWide.Bounds().Dx() != ui.AdCardWidth || croppedWide.Bounds().Dy() != ui.AdCardHeight {
 		t.Fatalf("unexpected wide crop bounds: %v", croppedWide.Bounds())
 	}
 	edgePix := croppedWide.RGBAAt(10, 465)
@@ -205,8 +205,8 @@ func TestD23b_CoverCropWithoutDistortion(t *testing.T) {
 			}
 		}
 	}
-	croppedTall := coverCropAdImage(tall, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight)
-	if croppedTall.Bounds().Dx() != ui_ipc.AdCardWidth || croppedTall.Bounds().Dy() != ui_ipc.AdCardHeight {
+	croppedTall := coverCropAdImage(tall, ui.AdCardWidth, ui.AdCardHeight)
+	if croppedTall.Bounds().Dx() != ui.AdCardWidth || croppedTall.Bounds().Dy() != ui.AdCardHeight {
 		t.Fatalf("unexpected tall crop bounds: %v", croppedTall.Bounds())
 	}
 	topPix := croppedTall.RGBAAt(610, 10)
@@ -216,7 +216,7 @@ func TestD23b_CoverCropWithoutDistortion(t *testing.T) {
 }
 
 func TestD23b_KioskAdWorker_NonBlockingLatestWinsAndEmptyReset(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	pSlow := "/api/ads/images/" + testAdHash1 + ".png"
 	pFast := "/api/ads/images/" + testAdHash2 + ".jpg"
@@ -309,18 +309,18 @@ func TestD23b_KioskAdWorker_NonBlockingLatestWinsAndEmptyReset(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if ui_ipc.GetAdSlideCount() == 1 {
-			img := ui_ipc.GetAdSlideImage(0)
+		if ui.GetAdSlideCount() == 1 {
+			img := ui.GetAdSlideImage(0)
 			if img != nil && img.RGBAAt(610, 465).B > 150 {
 				break
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if ui_ipc.GetAdSlideCount() != 1 {
-		t.Fatalf("expected 1 prepared slide from superseding manifest, got %d", ui_ipc.GetAdSlideCount())
+	if ui.GetAdSlideCount() != 1 {
+		t.Fatalf("expected 1 prepared slide from superseding manifest, got %d", ui.GetAdSlideCount())
 	}
-	if pix := ui_ipc.GetAdSlideImage(0).RGBAAt(610, 465); pix.B <= 150 {
+	if pix := ui.GetAdSlideImage(0).RGBAAt(610, 465); pix.B <= 150 {
 		t.Fatalf("expected blue JPEG from KioskImageURL, got %+v", pix)
 	}
 	if sawSecretHeader.Load() {
@@ -331,13 +331,13 @@ func TestD23b_KioskAdWorker_NonBlockingLatestWinsAndEmptyReset(t *testing.T) {
 	client.handleSyncAds(nil)
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if ui_ipc.GetAdSlideCount() == 3 {
+		if ui.GetAdSlideCount() == 3 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if ui_ipc.GetAdSlideCount() != 3 {
-		t.Fatalf("expected empty manifest to restore 3 default gradient cards, got %d", ui_ipc.GetAdSlideCount())
+	if ui.GetAdSlideCount() != 3 {
+		t.Fatalf("expected empty manifest to restore 3 default gradient cards, got %d", ui.GetAdSlideCount())
 	}
 
 	runCancel()
@@ -345,7 +345,7 @@ func TestD23b_KioskAdWorker_NonBlockingLatestWinsAndEmptyReset(t *testing.T) {
 }
 
 func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	tmpDir := t.TempDir()
 	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_barrier.db"))
@@ -355,7 +355,7 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 	defer st.Close()
 
 	var renderedMu sync.Mutex
-	var renderedModes []ui_ipc.ScreenMode
+	var renderedModes []ui.ScreenMode
 
 	client, err := NewClient(ClientConfig{
 		CloudURL:             "ws://127.0.0.1:1/ws",
@@ -374,7 +374,7 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 	client.cfg.ScreenSink = nil // prevent ScreenSink writes, inspect renderHistory instead
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, Message: "Printing"})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModePrinting, Message: "Printing"})
 
 	checkNoIdleRender := func(label string) {
 		t.Helper()
@@ -394,7 +394,7 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 				renderedMu.Lock()
 				renderedModes = append(renderedModes, s.Mode)
 				renderedMu.Unlock()
-				if s.Mode == ui_ipc.ModeIdle {
+				if s.Mode == ui.ModeIdle {
 					client.renderHistoryMu.Unlock()
 					t.Fatalf("%s: ad update must not render ModeIdle", label)
 				}
@@ -408,13 +408,13 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 
 	// 2. PIN / payment mode
 	client.currentModeMu.Lock()
-	client.currentMode = ui_ipc.ModePINEntry
+	client.currentMode = ui.ModePINEntry
 	client.currentModeMu.Unlock()
 	checkNoIdleRender("pin_mode")
 
 	// 3. Idle mode WITH active job
 	client.currentModeMu.Lock()
-	client.currentMode = ui_ipc.ModeIdle
+	client.currentMode = ui.ModeIdle
 	client.currentModeMu.Unlock()
 	client.activeMu.Lock()
 	client.activeJobs["job-active"] = true
@@ -435,7 +435,7 @@ func TestD23b_AdUpdateDoesNotOverwriteNonIdleOrFaultScreens(t *testing.T) {
 }
 
 func TestD23b_KioskAdWorker_UpdateBetweenPreparationAndPublication(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	p1 := "/api/ads/images/" + testAdHash1 + ".png"
 	p2 := "/api/ads/images/" + testAdHash2 + ".jpg"
@@ -511,8 +511,8 @@ func TestD23b_KioskAdWorker_UpdateBetweenPreparationAndPublication(t *testing.T)
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if ui_ipc.GetAdSlideCount() == 1 {
-			img := ui_ipc.GetAdSlideImage(0)
+		if ui.GetAdSlideCount() == 1 {
+			img := ui.GetAdSlideImage(0)
 			if img != nil && img.RGBAAt(610, 465).G > 150 {
 				break
 			}
@@ -520,8 +520,8 @@ func TestD23b_KioskAdWorker_UpdateBetweenPreparationAndPublication(t *testing.T)
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	img := ui_ipc.GetAdSlideImage(0)
-	if ui_ipc.GetAdSlideCount() != 1 || img == nil || img.RGBAAt(610, 465).G <= 150 {
+	img := ui.GetAdSlideImage(0)
+	if ui.GetAdSlideCount() != 1 || img == nil || img.RGBAAt(610, 465).G <= 150 {
 		t.Fatalf("expected green slide from ad-2 to win over superseded ad-1")
 	}
 
@@ -530,7 +530,7 @@ func TestD23b_KioskAdWorker_UpdateBetweenPreparationAndPublication(t *testing.T)
 }
 
 func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	tmpDir := t.TempDir()
 	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_concurrent_guard.db"))
@@ -558,11 +558,11 @@ func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testi
 
 	// Put screen into active PIN mode and race concurrent ad refreshes & carousel frames
 	// against mode transitions (PIN -> Payment -> Printing -> Error).
-	protectedModes := []ui_ipc.ScreenMode{
-		ui_ipc.ModePINEntry,
-		ui_ipc.ModePaymentPending,
-		ui_ipc.ModePrinting,
-		ui_ipc.ModeError,
+	protectedModes := []ui.ScreenMode{
+		ui.ModePINEntry,
+		ui.ModePaymentPending,
+		ui.ModePrinting,
+		ui.ModeError,
 	}
 
 	var wg sync.WaitGroup
@@ -579,7 +579,7 @@ func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testi
 			default:
 			}
 			m := protectedModes[i%len(protectedModes)]
-			_ = client.renderScreen(ui_ipc.ScreenState{Mode: m, Message: "Protected"})
+			_ = client.renderScreen(ui.ScreenState{Mode: m, Message: "Protected"})
 			i++
 		}
 	}()
@@ -593,16 +593,16 @@ func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testi
 			client.currentModeMu.Unlock()
 
 			client.onAdSlidesUpdated(context.Background(), gen)
-			_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
-				Mode:           ui_ipc.ModeIdle,
+			_ = client.renderIdleAdFrame(context.Background(), ui.ScreenState{
+				Mode:           ui.ModeIdle,
 				QRContent:      client.cfg.IdleQRContent,
 				Message:        "Ready to print",
 				AdSlideIndex:   0,
 				TransitionFrom: 1,
 				TransitionProg: 0.5,
 			}, gen)
-			_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
-				Mode:           ui_ipc.ModeIdle,
+			_ = client.renderIdleAdFrame(context.Background(), ui.ScreenState{
+				Mode:           ui.ModeIdle,
 				QRContent:      client.cfg.IdleQRContent,
 				Message:        "Ready to print",
 				AdSlideIndex:   0,
@@ -618,14 +618,14 @@ func TestD23b_ConcurrentAdRefreshAndCarousel_NeverOverwritesActiveModes(t *testi
 	client.renderHistoryMu.Lock()
 	defer client.renderHistoryMu.Unlock()
 	for _, s := range client.renderHistory {
-		if s.Mode == ui_ipc.ModeIdle {
+		if s.Mode == ui.ModeIdle {
 			t.Fatalf("guarded ad refresh/carousel rendered ModeIdle over active protected modes")
 		}
 	}
 }
 
 func TestD23b_PINControllerAndAdRender_NoDeadlockAndPINRetainsOwnership(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	tmpDir := t.TempDir()
 	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_pin_race.db"))
@@ -752,13 +752,13 @@ func TestD23b_PINControllerAndAdRender_NoDeadlockAndPINRetainsOwnership(t *testi
 	client.currentModeMu.Lock()
 	mode := client.currentMode
 	client.currentModeMu.Unlock()
-	if mode != ui_ipc.ModePINEntry {
+	if mode != ui.ModePINEntry {
 		t.Fatalf("expected screen mode to remain ModePINEntry, got %s", mode)
 	}
 
 	client.renderHistoryMu.Lock()
 	for _, s := range client.renderHistory[historyStart:] {
-		if s.Mode == ui_ipc.ModeIdle {
+		if s.Mode == ui.ModeIdle {
 			client.renderHistoryMu.Unlock()
 			t.Fatalf("ad refresh rendered ModeIdle while PIN transaction was active")
 		}
@@ -767,7 +767,7 @@ func TestD23b_PINControllerAndAdRender_NoDeadlockAndPINRetainsOwnership(t *testi
 }
 
 func TestD23b_AdPublicationDuringCarouselTransition_DropsOlderFrames(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	tmpDir := t.TempDir()
 	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "ads_carousel_gen.db"))
@@ -794,16 +794,16 @@ func TestD23b_AdPublicationDuringCarouselTransition_DropsOlderFrames(t *testing.
 	}
 
 	client.currentModeMu.Lock()
-	client.currentMode = ui_ipc.ModeIdle
+	client.currentMode = ui.ModeIdle
 	oldGen := client.adSlideGen
 	client.currentModeMu.Unlock()
 
 	// Publish a newer slide generation while a carousel transition from oldGen is in flight.
-	newSlide := image.NewRGBA(image.Rect(0, 0, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight))
-	prepared := ui_ipc.PreparePreparedAds([]*image.RGBA{newSlide})
+	newSlide := image.NewRGBA(image.Rect(0, 0, ui.AdCardWidth, ui.AdCardHeight))
+	prepared := ui.PreparePreparedAds([]*image.RGBA{newSlide})
 	client.renderMu.Lock()
 	client.currentModeMu.Lock()
-	ui_ipc.PublishPreparedAds(prepared)
+	ui.PublishPreparedAds(prepared)
 	client.adSlideIndex = 0
 	client.adSlideGen++
 	client.currentModeMu.Unlock()
@@ -814,16 +814,16 @@ func TestD23b_AdPublicationDuringCarouselTransition_DropsOlderFrames(t *testing.
 	client.renderHistoryMu.Unlock()
 
 	// Both intermediate and final frames carrying oldGen must be dropped.
-	_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
-		Mode:           ui_ipc.ModeIdle,
+	_ = client.renderIdleAdFrame(context.Background(), ui.ScreenState{
+		Mode:           ui.ModeIdle,
 		QRContent:      client.cfg.IdleQRContent,
 		Message:        "Ready to print",
 		AdSlideIndex:   1,
 		TransitionFrom: 0,
 		TransitionProg: 0.5,
 	}, oldGen)
-	_ = client.renderIdleAdFrame(context.Background(), ui_ipc.ScreenState{
-		Mode:           ui_ipc.ModeIdle,
+	_ = client.renderIdleAdFrame(context.Background(), ui.ScreenState{
+		Mode:           ui.ModeIdle,
 		QRContent:      client.cfg.IdleQRContent,
 		Message:        "Ready to print",
 		AdSlideIndex:   1,
@@ -840,7 +840,7 @@ func TestD23b_AdPublicationDuringCarouselTransition_DropsOlderFrames(t *testing.
 }
 
 func TestD23b_ManifestTimeout_PublishesPartialOrRestoresDefaultGradients(t *testing.T) {
-	defer ui_ipc.ConfigurePreparedAds(nil)
+	defer ui.ConfigurePreparedAds(nil)
 
 	pGood := "/api/ads/images/" + testAdHash1 + ".png"
 	pHang := "/api/ads/images/" + testAdHash2 + ".png"
@@ -898,13 +898,13 @@ func TestD23b_ManifestTimeout_PublishesPartialOrRestoresDefaultGradients(t *test
 	})
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if ui_ipc.GetAdSlideCount() == 1 {
+		if ui.GetAdSlideCount() == 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if ui_ipc.GetAdSlideCount() != 1 {
-		t.Fatalf("expected 1 custom slide before timeout test, got %d", ui_ipc.GetAdSlideCount())
+	if ui.GetAdSlideCount() != 1 {
+		t.Fatalf("expected 1 custom slide before timeout test, got %d", ui.GetAdSlideCount())
 	}
 
 	// 2. Replace with a manifest whose image request times out: must restore 3 default gradient cards.
@@ -913,13 +913,13 @@ func TestD23b_ManifestTimeout_PublishesPartialOrRestoresDefaultGradients(t *test
 	})
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if ui_ipc.GetAdSlideCount() == 3 {
+		if ui.GetAdSlideCount() == 3 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if ui_ipc.GetAdSlideCount() != 3 {
-		t.Fatalf("expected timed-out manifest with 0 valid slides to restore 3 default gradients, got %d", ui_ipc.GetAdSlideCount())
+	if ui.GetAdSlideCount() != 3 {
+		t.Fatalf("expected timed-out manifest with 0 valid slides to restore 3 default gradients, got %d", ui.GetAdSlideCount())
 	}
 
 	runCancel()

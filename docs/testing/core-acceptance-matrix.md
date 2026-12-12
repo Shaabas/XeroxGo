@@ -63,7 +63,7 @@ Every invariant enforced by the XeroxGo architecture is cataloged below, mapped 
 
 | ID | Invariant Description | Owning Module | Source Reference | Verification Test Suite | Test Type | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| **INV-KIO-01** | **CGO-Free Pure Go Framebuffer Rasterization:** UI screens are rasterized directly to `/dev/fb0` in pure Go without X11 or external GUI dependencies. | Kiosk Core | [`renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go) | [`renderer_test.go:16`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer_test.go#L16) (`TestRenderAllModes`), [`verify_gate.sh`](file:///home/shabas/Projects/XeroxGo/scripts/verify_gate.sh) (Gate 4) | Unit-Tested | `VERIFIED` |
+| **INV-KIO-01** | **CGO-Free Pure Go Framebuffer Rasterization:** UI screens are rasterized directly to `/dev/fb0` in pure Go without X11 or external GUI dependencies. | Kiosk Core | [`renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go) | [`renderer_test.go:16`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer_test.go#L16) (`TestRenderAllModes`), [`verify_gate.sh`](file:///home/shabas/Projects/XeroxGo/scripts/verify_gate.sh) (Gate 4) | Unit-Tested | `VERIFIED` |
 | **INV-KIO-02** | **Durable Local SQLite State:** Local state store operates with `PRAGMA synchronous=FULL` and WAL mode to prevent SD card corruption. | Kiosk Core | [`store.go:95-105`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/state/store.go#L95-L105) | [`store_test.go:45-80`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/state/store_test.go#L45-L80) (`TestStorePragmasAndPersistence`) | Integration-Tested | `VERIFIED` |
 | **INV-KIO-03** | **Post-Print Local File Deletion:** Downloaded PDF payloads are immediately unlinked (`os.Remove(finalPath)`) upon completion or terminal error. | Kiosk Core | [`client.go:1268`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client.go#L1268) | [`client_test.go:331`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client_test.go#L331) (`TestClientProcessesJobEndToEnd`) | Integration-Tested | `VERIFIED` |
 | **INV-KIO-04** | **Active Keypad Session Protection:** Incoming print jobs not belonging to the active transaction are deferred into `deferredJobs` without altering the screen. | Kiosk Core | [`client.go:998-1013`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client.go#L998-L1013) | [`pin_flow_test.go:42-110`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/pin_flow_test.go#L42-L110) (`TestSpooler_DefersUnrelatedJobDuringActivePINSession`) | Integration-Tested | `VERIFIED` |
@@ -162,7 +162,7 @@ To eliminate every unverified risk identified above, concrete acceptance test sp
 ---
 
 ### AT-FB-001: Framebuffer IOCTL Synchronization
-- **Target Subsystem:** [`kiosk-daemon/internal/ui_ipc/renderer.go:210-250`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go#L210-L250) (`NewFramebufferSink`)
+- **Target Subsystem:** [`kiosk-daemon/internal/ui/framebuffer.go:80`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/framebuffer.go#L80) (`NewFramebufferSink`)
 - **Preconditions:** Linux test harness configured with virtual framebuffer device.
 - **Test Steps:**
   1. Open virtual framebuffer `/dev/fb0`.

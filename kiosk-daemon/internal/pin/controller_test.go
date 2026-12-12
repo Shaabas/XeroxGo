@@ -11,7 +11,7 @@ import (
 
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 )
 
 const canonicalTestToken = "dmo_0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -127,21 +127,21 @@ func (m *mockLookupClient) InitiatePayment(ctx context.Context, sessionID string
 
 type mockRenderer struct {
 	mu     sync.Mutex
-	states []ui_ipc.ScreenState
+	states []ui.ScreenState
 }
 
-func (r *mockRenderer) Render(state ui_ipc.ScreenState) error {
+func (r *mockRenderer) Render(state ui.ScreenState) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.states = append(r.states, state)
 	return nil
 }
 
-func (r *mockRenderer) LastState() ui_ipc.ScreenState {
+func (r *mockRenderer) LastState() ui.ScreenState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.states) == 0 {
-		return ui_ipc.ScreenState{}
+		return ui.ScreenState{}
 	}
 	return r.states[len(r.states)-1]
 }
@@ -322,8 +322,8 @@ func TestController_SuccessfulLookupAndDirectCheckout(t *testing.T) {
 	}
 
 	last := rnd.LastState()
-	if last.Mode != ui_ipc.ModePaymentPending {
-		t.Errorf("expected mode %s, got %s", ui_ipc.ModePaymentPending, last.Mode)
+	if last.Mode != ui.ModePaymentPending {
+		t.Errorf("expected mode %s, got %s", ui.ModePaymentPending, last.Mode)
 	}
 	if last.OrderSummary == nil {
 		t.Fatalf("expected non-nil OrderSummary")
@@ -416,8 +416,8 @@ func TestController_DirectCheckoutClaimAndPaymentPending(t *testing.T) {
 	}
 
 	last := rnd.LastState()
-	if last.Mode != ui_ipc.ModePaymentPending {
-		t.Errorf("expected mode %s, got %s", ui_ipc.ModePaymentPending, last.Mode)
+	if last.Mode != ui.ModePaymentPending {
+		t.Errorf("expected mode %s, got %s", ui.ModePaymentPending, last.Mode)
 	}
 	if last.SessionID != "sess_conf_456" {
 		t.Errorf("expected session ID sess_conf_456, got %s", last.SessionID)
@@ -793,7 +793,7 @@ func TestController_InitiatePayment_DynamicQR(t *testing.T) {
 	for time.Now().Before(deadline) {
 		rnd.mu.Lock()
 		for _, s := range rnd.states {
-			if s.Mode == ui_ipc.ModePaymentPending && s.QRContent == expectedQR {
+			if s.Mode == ui.ModePaymentPending && s.QRContent == expectedQR {
 				foundQR = true
 				break
 			}
@@ -976,7 +976,7 @@ func TestController_PaymentURLBase_Wrapping(t *testing.T) {
 	for time.Now().Before(deadline) {
 		rnd.mu.Lock()
 		for _, s := range rnd.states {
-			if s.Mode == ui_ipc.ModePaymentPending && s.QRContent == expectedWrappedURL {
+			if s.Mode == ui.ModePaymentPending && s.QRContent == expectedWrappedURL {
 				foundWrappedQR = true
 				break
 			}
@@ -1058,7 +1058,7 @@ func TestController_KeypadConfirm_DemoPayment(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		last := rnd.LastState()
-		if ctrl.GetState() == StatePaymentPending && last.Mode == ui_ipc.ModePaymentPending && strings.Contains(last.QRContent, "dmo_4444555566667777ddddeeeeffff00001111222233334444") {
+		if ctrl.GetState() == StatePaymentPending && last.Mode == ui.ModePaymentPending && strings.Contains(last.QRContent, "dmo_4444555566667777ddddeeeeffff00001111222233334444") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1210,7 +1210,7 @@ func TestController_PaymentQR_ValidDemoToken(t *testing.T) {
 	for time.Now().Before(deadline) {
 		rnd.mu.Lock()
 		for _, s := range rnd.states {
-			if s.Mode == ui_ipc.ModePaymentPending && s.QRContent == expectedURL && s.PINError == "" {
+			if s.Mode == ui.ModePaymentPending && s.QRContent == expectedURL && s.PINError == "" {
 				foundValidQR = true
 				break
 			}
@@ -1338,7 +1338,7 @@ func TestController_PaymentQR_MissingOrInvalidDemoToken_ShowsRetryableError(t *t
 			// Verify that arbitrary raw-QR or invalid QR was NEVER rendered, and QRContent remained empty
 			rnd.mu.Lock()
 			for _, s := range rnd.states {
-				if s.Mode == ui_ipc.ModePaymentPending {
+				if s.Mode == ui.ModePaymentPending {
 					if tc.qrPayload != "" && s.QRContent == tc.qrPayload {
 						rnd.mu.Unlock()
 						t.Fatalf("raw or mismatched QR payload %q was rendered unexpectedly!", tc.qrPayload)
@@ -1469,7 +1469,7 @@ func TestController_PaymentQR_RetryBehavior(t *testing.T) {
 	for time.Now().Before(deadline) {
 		rnd.mu.Lock()
 		for _, s := range rnd.states {
-			if s.Mode == ui_ipc.ModePaymentPending && s.QRContent == expectedRetryURL && s.PINError == "" {
+			if s.Mode == ui.ModePaymentPending && s.QRContent == expectedRetryURL && s.PINError == "" {
 				foundRecoveredQR = true
 				break
 			}
@@ -1510,42 +1510,42 @@ func TestController_PaymentQR_RetryBehavior(t *testing.T) {
 
 func TestController_ResolvePaymentQRPayload(t *testing.T) {
 	ctrlWithBase, _ := NewController(Config{
-		RenderScreen:   func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen:   func(ui.ScreenState) error { return nil },
 		LookupClient:   &mockLookupClient{},
 		PaymentURLBase: "https://xeroxgo.vercel.app/pay",
 	}, input.NewSimulatedSource(4))
 
 	ctrlWithTrailingSlash, _ := NewController(Config{
-		RenderScreen:   func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen:   func(ui.ScreenState) error { return nil },
 		LookupClient:   &mockLookupClient{},
 		PaymentURLBase: "https://xeroxgo.vercel.app/pay/",
 	}, input.NewSimulatedSource(4))
 
 	ctrlWithoutBase, _ := NewController(Config{
-		RenderScreen: func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen: func(ui.ScreenState) error { return nil },
 		LookupClient: &mockLookupClient{},
 	}, input.NewSimulatedSource(4))
 
 	ctrlWithInvalidBasePath, _ := NewController(Config{
-		RenderScreen:   func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen:   func(ui.ScreenState) error { return nil },
 		LookupClient:   &mockLookupClient{},
 		PaymentURLBase: "https://xeroxgo.vercel.app",
 	}, input.NewSimulatedSource(4))
 
 	ctrlWithNonHTTPBase, _ := NewController(Config{
-		RenderScreen:   func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen:   func(ui.ScreenState) error { return nil },
 		LookupClient:   &mockLookupClient{},
 		PaymentURLBase: "ftp://xeroxgo.vercel.app/pay",
 	}, input.NewSimulatedSource(4))
 
 	ctrlWithMalformedBase, _ := NewController(Config{
-		RenderScreen:   func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen:   func(ui.ScreenState) error { return nil },
 		LookupClient:   &mockLookupClient{},
 		PaymentURLBase: "://bad-url",
 	}, input.NewSimulatedSource(4))
 
 	ctrlWithBaseQuery, _ := NewController(Config{
-		RenderScreen:   func(ui_ipc.ScreenState) error { return nil },
+		RenderScreen:   func(ui.ScreenState) error { return nil },
 		LookupClient:   &mockLookupClient{},
 		PaymentURLBase: "https://xeroxgo.vercel.app/pay?foo=bar",
 	}, input.NewSimulatedSource(4))
