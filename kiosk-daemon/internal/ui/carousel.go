@@ -119,7 +119,7 @@ func snapshotAdSlides(cardW, cardH int, isNative1080p bool) []*image.RGBA {
 func computeScaledAdCardRect(targetW, targetH int) (image.Rectangle, image.Rectangle, float64) {
 	vp := ComputeContentViewport(targetW, targetH)
 	s := computeViewportScale(vp)
-	adCard := scaleCanonicalRect(image.Rect(40, 110, 1260, 1040), vp, s)
+	adCard := scaleCanonicalRect(adCardBounds, vp, s)
 	return vp, adCard, s
 }
 

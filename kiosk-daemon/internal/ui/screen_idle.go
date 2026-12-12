@@ -42,18 +42,16 @@ func getIdleBase(qrContent string) (*image.RGBA, error) {
 	drawFloatingHeader(base)
 
 	// 4. Right Card: Unified QR Code + PIN Entry
-	rightCard := image.Rect(1280, 110, 1890, 1040)
+	rightCard := idleRightPanelBounds
 	fillRoundedRect(base, rightCard, 24, colorCardBg)
 	strokeRoundedRect(base, rightCard, 24, 2, colorBorder)
 
 	// --- UPPER HALF: QR Code & Mobile Portal ---
 	qrTitle := "Scan QR to Get Started"
-	qrTitleW := measureTextWidth(faceBold28, qrTitle)
-	drawText(base, faceBold28, qrTitle, rightCard.Min.X+(rightCard.Dx()-qrTitleW)/2, 142, colorTextPrimary)
+	drawTextCenteredInRect(base, faceBold28, qrTitle, rightCard, 142, colorTextPrimary)
 
 	qrSub := "or visit the website link given below"
-	qrSubW := measureTextWidth(faceReg18, qrSub)
-	drawText(base, faceReg18, qrSub, rightCard.Min.X+(rightCard.Dx()-qrSubW)/2, 176, colorTextSecondary)
+	drawTextCenteredInRect(base, faceReg18, qrSub, rightCard, 176, colorTextSecondary)
 
 	// Crisp 294x294 QR Code inside 310x310 container box (maximizing QR fill inside the box)
 	qrImg, err := getQRCodeImage(qrContent)
@@ -167,7 +165,7 @@ func renderIdle(dst *image.RGBA, state ScreenState, clock func() time.Time) erro
 	if isNative1080p {
 		vp = image.Rect(0, 0, ScreenWidth, ScreenHeight)
 		copy(dst.Pix, base.Pix)
-		adCard = image.Rect(40, 110, 1260, 1040)
+		adCard = adCardBounds
 		cardW = adCard.Dx()
 		cardH = adCard.Dy()
 		s = 1.0
@@ -320,7 +318,7 @@ func renderIdle(dst *image.RGBA, state ScreenState, clock func() time.Time) erro
 		spacing = 20
 		totalW  = 4*boxW + 3*spacing
 	)
-	rightCard := image.Rect(1280, 110, 1890, 1040)
+	rightCard := idleRightPanelBounds
 	startX := rightCard.Min.X + (rightCard.Dx()-totalW)/2
 	boxY := 758
 
@@ -348,10 +346,8 @@ func renderIdle(dst *image.RGBA, state ScreenState, clock func() time.Time) erro
 			fillRoundedRect(dst, boxRect, boxRadius, colorPillBlueBg)
 			strokeRoundedRect(dst, boxRect, boxRadius, boxStroke, colorPrimaryBlue)
 			ch := string(state.PINDigits[i])
-			cW := measureTextWidth(faces.bold44, ch)
-			drawX := boxRect.Min.X + (boxRect.Dx()-cW)/2
 			drawY := boxRect.Min.Y + int(21.0*s+0.5)
-			drawText(dst, faces.bold44, ch, drawX, drawY, colorPrimaryBlue)
+			drawTextCenteredInRect(dst, faces.bold44, ch, boxRect, drawY, colorPrimaryBlue)
 		} else if i == len(state.PINDigits) {
 			fillRoundedRect(dst, boxRect, boxRadius, colorCardBg)
 			strokeRoundedRect(dst, boxRect, boxRadius, boxStroke, colorPrimaryBlue)
@@ -391,10 +387,8 @@ func renderIdle(dst *image.RGBA, state ScreenState, clock func() time.Time) erro
 		// Loading State: soft pill
 		drawPill(dst, btnRect, colorPillBlueBg, colorPillBlueBorder)
 		loadMsg := "Verifying PIN with cloud..."
-		lW := measureTextWidth(faces.bold22, loadMsg)
-		lX := btnRect.Min.X + (btnRect.Dx()-lW)/2
 		lY := btnRect.Min.Y + int(21.0*s+0.5)
-		drawText(dst, faces.bold22, loadMsg, lX, lY, colorPrimaryBlue)
+		drawTextCenteredInRect(dst, faces.bold22, loadMsg, btnRect, lY, colorPrimaryBlue)
 	} else {
 		// Default / Typing State: Vivid blue pill button without ">"
 		drawPill(dst, btnRect, colorPrimaryBlue, colorPrimaryBlue)
@@ -402,11 +396,9 @@ func renderIdle(dst *image.RGBA, state ScreenState, clock func() time.Time) erro
 		if len(state.PINDigits) > 0 {
 			btnLabel = "Press Enter to Continue"
 		}
-		btnLabelW := measureTextWidth(faces.bold24, btnLabel)
-		labelX := btnRect.Min.X + (btnRect.Dx()-btnLabelW)/2
-		btnY := btnRect.Min.Y + int(21.0*s+0.5)
 
-		drawText(dst, faces.bold24, btnLabel, labelX, btnY, colorTextWhite)
+		btnY := btnRect.Min.Y + int(21.0*s+0.5)
+		drawTextCenteredInRect(dst, faces.bold24, btnLabel, btnRect, btnY, colorTextWhite)
 	}
 
 	// Dynamic live clock refresh in top-right header

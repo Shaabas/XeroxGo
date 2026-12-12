@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image"
 	"image/color"
 )
 
@@ -9,9 +10,23 @@ const (
 	ScreenHeight = 1080
 	AdCardWidth  = 1220
 	AdCardHeight = 930
+
+	contentCardRadius          = 24
+	contentCardBorderThickness = 2
+	resultTextMaxWidth         = 1600
 )
 
 var (
+	contentCardBounds    = image.Rect(40, 110, 1880, 1040)
+	idleRightPanelBounds = image.Rect(1280, 110, 1890, 1040)
+	adCardBounds         = image.Rect(40, 110, 1260, 1040)
+)
+
+var (
+	colorPaymentText         = color.RGBA{R: 4, G: 120, B: 87, A: 255}    // #047857
+	colorCheckoutBadgeBg     = color.RGBA{R: 209, G: 250, B: 229, A: 255} // #D1FAE5
+	colorCheckoutBadgeBorder = color.RGBA{R: 167, G: 243, B: 208, A: 255} // #A7F3D0
+
 	// Frontend portal.css aligned palette
 	colorBgSlate         = color.RGBA{R: 248, G: 250, B: 252, A: 255} // #F8FAFC
 	colorCardBg          = color.RGBA{R: 255, G: 255, B: 255, A: 255} // #FFFFFF
