@@ -937,3 +937,321 @@ func TestSpoolerCanonical_Correction3And5_StaggeredExpiryAndCachedIPPURI(t *test
 	}
 	_ = printer.CapabilitySourceNativeIPP
 }
+
+func TestSpooler_NoncriticalServiceRequested_DoesNotLatchFaultOrInvalidateCalibration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	st, err := openCalibratedTestStore(t, filepath.Join(tmpDir, "svc_req_warn.db"))
+	if err != nil {
+		t.Fatalf("openCalibratedTestStore: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 20); err != nil {
+		t.Fatalf("ResetPaperTray: %v", err)
+	}
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "lpstat" && len(args) > 0 && args[0] == "-v" {
+			return []byte("device for HPTankTest: ipp://169.254.83.201:631/ipp/print\n"), nil
+		}
+		if name == "ipptool" {
+			return []byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:       "ws://127.0.0.1:0/ws",
+		KioskID:        "kiosk-svc-warn",
+		KioskSecret:    "secret",
+		CUPSQueue:      "HPTankTest",
+		CUPSRunner:     runner,
+		PrinterModel:   "HP LaserJet Tank 1020w",
+		StateStore:     st,
+		DownloadDir:    tmpDir,
+		IdleQRContent:  "https://kiosk.test/svc",
+		ScreenSink:     func(*image.RGBA) error { return nil },
+		MockCUPSState:  testHealthyCUPSState,
+		MockSNMPHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
+			return printer.EvaluateSNMPProbe(&printer.SNMPProbeResult{
+				TargetHost:         "169.254.83.201",
+				AlertTableVerified: true,
+				Printers: []printer.SNMPPrinterDevice{{
+					Index:        "1",
+					DeviceStatus: 3,
+					Status:       3,
+					ErrorRaw:     []byte{0x01},
+					ErrorFlags:   printer.DecodeErrorBitmask([]byte{0x01}),
+				}},
+			}, sheets, time.Now().UTC()).Health
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	h := client.CheckPrinterHealth(ctx)
+	if h.EvaluatedHealth != contracts.EvaluatedHealthHealthy || !h.Online || h.State != "IDLE" {
+		t.Fatalf("expected HEALTHY/IDLE/online, got health=%s state=%s online=%v err=%s", h.EvaluatedHealth, h.State, h.Online, h.ErrorMessage)
+	}
+	if client.isHardwareFaultActive() {
+		t.Fatal("noncritical serviceRequested warning must not activate hardware fault latch")
+	}
+	if len(h.BlockingReasons) != 0 {
+		t.Fatalf("expected no blocking reasons, got %+v", h.BlockingReasons)
+	}
+	hasWarn := false
+	for _, w := range h.Warnings {
+		if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+			hasWarn = true
+		}
+	}
+	if !hasWarn {
+		t.Fatalf("expected snmp_service_requested warning, got %+v", h.Warnings)
+	}
+
+	sheets, err := st.GetEstimatedSheets(ctx)
+	if err != nil {
+		t.Fatalf("GetEstimatedSheets: %v", err)
+	}
+	if !h.InventoryCalibrated || sheets != 20 {
+		t.Fatalf("expected calibration preserved (calibrated=true, sheets=20), got calibrated=%v sheets=%d", h.InventoryCalibrated, sheets)
+	}
+}
+
+func TestSpooler_ActivePrint_NoncriticalServiceRequested_CompletesWithoutInterruption(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	st, err := state.Open(filepath.Join(tmpDir, "active_svc_req.db"))
+	if err != nil {
+		t.Fatalf("state.Open failed: %v", err)
+	}
+	defer st.Close()
+	if err := st.ResetPaperTray(ctx, 20); err != nil {
+		t.Fatalf("ResetPaperTray: %v", err)
+	}
+
+	pdfBytes := buildValidTestPDFBytes(1)
+	pdfSumBytes := sha256.Sum256(pdfBytes)
+	pdfSum := hex.EncodeToString(pdfSumBytes[:])
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write(pdfBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var phase atomic.Int32 // 0=healthy idle, 1=active printing with warning(3)+printing(4)+0x01
+	var sawPrintingWarning atomic.Bool
+	var observedDuringProcessing atomic.Bool
+	var lpSubmitted atomic.Bool
+	var holdCalled atomic.Bool
+	var cancelCalled atomic.Bool
+	var jobPollCount atomic.Int32
+	var postWarningPolls atomic.Int32
+	var clientPtr atomic.Pointer[Client]
+
+	hasServiceRequestedWarning := func(h contracts.PrinterHealth) bool {
+		if h.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
+			return false
+		}
+		for _, w := range h.Warnings {
+			if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+				return true
+			}
+		}
+		return false
+	}
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch name {
+		case "lp":
+			for i, a := range args {
+				if a == "-H" && i+1 < len(args) && args[i+1] == "hold" {
+					holdCalled.Store(true)
+					return []byte(""), nil
+				}
+			}
+			lpSubmitted.Store(true)
+			return []byte("request id is HPTank-901 (1 file(s))"), nil
+		case "cancel":
+			cancelCalled.Store(true)
+			return []byte(""), nil
+		case "lpstat":
+			if len(args) > 0 && args[0] == "-v" {
+				return []byte("device for HPTank: ipp://169.254.83.201:631/ipp/print\n"), nil
+			}
+			if lpSubmitted.Load() && !observedDuringProcessing.Load() {
+				return []byte("HPTank-901 user 1024 Fri Dec 11 16:00:00 2026"), nil
+			}
+			return []byte(""), nil
+		case "ipptool":
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "get-jobs") {
+				return []byte("    Get all not-completed jobs                                           [PASS]\n        RECEIVED: 72 bytes in response\n        status-code = successful-ok (successful-ok)\n        attributes-charset (charset) = utf-8\n        attributes-natural-language (naturalLanguage) = en\n"), nil
+			}
+			if strings.Contains(joined, "get-job-attributes") || strings.Contains(joined, "HPTank-901") {
+				n := jobPollCount.Add(1)
+				if n == 1 {
+					phase.Store(1)
+					return []byte("job-state (enum) = processing\njob-state-reasons (keyword) = job-printing\n"), nil
+				}
+				c := clientPtr.Load()
+				if c != nil && sawPrintingWarning.Load() && hasServiceRequestedWarning(c.CurrentHealthSnapshot(ctx)) {
+					if postWarningPolls.Add(1) >= 2 {
+						observedDuringProcessing.Store(true)
+						return []byte("job-state (enum) = completed\njob-state-reasons (keyword) = job-completed-successfully\njob-impressions-completed (integer) = 1\njob-media-sheets-completed (integer) = 1\n"), nil
+					}
+				}
+				return []byte("job-state (enum) = processing\njob-state-reasons (keyword) = job-printing\n"), nil
+			}
+			if phase.Load() == 1 && !observedDuringProcessing.Load() {
+				return []byte("printer-state (enum) = processing\nprinter-is-accepting-jobs (boolean) = true\n"), nil
+			}
+			return []byte("printer-state (enum) = idle\nprinter-is-accepting-jobs (boolean) = true\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	snmpPoller := func(ctx context.Context) printer.HardwareTelemetry {
+		var life int64 = 1000
+		stateStr := "IDLE"
+		if lpSubmitted.Load() && jobPollCount.Load() >= 1 {
+			life = 1001
+			if !observedDuringProcessing.Load() {
+				stateStr = "PRINTING"
+			}
+		}
+		return printer.HardwareTelemetry{
+			Online:         true,
+			HasLife:        true,
+			LifeCount:      life,
+			CounterIndex:   "1.1",
+			CounterUnit:    8,
+			HasCounterMeta: true,
+			HasFlags:       true,
+			StatusState:    stateStr,
+			ObservedAt:     time.Now().UTC(),
+		}
+	}
+
+	client, err := NewClient(ClientConfig{
+		CloudURL:           wsURLFromHTTP(srv.URL),
+		KioskID:            "kiosk-active-svc",
+		KioskSecret:        "test-secret",
+		StateStore:         st,
+		CUPSQueue:          "HPTank",
+		CUPSRunner:         runner,
+		SNMPPoller:         snmpPoller,
+		DownloadDir:        tmpDir,
+		IdleQRContent:      "https://kiosk.test/active-svc",
+		HealthPollInterval: 15 * time.Millisecond,
+		ScreenSink:         func(*image.RGBA) error { return nil },
+		MockCUPSState:      testHealthyCUPSState,
+		MockSNMPHealth: func(ctx context.Context, sheets int) contracts.PrinterHealth {
+			devStatus := 2
+			prtStatus := 3
+			errBytes := []byte{0x00}
+			if phase.Load() == 1 {
+				devStatus = 3
+				if observedDuringProcessing.Load() {
+					prtStatus = 3
+				} else {
+					prtStatus = 4
+				}
+				errBytes = []byte{0x01}
+			}
+			h := printer.EvaluateSNMPProbe(&printer.SNMPProbeResult{
+				TargetHost:         "169.254.83.201",
+				AlertTableVerified: true,
+				Printers: []printer.SNMPPrinterDevice{{
+					Index:        "1",
+					DeviceStatus: devStatus,
+					Status:       prtStatus,
+					ErrorRaw:     errBytes,
+					ErrorFlags:   printer.DecodeErrorBitmask(errBytes),
+				}},
+			}, sheets, time.Now().UTC()).Health
+			if devStatus == 3 && prtStatus == 4 && errBytes[0] == 0x01 {
+				for _, w := range h.Warnings {
+					if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+						sawPrintingWarning.Store(true)
+					}
+				}
+			}
+			return h
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	clientPtr.Store(client)
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	go func() { _ = client.Run(runCtx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h := client.CurrentHealthSnapshot(ctx); h.EvaluatedHealth == contracts.EvaluatedHealthHealthy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cmd := contracts.PrintJobCommand{
+		JobID:           "job-active-svc-01",
+		OrderID:         "ord-active-svc-01",
+		KioskID:         "kiosk-active-svc",
+		DownloadURL:     canonicalTestDownloadURL("kiosk-active-svc", "ord-active-svc-01", "job-active-svc-01"),
+		SHA256Checksum:  pdfSum,
+		TotalPages:      1,
+		TotalSheets:     1,
+		Copies:          1,
+		Duplex:          contracts.DuplexSimplex,
+		StartFromPage:   1,
+		SourcePageCount: 1,
+		PageRange:       "all",
+		PagesPerSheet:   1,
+		Orientation:     "AUTO",
+		ColorMode:       "BW",
+	}
+	if err := st.SaveJob(ctx, cmd, contracts.JobStatusDispatched); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	client.processJob(ctx, cmd)
+
+	if !sawPrintingWarning.Load() || !observedDuringProcessing.Load() {
+		t.Fatalf("expected warning(3)+printing(4)+serviceRequested(0x01) in canonical snapshot during active execution (sawPrinting=%v observedDuringProcessing=%v)", sawPrintingWarning.Load(), observedDuringProcessing.Load())
+	}
+	if client.isHardwareFaultActive() {
+		t.Fatal("noncritical serviceRequested warning must not activate hardware fault latch")
+	}
+	if holdCalled.Load() || cancelCalled.Load() {
+		t.Fatalf("expected no print interruption/hold/cancel, got hold=%v cancel=%v", holdCalled.Load(), cancelCalled.Load())
+	}
+
+	saved, err := st.GetJob(ctx, cmd.JobID)
+	if err != nil || saved == nil {
+		t.Fatalf("GetJob failed: %v", err)
+	}
+	if saved.Status != contracts.JobStatusCompleted || saved.PagesPrinted != 1 || saved.SheetsPrinted != 1 {
+		t.Fatalf("expected COMPLETED 1/1, got status=%s pages=%d sheets=%d err=%q", saved.Status, saved.PagesPrinted, saved.SheetsPrinted, saved.ErrorReason)
+	}
+
+	sheets, err := st.GetEstimatedSheets(ctx)
+	if err != nil {
+		t.Fatalf("GetEstimatedSheets: %v", err)
+	}
+	snap := client.CurrentHealthSnapshot(ctx)
+	if !snap.InventoryCalibrated || sheets != 19 {
+		t.Fatalf("expected calibrated=true and 19 remaining sheets (20-1), got calibrated=%v sheets=%d", snap.InventoryCalibrated, sheets)
+	}
+}

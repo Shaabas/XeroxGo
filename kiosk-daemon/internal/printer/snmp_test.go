@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gosnmp/gosnmp"
+	"xeroxgo/pkg/contracts"
 )
 
 type fakeSnmpSession struct {
@@ -178,7 +179,7 @@ func TestDynamicSNMP_StatusAndErrorBitmaskMapping(t *testing.T) {
 		{"no_toner", []byte{0x10}, "OK", false, false, false, true},
 		{"door_open", []byte{0x08}, "OK", true, false, false, true},
 		{"paper_jam", []byte{0x04}, "OK", false, true, false, true},
-		{"service_requested", []byte{0x01}, "OK", false, false, false, true},
+		{"service_requested", []byte{0x01}, "OK", false, false, false, false},
 		{"output_bin_full", []byte{0x00, 0x08}, "OK", false, false, true, true},
 		{"input_tray_empty_byte1", []byte{0x00, 0x04}, "EMPTY", false, false, false, true},
 		{"door_open_and_jam", []byte{0x08 | 0x04}, "OK", true, true, false, true},
@@ -873,6 +874,168 @@ func TestWalkPrtAlertTable_StrictVerification(t *testing.T) {
 		obs := mon.Poll(context.Background(), 150)
 		if obs.AlertTableVerified {
 			t.Fatal("expected AlertTableVerified=false in fallback/unsupported walk mode")
+		}
+	})
+}
+
+func TestEvaluateSNMPProbe_ServiceRequestedSeverity(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	mkProbe := func(devStatus, prtStatus int, errBytes []byte, alerts ...SNMPAlert) *SNMPProbeResult {
+		return &SNMPProbeResult{
+			TargetHost:         "169.254.83.201",
+			AlertTableVerified: true,
+			Alerts:             alerts,
+			Printers: []SNMPPrinterDevice{{
+				Index:        "1",
+				DeviceStatus: devStatus,
+				Status:       prtStatus,
+				ErrorRaw:     errBytes,
+				ErrorFlags:   DecodeErrorBitmask(errBytes),
+			}},
+		}
+	}
+
+	hasWarningCode := func(reasons []contracts.HealthReason, code, src string) bool {
+		for _, r := range reasons {
+			if r.Code == code && r.Source == src {
+				return true
+			}
+		}
+		return false
+	}
+	hasFaultCode := func(reasons []contracts.HealthReason, code string) bool {
+		for _, r := range reasons {
+			if r.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("running_idle_0x00_healthy", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(2, 3, []byte{0x00}), 15, now)
+		if obs.HasBlockingFault || obs.Health.State != "IDLE" || !obs.Health.Online {
+			t.Fatalf("unexpected state: fault=%v state=%s online=%v", obs.HasBlockingFault, obs.Health.State, obs.Health.Online)
+		}
+		if len(obs.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %+v", obs.Warnings)
+		}
+	})
+
+	t.Run("warning_idle_0x01_nonblocking_warning", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(3, 3, []byte{0x01}), 15, now)
+		if obs.HasBlockingFault || len(obs.BlockingFaults) != 0 {
+			t.Fatalf("expected no blocking fault, got %+v", obs.BlockingFaults)
+		}
+		if obs.Health.State != "IDLE" || !obs.Health.Online {
+			t.Fatalf("expected IDLE/online, got state=%s online=%v", obs.Health.State, obs.Health.Online)
+		}
+		if !obs.ErrorFlags.ServiceRequested {
+			t.Fatal("expected raw ServiceRequested flag preserved")
+		}
+		if !hasWarningCode(obs.Warnings, "snmp_service_requested", "snmp") {
+			t.Fatalf("expected snmp_service_requested warning, got %+v", obs.Warnings)
+		}
+	})
+
+	t.Run("warning_printing_0x01_nonblocking_warning", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(3, 4, []byte{0x01}), 15, now)
+		if obs.HasBlockingFault || len(obs.BlockingFaults) != 0 {
+			t.Fatalf("expected no blocking fault, got %+v", obs.BlockingFaults)
+		}
+		if obs.Health.State != "PRINTING" || !obs.Health.Online {
+			t.Fatalf("expected PRINTING/online, got state=%s online=%v", obs.Health.State, obs.Health.Online)
+		}
+		if !hasWarningCode(obs.Warnings, "snmp_service_requested", "snmp") {
+			t.Fatalf("expected snmp_service_requested warning, got %+v", obs.Warnings)
+		}
+	})
+
+	t.Run("down_other_0x01_blocking_fault_without_redundant_reason", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(5, 1, []byte{0x01}), 15, now)
+		if !obs.HasBlockingFault || obs.Health.State != "ERROR" {
+			t.Fatalf("expected blocking ERROR, got fault=%v state=%s", obs.HasBlockingFault, obs.Health.State)
+		}
+		if !hasFaultCode(obs.BlockingFaults, "snmp_device_down") {
+			t.Fatalf("expected snmp_device_down, got %+v", obs.BlockingFaults)
+		}
+		if hasFaultCode(obs.BlockingFaults, "snmp_service_requested") {
+			t.Fatalf("expected no redundant snmp_service_requested blocking reason, got %+v", obs.BlockingFaults)
+		}
+	})
+
+	t.Run("service_request_with_jam_0x05_blocking", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(3, 3, []byte{0x05}), 15, now)
+		if !obs.HasBlockingFault || obs.Health.State != "ERROR" || !obs.Health.PaperJam {
+			t.Fatalf("expected blocking paper jam, got %+v", obs.Health)
+		}
+		if !hasFaultCode(obs.BlockingFaults, "paper_jam") {
+			t.Fatalf("expected paper_jam fault, got %+v", obs.BlockingFaults)
+		}
+	})
+
+	t.Run("service_request_with_no_paper_0x41_blocking", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(3, 3, []byte{0x41}), 15, now)
+		if !obs.HasBlockingFault || obs.Health.State != "ERROR" || obs.Health.PaperTrayStatus != "EMPTY" {
+			t.Fatalf("expected blocking paper empty, got %+v", obs.Health)
+		}
+		if !hasFaultCode(obs.BlockingFaults, "paper_empty") {
+			t.Fatalf("expected paper_empty fault, got %+v", obs.BlockingFaults)
+		}
+	})
+
+	t.Run("service_request_with_cover_open_0x09_blocking", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(3, 3, []byte{0x09}), 15, now)
+		if !obs.HasBlockingFault || obs.Health.State != "ERROR" || !obs.Health.CoverOpen {
+			t.Fatalf("expected blocking cover open, got %+v", obs.Health)
+		}
+		if !hasFaultCode(obs.BlockingFaults, "cover_open") {
+			t.Fatalf("expected cover_open fault, got %+v", obs.BlockingFaults)
+		}
+	})
+
+	t.Run("service_request_with_critical_alert_blocking", func(t *testing.T) {
+		obs := EvaluateSNMPProbe(mkProbe(3, 3, []byte{0x01}, SNMPAlert{
+			Index:       "1",
+			Severity:    3,
+			Code:        1,
+			GroupName:   "marker",
+			CodeName:    "other",
+			Description: "fuser unit failure",
+		}), 15, now)
+		if !obs.HasBlockingFault || obs.Health.State != "ERROR" {
+			t.Fatalf("expected blocking critical alert, got fault=%v state=%s", obs.HasBlockingFault, obs.Health.State)
+		}
+	})
+
+	t.Run("service_request_missing_unknown_or_contradictory_status_unverified", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			devStatus int
+			prtStatus int
+		}{
+			{"running_idle", 2, 3},
+			{"unknown_idle", 1, 3},
+			{"missing_idle", 0, 3},
+			{"warning_other", 3, 1},
+			{"warning_unknown", 3, 2},
+			{"warning_warmup", 3, 5},
+			{"warning_missing", 3, 0},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				obs := EvaluateSNMPProbe(mkProbe(tc.devStatus, tc.prtStatus, []byte{0x01}), 15, now)
+				if obs.HasBlockingFault {
+					t.Fatalf("expected no blocking fault for unverified combo, got %+v", obs.BlockingFaults)
+				}
+				if obs.Health.State != "UNKNOWN" {
+					t.Fatalf("expected UNKNOWN state for unverified combo, got %q", obs.Health.State)
+				}
+				if hasWarningCode(obs.Warnings, "snmp_service_requested", "snmp") {
+					t.Fatalf("must not emit noncritical warning for unverified combo, got %+v", obs.Warnings)
+				}
+			})
 		}
 	})
 }

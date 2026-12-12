@@ -971,10 +971,34 @@ func (e *evaluatorState) analyzeSNMP() {
 		e.snmpFaults = append(e.snmpFaults, msg)
 		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultMarkerEmpty, label: "snmp", message: msg, source: SourceSNMP})
 	}
-	if strings.Contains(lowerErr, "service requested") {
-		msg := "hardware error: printer service requested"
+	if s.State == "ERROR" && len(e.snmpFaults) == 0 {
+		msg := firstNonEmpty(s.ErrorMessage, "SNMP reports printer error state")
+		if !strings.Contains(strings.ToLower(msg), "hardware error") {
+			msg = "hardware error: " + msg
+		}
 		e.snmpFaults = append(e.snmpFaults, msg)
 		e.extraFaults = append(e.extraFaults, classifiedFault{code: FaultHardwareError, label: "snmp", message: msg, source: SourceSNMP})
+	}
+
+	snmpWarningsInput := e.in.SNMP.Warnings
+	if len(snmpWarningsInput) == 0 {
+		snmpWarningsInput = s.Warnings
+	}
+	seenServiceWarn := false
+	for _, w := range snmpWarningsInput {
+		if w.Code != "snmp_service_requested" || seenServiceWarn {
+			continue
+		}
+		seenServiceWarn = true
+		src := firstNonEmpty(w.Source, "snmp")
+		msg := firstNonEmpty(w.Message, "SNMP reports noncritical service requested (warning)")
+		e.nonblockingWarnings = appendUnique(e.nonblockingWarnings, msg)
+		e.warningsReasons = append(e.warningsReasons, contracts.HealthReason{
+			Code:    "snmp_service_requested",
+			Source:  src,
+			Message: msg,
+		})
+		e.addDiagnostic(CategoryWarning, "WARNING_SNMP_SERVICE_REQUESTED", msg, SourceSNMP, "", "NONBLOCKING")
 	}
 
 	if e.snmpPaperLow {

@@ -449,9 +449,9 @@ func TestSNMPEmulator_ErrorBitDecoding(t *testing.T) {
 			byte0:         0x01,
 			byte1:         0x00,
 			wantOnline:    true,
-			wantState:     "ERROR",
+			wantState:     "UNKNOWN",
 			wantPaperTray: "OK",
-			errContains:   []string{"service requested"},
+			errContains:   nil,
 		},
 		{
 			name:           "OutputFull (0x08 in byte 1)",

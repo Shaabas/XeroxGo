@@ -1854,3 +1854,173 @@ func testCUPSStateFromLegacy(c contracts.PrinterHealth) IPPPrinterStateResult {
 	}
 	return res
 }
+
+func TestReconcilePrinterHealth_ServiceRequestedSeverity(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	baseCUPS := IPPPrinterStateResult{
+		State:               IPPPrinterStateIdle,
+		AcceptingJobs:       contracts.AcceptingJobsAccepting,
+		StateReasonsPresent: true,
+		StateReasonsValid:   true,
+		Source:              CapabilitySourceCUPSQueue,
+		ObservedAt:          now,
+		EndpointReachable:   true,
+		QueueAccessible:     true,
+	}
+	baseIPP := IPPPrinterStateResult{
+		EndpointReachable:   true,
+		QueueAccessible:     true,
+		State:               IPPPrinterStateIdle,
+		AcceptingJobs:       contracts.AcceptingJobsAccepting,
+		StateReasonsPresent: true,
+		StateReasonsValid:   true,
+		Source:              CapabilitySourceNativeIPP,
+		ObservedAt:          now,
+	}
+
+	t.Run("noncritical_warning_survives_reconciliation_without_blocking", func(t *testing.T) {
+		snmpObs := EvaluateSNMPProbe(&SNMPProbeResult{
+			TargetHost:         "169.254.83.201",
+			AlertTableVerified: true,
+			Printers: []SNMPPrinterDevice{{
+				Index:        "1",
+				DeviceStatus: 3,
+				Status:       3,
+				ErrorRaw:     []byte{0x01},
+				ErrorFlags:   DecodeErrorBitmask([]byte{0x01}),
+			}},
+		}, 15, now)
+
+		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:        &baseCUPS,
+			IPP:              baseIPP,
+			SNMP:             snmpObs,
+			CUPSQueried:      true,
+			SNMPQueried:      true,
+			EvalTime:         now,
+			MaxSourceAge:     6 * time.Second,
+			RequireCUPS:      true,
+			RequireIPP:       true,
+			RequireNativeIPP: true,
+			RequireSNMP:      true,
+		})
+		if res.EvaluatedHealth != contracts.EvaluatedHealthHealthy {
+			t.Fatalf("expected HEALTHY, got %s (blocking=%v)", res.EvaluatedHealth, res.BlockingFaults)
+		}
+		if res.EffectiveState != "IDLE" || !res.Online {
+			t.Fatalf("expected IDLE/online, got state=%s online=%v", res.EffectiveState, res.Online)
+		}
+		if len(res.BlockingFaults) != 0 || len(res.BlockingReasons) != 0 {
+			t.Fatalf("expected no blocking faults/reasons, got faults=%v reasons=%+v", res.BlockingFaults, res.BlockingReasons)
+		}
+		h := res.ToContract(15, true, true, "")
+		svcWarnCount := 0
+		for _, w := range h.Warnings {
+			if w.Code == "snmp_service_requested" && w.Source == "snmp" {
+				svcWarnCount++
+			}
+		}
+		if svcWarnCount != 1 || len(h.Warnings) != 1 {
+			t.Fatalf("expected exactly 1 structured snmp_service_requested warning in PrinterHealth.Warnings, got %+v", h.Warnings)
+		}
+		diagCount := 0
+		for _, d := range res.DiagnosticDetails {
+			if d.Code == "WARNING_SNMP_SERVICE_REQUESTED" {
+				diagCount++
+			}
+		}
+		if diagCount != 1 {
+			t.Fatalf("expected exactly 1 WARNING_SNMP_SERVICE_REQUESTED diagnostic, got %d (%+v)", diagCount, res.DiagnosticDetails)
+		}
+	})
+
+	t.Run("contradictory_status_propagates_unverified_unless_independently_faulted", func(t *testing.T) {
+		snmpObs := EvaluateSNMPProbe(&SNMPProbeResult{
+			TargetHost:         "169.254.83.201",
+			AlertTableVerified: true,
+			Printers: []SNMPPrinterDevice{{
+				Index:        "1",
+				DeviceStatus: 2,
+				Status:       3,
+				ErrorRaw:     []byte{0x01},
+				ErrorFlags:   DecodeErrorBitmask([]byte{0x01}),
+			}},
+		}, 15, now)
+
+		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:        &baseCUPS,
+			IPP:              baseIPP,
+			SNMP:             snmpObs,
+			CUPSQueried:      true,
+			SNMPQueried:      true,
+			EvalTime:         now,
+			MaxSourceAge:     6 * time.Second,
+			RequireCUPS:      true,
+			RequireIPP:       true,
+			RequireNativeIPP: true,
+			RequireSNMP:      true,
+		})
+		if res.EvaluatedHealth != contracts.EvaluatedHealthUnverified {
+			t.Fatalf("expected UNVERIFIED, got %s", res.EvaluatedHealth)
+		}
+
+		// Independent IPP blocking fault must still yield FAULT.
+		ippFault := baseIPP
+		ippFault.RawReasons = []string{"media-jam-error"}
+		ippFault.ParsedReasons = []IPPPrinterReason{{Raw: "media-jam-error", Keyword: "media-jam", Severity: SeverityError}}
+		ippFault.PaperJam = true
+		ippFault.HasHardwareFault = true
+		resFault := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:        &baseCUPS,
+			IPP:              ippFault,
+			SNMP:             snmpObs,
+			CUPSQueried:      true,
+			SNMPQueried:      true,
+			EvalTime:         now,
+			MaxSourceAge:     6 * time.Second,
+			RequireCUPS:      true,
+			RequireIPP:       true,
+			RequireNativeIPP: true,
+			RequireSNMP:      true,
+		})
+		if resFault.EvaluatedHealth != contracts.EvaluatedHealthFault {
+			t.Fatalf("expected FAULT with independent IPP jam, got %s", resFault.EvaluatedHealth)
+		}
+	})
+
+	t.Run("noncritical_snmp_with_blocking_ipp_yields_fault", func(t *testing.T) {
+		snmpObs := EvaluateSNMPProbe(&SNMPProbeResult{
+			TargetHost:         "169.254.83.201",
+			AlertTableVerified: true,
+			Printers: []SNMPPrinterDevice{{
+				Index:        "1",
+				DeviceStatus: 3,
+				Status:       3,
+				ErrorRaw:     []byte{0x01},
+				ErrorFlags:   DecodeErrorBitmask([]byte{0x01}),
+			}},
+		}, 15, now)
+		ippFault := baseIPP
+		ippFault.RawReasons = []string{"cover-open-error"}
+		ippFault.ParsedReasons = []IPPPrinterReason{{Raw: "cover-open-error", Keyword: "cover-open", Severity: SeverityError}}
+		ippFault.CoverOpen = true
+		ippFault.HasHardwareFault = true
+
+		res := EvaluateCanonicalPrinterHealth(CanonicalHealthInput{
+			CUPSState:        &baseCUPS,
+			IPP:              ippFault,
+			SNMP:             snmpObs,
+			CUPSQueried:      true,
+			SNMPQueried:      true,
+			EvalTime:         now,
+			MaxSourceAge:     6 * time.Second,
+			RequireCUPS:      true,
+			RequireIPP:       true,
+			RequireNativeIPP: true,
+			RequireSNMP:      true,
+		})
+		if res.EvaluatedHealth != contracts.EvaluatedHealthFault || res.EffectiveState != "ERROR" {
+			t.Fatalf("expected FAULT/ERROR, got health=%s state=%s", res.EvaluatedHealth, res.EffectiveState)
+		}
+	})
+}
