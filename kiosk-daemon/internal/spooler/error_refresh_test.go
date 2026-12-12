@@ -13,7 +13,7 @@ import (
 	"xeroxgo/kiosk-daemon/internal/cloud"
 	"xeroxgo/kiosk-daemon/internal/input"
 	"xeroxgo/kiosk-daemon/internal/pin"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -107,15 +107,15 @@ func TestAuthoritativeErrorRefresh_SequenceAndRecoveryToIdle(t *testing.T) {
 
 	hist := client.RenderHistory()
 	want := []struct {
-		mode  ui_ipc.ScreenMode
+		mode  ui.ScreenMode
 		title string
 		code  string
 	}{
-		{ui_ipc.ModeError, "Paper Jam", ErrCodePaperJam},
-		{ui_ipc.ModeError, "Temporarily Unavailable", ErrCodeMultiplePrinterFaults},
-		{ui_ipc.ModeError, "Out of Paper", ErrCodeOutOfPaper},
-		{ui_ipc.ModeError, "Temporarily Unavailable", ErrCodeRecoveryBarrier},
-		{ui_ipc.ModeIdle, "", ""},
+		{ui.ModeError, "Paper Jam", ErrCodePaperJam},
+		{ui.ModeError, "Temporarily Unavailable", ErrCodeMultiplePrinterFaults},
+		{ui.ModeError, "Out of Paper", ErrCodeOutOfPaper},
+		{ui.ModeError, "Temporarily Unavailable", ErrCodeRecoveryBarrier},
+		{ui.ModeIdle, "", ""},
 	}
 	if len(hist) != len(want) {
 		t.Fatalf("render history len = %d, want %d: %+v", len(hist), len(want), hist)
@@ -198,13 +198,13 @@ func TestAuthoritativeErrorRefresh_ActiveJobOwnershipAndPrintingProtection(t *te
 	client.activeJobs["job-active"] = true
 	client.activeJobCount.Store(int32(len(client.activeJobs)))
 	client.activeMu.Unlock()
-	if err := client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, CurrentPage: 1, TotalPages: 3}); err != nil {
+	if err := client.renderScreen(ui.ScreenState{Mode: ui.ModePrinting, CurrentPage: 1, TotalPages: 3}); err != nil {
 		t.Fatalf("render ModePrinting: %v", err)
 	}
 	stage.Store(0) // healthy
 	client.syncCustomerServiceState(ctx)
 	hist := client.RenderHistory()
-	if len(hist) != 1 || hist[0].Mode != ui_ipc.ModePrinting {
+	if len(hist) != 1 || hist[0].Mode != ui.ModePrinting {
 		t.Fatalf("expected ModePrinting preserved during active job, got %+v", hist)
 	}
 
@@ -214,8 +214,8 @@ func TestAuthoritativeErrorRefresh_ActiveJobOwnershipAndPrintingProtection(t *te
 	_ = client.renderJobErrorScreen(ctx, true, false)
 
 	// Stale ModePrinting / ModeDownloading callbacks cannot overwrite ModeError
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, CurrentPage: 2, TotalPages: 3})
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeDownloading, ProgressPercent: 50})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModePrinting, CurrentPage: 2, TotalPages: 3})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModeDownloading, ProgressPercent: 50})
 
 	// Second independent fault occurs while job remains active -> refreshes to XG-108 without altering activeJobs
 	stage.Store(2)
@@ -280,7 +280,7 @@ func TestAuthoritativeErrorRefresh_ConcurrentHealthAndJobErrorSafety(t *testing.
 
 	hist := client.RenderHistory()
 	last := hist[len(hist)-1]
-	if last.Mode != ui_ipc.ModeError || last.ErrorCode != ErrCodeMultiplePrinterFaults {
+	if last.Mode != ui.ModeError || last.ErrorCode != ErrCodeMultiplePrinterFaults {
 		t.Fatalf("expected final authoritative error XG-108, got %+v", last)
 	}
 }
@@ -327,13 +327,13 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		h := client1.RenderHistory()
-		if len(h) > 0 && h[len(h)-1].Mode == ui_ipc.ModePINEntry && h[len(h)-1].PINDigits == "12" {
+		if len(h) > 0 && h[len(h)-1].Mode == ui.ModePINEntry && h[len(h)-1].PINDigits == "12" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	h1 := client1.RenderHistory()
-	if len(h1) == 0 || h1[len(h1)-1].Mode != ui_ipc.ModePINEntry {
+	if len(h1) == 0 || h1[len(h1)-1].Mode != ui.ModePINEntry {
 		t.Fatalf("expected ModePINEntry before fault, got %+v", h1)
 	}
 
@@ -344,7 +344,7 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 		t.Fatalf("expected pinCtrl1 blocked and cleared on fault (blocked=%v activeTx=%v)", pinCtrl1.IsBlocked(), pinCtrl1.HasActiveTransaction())
 	}
 	h1 = client1.RenderHistory()
-	if h1[len(h1)-1].Mode != ui_ipc.ModeError || h1[len(h1)-1].ErrorCode != ErrCodePaperJam {
+	if h1[len(h1)-1].Mode != ui.ModeError || h1[len(h1)-1].ErrorCode != ErrCodePaperJam {
 		t.Fatalf("expected XG-101 Paper Jam after fault during PIN entry, got %+v", h1[len(h1)-1])
 	}
 
@@ -386,22 +386,22 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		h := client2.RenderHistory()
-		if len(h) > 0 && h[len(h)-1].Mode == ui_ipc.ModePaymentPending && pinCtrl2.HasActiveTransaction() {
+		if len(h) > 0 && h[len(h)-1].Mode == ui.ModePaymentPending && pinCtrl2.HasActiveTransaction() {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	h2 := client2.RenderHistory()
-	if len(h2) == 0 || h2[len(h2)-1].Mode != ui_ipc.ModePaymentPending {
+	if len(h2) == 0 || h2[len(h2)-1].Mode != ui.ModePaymentPending {
 		t.Fatalf("expected ModePaymentPending before fault, got %+v", h2)
 	}
 
 	// Delayed background refresh while healthy cannot overwrite legitimately owned ModePaymentPending
 	preDelayedLen := len(h2)
 	client2.syncCustomerServiceState(ctx2)
-	_ = client2.renderMachineErrorScreenWithExpectedMode(ctx2, ui_ipc.ModeIdle)
+	_ = client2.renderMachineErrorScreenWithExpectedMode(ctx2, ui.ModeIdle)
 	for _, st := range client2.RenderHistory()[preDelayedLen:] {
-		if st.Mode == ui_ipc.ModeError {
+		if st.Mode == ui.ModeError {
 			t.Fatalf("expected delayed background refresh not to overwrite healthy ModePaymentPending, got %+v", client2.RenderHistory()[preDelayedLen:])
 		}
 	}
@@ -413,7 +413,7 @@ func TestAuthoritativeErrorRefresh_SafetyBarriersAndPINOwnership(t *testing.T) {
 		t.Fatalf("expected payment-pending transaction cleared and blocked on fault (blocked=%v activeTx=%v)", pinCtrl2.IsBlocked(), pinCtrl2.HasActiveTransaction())
 	}
 	h2 = client2.RenderHistory()
-	if h2[len(h2)-1].Mode != ui_ipc.ModeError || h2[len(h2)-1].ErrorCode != ErrCodePaperJam {
+	if h2[len(h2)-1].Mode != ui.ModeError || h2[len(h2)-1].ErrorCode != ErrCodePaperJam {
 		t.Fatalf("expected XG-101 Paper Jam after fault on ModePaymentPending, got %+v", h2[len(h2)-1])
 	}
 }
@@ -441,12 +441,12 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	client.activeJobs["job-exec-owner"] = true
 	client.activeJobCount.Store(int32(len(client.activeJobs)))
 	client.activeMu.Unlock()
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModePrinting, CurrentPage: 1, TotalPages: 2})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModePrinting, CurrentPage: 1, TotalPages: 2})
 	stage.Store(1)
 	client.refreshPrinterHealthTelemetry(ctx)
-	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeIdle)
+	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui.ModeIdle)
 	hist := client.RenderHistory()
-	if len(hist) != 1 || hist[0].Mode != ui_ipc.ModePrinting {
+	if len(hist) != 1 || hist[0].Mode != ui.ModePrinting {
 		t.Fatalf("expected delayed machine refresh not to take over active ModePrinting, got %+v", hist)
 	}
 
@@ -457,7 +457,7 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	client.activeMu.Unlock()
 	client.CheckPrinterHealth(ctx)
 	hist = client.RenderHistory()
-	if hist[len(hist)-1].Mode != ui_ipc.ModeError || hist[len(hist)-1].ErrorCode != ErrCodePaperJam {
+	if hist[len(hist)-1].Mode != ui.ModeError || hist[len(hist)-1].ErrorCode != ErrCodePaperJam {
 		t.Fatalf("expected abandoned ModePrinting to transition to XG-101, got %+v", hist[len(hist)-1])
 	}
 
@@ -465,12 +465,12 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	stage.Store(0)
 	client.setHardwareFault(false, "", "")
 	client.refreshPrinterHealthTelemetry(ctx)
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
 	stage.Store(1)
 	client.refreshPrinterHealthTelemetry(ctx)
-	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui_ipc.ModeError)
+	_ = client.renderMachineErrorScreenWithExpectedMode(ctx, ui.ModeError)
 	hist = client.RenderHistory()
-	if hist[len(hist)-1].Mode != ui_ipc.ModeIdle {
+	if hist[len(hist)-1].Mode != ui.ModeIdle {
 		t.Fatalf("expected delayed refresh with stale expectedMode=ModeError not to overwrite ModeIdle, got %+v", hist[len(hist)-1])
 	}
 
@@ -489,18 +489,18 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 		t.Fatalf("SaveJob: %v", err)
 	}
 	client.syncCustomerServiceState(ctx)
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
 	hist = client.RenderHistory()
-	if hist[len(hist)-1].Mode != ui_ipc.ModeError || hist[len(hist)-1].ErrorCode != ErrCodeExecutionSafetyBarrier {
+	if hist[len(hist)-1].Mode != ui.ModeError || hist[len(hist)-1].ErrorCode != ErrCodeExecutionSafetyBarrier {
 		t.Fatalf("expected XG-205 execution-safety barrier and ModeIdle suppression, got %+v", hist[len(hist)-1])
 	}
 
 	// 3. Persistence barrier independently blocks ModeIdle with healthy printer telemetry and renders XG-302
 	client.setPersistenceReadBarrier(fmt.Errorf("sqlite read failure"))
 	client.syncCustomerServiceState(ctx)
-	_ = client.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
+	_ = client.renderScreen(ui.ScreenState{Mode: ui.ModeIdle, QRContent: "https://xeroxgo.test/kiosk"})
 	hist = client.RenderHistory()
-	if hist[len(hist)-1].Mode != ui_ipc.ModeError || hist[len(hist)-1].ErrorCode != ErrCodePersistenceFailure {
+	if hist[len(hist)-1].Mode != ui.ModeError || hist[len(hist)-1].ErrorCode != ErrCodePersistenceFailure {
 		t.Fatalf("expected XG-302 persistence barrier and ModeIdle suppression, got %+v", hist[len(hist)-1])
 	}
 
@@ -510,18 +510,18 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	})
 	defer cancel2()
 	client2.refreshPrinterHealthTelemetry(ctx2)
-	_ = client2.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeCompleted, Message: "Printing Complete!"})
+	_ = client2.renderScreen(ui.ScreenState{Mode: ui.ModeCompleted, Message: "Printing Complete!"})
 	client2.scheduleResetToIdle(25 * time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		h := client2.RenderHistory()
-		if len(h) >= 2 && h[len(h)-1].Mode == ui_ipc.ModeIdle {
+		if len(h) >= 2 && h[len(h)-1].Mode == ui.ModeIdle {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	h2 := client2.RenderHistory()
-	if len(h2) < 2 || h2[len(h2)-1].Mode != ui_ipc.ModeIdle {
+	if len(h2) < 2 || h2[len(h2)-1].Mode != ui.ModeIdle {
 		t.Fatalf("expected scheduleResetToIdle timer when healthy to transition ModeCompleted -> ModeIdle, got %+v", h2)
 	}
 
@@ -541,18 +541,18 @@ func TestAuthoritativeErrorRefresh_DelayedOwnershipAndBarriersAndTimers(t *testi
 	})
 	defer cancel3()
 	client3.refreshPrinterHealthTelemetry(ctx3)
-	_ = client3.renderScreen(ui_ipc.ScreenState{Mode: ui_ipc.ModeCompleted, Message: "Printing Complete!"})
+	_ = client3.renderScreen(ui.ScreenState{Mode: ui.ModeCompleted, Message: "Printing Complete!"})
 	client3.scheduleResetToIdle(200 * time.Millisecond)
 	unavailStage.Store(1)
 	client3.CheckPrinterHealth(ctx3)
 	h3 := client3.RenderHistory()
-	if len(h3) < 2 || h3[len(h3)-1].Mode != ui_ipc.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
+	if len(h3) < 2 || h3[len(h3)-1].Mode != ui.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
 		t.Fatalf("expected authoritative machine error to replace ModeCompleted before timer expiry, got %+v", h3)
 	}
 	// Wait for completion timer expiry and verify ModeError remains displayed
 	time.Sleep(230 * time.Millisecond)
 	h3 = client3.RenderHistory()
-	if h3[len(h3)-1].Mode != ui_ipc.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
+	if h3[len(h3)-1].Mode != ui.ModeError || h3[len(h3)-1].ErrorCode != ErrCodePaperJam {
 		t.Fatalf("expected ModeError XG-101 to remain displayed after completion timer expiry, got %+v", h3)
 	}
 }
@@ -609,8 +609,8 @@ func TestLiveMonitoredReadinessEvaluation_DoesNotBlockOnActiveMu(t *testing.T) {
 	done := make(chan evalResult, 1)
 	go func() {
 		ready, reason, snap := client.effectiveCustomerServiceReadiness(ctx)
-		renderErr := client.renderScreen(ui_ipc.ScreenState{
-			Mode:      ui_ipc.ModeIdle,
+		renderErr := client.renderScreen(ui.ScreenState{
+			Mode:      ui.ModeIdle,
 			QRContent: "https://xeroxgo.test/kiosk",
 			Message:   "Ready to print",
 		})

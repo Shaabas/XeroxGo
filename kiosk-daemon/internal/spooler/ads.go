@@ -21,7 +21,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -166,7 +166,7 @@ func decodeAndCoverCropAdImage(data []byte) (*image.RGBA, error) {
 		return nil, fmt.Errorf("decode ad image: %w", err)
 	}
 
-	return coverCropAdImage(src, ui_ipc.AdCardWidth, ui_ipc.AdCardHeight), nil
+	return coverCropAdImage(src, ui.AdCardWidth, ui.AdCardHeight), nil
 }
 
 // coverCropAdImage proportionally scales and center-crops src to fill dstW x dstH
@@ -277,7 +277,7 @@ func (c *Client) adPrepWorker(ctx context.Context) {
 			}
 
 			// Complete target-resolution scaling outside the publication boundary.
-			prepared := ui_ipc.PreparePreparedAds(slides)
+			prepared := ui.PreparePreparedAds(slides)
 
 			if c.onBeforeAdPublish != nil {
 				c.onBeforeAdPublish()
@@ -290,7 +290,7 @@ func (c *Client) adPrepWorker(ctx context.Context) {
 			var publishedGen uint64
 			if !superseded && ctx.Err() == nil {
 				c.currentModeMu.Lock()
-				ui_ipc.PublishPreparedAds(prepared)
+				ui.PublishPreparedAds(prepared)
 				c.adSlideIndex = 0
 				c.adSlideGen++
 				publishedGen = c.adSlideGen
@@ -341,8 +341,8 @@ func (c *Client) prepareManifestSlides(ctx context.Context, manifest []contracts
 }
 
 func (c *Client) onAdSlidesUpdated(ctx context.Context, expectedAdGen uint64) {
-	_ = c.renderIdleAdFrame(ctx, ui_ipc.ScreenState{
-		Mode:           ui_ipc.ModeIdle,
+	_ = c.renderIdleAdFrame(ctx, ui.ScreenState{
+		Mode:           ui.ModeIdle,
 		QRContent:      c.cfg.IdleQRContent,
 		Message:        "Ready to print",
 		AdSlideIndex:   0,

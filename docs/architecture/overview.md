@@ -59,7 +59,7 @@ flowchart LR
 4. **Persistence Tier (`deploy/supabase/schema.sql`, `cloud-backend/internal/store/db.go`):** Supports dual database backends without code divergence:
    - **PostgreSQL (Supabase):** Uses `github.com/jackc/pgx/v5` with `QueryExecModeExec` to ensure compatibility with Supabase transaction poolers (Supavisor / PgBouncer) ([`db.go:134-135`](file:///home/shabas/Projects/XeroxGo/cloud-backend/internal/store/db.go#L134-L135)).
    - **SQLite:** Uses `modernc.org/sqlite` (pure Go, zero CGO) for local development, CI tests, and single-node setups.
-5. **Edge Kiosk Tier (`kiosk-daemon/`):** Runs on Raspberry Pi OS. Interacts with the physical Linux framebuffer (`/dev/fb0`) using a pure Go software renderer ([`kiosk-daemon/internal/ui_ipc/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go)), captures physical keypad strokes via Linux TTY raw mode, and executes print commands via CUPS and SNMP telemetry.
+5. **Edge Kiosk Tier (`kiosk-daemon/`):** Runs on Raspberry Pi OS. Interacts with the physical Linux framebuffer (`/dev/fb0`) using a pure Go software renderer ([`kiosk-daemon/internal/ui/renderer.go`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/renderer.go)), captures physical keypad strokes via Linux TTY raw mode, and executes print commands via CUPS and SNMP telemetry.
 
 ---
 
@@ -145,7 +145,7 @@ sequenceDiagram
    - Kiosk calls cloud backend with `Authorization: Bearer <kiosk_secret>` ([`cloud-backend/cmd/server/pin_lookup_handler.go:61-73`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/pin_lookup_handler.go#L61-L73)).
    - Checked against persistent database rate-limiter: 5 consecutive failures triggers exponential backoff ([`pin_limiter.go:20-56`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/pin_limiter.go#L20-L56)).
    - Valid lookup returns order summary (`pinLookupResponse`). Any non-matching, expired, or cross-kiosk PIN returns uniform HTTP 404 ([`pin_lookup_handler.go:146-170`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/pin_lookup_handler.go#L146-L170)).
-3. **Order Summary Display:** Kiosk transitions to `ORDER_SUMMARY` screen mode showing total pages, total sheets, copies, duplex mode, color mode, and price in rupees ([`kiosk-daemon/internal/ui_ipc/renderer.go:1052-1140`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go#L1052-L1140)).
+3. **Order Summary Display:** Kiosk transitions to `ORDER_SUMMARY` screen mode showing total pages, total sheets, copies, duplex mode, color mode, and price in rupees ([`kiosk-daemon/internal/ui/screen_payment.go:13`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/screen_payment.go#L13)).
 4. **Order Claim (`POST /api/k/{kiosk_id}/orders/{order_id}/claim`):**
    - Customer confirms by pressing Enter.
    - Cloud validates that kiosk printer is online, paper supply is adequate, output tray is clear, and cover is closed via cached WebSocket hub telemetry ([`session_handler.go:76-162`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/session_handler.go#L76-L162)).
@@ -156,7 +156,7 @@ sequenceDiagram
    - Cloud calls payment provider (`Razorpay` or `MockProvider`) to generate a dynamic UPI payment string ([`session_handler.go:363-564`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/session_handler.go#L363-L564)).
    - Persists attempt in `payment_attempts` with an idempotency key.
    - Returns UPI payload (`upi://pay?pa=...&am=...&tr=...`) to kiosk.
-2. **Kiosk QR Screen:** Kiosk renders `PAYMENT_PENDING` screen showing a 2D barcode (QR code) alongside an animated countdown timer ([`renderer.go:1142-1240`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go#L1142-L1240)).
+2. **Kiosk QR Screen:** Kiosk renders `PAYMENT_PENDING` screen showing a 2D barcode (QR code) alongside an animated countdown timer ([`screen_payment.go:13`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/screen_payment.go#L13)).
 3. **Payment Webhook Capture (`POST /api/webhooks/razorpay` or Demo Pay):**
    - Payment provider invokes cloud webhook upon successful UPI transfer.
    - Cloud verifies HMAC signature, records webhook ID in `payment_webhooks` to prevent replay attacks ([`main.go:1417-1450`](file:///home/shabas/Projects/XeroxGo/cloud-backend/cmd/server/main.go#L1417-L1450)).
@@ -188,7 +188,7 @@ sequenceDiagram
    - Dispatches `JobProgressEvent{Status: "COMPLETED"}` to cloud hub ([`client.go:1245-1295`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client.go#L1245-L1295)).
    - Cloud updates database `orders.status = 'COMPLETED'`.
 2. **Audio & UI Transition:**
-   - Screen switches to `COMPLETED` mode ([`renderer.go:792-860`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui_ipc/renderer.go#L792-L860)).
+   - Screen switches to `COMPLETED` mode ([`screen_result.go:8`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/ui/screen_result.go#L8)).
    - Spooler plays procedural audio completion chime ([`kiosk-daemon/internal/audio/audio.go:90-120`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/audio/audio.go#L90-L120)).
    - Holds completion screen for configured timeout (`--completed-timeout`, default 7 seconds), then returns to `IDLE` QR promo carousel ([`client.go:1346-1372`](file:///home/shabas/Projects/XeroxGo/kiosk-daemon/internal/spooler/client.go#L1346-L1372)).
 

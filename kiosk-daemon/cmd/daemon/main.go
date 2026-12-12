@@ -24,7 +24,7 @@ import (
 	"xeroxgo/kiosk-daemon/internal/printer"
 	"xeroxgo/kiosk-daemon/internal/spooler"
 	"xeroxgo/kiosk-daemon/internal/state"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/kiosk-daemon/internal/viewer"
 	"xeroxgo/pkg/contracts"
 )
@@ -371,14 +371,14 @@ func main() {
 		log.Printf("Initialized simulated paper tray to %d sheets (capacity %d)", *simulatedStock, *trayCapacity)
 	}
 
-	var screenSink ui_ipc.Sink
+	var screenSink ui.Sink
 	if *previewPNG != "" {
 		if *screenRes != "" {
 			parts := strings.Split(*screenRes, "x")
 			if len(parts) == 2 {
 				if w, err := strconv.Atoi(parts[0]); err == nil && w > 0 {
 					if h, err := strconv.Atoi(parts[1]); err == nil && h > 0 {
-						ui_ipc.ConfigureTarget(ui_ipc.FramebufferGeometry{Width: w, Height: h, BitsPerPixel: 32, Stride: w * 4})
+						ui.ConfigureTarget(ui.FramebufferGeometry{Width: w, Height: h, BitsPerPixel: 32, Stride: w * 4})
 					}
 				}
 			}
@@ -386,9 +386,9 @@ func main() {
 		if err := os.MkdirAll(filepath.Dir(*previewPNG), 0755); err != nil {
 			log.Fatalf("Fatal: failed to create preview png directory: %v", err)
 		}
-		screenSink = ui_ipc.FilePreviewSink(*previewPNG)
+		screenSink = ui.FilePreviewSink(*previewPNG)
 	} else {
-		geom := ui_ipc.DetectFramebufferGeometry(*framebuffer)
+		geom := ui.DetectFramebufferGeometry(*framebuffer)
 		if *screenRes != "" {
 			parts := strings.Split(*screenRes, "x")
 			if len(parts) == 2 {
@@ -416,8 +416,8 @@ func main() {
 		log.Printf("XeroxGo display: output=%s, resolution=%dx%d, bpp=%d, stride=%d",
 			*framebuffer, geom.Width, geom.Height, geom.BitsPerPixel, geom.Stride)
 		suppressConsoleCursor()
-		ui_ipc.ConfigureTarget(geom)
-		screenSink = ui_ipc.FramebufferSinkWithGeometry(*framebuffer, geom)
+		ui.ConfigureTarget(geom)
+		screenSink = ui.FramebufferSinkWithGeometry(*framebuffer, geom)
 	}
 
 	var rootWg sync.WaitGroup

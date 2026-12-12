@@ -19,7 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 	"xeroxgo/kiosk-daemon/internal/input"
-	"xeroxgo/kiosk-daemon/internal/ui_ipc"
+	"xeroxgo/kiosk-daemon/internal/ui"
 	"xeroxgo/pkg/contracts"
 )
 
@@ -216,7 +216,7 @@ func TestPINFlow_EndToEndSimulation(t *testing.T) {
 	}
 	lastState := history[len(history)-1]
 
-	if lastState.Mode != ui_ipc.ModePaymentPending {
+	if lastState.Mode != ui.ModePaymentPending {
 		t.Errorf("expected mode PAYMENT_PENDING, got %s", lastState.Mode)
 	}
 	if lastState.OrderSummary == nil {
@@ -559,7 +559,7 @@ func TestPINFlow_OrderConfirmAndUnrelatedJobProtection(t *testing.T) {
 
 	// Verify Payment Pending screen state
 	hist := client.RenderHistory()
-	if len(hist) == 0 || hist[len(hist)-1].Mode != ui_ipc.ModePaymentPending {
+	if len(hist) == 0 || hist[len(hist)-1].Mode != ui.ModePaymentPending {
 		t.Fatalf("expected last rendered mode PAYMENT_PENDING, got %v", hist[len(hist)-1].Mode)
 	}
 	if hist[len(hist)-1].SessionID != "sess_prot_123" {
@@ -597,7 +597,7 @@ func TestPINFlow_OrderConfirmAndUnrelatedJobProtection(t *testing.T) {
 		t.Errorf("INVARIANT VIOLATION: unrelated job cleared active transaction state to %s", client.PINController().GetState())
 	}
 	lastMode := client.currentMode
-	if lastMode != ui_ipc.ModePaymentPending {
+	if lastMode != ui.ModePaymentPending {
 		t.Errorf("INVARIANT VIOLATION: unrelated job changed screen mode to %s", lastMode)
 	}
 
@@ -738,7 +738,7 @@ func TestPINFlow_ConfirmInitiatesPaymentAndRendersDynamicQR(t *testing.T) {
 			return false
 		}
 		last := hist[len(hist)-1]
-		return last.Mode == ui_ipc.ModePaymentPending && last.QRContent == "https://xeroxgo.demo/pay/dmo_7777888899990000aaaa111122223333bbbb444455556666"
+		return last.Mode == ui.ModePaymentPending && last.QRContent == "https://xeroxgo.demo/pay/dmo_7777888899990000aaaa111122223333bbbb444455556666"
 	}) {
 		hist := client.RenderHistory()
 		last := hist[len(hist)-1]
